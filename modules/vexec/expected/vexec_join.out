@@ -1024,6 +1024,34 @@ SELECT join_explain('SELECT jx.id, jy.id FROM jx JOIN jy ON jx.s = jy.s', 'Keys 
 (0 rows)
 
 RESET vexec.enable_join_filter;
+\pset format unaligned
+-- C filters the build input of (A JOIN B); the reduced B keys reach A.
+SET join_collapse_limit = 1;
+CREATE TEMP TABLE jz AS SELECT id FROM jy WHERE id IN (3, 13);
+ANALYZE jz;
+SELECT join_check('SELECT x.id, y.id FROM (jx x JOIN jy y ON x.s=y.s) JOIN jz z ON y.id=z.id');
+join_check
+same, VecHashJoin
+(1 row)
+SELECT count(*) AS transfers FROM join_explain(
+  'SELECT x.id, y.id FROM (jx x JOIN jy y ON x.s=y.s) JOIN jz z ON y.id=z.id', 'Keys Lent to Nested');
+transfers
+1
+(1 row)
+-- A preserved probe side needs every row. A qual that can raise must run
+-- even on a build row C would have discarded.
+SELECT count(*) AS outer_transfers FROM join_explain(
+  'SELECT x.id, z.id FROM (jx x JOIN jy y ON x.s=y.s) LEFT JOIN jz z ON y.id=z.id', 'Keys Lent to Nested');
+outer_transfers
+0
+(1 row)
+SELECT join_error('SELECT x.id FROM (jx x JOIN jy y ON x.s=y.s) JOIN jz z ON y.id=z.id
+                   WHERE 400 / (y.id - 7) > 0');
+join_error
+both ERROR 22012: division by zero
+(1 row)
+RESET join_collapse_limit;
+\pset format aligned
 DROP TABLE jx, jy;
 -- EXPLAIN ANALYZE: the inner rows, the join filter's
 SELECT join_explain('SELECT jo.id FROM jo JOIN ji ON jo.k = ji.k AND jo.id < ji.id', 'Vec Hash|Inner Rows|Join Filter|Input');

@@ -115,6 +115,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "parser/parsetree.h"
 #include "port/atomics.h"
 #include "port/pg_bitutils.h"
 #include "storage/barrier.h"
@@ -140,6 +141,7 @@
 #include "exec/keyhash.h"
 #include "expr/expr.h"
 #include "motion/motion.h"
+#include "plan/plan.h"
 
 /* the grace join's partitions: five bits of the hash a level */
 #define HJ_PARTITION_BITS	5
@@ -399,6 +401,9 @@ typedef struct HjState
 	int			jf_key;
 	AttrNumber	jf_attno;
 	VexecJoinFilter *jfilter;
+	PlanState  *jf_scan;		/* direct probe scan, or a lower join's build scan */
+	bool		jf_chain;
+	bool		filtered_build;	/* a parent may change the keys between rescans */
 	bool		jf_lent;
 	bool		jf_source;		/* VC3: the scan's source takes them */
 
@@ -2822,10 +2827,28 @@ spill_outer(HjState *s)
 }
 
 /*
- * The join's first steps (nodeHashjoin.c, HJ_BUILD_HASHTABLE): the outer
- * side's first row where PostgreSQL fetches one, then the table.  False
- * where the join gives no row; the side it leaves unread is drained.
+ * Moving a filter across an inner join can suppress expression evaluation
+ * on either input. Accept only simple base scans and expressions whose
+ * evaluation order is immaterial. An InitPlan parameter can raise.
  */
+static bool
+chain_exprs_safe(Plan *plan)
+{
+	return plan->initPlan == NIL &&
+		!vexec_expr_may_raise((Node *) plan->targetlist) &&
+		!vexec_expr_may_raise((Node *) plan->qual) &&
+		!vexec_expr_may_raise((Node *) ((CustomScan *) plan)->custom_exprs);
+}
+
+static bool
+chain_input_safe(PlanState *ps)
+{
+	Plan	   *plan = ps->plan;
+
+	return IsA(plan, CustomScan) && ((Scan *) plan)->scanrelid > 0 &&
+		vexec_is_vector_node(plan) && chain_exprs_safe(plan);
+}
+
 /*
  * X6: whether the join can lend the vector scan on its outer side its inner
  * keys (exec.h): an inner, semi or right join, which meets an outer row of
@@ -2836,38 +2859,76 @@ spill_outer(HjState *s)
 static void
 join_filter_setup(HjState *s, List *okeys)
 {
-	Plan	   *outer = s->side[0].ps->plan;
+	PlanState  *probe = s->side[0].ps;
+	PlanState  *scan = probe;
+	HjState    *lower = NULL;
 
 	s->jf_key = -1;
 	if (!vexec_enable_join_filter || !s->simple ||
 		!(s->jointype == JOIN_INNER || s->jointype == JOIN_SEMI || s->jointype == JOIN_RIGHT) ||
-		!IsA(outer, CustomScan) || ((Scan *) outer)->scanrelid == 0 ||
-		!vexec_is_vector_node(outer))
+		!IsA(probe, CustomScanState))
+		return;
+	if (((CustomScanState *) probe)->methods == &hj_exec_methods)
+	{
+		/* For (A JOIN B) JOIN C, C's keys restrict B's scan. The lower
+		 * join then builds its ordinary filter for A from the surviving B
+		 * rows. Only cross pure inner joins, with private build tables.
+		 */
+		lower = (HjState *) probe;
+		if (s->jointype != JOIN_INNER || lower->jointype != JOIN_INNER ||
+			!lower->simple || lower->jfilter == NULL || lower->jf_chain ||
+			probe->plan->parallel_aware || s->node.css.ss.ps.plan->parallel_aware ||
+			!chain_exprs_safe(probe->plan) || !chain_exprs_safe(s->node.css.ss.ps.plan) ||
+			!chain_input_safe(lower->side[0].ps) || !chain_input_safe(lower->side[1].ps) ||
+			!chain_input_safe(s->side[1].ps))
+			return;
+		scan = lower->side[1].ps;
+	}
+	if (!IsA(scan->plan, CustomScan) || ((Scan *) scan->plan)->scanrelid == 0 ||
+		!vexec_is_vector_node(scan->plan))
 		return;
 	for (int k = 0; k < s->nkeys && s->jf_key < 0; k++)
 	{
 		Var		   *v = (Var *) list_nth(okeys, k);
 		TargetEntry *tle;
+		AttrNumber pos;
 		Var		   *sv;
 
 		if (s->keys[k].kind != HJ_KEY_INT || !IsA(v, Var) || v->varno != INDEX_VAR ||
-			v->varattno < 1 || v->varattno > s->plan.nouter ||
-			v->varattno > list_length(outer->targetlist))
+			v->varattno < 1 || v->varattno > s->plan.nouter)
 			continue;
-		tle = list_nth_node(TargetEntry, outer->targetlist, v->varattno - 1);
+		pos = v->varattno;
+		if (lower)
+		{
+			tle = get_tle_by_resno(probe->plan->targetlist, pos);
+			if (!tle || !IsA(tle->expr, Var))
+				continue;
+			sv = (Var *) tle->expr;
+			if (sv->varno != INDEX_VAR || sv->varattno <= lower->plan.nouter)
+				continue;
+			pos = sv->varattno - lower->plan.nouter;
+		}
+		tle = get_tle_by_resno(scan->plan->targetlist, pos);
+		if (!tle || !IsA(tle->expr, Var))
+			continue;
 		sv = (Var *) tle->expr;
-		if (!IsA(sv, Var) || sv->varno != ((Scan *) outer)->scanrelid || sv->varattno < 1 ||
-			sv->varlevelsup != 0)
+		if (sv->varno != ((Scan *) scan->plan)->scanrelid || sv->varattno < 1 || sv->varlevelsup != 0)
 			continue;
 		s->jf_key = k;
 		s->jf_attno = sv->varattno;
+		s->jf_scan = scan;
+		if (lower)
+		{
+			s->jf_chain = true;
+			lower->filtered_build = true;
+		}
 	}
 	if (s->jf_key >= 0)
 	{
 		s->jfilter = palloc0(sizeof(VexecJoinFilter));
 		s->jfilter->attno = s->jf_attno;
 		/* VC3: and its source, which the table is then built for first */
-		s->jf_source = vexec_scan_takes_join_keys(s->side[0].ps, s->jf_attno);
+		s->jf_source = vexec_scan_takes_join_keys(s->jf_scan, s->jf_attno);
 	}
 }
 
@@ -3023,7 +3084,7 @@ join_filter_lend(HjState *s)
 	f->active = true;
 	if (!s->jf_lent)
 	{
-		s->jf_lent = vexec_scan_set_join_filter(s->side[0].ps, f);
+		s->jf_lent = vexec_scan_set_join_filter(s->jf_scan, f);
 		if (!s->jf_lent)
 		{
 			/* the scan cannot take it: none from now on */
@@ -3095,7 +3156,7 @@ build_phase(HjState *s)
 		 * VC3: not where the outer scan's source takes the table's keys,
 		 * which its first unit would be read without
 		 */
-		if (!s->fill_inner && !s->jf_source &&
+		if (!s->fill_inner && !s->jf_source && !s->jf_chain &&
 			(s->fill_outer ||
 			 (outer->startup_cost < inner->total_cost && !s->outer_not_empty)))
 		{
@@ -4792,7 +4853,7 @@ hj_rescan(CustomScanState *css)
 	 * again -- and a shared one always, with the Gather's new participants,
 	 * which hj_reinitialize_dsm() emptied.
 	 */
-	if (s->built && !s->spilled && s->shared == NULL && inner->chgParam == NULL &&
+	if (s->built && !s->filtered_build && !s->spilled && s->shared == NULL && inner->chgParam == NULL &&
 		!bms_overlap(css->ss.ps.chgParam, s->inner_key_params))
 	{
 		if (s->fill_inner)
@@ -5083,7 +5144,7 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyText("Inner Input", side_input(&s->side[1]), es);
 		/* X6: the inner keys lent to the outer scan */
 		if (s->jf_lent && s->jfilter != NULL)
-			ExplainPropertyText("Keys Lent to Outer Scan",
+			ExplainPropertyText(s->jf_chain ? "Keys Lent to Nested Build Scan" : "Keys Lent to Outer Scan",
 								s->jfilter->bits != NULL ? "range and bitmap" :
 								s->jfilter->bloom != NULL ? "range and Bloom filter" : "range",
 								es);

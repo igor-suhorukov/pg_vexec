@@ -340,6 +340,22 @@ SELECT join_explain('SELECT count(*) FROM jx JOIN (SELECT DISTINCT s FROM jx) d 
 SET vexec.enable_join_filter = off;
 SELECT join_explain('SELECT jx.id, jy.id FROM jx JOIN jy ON jx.s = jy.s', 'Keys Lent|Join Keys');
 RESET vexec.enable_join_filter;
+\pset format unaligned
+-- C filters the build input of (A JOIN B); the reduced B keys reach A.
+SET join_collapse_limit = 1;
+CREATE TEMP TABLE jz AS SELECT id FROM jy WHERE id IN (3, 13);
+ANALYZE jz;
+SELECT join_check('SELECT x.id, y.id FROM (jx x JOIN jy y ON x.s=y.s) JOIN jz z ON y.id=z.id');
+SELECT count(*) AS transfers FROM join_explain(
+  'SELECT x.id, y.id FROM (jx x JOIN jy y ON x.s=y.s) JOIN jz z ON y.id=z.id', 'Keys Lent to Nested');
+-- A preserved probe side needs every row. A qual that can raise must run
+-- even on a build row C would have discarded.
+SELECT count(*) AS outer_transfers FROM join_explain(
+  'SELECT x.id, z.id FROM (jx x JOIN jy y ON x.s=y.s) LEFT JOIN jz z ON y.id=z.id', 'Keys Lent to Nested');
+SELECT join_error('SELECT x.id FROM (jx x JOIN jy y ON x.s=y.s) JOIN jz z ON y.id=z.id
+                   WHERE 400 / (y.id - 7) > 0');
+RESET join_collapse_limit;
+\pset format aligned
 DROP TABLE jx, jy;
 
 -- EXPLAIN ANALYZE: the inner rows, the join filter's
