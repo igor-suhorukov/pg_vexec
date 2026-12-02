@@ -480,7 +480,7 @@ orca_agg(VexecPlanState *ps, Agg *agg)
 			vexec_oracle_expr(NULL, (Node *) aggref->aggfilter, &steps);
 		if (aggref->args != NIL)
 			argtype = exprType((Node *) linitial_node(TargetEntry, aggref->args)->expr);
-		if (vexec_agg_vectorized(aggref->aggfnoid, agg->aggsplit, argtype, NULL))
+		if (vexec_agg_vectorized(aggref->aggfnoid, agg->aggsplit, argtype, NULL, NULL))
 			nvec++;
 	}
 	if (steps.refusal)
@@ -1108,7 +1108,7 @@ orca_cost_aggregate(void *state, Oid aggfnoid, int nargs, const Oid *argtypes,
 	if (distinct || ordered)
 		return GP_ORCA_VEC_STEP_REFUSED;
 	return vexec_agg_vectorized(aggfnoid, AGGSPLIT_SIMPLE, nargs > 0 ? argtypes[0] : InvalidOid,
-								NULL) ?
+								NULL, NULL) ?
 		GP_ORCA_VEC_STEP_KERNEL : GP_ORCA_VEC_STEP_FALLBACK;
 }
 

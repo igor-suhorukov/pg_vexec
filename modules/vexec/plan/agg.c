@@ -471,7 +471,7 @@ count_vector_aggs(List *aggrefs, AggSplit split, List **names)
 
 		if (aggref->args != NIL)
 			argtype = exprType((Node *) linitial_node(TargetEntry, aggref->args)->expr);
-		if (vexec_agg_vectorized(aggref->aggfnoid, split, argtype, &name))
+		if (vexec_agg_vectorized(aggref->aggfnoid, split, argtype, &name, NULL))
 			n++;
 		if (names)
 			*names = lappend(*names, (char *) (name ? name : "fmgr"));
@@ -1768,6 +1768,80 @@ distinct_refusal(AggScan *as, PathTarget *input_target, Aggref **dp)
 }
 
 /*
+ * The split branches compute subsets of the query's aggregates. Let core
+ * cost their functions and memory with shared transitions counted once.
+ */
+static void
+stage_costs(PlannerInfo *root, List *refs, AggSplit split, AggClauseCosts *costs)
+{
+	PlannerInfo stage = *root;
+	ListCell   *lc;
+
+	memset(costs, 0, sizeof(*costs));
+	/* A lone DISTINCT has no companion branch. Keep its existing stage
+	 * estimates, including the count transition. */
+	if (list_length(root->agginfos) == 1)
+	{
+		get_agg_clause_costs(root, split, costs);
+		return;
+	}
+	stage.agginfos = NIL;
+	stage.aggtransinfos = NIL;
+	foreach(lc, refs)
+	{
+		Aggref	   *agg = lfirst_node(Aggref, lc);
+
+		stage.agginfos = list_append_unique_ptr(stage.agginfos, list_nth(root->agginfos, agg->aggno));
+		stage.aggtransinfos = list_append_unique_ptr(stage.aggtransinfos,
+													list_nth(root->aggtransinfos, agg->aggtransno));
+	}
+	get_agg_clause_costs(&stage, split, costs);
+	list_free(stage.aggtransinfos);
+	list_free(stage.agginfos);
+}
+
+/*
+ * A partial aggregate's result is the value carried to the next stage.
+ * A repartition may copy a whole group, including the two integers of
+ * avg(int), at a word operation per Datum. If any transition prevents
+ * packing, all states travel in their SQL representation. HashAgg separately
+ * prices the live transition memory and spills.
+ */
+static void
+price_states(Path *path, bool repartition)
+{
+	bool		can_pack = repartition && vexec_enable_packed_groups;
+	Cost		packed = 0;
+	Cost		serialized = 0;
+	Cost		cost;
+	ListCell   *lc;
+
+	foreach(lc, path->pathtarget->exprs)
+	{
+		Aggref	   *agg = lfirst(lc);
+		Cost		value_cost;
+
+		if (!IsA(agg, Aggref))
+			continue;
+		value_cost = get_typbyval(agg->aggtype) ? cpu_tuple_cost :
+			VEXEC_SPLIT_BYTE_COST * get_typavgwidth(agg->aggtype, -1);
+		serialized += value_cost;
+		if (can_pack)
+		{
+			Oid			argtype = agg->args ? exprType((Node *) linitial_node(TargetEntry, agg->args)->expr) : InvalidOid;
+			int			width;
+
+			(void) vexec_agg_vectorized(agg->aggfnoid, agg->aggsplit, argtype, NULL, &width);
+			can_pack = width >= 0;
+			packed += width > 0 ? cpu_operator_cost * ceil((double) width / sizeof(Datum)) : value_cost;
+		}
+	}
+	cost = path->rows * (can_pack ? packed : serialized);
+	path->startup_cost += cost;
+	path->total_cost += cost;
+}
+
+/*
  * X1 (§3.18): H3's stages in every participant of a parallel plan, over the
  * input's cheapest partial path:
  *
@@ -1844,12 +1918,9 @@ distinct_parallel_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *ou
 								   input->rows) / divisor);
 	ugroups_each = strategy == AGG_PLAIN ? 1 : Min(numgroups, pairs_each);
 
-	MemSet(&pcosts, 0, sizeof(AggClauseCosts));
-	get_agg_clause_costs(root, AGGSPLIT_INITIAL_SERIAL, &pcosts);
-	MemSet(&icosts, 0, sizeof(AggClauseCosts));
-	get_agg_clause_costs(root, isplit, &icosts);
-	MemSet(&fcosts, 0, sizeof(AggClauseCosts));
-	get_agg_clause_costs(root, AGGSPLIT_FINAL_DESERIAL, &fcosts);
+	stage_costs(root, others, AGGSPLIT_INITIAL_SERIAL, &pcosts);
+	stage_costs(root, others, isplit, &icosts);
+	stage_costs(root, as->aggrefs, AGGSPLIT_FINAL_DESERIAL, &fcosts);
 
 	/* 1: the lower stage, partial, over each participant's share of the input */
 	row = create_agg_path(root, output_rel, pinput, lt, AGG_HASHED, AGGSPLIT_INITIAL_SERIAL,
@@ -1866,6 +1937,8 @@ distinct_parallel_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *ou
 
 	/* 2 and 3: dealt out by the keys and the argument, and combined */
 	lmid = repart_path(root, output_rel, lpart, lgroupclause);
+	if (shape == 0)
+		price_states(lmid, true);
 	row = create_agg_path(root, output_rel, lmid, lt, AGG_HASHED, isplit, lgroupclause, NIL,
 						  &icosts, pairs_each);
 	vexec_cost_agg(root, &row->path, lmid, true, list_length(lgroupclause), lkeys_kernel, 0,
@@ -1899,6 +1972,7 @@ distinct_parallel_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *ou
 		add_column_to_pathtarget(ut, (Expr *) pa, 0);
 	}
 	set_pathtarget_cost_width(root, ut);
+	stage_costs(root, as->aggrefs, isplit, &icosts);
 	row = create_agg_path(root, output_rel, lmid, ut, strategy, isplit, groupclause, NIL,
 						  &icosts, ugroups_each);
 	vexec_cost_agg(root, &row->path, lmid, true, list_length(groupclause), nkeys_kernel, 1,
@@ -1981,24 +2055,15 @@ distinct_parallel_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *ou
  * is one group of either side, both grouping the same rows.  NULL where
  * there is no other aggregate, no keys, no partial path, or no H5's pair.
  *
- * Its price.  The cost model prices each side with every aggregate of the
- * query (get_agg_clause_costs()), and the other aggregates' second pass at
- * a scan's full price -- MergeTree's, 15 ms of Q9's 230 -- where carrying
- * their states with every pair, through the lower stages' packing,
- * repartition and merging, costs nearly nothing: so it would never be
- * chosen.  Measured, Q9 split took 181 ms where the grouping planned whole
- * took 230 (ch_table_engines.md, "Optimization for Clickbench").  So where
- * the pairs are VEXEC_SPLIT_PAIRS a group or more, the states then carried
- * many times over each group, the split is priced just under the grouping
- * planned whole (whole_cost); else at its sides' costs.
+ * Both scans, their stages and the final join contribute to the cost.
+ * The single-scan alternative carries the other states for every pair,
+ * while the split carries them once per partial grouping key.
  */
-#define VEXEC_SPLIT_PAIRS	64
-
 static Path *
 split_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_rel,
 		   VexecPlanState *ps, VexecAlt *alt, AggScan *as, Aggref *d, List *groupclause,
 		   List *having, double numgroups, SortGroupClause *dsgc, Expr *x, Index xref,
-		   Path *whole, double shape)
+		   double shape)
 {
 	Path	   *pinput;
 	List	   *others = NIL;
@@ -2084,10 +2149,8 @@ split_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_rel,
 	divisor = vexec_parallel_divisor(pinput);
 	pgroups = Min(estimate_num_groups(root, as->groupexprs, pinput->rows, NULL, NULL), pinput->rows);
 	each = clamp_row_est(numgroups / divisor);
-	MemSet(&pcosts, 0, sizeof(AggClauseCosts));
-	get_agg_clause_costs(root, AGGSPLIT_INITIAL_SERIAL, &pcosts);
-	MemSet(&fcosts, 0, sizeof(AggClauseCosts));
-	get_agg_clause_costs(root, AGGSPLIT_FINAL_DESERIAL, &fcosts);
+	stage_costs(root, others, AGGSPLIT_INITIAL_SERIAL, &pcosts);
+	stage_costs(root, others, AGGSPLIT_FINAL_DESERIAL, &fcosts);
 	row = create_agg_path(root, output_rel, pinput, lpt, AGG_HASHED, AGGSPLIT_INITIAL_SERIAL,
 						  groupclause, NIL, &pcosts, pgroups);
 	vexec_cost_agg(root, &row->path, pinput, vexec_is_vector_path(pinput),
@@ -2101,6 +2164,8 @@ split_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_rel,
 	partial = agg_path(root, output_rel, pinput, lpt, &info, &cost);
 	partial->parallel_safe = true;
 	rep = repart_path(root, output_rel, partial, groupclause);
+	if (shape == 0)
+		price_states(rep, true);
 	row = create_agg_path(root, output_rel, rep, lft, AGG_HASHED, AGGSPLIT_FINAL_DESERIAL,
 						  groupclause, NIL, &fcosts, each);
 	vexec_cost_agg(root, &row->path, rep, true, list_length(groupclause), nkeys_kernel, 0,
@@ -2142,17 +2207,6 @@ split_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_rel,
 	cp->path.disabled_nodes = left->disabled_nodes + right->disabled_nodes;
 	cp->path.startup_cost = left->total_cost + right->total_cost;
 	cp->path.total_cost = cp->path.startup_cost + cpu_tuple_cost * 2 * numgroups;
-	{
-		double		pairs = Min(estimate_num_groups(root, gexprs, pinput->rows * divisor, NULL, NULL),
-								pinput->rows * divisor);
-
-		if (whole != NULL && pairs >= VEXEC_SPLIT_PAIRS * Max(numgroups, 1) &&
-			cp->path.total_cost >= whole->total_cost)
-		{
-			cp->path.total_cost = whole->total_cost * 0.99;
-			cp->path.startup_cost = Min(cp->path.startup_cost, cp->path.total_cost);
-		}
-	}
 	cp->path.pathkeys = NIL;
 	cp->flags = CUSTOMPATH_SUPPORT_PROJECTION;
 	cp->custom_paths = list_make2(left, right);
@@ -2494,6 +2548,7 @@ consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *out
 	Index		xref = 0;
 	ListCell   *lc;
 	List	   *gexprs;
+	List	   *others = NIL;
 	double		lgroups;
 	AggClauseCosts pcosts;
 	AggClauseCosts fcosts;
@@ -2564,6 +2619,7 @@ consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *out
 
 		if (a->aggdistinct != NIL)
 			continue;
+		others = lappend(others, a);
 		pa = makeNode(Aggref);
 		memcpy(pa, a, sizeof(Aggref));
 		mark_partial_aggref(pa, AGGSPLIT_INITIAL_SERIAL);
@@ -2578,20 +2634,22 @@ consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *out
 	gexprs = lappend(list_copy(as->groupexprs), x);
 	lgroups = Min(estimate_num_groups(root, gexprs, input->rows, NULL, NULL), input->rows);
 
-	MemSet(&pcosts, 0, sizeof(AggClauseCosts));
-	get_agg_clause_costs(root, AGGSPLIT_INITIAL_SERIAL, &pcosts);
+	stage_costs(root, others, AGGSPLIT_INITIAL_SERIAL, &pcosts);
 	MemSet(&fcosts, 0, sizeof(AggClauseCosts));
 	get_agg_clause_costs(root, AGGSPLIT_FINAL_DESERIAL, &fcosts);
 	lrow = create_agg_path(root, output_rel, input, lt, AGG_HASHED, AGGSPLIT_INITIAL_SERIAL,
 						   lgroupclause, NIL, &pcosts, lgroups);
 	vexec_cost_agg(root, &lrow->path, input, vexec_is_vector_path(input),
-				   list_length(lgroupclause), 0, list_length(as->aggrefs), lgroups, &lcost);
+				   list_length(lgroupclause), 0,
+				   others ? count_vector_aggs(others, AGGSPLIT_INITIAL_SERIAL, NULL) : 1, lgroups, &lcost);
 	memset(&linfo, 0, sizeof(linfo));
 	linfo.strategy = AGG_HASHED;
 	linfo.split = AGGSPLIT_INITIAL_SERIAL;
 	linfo.numgroups = lgroups;
 	linfo.groupclause = lgroupclause;
 	lower = agg_path(root, output_rel, input, lt, &linfo, &lcost);
+	if (!linfo.device)
+		price_states(lower, false);
 
 	urow = create_agg_path(root, output_rel, lower, output_rel->reltarget, strategy,
 						   AGGSPLIT_FINAL_DESERIAL, groupclause, having, &fcosts,
@@ -2750,8 +2808,7 @@ consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *out
 	if (vexec_enable_agg_split)
 	{
 		Path	   *split = split_path(root, input_rel, output_rel, ps, alt, as, d, groupclause,
-									   having, numgroups, dsgc, x, xref,
-									   newpaths != NIL ? (Path *) llast(newpaths) : NULL, shape);
+									   having, numgroups, dsgc, x, xref, shape);
 
 		if (split != NULL)
 			newpaths = lappend(newpaths, split);

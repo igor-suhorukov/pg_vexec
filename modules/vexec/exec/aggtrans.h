@@ -269,9 +269,11 @@ extern void vexec_aggtrans_name(VexecAggTrans *t, StringInfo buf);
 
 /*
  * For the planners: whether an aggregate of this split over an argument of
- * this type has a vectorized transition, and its name.
+ * this type has a vectorized transition, its name and the size of a state
+ * it can copy inline when packing a group (zero for variable-width packed
+ * states, -1 if the transition cannot be packed).
  */
 extern bool vexec_agg_vectorized(Oid aggfnoid, AggSplit split, Oid argtype,
-								 const char **name);
+								 const char **name, int *packed_width);
 
 #endif							/* VEXEC_AGGTRANS_H */

@@ -85,7 +85,7 @@ SET max_parallel_workers_per_gather = 4;
 SET parallel_setup_cost = 0;
 SET parallel_tuple_cost = 0;
 SET min_parallel_table_scan_size = 0;
-SELECT * FROM otel_keys($$SELECT d, count(DISTINCT t), sum(id), count(*) FROM ot GROUP BY d$$)
+SELECT * FROM otel_keys($$SELECT d, count(DISTINCT t), sum(id::numeric), avg(id), count(*) FROM ot GROUP BY d$$)
   WHERE name = 'VecAggJoin';
 SET max_parallel_workers_per_gather = 0;
 RESET parallel_setup_cost;

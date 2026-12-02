@@ -709,7 +709,7 @@ vexec_aggtrans_choose(VexecAggTrans *t, AggSplit split, Oid argtype, int32 argty
 }
 
 bool
-vexec_agg_vectorized(Oid aggfnoid, AggSplit split, Oid argtype, const char **name)
+vexec_agg_vectorized(Oid aggfnoid, AggSplit split, Oid argtype, const char **name, int *packed_width)
 {
 	VexecAggTrans t;
 	HeapTuple	tup;
@@ -736,6 +736,13 @@ vexec_agg_vectorized(Oid aggfnoid, AggSplit split, Oid argtype, const char **nam
 	ReleaseSysCache(tup);
 	if (name)
 		*name = t.kindname;
+	if (packed_width)
+	{
+		if (!vexec_aggtrans_packable(&t))
+			*packed_width = -1;
+		else
+			*packed_width = vexec_aggtrans_packs_value(&t) ? 0 : (int) t.statesize;
+	}
 	return t.kind != VEXEC_AGG_FMGR;
 }
 

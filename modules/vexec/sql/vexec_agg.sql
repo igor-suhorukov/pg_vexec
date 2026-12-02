@@ -1016,16 +1016,20 @@ RESET max_parallel_workers;
 -- above; where the pairs are many to a group, d's 100 days over 25,000
 -- t's; the same answers either way
 SET vexec.enable_agg_split = off;
-EXPLAIN (COSTS OFF) SELECT d, count(DISTINCT t), sum(id), count(*) FROM ah GROUP BY d;
+EXPLAIN (COSTS OFF) SELECT d, count(DISTINCT t), sum(id::numeric), avg(id), count(*) FROM ah GROUP BY d;
 RESET vexec.enable_agg_split;
-EXPLAIN (COSTS OFF) SELECT d, count(DISTINCT t), sum(id), count(*) FROM ah GROUP BY d;
+EXPLAIN (COSTS OFF) SELECT d, count(DISTINCT t), sum(id::numeric), avg(id), count(*) FROM ah GROUP BY d;
 SELECT agg_check('SELECT d, count(DISTINCT t), sum(id), count(*), avg(id), max(k), sum(n) FROM ah GROUP BY d');
 SELECT agg_check($$SELECT d, count(DISTINCT t) AS u, sum(n) FROM ah GROUP BY d
        HAVING count(DISTINCT t) > 1190 AND sum(id) > 0$$);
 SELECT agg_check($$SELECT d, count(DISTINCT t) + count(*), min(id) FROM ah GROUP BY d ORDER BY 2 DESC, 1 LIMIT 5$$);
 SELECT agg_check('SELECT t, count(DISTINCT id), count(*), sum(b), max(d) FROM at GROUP BY t');
 SELECT agg_check('SELECT t, count(DISTINCT id), count(*) FROM at WHERE id < 0 GROUP BY t');
-SELECT agg_explain('SELECT t, count(DISTINCT id), count(*), sum(b) FROM at GROUP BY t', 'Aggregate Join|Groups Joined');
+-- These fixed-width states fit inline in the packed groups of one scan.
+\pset format unaligned
+SELECT count(*) AS split_nodes FROM agg_explain(
+  'SELECT t, count(DISTINCT id), count(*), sum(b) FROM at GROUP BY t', 'Aggregate Join');
+\pset format aligned
 SET max_parallel_workers = 0;
 SELECT agg_check('SELECT d, count(DISTINCT t), sum(id), count(*) FROM ah GROUP BY d');
 RESET max_parallel_workers;
