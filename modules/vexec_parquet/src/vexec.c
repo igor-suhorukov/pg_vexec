@@ -530,6 +530,8 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi)
 
 typedef struct StatArg
 {
+	SrcState   *scan;
+	int			file;
 	VpqTable   *t;
 	VpqFileEntry *f;
 	int			rg;
@@ -543,6 +545,34 @@ unit_stat(void *arg, AttrNumber attnum)
 	return vpq_unit_stat(a->t, a->f, a->rg, attnum);
 }
 
+/* Open a file only after the cheaper min/max check kept this key. Probe
+ * exact signed-integer mappings so narrowing conversions retain their errors.
+ */
+static bool
+unit_bloom(void *arg, AttrNumber attnum, const int64 *values, int n)
+{
+	StatArg    *a = arg;
+	SrcState   *st = a->scan;
+
+	for (int i = 0; i < st->ncols; i++)
+	{
+		VpqReadCol *col;
+		bool		may_match;
+
+		if (st->attnums[i] != attnum)
+			continue;
+		open_file(st, a->file);
+		col = &st->rcols[i];
+		if (col->mode != VPQ_RM_FIXED || (col->ftype.id != VPQ_T_INT16 &&
+			col->ftype.id != VPQ_T_INT32 && col->ftype.id != VPQ_T_INT64))
+			return true;
+		VPQ_CHECK(vpq_bloom_may_match(st->handle, a->rg, col->fcol, values, n, &may_match),
+				  "reading a Parquet Bloom filter");
+		return may_match;
+	}
+	return true;
+}
+
 static bool
 unit_may_match(SrcState *st, int unit)
 {
@@ -554,7 +584,9 @@ unit_may_match(SrcState *st, int unit)
 	a.t = st->t;
 	a.f = &st->listing->files[ref->file];
 	a.rg = ref->rg;
-	return vpq_pruner_may_match(st->pruner, unit_stat, &a, a.f->unit_rows[ref->rg]);
+	a.scan = st;
+	a.file = ref->file;
+	return vpq_pruner_may_match(st->pruner, unit_stat, st->t->external ? unit_bloom : NULL, &a, a.f->unit_rows[ref->rg]);
 }
 
 /* A unit made the current one, its first step read */
@@ -603,7 +635,7 @@ make_parts(SrcState *st)
 		a.f = &st->listing->files[ref->file];
 		a.rg = ref->rg;
 		if (vpq_pruner_active(st->cut_pruner) &&
-			!vpq_pruner_may_match(st->cut_pruner, unit_stat, &a, a.f->unit_rows[ref->rg]))
+			!vpq_pruner_may_match(st->cut_pruner, unit_stat, NULL, &a, a.f->unit_rows[ref->rg]))
 			continue;
 		keep[u] = true;
 		kept++;
@@ -1618,7 +1650,7 @@ estimate_units(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, dou
 			a.f = f;
 			a.rg = ref->rg;
 			if (vpq_pruner_active(pruner) &&
-				!vpq_pruner_may_match(pruner, unit_stat, &a, f->unit_rows[ref->rg]))
+				!vpq_pruner_may_match(pruner, unit_stat, NULL, &a, f->unit_rows[ref->rg]))
 				continue;
 			*rows += f->unit_rows[ref->rg];
 			*units += 1;

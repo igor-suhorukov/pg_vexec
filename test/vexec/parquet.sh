@@ -45,10 +45,11 @@ s3_up() {
 		sleep 0.2
 	done
 	AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test "$PYTHON" -I -c "
-import boto3
+import boto3, sys
 s3 = boto3.client('s3', endpoint_url='http://127.0.0.1:9000', region_name='us-east-1')
 if 'vpq-test' not in [b['Name'] for b in s3.list_buckets()['Buckets']]:
-    s3.create_bucket(Bucket='vpq-test')"
+    s3.create_bucket(Bucket='vpq-test')
+s3.upload_file(sys.argv[1], 'vpq-test', 'bloom.parquet')" "$W/data/bloom.parquet"
 }
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/vexec-parquet-XXXXXX")"
@@ -80,7 +81,7 @@ for part in ${PARQUET_PARTS:-suite parquet differential}; do
 				--temp-instance="$W/instance" --temp-config="$MOD/test/regress.conf" --bindir="$BINDIR" \
 				--inputdir="$MOD/test" --expecteddir="$MOD/test" --outputdir="$W/regress" \
 				--encoding=UTF8 --no-locale \
-				setup types dml mvcc options external vexec otel fetch footers cpu external_arrow encodings $geo nested s3 ) > "$W/regress.out" 2>&1
+				setup types dml mvcc options external vexec otel fetch footers cpu external_arrow bloom encodings $geo nested s3 ) > "$W/regress.out" 2>&1
 			r=$?
 			grep -E "^(ok|not ok)|^# (All|[0-9]+ of)" "$W/regress.out" | grep -E "not ok|^#"
 			[ $r -eq 0 ] || { rc=1; head -200 "$W/regress/regression.diffs"; }

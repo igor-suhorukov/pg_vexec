@@ -208,3 +208,12 @@ pq.write_table(pa.table({
     "ml": pa.array([[("k", [1, 2])], None], pa.map_(pa.string(), pa.list_(pa.int64()))),
 }), os.path.join(nested_dir, "shapes.parquet"))
 print("written", t.num_rows, "rows,", t.num_columns, "columns")
+
+# Overlapping min/max in every group, with a key unique to each group.
+bloom_keys = [v for group in range(4) for v in [-1000, 1000, group, None] * 128]
+bloom_table = pa.table({"i": pa.array(bloom_keys, pa.int32()),
+                        "b": pa.array(bloom_keys, pa.int64())})
+for name, filters in [("bloom", {"i": {"ndv": 32}, "b": {"ndv": 32}}),
+                      ("no_bloom", {})]:
+    pq.write_table(bloom_table, os.path.join(out, name + ".parquet"), row_group_size=512,
+                   use_dictionary=False, write_statistics=False, bloom_filter_options=filters)

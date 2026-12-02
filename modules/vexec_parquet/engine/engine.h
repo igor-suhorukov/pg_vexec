@@ -337,6 +337,9 @@ extern bool vpq_file_column_stats(vpq_file *file, int rg, int col, int64_t *null
 								  bool *has_minmax, vpq_value *min, vpq_value *max,
 								  bool *min_exact, bool *max_exact);
 
+/* Whether a physical integer Bloom filter admits any of the candidate values. */
+extern int vpq_bloom_may_match(vpq_file *file, int rg, int col, const int64_t *values, int n, bool *may_match);
+
 /* A column chunk's codec, of those vpq_file_column_pages() names */
 #define VPQ_CODEC_OTHER		0
 #define VPQ_CODEC_SNAPPY	1

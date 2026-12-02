@@ -66,6 +66,13 @@ of a btree family), `= ANY`, `IS [NOT] NULL`, boolean columns, AND and OR;
 text by its bytes under a deterministic collation, and ranges of text under
 C's only.  Without vexec the plain scan reads every row group.
 
+A vector scan of external Parquet files can also use standard split-block
+Bloom filters for equality and IN lists of up to 32 non-NULL integers.
+This applies to matching signed smallint, integer and bigint columns. The
+reader probes a filter after the row group's statistics allow a match.
+The scan rechecks surviving rows with PostgreSQL's predicate. The source's
+`units_pruned` and `units_read` counters include this pruning.
+
 ### The GPU tier
 
 With vexec_gpu preloaded and `vexec.gpu` on, VecAgg's device strategy and a

@@ -53,6 +53,8 @@
 #include <parquet/arrow/writer.h>
 #include <parquet/column_reader.h>
 #include <parquet/exception.h>
+#include <parquet/bloom_filter.h>
+#include <parquet/bloom_filter_reader.h>
 #include <parquet/file_reader.h>
 #include <parquet/level_conversion.h>
 #include <parquet/metadata.h>
@@ -1010,7 +1012,8 @@ footer_keep(const std::string &key, const std::shared_ptr<Footer> &f)
 //		children (PQ19): per top-level column uint8 its children, and each
 //		child's vpq_type as a column's is kept, then uint8 nullable
 //	VPQ_FACTS_CHUNKS: per row group and leaf, CHUNK_BYTES: uint8 codec -- its
-//		bit CHUNK_TEXT_CHECKED set where a reader found the chunk's text
+//		bit CHUNK_BLOOM records a Bloom filter offset; CHUNK_TEXT_CHECKED
+//		is set where a reader found the chunk's text
 //		UTF-8 whole since (PQ14) -- int8 first data page's version (0
 //		unread), uint16 its bytes before compression per 256 compressed, at
 //		most 65,535 (W38; 0 unsaid), uint32 its statistics' place past the
@@ -1029,6 +1032,7 @@ footer_keep(const std::string &key, const std::shared_ptr<Footer> &f)
 const uint32_t FACTS_MAGIC = 0x46515056;	// "VPQF"
 const uint16_t FACTS_FORM = 1;
 const size_t CHUNK_BYTES = 24;
+const uint8_t CHUNK_BLOOM = 0x40;
 const uint8_t CHUNK_TEXT_CHECKED = 0x80;	// PQ14: a chunk's codec's byte, its text UTF-8 whole
 const size_t GEO_BOUNDS_BYTES = 40;
 
@@ -1324,6 +1328,7 @@ parse_facts(const char *data, size_t len)
 struct FactsChunk
 {
 	uint8_t		codec;
+	bool		bloom;
 	bool		text_checked;	// PQ14
 	int8_t		version;
 	uint16_t	expand;			// W38: bytes before compression per 256 compressed
@@ -1342,7 +1347,8 @@ facts_chunk(const Facts &f, int rg, int leaf, FactsChunk *out)
 
 	memcpy(&out->codec, p, 1);
 	out->text_checked = (out->codec & CHUNK_TEXT_CHECKED) != 0;
-	out->codec &= (uint8_t) ~CHUNK_TEXT_CHECKED;
+	out->bloom = (out->codec & CHUNK_BLOOM) != 0;
+	out->codec &= (uint8_t) ~(CHUNK_TEXT_CHECKED | CHUNK_BLOOM);
 	memcpy(&out->version, p + 1, 1);
 	memcpy(&out->expand, p + 2, 2);
 	memcpy(&out->stats, p + 4, 4);
@@ -2068,7 +2074,7 @@ build_facts(const Footer &f, int flags, const std::vector<int8_t> *versions)
 						}
 					}
 				}
-				put<uint8_t>(&out, (uint8_t) codec_id(cc->compression()));
+				put<uint8_t>(&out, codec_id(cc->compression()) | (cc->bloom_filter_offset() ? CHUNK_BLOOM : 0));
 				put<int8_t>(&out, version);
 				{
 					// W38: the chunk's bytes before compression, as a ratio to its bytes
@@ -2102,6 +2108,7 @@ struct vpq_file
 	int64_t		mtime = -1;
 	std::shared_ptr<Footer> footer;	// null for a handle of facts until its footer is read
 	std::shared_ptr<Facts> facts;
+	std::unique_ptr<parquet::ParquetFileReader> bloom_reader;
 	std::deque<std::shared_ptr<arrow::Scalar>> scalars;	// statistics' values handed out
 	std::string created_by;
 };
@@ -3099,7 +3106,8 @@ vpq_file_text_mark(vpq_file *file, int rg, int col, uint8_t *byte)
 		/* as PQ7's: the chunk's record's first byte in the facts this footer makes */
 		if (file->footer->facts_chunks_at < 0)
 			file->footer->facts_chunks_at = (int64_t) build_facts(*file->footer, 0, nullptr).size();
-		*byte = (uint8_t) (codec_id(md->RowGroup(rg)->ColumnChunk(leaf)->compression()) | CHUNK_TEXT_CHECKED);
+		auto cc = md->RowGroup(rg)->ColumnChunk(leaf);
+		*byte = codec_id(cc->compression()) | CHUNK_TEXT_CHECKED | (cc->bloom_filter_offset() ? CHUNK_BLOOM : 0);
 		return file->footer->facts_chunks_at + (int64_t) (CHUNK_BYTES * ((size_t) rg * md->num_columns() + leaf));
 	}
 	catch (...)
@@ -3922,6 +3930,58 @@ vpq_file_index(vpq_file *file, char **index, size_t *len)
 			return fail("out of memory for a footer's index");
 		memcpy(*index, bytes.data(), bytes.size());
 		*len = bytes.size();
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+// Probe once per predicate and row group. Older footer facts simply miss
+// this pruning opportunity. A positive answer always needs the SQL qual.
+extern "C" int
+vpq_bloom_may_match(vpq_file *file, int rg, int col, const int64_t *values, int n, bool *may_match)
+{
+	ENGINE_TRY
+	{
+		*may_match = true;
+		int leaf = leaf_of_column(file, col);
+		if (leaf < 0)
+			return VPQ_OK;
+		FactsChunk facts;
+		if (file->facts && facts_chunk(*file->facts, rg, leaf, &facts) && !facts.bloom)
+			return VPQ_OK;
+		if (!file->footer)
+			CHECK_OK(read_footer(file));
+		auto md = file->footer->md;
+		auto chunk = md->RowGroup(rg)->ColumnChunk(leaf);
+		auto type = chunk->type();
+		if (!chunk->bloom_filter_offset() || (type != parquet::Type::INT32 && type != parquet::Type::INT64))
+			return VPQ_OK;
+		if (!file->bloom_reader)
+		{
+			fs::FileInfo info(file->loc.path, fs::FileType::File);
+			info.set_size(file->size);
+			ASSIGN_OR_FAIL(auto input, open_input(file->loc.fs, info));
+			file->bloom_reader = parquet::ParquetFileReader::Open(input, parquet::ReaderProperties(pool()), md);
+		}
+		auto group = file->bloom_reader->GetBloomFilterReader().RowGroup(rg);
+		auto filter = group ? group->GetColumnBloomFilter(leaf) : nullptr;
+		if (!filter)
+			return VPQ_OK;
+		for (int i = 0; i < n; i++)
+		{
+			uint64_t hash;
+			if (type == parquet::Type::INT32)
+			{
+				if (values[i] < INT32_MIN || values[i] > INT32_MAX)
+					continue;
+				hash = filter->Hash(static_cast<int32_t>(values[i]));
+			}
+			else
+				hash = filter->Hash(values[i]);
+			if (filter->FindHash(hash))
+				return VPQ_OK;
+		}
+		*may_match = false;
 		return VPQ_OK;
 	}
 	ENGINE_CATCH

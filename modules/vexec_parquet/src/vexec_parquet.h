@@ -360,10 +360,11 @@ extern int	vpq_bytes_cmp(const char *a, int alen, const char *b, int blen);
 /* filter.c: pruning */
 typedef struct VpqPruner VpqPruner;
 typedef const VpqStat *(*VpqStatFn) (void *arg, AttrNumber attnum);
+typedef bool (*VpqBloomFn) (void *arg, AttrNumber attnum, const int64 *values, int n);
 extern VpqPruner *vpq_pruner_make(VpqTable *t, List *quals, int nkeys, const ScanKeyData *keys);
 extern void vpq_pruner_set_keys(VpqPruner *p, int which, int nkeys, const ScanKeyData *keys);
 extern bool vpq_pruner_active(VpqPruner *p);
-extern bool vpq_pruner_may_match(VpqPruner *p, VpqStatFn stat, void *arg, int64 rows);
+extern bool vpq_pruner_may_match(VpqPruner *p, VpqStatFn stat, VpqBloomFn bloom, void *arg, int64 rows);
 
 /*
  * Reading (read.c): a column of a row group as Arrow holds it, made a

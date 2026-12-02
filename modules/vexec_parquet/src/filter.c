@@ -56,7 +56,6 @@ typedef struct Atom
 {
 	AttrNumber	attnum;
 	int			strategy;		/* BT*StrategyNumber or ATOM_* */
-	bool		in_list;		/* = ANY: values[] */
 	int			nvalues;
 	Datum	   *values;
 	bool		isnull;			/* a NULL constant: no row meets it */
@@ -322,7 +321,6 @@ compile_saop(VpqPruner *p, ScalarArrayOpExpr *op)
 	arr = DatumGetArrayTypeP(c->constvalue);
 	get_typlenbyvalalign(ARR_ELEMTYPE(arr), &elmlen, &elmbyval, &elmalign);
 	deconstruct_array(arr, ARR_ELEMTYPE(arr), elmlen, elmbyval, elmalign, &elems, &nulls, &n);
-	a->in_list = true;
 	a->values = MemoryContextAlloc(p->cxt, sizeof(Datum) * Max(n, 1));
 	for (int i = 0; i < n; i++)
 		if (!nulls[i])
@@ -442,7 +440,6 @@ key_atom(VpqPruner *p, const ScanKeyData *k)
 			return NULL;
 		get_typlenbyvalalign(ARR_ELEMTYPE(arr), &elmlen, &elmbyval, &elmalign);
 		deconstruct_array(arr, ARR_ELEMTYPE(arr), elmlen, elmbyval, elmalign, &elems, &nulls, &n);
-		a->in_list = true;
 		a->values = MemoryContextAlloc(p->cxt, sizeof(Datum) * Max(n, 1));
 		for (int i = 0; i < n; i++)
 			if (!nulls[i])
@@ -583,52 +580,64 @@ one_may_match(Atom *a, const VpqStat *s, Datum v)
 }
 
 static bool
-atom_may_match(Atom *a, VpqStatFn stat, void *arg, int64 rows)
+atom_may_match(Atom *a, VpqStatFn stat, VpqBloomFn bloom, void *arg, int64 rows)
 {
 	const VpqStat *s = stat(arg, a->attnum);
+	int64		integers[32];
+	int			n = 0;
+	bool		probe = bloom && a->strategy == BTEqualStrategyNumber &&
+		a->nvalues <= lengthof(integers) &&
+		(a->right_type == INT2OID || a->right_type == INT4OID || a->right_type == INT8OID);
 
-	if (s == NULL)
-		return true;
 	if (a->strategy == ATOM_ISNULL)
-		return s->nulls != 0;
+		return s == NULL || s->nulls != 0;
 	if (a->strategy == ATOM_NOTNULL)
-		return s->nulls < 0 || s->nulls < rows;
-	if (a->isnull)
-		return false;
-	/* a unit of NULLs alone meets no comparison */
-	if (s->nulls >= 0 && s->nulls >= rows)
+		return s == NULL || s->nulls < 0 || s->nulls < rows;
+	if (a->isnull || (s && s->nulls >= rows))
 		return false;
 	if (a->strategy == ATOM_GEO_OVERLAPS)
-		return !s->has_box || vpq_geo_boxes_overlap(s->box, a->box);
-	if (!s->has_minmax)
-		return true;
-	if (a->in_list)
+		return s == NULL || !s->has_box || vpq_geo_boxes_overlap(s->box, a->box);
+	for (int i = 0; i < a->nvalues; i++)
 	{
-		for (int i = 0; i < a->nvalues; i++)
-			if (one_may_match(a, s, a->values[i]))
-				return true;
-		return false;
+		Datum		v = a->values[i];
+
+		if (s && s->has_minmax && !one_may_match(a, s, v))
+			continue;
+		if (!probe)
+			return true;
+		switch (a->right_type)
+		{
+			case INT2OID:
+				integers[n++] = DatumGetInt16(v);
+				break;
+			case INT4OID:
+				integers[n++] = DatumGetInt32(v);
+				break;
+			case INT8OID:
+				integers[n++] = DatumGetInt64(v);
+				break;
+		}
 	}
-	return one_may_match(a, s, a->values[0]);
+	return n > 0 && bloom(arg, a->attnum, integers, n);
 }
 
 static bool
-node_may_match(PNode *n, VpqStatFn stat, void *arg, int64 rows)
+node_may_match(PNode *n, VpqStatFn stat, VpqBloomFn bloom, void *arg, int64 rows)
 {
 	ListCell   *lc;
 
 	switch (n->kind)
 	{
 		case NODE_ATOM:
-			return atom_may_match(n->atom, stat, arg, rows);
+			return atom_may_match(n->atom, stat, bloom, arg, rows);
 		case NODE_AND:
 			foreach(lc, n->args)
-				if (!node_may_match(lfirst(lc), stat, arg, rows))
+				if (!node_may_match(lfirst(lc), stat, bloom, arg, rows))
 					return false;
 			return true;
 		case NODE_OR:
 			foreach(lc, n->args)
-				if (node_may_match(lfirst(lc), stat, arg, rows))
+				if (node_may_match(lfirst(lc), stat, bloom, arg, rows))
 					return true;
 			return false;
 	}
@@ -637,18 +646,18 @@ node_may_match(PNode *n, VpqStatFn stat, void *arg, int64 rows)
 
 /* Whether a unit of rows rows, its statistics by stat(), may hold a row the quals and keys keep */
 bool
-vpq_pruner_may_match(VpqPruner *p, VpqStatFn stat, void *arg, int64 rows)
+vpq_pruner_may_match(VpqPruner *p, VpqStatFn stat, VpqBloomFn bloom, void *arg, int64 rows)
 {
 	if (!vpq_pruner_active(p))
 		return true;
-	if (p->quals != NULL && !node_may_match(p->quals, stat, arg, rows))
+	if (p->quals != NULL && !node_may_match(p->quals, stat, bloom, arg, rows))
 		return false;
 	for (int i = 0; i < NKEYSETS; i++)
 	{
 		ListCell   *lc;
 
 		foreach(lc, p->keysets[i])
-			if (!atom_may_match(lfirst(lc), stat, arg, rows))
+			if (!atom_may_match(lfirst(lc), stat, bloom, arg, rows))
 				return false;
 	}
 	return true;
