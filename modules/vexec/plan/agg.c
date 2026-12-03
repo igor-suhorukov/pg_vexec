@@ -2208,7 +2208,8 @@ split_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_rel,
 	cp->path.parallel_workers = 0;
 	cp->path.rows = numgroups;
 	cp->path.disabled_nodes = left->disabled_nodes + right->disabled_nodes;
-	cp->path.startup_cost = left->total_cost + right->total_cost;
+	cp->path.startup_cost = left->total_cost + right->total_cost +
+		vexec_branch_decode_cost(root, pinput, lpt, dlt);
 	cp->path.total_cost = cp->path.startup_cost + cpu_tuple_cost * 2 * numgroups;
 	cp->path.pathkeys = NIL;
 	cp->flags = CUSTOMPATH_SUPPORT_PROJECTION;

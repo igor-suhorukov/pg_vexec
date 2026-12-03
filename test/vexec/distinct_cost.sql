@@ -53,3 +53,35 @@ SELECT pairs, states, memory, split_allowed, used_split,
        percentile_disc(0.5) WITHIN GROUP (ORDER BY temp_blocks) AS median_temp_blocks
 FROM trials GROUP BY pairs, states, memory, split_allowed, used_split ORDER BY 1, 2, 3, 4;
 ROLLBACK;
+
+-- Optional ClickBench measurement on populated hits, e.g. -v q9_relation=hits.
+\if :{?q9_relation}
+BEGIN;
+SET LOCAL jit = off;
+SET LOCAL work_mem = '64MB';
+SET LOCAL vexec.mode = auto;
+SET LOCAL min_parallel_table_scan_size = 0;
+SET LOCAL max_parallel_workers_per_gather = 2;
+CREATE TEMP TABLE q9_relation AS SELECT :'q9_relation'::regclass AS rel;
+CREATE TEMP TABLE q9_trials (allowed bool, split bool, ms numeric);
+DO $$
+DECLARE
+  q text;
+  p jsonb;
+  allowed bool;
+BEGIN
+  SELECT format('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+                 SELECT "RegionID", sum("AdvEngineID"), count(*) c, avg("ResolutionWidth"),
+                        count(DISTINCT "UserID") FROM %s GROUP BY "RegionID" ORDER BY c DESC LIMIT 10', rel)
+  INTO q FROM q9_relation;
+  FOR i IN 1..12 LOOP
+    allowed := i % 4 IN (0,1);
+    PERFORM set_config('vexec.enable_agg_split', allowed::text, true);
+    EXECUTE q INTO p;
+    INSERT INTO q9_trials VALUES (allowed, p::text LIKE '%VecAggJoin%', (p #>> '{0,Execution Time}')::numeric);
+  END LOOP;
+END $$;
+SELECT allowed, split, percentile_disc(0.5) WITHIN GROUP (ORDER BY ms) AS median_ms
+FROM q9_trials GROUP BY 1,2 ORDER BY 1,2;
+ROLLBACK;
+\endif

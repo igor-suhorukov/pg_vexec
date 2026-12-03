@@ -202,6 +202,7 @@ extern Node *vexec_summary_node(VexecPlanState *ps);
 extern int	vexec_planner_extension_id(void);
 extern VexecPlanState *vexec_plan_state(PlannerInfo *root);
 extern const char *vexec_statement_gate(Query *parse, int cursorOptions);
+extern Cost vexec_branch_decode_cost(PlannerInfo *root, Path *scan, PathTarget *left, PathTarget *right);
 extern Path *vexec_branch_scan(PlannerInfo *root, Path *path, PathTarget *branch);
 extern bool vexec_late_scan_cost(PlannerInfo *root, Path *path, List *keys, VexecCost *cost,
 								 Cost *fetch, double *threads);

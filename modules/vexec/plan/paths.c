@@ -513,6 +513,56 @@ vexec_branch_scan(PlannerInfo *root, Path *path, PathTarget *branch)
 	return scan;
 }
 
+/* The compressed pages of both branches were priced by the scans. Fixed
+ * columns read twice also have to be decoded twice, even when their physical
+ * representation is a handful of RLE runs. Price the extra materialization
+ * on source rows before the quals, shared by the scan participants. */
+Cost
+vexec_branch_decode_cost(PlannerInfo *root, Path *scan, PathTarget *left, PathTarget *right)
+{
+	RelOptInfo *rel = scan->parent;
+	Bitmapset  *lcols = NULL;
+	Bitmapset  *rcols = NULL;
+	Bitmapset  *both;
+	Relation	relation;
+	const VexecSourceRoutine *src;
+	const char *how;
+	VexecSourceEstimate est = {.rows = -1, .bytes = -1};
+	int			words = 0;
+	int			i = -1;
+	ListCell   *lc;
+
+	if (!vexec_is_scan_path(scan) || rel->reloptkind != RELOPT_BASEREL || rel->rtekind != RTE_RELATION)
+		return 0;
+	pull_varattnos((Node *) left->exprs, rel->relid, &lcols);
+	pull_varattnos((Node *) right->exprs, rel->relid, &rcols);
+	both = bms_intersect(lcols, rcols);
+	foreach(lc, rel->baserestrictinfo)
+		pull_varattnos((Node *) lfirst_node(RestrictInfo, lc)->clause, rel->relid, &both);
+	relation = table_open(planner_rt_fetch(rel->relid, root)->relid, NoLock);
+	src = vexec_source_for(relation, &how);
+	if (src && VEXEC_SOURCE_HAS(src, estimate_ex))
+	{
+		while ((i = bms_next_member(both, i)) >= 0)
+		{
+			int			att = i + FirstLowInvalidHeapAttributeNumber;
+
+			if (att > 0 && att <= RelationGetDescr(relation)->natts)
+			{
+				int			len = TupleDescAttr(RelationGetDescr(relation), att - 1)->attlen;
+
+				if (len > 0)
+					words += (len + sizeof(Datum) - 1) / sizeof(Datum);
+			}
+		}
+		if (words)
+			source_estimate(rel, relation, src, both, &est);
+	}
+	table_close(relation, NoLock);
+	return est.bytes > 0 && est.rows > 0 ?
+		cpu_operator_cost * words * est.rows / vexec_parallel_divisor(scan) : 0;
+}
+
 /*
  * H6's late columns, priced (plan/sort.c): the cost of a VecScan path that
  * reads only the sort keys' columns, its quals' and each row's TID, as a
