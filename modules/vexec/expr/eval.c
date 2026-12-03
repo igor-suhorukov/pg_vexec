@@ -1094,6 +1094,48 @@ declared_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 
 const VexecKernelDef vexec_declared_kernel = {"declared", false, NULL, declared_variant};
 
+/* Evaluate only rows surviving the filter. Bound detoasted input memory
+ * to one small block and leave dimension errors to the ordered redo path. */
+static void
+call_const_batch(VexecEval *ev, VexecExpr *e, VexecVec *left, const uint64 *compute,
+				 FunctionCallInfo call, VexecVec *out)
+{
+	int			rows[16];
+	Datum		values[lengthof(rows)];
+	NullableDatum results[lengthof(rows)];
+	int			row = vexec_bits_next(compute, ev->nrows, 0);
+	int			done = 0;
+
+	while (row >= 0)
+	{
+		MemoryContext old = MemoryContextSwitchTo(ev->econtext->ecxt_per_tuple_memory);
+		int			n = 0;
+
+		while (row >= 0 && n < lengthof(rows))
+		{
+			bool		isnull;
+			Datum		value = vexec_vec_datum(ev->work, left, row, &isnull);
+
+			Assert(!isnull);
+			rows[n] = row;
+			values[n++] = PointerGetDatum(PG_DETOAST_DATUM(value));
+			row = vexec_bits_next(compute, ev->nrows, row + 1);
+		}
+		e->pack->batch_right_const(call, n, values, results);
+		MemoryContextSwitchTo(old);
+		for (int i = 0; i < n; i++)
+		{
+			if (results[i].isnull)
+				vexec_bit_set(ev->redo, rows[i]);
+			else
+				done++;
+			register_store(ev, out, rows[i], results[i].value, results[i].isnull);
+		}
+		ResetExprContext(ev->econtext);
+	}
+	vexec_node_count_declared(ev->node, done);
+}
+
 /*
  * A call bound to a kernel pack's declaration (vexec_kernels.h, packs.c):
  * the extension's own function through fmgr, a row at a time over the rows
@@ -1159,6 +1201,16 @@ call_declared(VexecEval *ev, VexecExpr *e, VexecVec **args, const uint64 *comput
 			constargs[i].value = PointerGetDatum(PG_DETOAST_DATUM(constargs[i].value));
 			MemoryContextSwitchTo(old);
 		}
+	}
+
+	if (e->pack->size >= offsetof(VexecKernelPack, batch_right_const) + sizeof(e->pack->batch_right_const) &&
+		e->pack->minor >= 1 && e->pack->batch_right_const && e->strict && e->nargs == 2 &&
+		e->type->typid == FLOAT8OID && detoast[0] && detoast[1] &&
+		args[1]->encoding == VEXEC_CONST && !constargs[1].isnull)
+	{
+		fcinfo->args[1] = constargs[1];
+		call_const_batch(ev, e, args[0], compute, fcinfo, v);
+		return v;
 	}
 
 	for (r = vexec_bits_next(compute, ev->nrows, 0); r >= 0;

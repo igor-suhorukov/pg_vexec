@@ -103,8 +103,8 @@
  * name; minor additions go at the end of VexecKernelPack, whose size says how
  * much of it the pack was built with.
  *
- * Kernels over batches, if they come, are a minor version of their own,
- * over arrays of the Arrow C Data Interface (§3.17): none in this one.
+ * Minor 1 permits a pack to evaluate checked distances against a constant
+ * over a block of selected rows, with the same row-ordered error handling.
  *
  * vexec installs this header with itself, into the server's include
  * directory under extension/vexec/, so that a pack built elsewhere can
@@ -121,7 +121,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			0
+#define VEXEC_KERNELS_MINOR			1
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -165,6 +165,13 @@ typedef struct VexecKernelPack
 									 * NULL-terminated */
 	int			ndecls;
 	const VexecKernelDecl *decls;
+	/* Minor 1. Optional for strict binary CHECK declarations on two
+	 * varlenas returning float8. The right argument is a non-NULL
+	 * detoasted constant in call->args[1]. Inputs are detoasted, selected
+	 * non-NULL left arguments. Set each result's isnull for scalar redo
+	 * on a failed check. A successful row must equal the original call. */
+	void		(*batch_right_const) (FunctionCallInfo call, int n, const Datum *left,
+									  NullableDatum *results);
 } VexecKernelPack;
 
 /*

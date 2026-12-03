@@ -150,3 +150,20 @@ SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide', v1536)) FR
 DROP TABLE items, wide, mixed, q;
 DROP FUNCTION vexec_check(text);
 DROP FUNCTION vexec_run(text, text, text);
+-- Exact bounded sort after a predicate, including ties and NULL vectors.
+BEGIN;
+CREATE TEMP TABLE neighbors AS SELECT i,
+  CASE WHEN i % 817 <> 0 THEN ARRAY[i % 13,i % 5,i % 7]::vector END v
+  FROM generate_series(1,5000) i;
+SET LOCAL vexec.mode = off;
+CREATE TEMP TABLE nearest_ref AS SELECT i,v <-> '[1,2,3]'::vector d FROM neighbors
+  WHERE i % 3 = 1 ORDER BY d,i LIMIT 37;
+SET LOCAL vexec.mode = force;
+DO $$
+BEGIN
+  IF EXISTS (WITH got AS (SELECT i,v <-> '[1,2,3]'::vector d FROM neighbors
+                         WHERE i % 3 = 1 ORDER BY d,i LIMIT 37)
+             (TABLE got EXCEPT ALL TABLE nearest_ref) UNION ALL (TABLE nearest_ref EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'nearest neighbors differ'; END IF;
+END $$;
+ROLLBACK;

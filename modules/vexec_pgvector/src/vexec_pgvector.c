@@ -41,8 +41,8 @@
  * pgvector.
  *
  * Results are pgvector's own, by construction: the pack has no loop of its
- * own.  Kernels over batches -- a dense matrix, loops across rows -- wait
- * for VK's measurement (§3.17).
+ * own over dimensions. Constant query vectors share a dimension check across
+ * selected rows feeding a bounded sort.
  *
  *-------------------------------------------------------------------------
  */
@@ -105,6 +105,30 @@ vexec_pgvector_dims_check(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(dims_of(PG_GETARG_DATUM(0), &a) && dims_of(PG_GETARG_DATUM(1), &b) && a == b);
 }
 
+/* The distance implementation, including its accumulation order and CPU
+ * dispatch, remains pgvector's. Check the query dimensions once per block. */
+static void
+distance_block(FunctionCallInfo call, int n, const Datum *left, NullableDatum *results)
+{
+	int16		right_dim;
+	bool		valid = dims_of(call->args[1].value, &right_dim);
+
+	for (int i = 0; i < n; i++)
+	{
+		int16		dim;
+
+		results[i].value = (Datum) 0;
+		results[i].isnull = true;
+		if (!valid || !dims_of(left[i], &dim) || dim != right_dim)
+			continue;
+		call->args[0].value = left[i];
+		call->args[0].isnull = false;
+		call->isnull = false;
+		results[i].value = FunctionCallInvoke(call);
+		results[i].isnull = call->isnull;
+	}
+}
+
 static const char *const vector_vector[] = {"vector", "vector"};
 static const char *const halfvec_halfvec[] = {"halfvec", "halfvec"};
 
@@ -139,6 +163,7 @@ static const VexecKernelPack pack = {
 	.versions = versions,
 	.ndecls = lengthof(decls),
 	.decls = decls,
+	.batch_right_const = distance_block,
 };
 
 /*
