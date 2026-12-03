@@ -1019,6 +1019,8 @@ vexec_create_upper_paths(PlannerInfo *root, UpperRelationKind stage,
 	if (ps != NULL && stage == UPPERREL_GROUP_AGG)
 		vexec_consider_agg(root, input_rel, output_rel, (GroupPathExtraData *) extra, ps,
 						   upper_target(root, root->processed_groupClause ? "GROUP BY" : "aggregates"));
+	else if (ps != NULL && stage == UPPERREL_WINDOW)
+		vexec_consider_stream_window(output_rel, ps);
 	else if (ps != NULL && stage == UPPERREL_ORDERED)
 		vexec_consider_sort(root, input_rel, output_rel, ps, upper_target(root, "ORDER BY"));
 	else if (ps != NULL && stage == UPPERREL_FINAL)
