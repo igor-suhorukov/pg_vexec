@@ -994,7 +994,10 @@ vexec_set_join_pathlist(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 	VexecPlanState *ps = vexec_plan_state(root);
 
 	if (ps != NULL)
+	{
+		vexec_consider_interval(root, joinrel, outerrel, innerrel, jointype, extra, ps);
 		vexec_consider_hashjoin(root, joinrel, outerrel, innerrel, jointype, extra, ps);
+	}
 
 	if (prev_set_join_pathlist)
 		prev_set_join_pathlist(root, joinrel, outerrel, innerrel, jointype, extra);

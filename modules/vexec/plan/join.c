@@ -1063,6 +1063,7 @@ finish_walker(Plan *plan)
 				CustomScan *cscan = (CustomScan *) plan;
 
 				if ((cscan->methods == vexec_hashjoin_methods() ||
+					 cscan->methods == vexec_interval_methods() ||
 					 cscan->methods == vexec_aggjoin_methods()) &&
 					plan->lefttree != NULL && plan->righttree != NULL)
 				{

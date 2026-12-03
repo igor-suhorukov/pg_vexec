@@ -225,6 +225,8 @@ extern Path *vexec_agg_kept_device(VexecPlanState *ps, RelOptInfo *rel);
 
 /* join.c */
 extern bool vexec_is_vector_path(Path *path);
+extern void vexec_consider_interval(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
+									RelOptInfo *inner, JoinType type, JoinPathExtraData *extra, VexecPlanState *ps);
 extern void vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel,
 									RelOptInfo *outerrel, RelOptInfo *innerrel,
 									JoinType jointype, JoinPathExtraData *extra,

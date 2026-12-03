@@ -104,6 +104,7 @@ vexec_exec_install(void)
 	RegisterCustomScanMethods(&motion_send_methods);
 	RegisterCustomScanMethods(&motion_recv_methods);
 	RegisterCustomScanMethods(&aggjoin_methods);
+	RegisterCustomScanMethods(vexec_interval_methods());
 }
 
 const CustomScanMethods *
