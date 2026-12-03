@@ -27,4 +27,7 @@ CREATE TABLE remote_keys (i int4, b int8) USING vexec_parquet
 SELECT sum(i) FROM remote_keys WHERE b = 3;
 SELECT key, value FROM vexec_test.otel_report('SELECT sum(i) FROM remote_keys WHERE b = 3')
 WHERE name = 'VecScan' AND key IN ('vexec_parquet.units_read', 'vexec_parquet.units_pruned') ORDER BY key;
+SELECT EXISTS (SELECT FROM vexec_test.otel_report(
+  'SELECT sum(i) FROM remote_keys WHERE b IN (1,3) AND b IN (3,5)')
+  WHERE key = 'vexec_parquet.bloom_cache_hits' AND value::bigint > 0) AS reused;
 DROP TABLE remote_keys;

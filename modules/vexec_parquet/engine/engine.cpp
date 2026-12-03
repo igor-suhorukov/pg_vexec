@@ -2109,6 +2109,14 @@ struct vpq_file
 	std::shared_ptr<Footer> footer;	// null for a handle of facts until its footer is read
 	std::shared_ptr<Facts> facts;
 	std::unique_ptr<parquet::ParquetFileReader> bloom_reader;
+	struct BloomEntry
+	{
+		int rg;
+		int leaf;
+		std::unique_ptr<parquet::BloomFilter> filter;
+	};
+	std::deque<BloomEntry> bloom_cache;
+	size_t		bloom_bytes = 0;
 	std::deque<std::shared_ptr<arrow::Scalar>> scalars;	// statistics' values handed out
 	std::string created_by;
 };
@@ -3938,11 +3946,12 @@ vpq_file_index(vpq_file *file, char **index, size_t *len)
 // Probe once per predicate and row group. Older footer facts simply miss
 // this pruning opportunity. A positive answer always needs the SQL qual.
 extern "C" int
-vpq_bloom_may_match(vpq_file *file, int rg, int col, const int64_t *values, int n, bool *may_match)
+vpq_bloom_may_match(vpq_file *file, int rg, int col, const int64_t *values, int n, bool *may_match, bool *cached)
 {
 	ENGINE_TRY
 	{
 		*may_match = true;
+		*cached = false;
 		int leaf = leaf_of_column(file, col);
 		if (leaf < 0)
 			return VPQ_OK;
@@ -3963,8 +3972,36 @@ vpq_bloom_may_match(vpq_file *file, int rg, int col, const int64_t *values, int 
 			ASSIGN_OR_FAIL(auto input, open_input(file->loc.fs, info));
 			file->bloom_reader = parquet::ParquetFileReader::Open(input, parquet::ReaderProperties(pool()), md);
 		}
-		auto group = file->bloom_reader->GetBloomFilterReader().RowGroup(rg);
-		auto filter = group ? group->GetColumnBloomFilter(leaf) : nullptr;
+		// Remote filter reads are ranged GETs. Cache only this open object's
+		// filters, so reopening an overwritten key cannot see stale bits.
+		constexpr size_t budget = 1024 * 1024;
+		parquet::BloomFilter *filter = nullptr;
+		std::unique_ptr<parquet::BloomFilter> fetched;
+		for (const auto &entry : file->bloom_cache)
+			if (entry.rg == rg && entry.leaf == leaf)
+			{
+				filter = entry.filter.get();
+				*cached = true;
+				break;
+			}
+		if (!filter)
+		{
+			auto group = file->bloom_reader->GetBloomFilterReader().RowGroup(rg);
+			fetched = group ? group->GetColumnBloomFilter(leaf) : nullptr;
+			filter = fetched.get();
+			if (filter && file->loc.s3 && filter->GetBitsetSize() <= budget)
+			{
+				const auto bytes = filter->GetBitsetSize();
+				while (!file->bloom_cache.empty() &&
+					   (file->bloom_bytes + bytes > budget || file->bloom_cache.size() >= 16))
+				{
+					file->bloom_bytes -= file->bloom_cache.front().filter->GetBitsetSize();
+					file->bloom_cache.pop_front();
+				}
+				file->bloom_cache.push_back({rg, leaf, std::move(fetched)});
+				file->bloom_bytes += bytes;
+			}
+		}
 		if (!filter)
 			return VPQ_OK;
 		for (int i = 0; i < n; i++)

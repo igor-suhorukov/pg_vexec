@@ -55,4 +55,10 @@ key|value
 vexec_parquet.units_pruned|3
 vexec_parquet.units_read|1
 (2 rows)
+SELECT EXISTS (SELECT FROM vexec_test.otel_report(
+  'SELECT sum(i) FROM remote_keys WHERE b IN (1,3) AND b IN (3,5)')
+  WHERE key = 'vexec_parquet.bloom_cache_hits' AND value::bigint > 0) AS reused;
+reused
+t
+(1 row)
 DROP TABLE remote_keys;

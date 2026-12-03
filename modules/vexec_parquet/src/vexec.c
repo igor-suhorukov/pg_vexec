@@ -185,6 +185,7 @@ typedef struct SrcState
 	bool		one_unit;		/* the unit's rows alone, then false */
 	SrcOut	   *out;
 	int64		pruned;
+	int64		bloom_hits;
 	int64		units_read;		/* OT5: units read here, again where a device lost them */
 	int64		units_device;	/* units handed to the device to read itself */
 	bool		ended;
@@ -565,6 +566,7 @@ unit_bloom(void *arg, AttrNumber attnum, const int64 *values, int n)
 	{
 		VpqReadCol *col;
 		bool		may_match;
+		bool		cached;
 
 		if (st->attnums[i] != attnum)
 			continue;
@@ -573,8 +575,10 @@ unit_bloom(void *arg, AttrNumber attnum, const int64 *values, int n)
 		if (col->mode != VPQ_RM_FIXED || (col->ftype.id != VPQ_T_INT16 &&
 			col->ftype.id != VPQ_T_INT32 && col->ftype.id != VPQ_T_INT64))
 			return true;
-		VPQ_CHECK(vpq_bloom_may_match(st->handle, a->rg, col->fcol, values, n, &may_match),
+		VPQ_CHECK(vpq_bloom_may_match(st->handle, a->rg, col->fcol, values, n, &may_match, &cached),
 				  "reading a Parquet Bloom filter");
+		if (cached)
+			st->bloom_hits++;
 		return may_match;
 	}
 	return true;
@@ -2423,6 +2427,12 @@ src_scan_figures(void *arg, VexecSourceFigure *figures)
 	figures[1].value = st->units_device;
 	figures[2].key = "vexec_parquet.units_pruned";
 	figures[2].value = st->pruned;
+	if (st->bloom_hits)
+	{
+		figures[3].key = "vexec_parquet.bloom_cache_hits";
+		figures[3].value = st->bloom_hits;
+		return 4;
+	}
 	return 3;
 }
 
