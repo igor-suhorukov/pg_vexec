@@ -420,3 +420,26 @@ BEGIN
   IF n <> 59978 OR total <> 999570055 THEN RAISE EXCEPTION 'skew join differs'; END IF;
 END $$;
 ROLLBACK;
+-- Transfer a dimension filter through a different key on the intermediate table.
+BEGIN;
+CREATE TEMP TABLE transfer_a AS SELECT i AS id, i%71 AS b FROM generate_series(1,5000) i;
+CREATE TEMP TABLE transfer_b AS SELECT i%71 AS id,i%7 AS c FROM generate_series(1,200) i;
+CREATE TEMP TABLE transfer_c AS SELECT i%7 AS id,i%3 AS flag FROM generate_series(1,45) i;
+INSERT INTO transfer_b VALUES (NULL,1),(0,NULL);
+SET LOCAL vexec.mode=off;
+CREATE TEMP TABLE transfer_ref AS SELECT a.id,b.c FROM transfer_a a JOIN transfer_b b ON a.b=b.id
+  JOIN transfer_c c ON b.c=c.id WHERE c.flag=2;
+SET LOCAL vexec.mode=force;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (VERBOSE,FORMAT JSON) SELECT a.id,b.c FROM transfer_a a JOIN transfer_b b ON a.b=b.id
+    JOIN transfer_c c ON b.c=c.id WHERE c.flag=2' INTO p;
+  IF regexp_count(p::text, '"Relation Name": "transfer_c"') < 2 THEN
+    RAISE EXCEPTION 'no predicate transfer across the path'; END IF;
+  IF EXISTS (WITH got AS (SELECT a.id,b.c FROM transfer_a a JOIN transfer_b b ON a.b=b.id
+    JOIN transfer_c c ON b.c=c.id WHERE c.flag=2)
+    (TABLE got EXCEPT ALL TABLE transfer_ref) UNION ALL (TABLE transfer_ref EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'transfer changed join multiplicity'; END IF;
+END $$;
+ROLLBACK;

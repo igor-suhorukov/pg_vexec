@@ -79,6 +79,7 @@ OBJS = \
 	plan/motion.o \
 	plan/oracle.o \
 	plan/orca.o \
+	plan/transfer.o \
 	plan/paths.o \
 	plan/reasons.o \
 	plan/sort.o \

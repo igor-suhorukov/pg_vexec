@@ -1,0 +1,278 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Transfer required integer predicates along an acyclic inner-join graph. */
+#include "postgres.h"
+
+#include "access/stratnum.h"
+#include "access/htup_details.h"
+#include "access/transam.h"
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_inherits.h"
+#include "catalog/pg_opfamily_d.h"
+#include "catalog/pg_type_d.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
+#include "parser/parse_relation.h"
+#include "parser/parsetree.h"
+#include "utils/lsyscache.h"
+#include "utils/syscache.h"
+
+#include "plan/plan.h"
+
+/* Range indexes include the join RTEs. Bound planning time on wide queries. */
+#define GRAPH_LIMIT 24
+typedef struct JoinGraph
+{
+	Query *query;
+	bool base[GRAPH_LIMIT];
+	int degree[GRAPH_LIMIT];
+	OpExpr *edge[GRAPH_LIMIT][GRAPH_LIMIT];
+	List *filters[GRAPH_LIMIT];
+	double rows[GRAPH_LIMIT];
+	int nrels;
+	int nedges;
+} JoinGraph;
+
+static bool
+base_var(JoinGraph *g, Node *node)
+{
+	Var *v;
+
+	if (!IsA(node, Var))
+		return false;
+	v = (Var *) node;
+	return v->varno > 0 && v->varno < GRAPH_LIMIT && g->base[v->varno] &&
+		v->varattno > 0 && v->varlevelsup == 0 && !v->varnullingrels &&
+		(v->vartype == INT2OID || v->vartype == INT4OID || v->vartype == INT8OID);
+}
+
+static bool
+collect_qual(JoinGraph *g, Node *node)
+{
+	OpExpr *op;
+	Node *l, *r;
+	int strategy;
+
+	if (!node)
+		return true;
+	if (is_andclause(node))
+	{
+		ListCell *lc;
+
+		foreach(lc, ((BoolExpr *) node)->args)
+			if (!collect_qual(g, lfirst(lc)))
+				return false;
+		return true;
+	}
+	if (!IsA(node, OpExpr))
+		return false;
+	op = (OpExpr *) node;
+	if (list_length(op->args) != 2 || op->opresulttype != BOOLOID)
+		return false;
+	strategy = get_op_opfamily_strategy(op->opno, INTEGER_BTREE_FAM_OID);
+	if (!strategy || op->opno >= FirstNormalObjectId)
+		return false;
+	l = linitial(op->args);
+	r = lsecond(op->args);
+	if (base_var(g, l) && base_var(g, r))
+	{
+		int a = ((Var *) l)->varno, b = ((Var *) r)->varno;
+
+		if (strategy != BTEqualStrategyNumber || a == b || g->edge[a][b] ||
+			((Var *) l)->vartype != ((Var *) r)->vartype)
+			return false;
+		g->edge[a][b] = g->edge[b][a] = op;
+		g->degree[a]++;
+		g->degree[b]++;
+		g->nedges++;
+		return true;
+	}
+	if (IsA(l, Const))
+	{
+		Node *tmp = r;
+		r = l;
+		l = tmp;
+	}
+	if (!base_var(g, l) || !IsA(r, Const) || ((Const *) r)->constisnull)
+		return false;
+	g->filters[((Var *) l)->varno] = lappend(g->filters[((Var *) l)->varno], op);
+	return true;
+}
+
+static bool
+collect_tree(JoinGraph *g, Node *n)
+{
+	if (IsA(n, RangeTblRef))
+		return g->base[((RangeTblRef *) n)->rtindex];
+	if (IsA(n, JoinExpr))
+	{
+		JoinExpr *j = (JoinExpr *) n;
+
+		return j->jointype == JOIN_INNER && collect_tree(g, j->larg) &&
+			collect_tree(g, j->rarg) && collect_qual(g, j->quals);
+	}
+	if (IsA(n, FromExpr))
+	{
+		FromExpr *f = (FromExpr *) n;
+		ListCell *lc;
+
+		foreach(lc, f->fromlist)
+			if (!collect_tree(g, lfirst(lc)))
+				return false;
+		return collect_qual(g, f->quals);
+	}
+	return false;
+}
+
+static bool
+join_graph(Query *q, JoinGraph *g)
+{
+	int i = 0;
+	ListCell *lc;
+
+	if (q->commandType != CMD_SELECT || !q->jointree || q->cteList || q->setOperations ||
+		q->hasSubLinks || q->hasRowSecurity || q->rowMarks || list_length(q->rtable) >= GRAPH_LIMIT)
+		return false;
+	g->query = q;
+	foreach(lc, q->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		HeapTuple tuple;
+		Form_pg_class rel;
+
+		i++;
+		if (rte->rtekind == RTE_JOIN)
+			continue;
+		if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION ||
+			rte->tablesample || rte->securityQuals || !rte->perminfoindex ||
+			rte->lateral || (rte->inh && has_subclass(rte->relid)))
+			return false;
+		tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(rte->relid));
+		if (!HeapTupleIsValid(tuple))
+			return false;
+		rel = (Form_pg_class) GETSTRUCT(tuple);
+		g->base[i] = rel->relam == HEAP_TABLE_AM_OID && !rel->relrowsecurity;
+		g->rows[i] = rel->reltuples;
+		ReleaseSysCache(tuple);
+		if (!g->base[i])
+			return false;
+		g->nrels++;
+	}
+	return g->nrels >= 2 && collect_tree(g, (Node *) q->jointree) && g->nedges == g->nrels-1;
+}
+
+/* Copy a base Var into the smaller range table of the semi-join. */
+static Node *
+map_vars(Node *n, int *map)
+{
+	if (n && IsA(n, Var))
+	{
+		Var *v = copyObject((Var *) n);
+
+		v->varno = v->varnosyn = map[v->varno];
+		v->varattnosyn = v->varattno;
+		return (Node *) v;
+	}
+	return expression_tree_mutator(n, map_vars, map);
+}
+
+static Var *
+edge_var(OpExpr *edge, int rel)
+{
+	Var *v = linitial_node(Var, edge->args);
+
+	return v->varno == rel ? v : lsecond_node(Var, edge->args);
+}
+
+/* Project all candidate keys along the path from the leaf to its nearest
+ * restriction. ANY retains duplicate semantics of the original joins. */
+static void
+transfer_to_leaf(JoinGraph *g, int leaf, int anchor, int *parent)
+{
+	Query *sub = makeNode(Query);
+	int map[GRAPH_LIMIT] = {0};
+	List *from = NIL, *quals = NIL;
+	int first = parent[leaf];
+	OpExpr *edge = g->edge[leaf][first];
+	Var *key = edge_var(edge, leaf);
+	Param *param = makeNode(Param);
+	SubLink *link = makeNode(SubLink);
+
+	sub->commandType = CMD_SELECT;
+	sub->querySource = QSRC_ORIGINAL;
+	sub->canSetTag = true;
+	for (int v = first;; v = parent[v])
+	{
+		RangeTblRef *ref = makeNode(RangeTblRef);
+		RangeTblEntry *rte = copyObject(rt_fetch(v, g->query->rtable));
+		RTEPermissionInfo *perm = getRTEPermissionInfo(g->query->rteperminfos, rte);
+
+		sub->rteperminfos = lappend(sub->rteperminfos, copyObject(perm));
+		rte->perminfoindex = list_length(sub->rteperminfos);
+		sub->rtable = lappend(sub->rtable, rte);
+		ref->rtindex = map[v] = list_length(sub->rtable);
+		from = lappend(from, ref);
+		quals = list_concat_copy(quals, g->filters[v]);
+		if (v == anchor)
+			break;
+		quals = lappend(quals, g->edge[v][parent[v]]);
+	}
+	sub->targetList = list_make1(makeTargetEntry((Expr *) map_vars((Node *) edge_var(edge, first), map),
+												1, pstrdup("transfer_key"), false));
+	sub->jointree = makeFromExpr(from, map_vars((Node *) make_ands_explicit(quals), map));
+	param->paramkind = PARAM_SUBLINK;
+	param->paramid = 1;
+	param->paramtype = key->vartype;
+	param->paramtypmod = -1;
+	param->location = -1;
+	link->subLinkType = ANY_SUBLINK;
+	link->testexpr = (Node *) make_opclause(edge->opno, BOOLOID, false, (Expr *) copyObject(key),
+											(Expr *) param, InvalidOid, InvalidOid);
+	link->subselect = (Node *) sub;
+	link->location = -1;
+	g->query->jointree->quals = make_and_qual(g->query->jointree->quals, (Node *) link);
+	g->query->hasSubLinks = true;
+}
+
+void
+vexec_transfer_predicates(Query *q)
+{
+	JoinGraph g = {0};
+	int queue[GRAPH_LIMIT], parent[GRAPH_LIMIT] = {0}, depth[GRAPH_LIMIT] = {0};
+	int tail = 0;
+	int anchor = 0;
+
+	if (list_length(q->rtable) < 3 || !join_graph(q, &g) || g.nrels < 3)
+		return;
+	for (int i = 1; i < GRAPH_LIMIT; i++)
+		if (g.filters[i] && (!anchor || g.rows[i] < g.rows[anchor]))
+			anchor = i;
+	if (!anchor)
+		return;
+	queue[tail++] = anchor;
+	parent[anchor] = anchor;
+	for (int head = 0; head < tail; head++)
+	{
+		int v = queue[head];
+
+		for (int n = 1; n < GRAPH_LIMIT; n++)
+			if (g.edge[v][n] && !parent[n])
+			{
+				parent[n] = v;
+				depth[n] = depth[v]+1;
+				queue[tail++] = n;
+			}
+	}
+	/* A cycle and a disconnected component can also have n-1 edges. */
+	if (tail != g.nrels)
+		return;
+	for (int i = 0; i < tail; i++)
+	{
+		int v = queue[i];
+
+		if (depth[v] >= 2 && g.degree[v] == 1 &&
+			(vexec_mode == VEXEC_MODE_FORCE || (g.rows[anchor] > 0 && g.rows[v] >= 4*g.rows[anchor])))
+			transfer_to_leaf(&g, v, anchor, parent);
+	}
+}

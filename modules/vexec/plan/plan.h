@@ -31,6 +31,8 @@
 #include "vexec.h"
 #include "batch/batch.h"
 
+extern void vexec_transfer_predicates(Query *query);
+
 /*
  * What the oracle makes of an expression (§3.3.2): its kernel steps, its
  * fallback steps -- PostgreSQL's evaluator, row by row, inside the vector
