@@ -36,6 +36,7 @@
 #include "postgres.h"
 
 #include "access/sysattr.h"
+#include "catalog/pg_type_d.h"
 #include "commands/explain.h"
 #include "commands/explain_format.h"
 #include "common/hashfn.h"
@@ -248,6 +249,27 @@ memo_create(VexecNode *node, int col, Oid in_type, Oid out_type)
 	return m;
 }
 
+/* Only reorder built-in leakproof integer comparisons of input values.
+ * Their kernels have comparable cost and cannot raise on a rejected row. */
+static bool
+adaptive_comparison(VexecExpr *e)
+{
+	if (!e || e->kind != VE_CALL || e->pack || !e->kernel || e->nargs != 2 ||
+		e->funcid >= FirstNormalObjectId || !IsA(e->expr, OpExpr) ||
+		exprType((Node *) e->expr) != BOOLOID || !get_func_leakproof(e->funcid))
+		return false;
+	for (int i = 0; i < 2; i++)
+	{
+		VexecExpr  *a = e->args[i];
+		Oid			type = exprType((Node *) a->expr);
+
+		if ((a->kind != VE_VAR && a->kind != VE_CONST) ||
+			(type != INT2OID && type != INT4OID && type != INT8OID))
+			return false;
+	}
+	return true;
+}
+
 /*
  * Compile the node's quals and target list against its input: a Var of
  * input_varno reads the input column whose attno it is.
@@ -286,6 +308,15 @@ vexec_node_compile(VexecNode *node, List *quals, List *tlist)
 		if (node->quals[i].eager == NULL && node->first_lazy == node->nquals)
 			node->first_lazy = i;
 		i++;
+	}
+	if (node->nquals >= 2 && node->nquals <= 8 && node->first_lazy == node->nquals)
+	{
+		node->adaptive = true;
+		for (i = 0; i < node->nquals; i++)
+		{
+			node->qual_order[i] = i;
+			node->adaptive &= adaptive_comparison(node->quals[i].eager);
+		}
 	}
 	node->qual_pass = palloc0(sizeof(uint64 *) * Max(node->nquals, 1));
 
@@ -754,6 +785,31 @@ load_steps(VexecNode *node, int upto, const uint64 *active, const uint64 *redo, 
 	return true;
 }
 
+/* Periodically evaluate each comparison on the same population, using its
+ * mask in this batch's answer as well as ranking it for subsequent batches. */
+static uint64 *
+sample_comparisons(VexecNode *node, VexecEval *ev, uint64 *active)
+{
+	int			counts[8];
+	uint64	   *result = active;
+
+	for (int i = 0; i < node->nquals; i++)
+	{
+		uint64	   *pass = vexec_eval_qual(ev, node->quals[i].eager, active);
+		int			j = i;
+
+		result = vexec_bits_and(ev->work, result, pass, ev->nrows);
+		counts[i] = vexec_bits_count(pass, ev->nrows);
+		while (j > 0 && counts[node->qual_order[j - 1]] > counts[i])
+		{
+			node->qual_order[j] = node->qual_order[j - 1];
+			j--;
+		}
+		node->qual_order[j] = i;
+	}
+	return result;
+}
+
 /* The eager parts of the batch now in `in` (above, part 2). */
 static void
 eval_batch(VexecNode *node)
@@ -808,13 +864,22 @@ eval_batch(VexecNode *node)
 	 * is read.
 	 */
 	rechecked = selected;
-	for (i = 0; i < node->first_lazy; i++)
+	if (node->adaptive && node->nsteps == 0 && node->nrecheck == 0 && selected >= 64 &&
+		(node->qual_batches++ % 64) == 0)
+		active = sample_comparisons(node, &ev, active);
+	else
 	{
-		if (node->nsteps > 0 && !load_steps(node, node->qual_step[i], active, ev.redo, n))
-			break;
-		active = vexec_eval_qual(&ev, node->quals[i].eager, active);
-		if (i + 1 == nrecheck && node->css.ss.ps.instrument)
-			rechecked = rows_kept(node, active, ev.redo, n);
+		for (i = 0; i < node->first_lazy; i++)
+		{
+			int			q = node->adaptive && node->nsteps == 0 && node->nrecheck == 0
+				? node->qual_order[i] : i;
+
+			if (node->nsteps > 0 && !load_steps(node, node->qual_step[i], active, ev.redo, n))
+				break;
+			active = vexec_eval_qual(&ev, node->quals[q].eager, active);
+			if (i + 1 == nrecheck && node->css.ss.ps.instrument)
+				rechecked = rows_kept(node, active, ev.redo, n);
+		}
 	}
 	/* VC2: every column the source has left, for the rows past the prefix */
 	if (node->nsteps > 0)

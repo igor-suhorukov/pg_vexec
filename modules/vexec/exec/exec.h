@@ -392,6 +392,9 @@ struct VexecNode
 
 	/* the programs */
 	int			nquals;
+	bool		adaptive;		/* pure comparisons sampled for selectivity */
+	uint32		qual_batches;
+	int			qual_order[8];
 	VexecTop   *quals;			/* in the plan's order */
 	int			first_lazy;		/* the first lazy qual, or nquals */
 	int			ntargets;
