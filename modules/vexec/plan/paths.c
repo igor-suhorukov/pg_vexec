@@ -456,6 +456,63 @@ reads_other_system_column(Bitmapset *attrs)
 	return false;
 }
 
+/* Give each aggregate branch its own physical projection and source estimate. */
+Path *
+vexec_branch_scan(PlannerInfo *root, Path *path, PathTarget *branch)
+{
+	RelOptInfo *rel = path->parent;
+	PathTarget *target;
+	Bitmapset  *attrs = NULL;
+	Relation	relation;
+	const VexecSourceRoutine *src;
+	const char *how;
+	VexecSourceEstimate est = {.rows = -1, .bytes = -1};
+	VexecSteps	quals = {0};
+	VexecSteps	steps = {0};
+	VexecCost	cost;
+	Path	   *row;
+	Path	   *scan;
+	ListCell   *lc;
+
+	if (!vexec_is_scan_path(path) || path->param_info ||
+		rel->reloptkind != RELOPT_BASEREL || rel->rtekind != RTE_RELATION)
+		return path;
+	pull_varattnos((Node *) branch->exprs, rel->relid, &attrs);
+	if (bms_is_member(-FirstLowInvalidHeapAttributeNumber, attrs))
+		return path;
+	target = create_empty_pathtarget();
+	foreach(lc, path->pathtarget->exprs)
+	{
+		Var		   *v = lfirst(lc);
+
+		if (!IsA(v, Var) || v->varno != rel->relid || v->varlevelsup || v->varattno <= 0)
+			return path;
+		if (bms_is_member(v->varattno - FirstLowInvalidHeapAttributeNumber, attrs))
+			add_column_to_pathtarget(target, (Expr *) v,
+									 get_pathtarget_sortgroupref(path->pathtarget, foreach_current_index(lc)));
+	}
+	if (target->exprs == NIL || list_length(target->exprs) == list_length(path->pathtarget->exprs))
+		return path;
+	foreach(lc, rel->baserestrictinfo)
+		pull_varattnos((Node *) ((RestrictInfo *) lfirst(lc))->clause, rel->relid, &attrs);
+	relation = table_open(planner_rt_fetch(rel->relid, root)->relid, NoLock);
+	src = vexec_source_for(relation, &how);
+	if (src && (VEXEC_SOURCE_HAS(src, estimate) || VEXEC_SOURCE_HAS(src, estimate_ex)))
+		source_estimate(rel, relation, src, attrs, &est);
+	table_close(relation, NoLock);
+	if (est.bytes < 0)
+		return path;
+	set_pathtarget_cost_width(root, target);
+	vexec_oracle_exprs(root, rel->baserestrictinfo, &quals);
+	vexec_oracle_exprs(root, target->exprs, &steps);
+	row = create_seqscan_path(root, rel, NULL, path->parallel_workers);
+	vexec_cost_scan(root, rel, row, &quals, &steps, bms_num_members(attrs),
+					list_length(target->exprs), est.rows, est.bytes, &cost);
+	scan = vexec_scan_path(root, rel, row, &cost);
+	scan->pathtarget = target;
+	return scan;
+}
+
 /*
  * H6's late columns, priced (plan/sort.c): the cost of a VecScan path that
  * reads only the sort keys' columns, its quals' and each row's TID, as a

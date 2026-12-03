@@ -1912,6 +1912,8 @@ distinct_parallel_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *ou
 	foreach(lc, as->aggrefs)
 		if (lfirst(lc) != d && !equal(lfirst(lc), d))
 			others = lappend(others, lfirst(lc));
+	if (!add)
+		pinput = vexec_branch_scan(root, pinput, lt);
 	divisor = vexec_parallel_divisor(pinput);
 	lgroups_each = Min(estimate_num_groups(root, gexprs, pinput->rows, NULL, NULL), pinput->rows);
 	pairs_each = clamp_row_est(Min(estimate_num_groups(root, gexprs, input->rows, NULL, NULL),
@@ -2146,6 +2148,7 @@ split_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_rel,
 	set_pathtarget_cost_width(root, dlt);
 
 	/* the other aggregates: H5's pair, by the keys, gathered */
+	pinput = vexec_branch_scan(root, pinput, lpt);
 	divisor = vexec_parallel_divisor(pinput);
 	pgroups = Min(estimate_num_groups(root, as->groupexprs, pinput->rows, NULL, NULL), pinput->rows);
 	each = clamp_row_est(numgroups / divisor);
