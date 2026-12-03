@@ -396,3 +396,27 @@ BEGIN
   THEN RAISE EXCEPTION 'interval join differs'; END IF;
 END $$;
 ROLLBACK;
+-- Equal hashes cannot be split by more hash bits. Probe each bounded inner block once.
+BEGIN;
+SET LOCAL max_parallel_workers_per_gather = 0;
+SET LOCAL work_mem = '64kB';
+SET LOCAL hash_mem_multiplier = 1;
+SET LOCAL enable_mergejoin = off;
+SET LOCAL enable_nestloop = off;
+SET LOCAL jit = off;
+CREATE TEMP TABLE skew_build AS SELECT i,CASE WHEN i < 19990 THEN 1 WHEN i = 20000 THEN 2 ELSE i END k
+  FROM generate_series(1,20000) i;
+CREATE TEMP TABLE skew_probe AS SELECT i,CASE WHEN i < 39990 THEN 2 WHEN i = 39990 THEN 1 ELSE i END k
+  FROM generate_series(1,40000) i;
+ANALYZE skew_build;
+ANALYZE skew_probe;
+SET LOCAL vexec.mode = force;
+DO $$
+DECLARE p json; n bigint; total bigint;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT sum(b.i) FROM skew_build b JOIN skew_probe p USING(k)' INTO p;
+  IF p::text NOT LIKE '%Skew Build Blocks%' THEN RAISE EXCEPTION 'expected blocked probing'; END IF;
+  SELECT count(*),sum(b.i) INTO n,total FROM skew_build b JOIN skew_probe p USING(k);
+  IF n <> 59978 OR total <> 999570055 THEN RAISE EXCEPTION 'skew join differs'; END IF;
+END $$;
+ROLLBACK;

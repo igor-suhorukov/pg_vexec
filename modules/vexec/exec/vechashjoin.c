@@ -313,6 +313,8 @@ typedef struct HjPart
 	BufFile    *inner;
 	BufFile    *outer;
 	int			depth;			/* the level its rows were split at */
+	bool		blocked;		/* join this inner file in bounded blocks */
+	bool		more;			/* unread inner rows may follow this block */
 } HjPart;
 
 typedef enum HjPhase
@@ -439,6 +441,7 @@ typedef struct HjState
 	MemoryContext readcxt;		/* a file's rows, read back */
 	int			max_depth;
 	int64		spilled_parts;
+	int64		blocked_builds;
 	int64		spilled_rows;
 
 	/* where the join is */
@@ -2334,14 +2337,21 @@ static int
 file_batch(HjState *s, HjSide *side, BufFile *file, HjBatch *hb, VexecBatch *b)
 {
 	int			n;
+	Size		bytes = 0;
+	Size		budget = side->inner && s->jointype == JOIN_INNER ? s->memlimit / 4 : SIZE_MAX;
 
 	vexec_batch_reset(b);
 	vexec_batch_begin_rows(b);
 	hjbatch_begin(side, hb, b, b->room, true);
 	MemoryContextReset(s->readcxt);
-	while (b->nrows < b->room && spill_read(side, file, s->readcxt) != NULL)
+	while (b->nrows < b->room && bytes < budget)
 	{
+		MinimalTuple row = spill_read(side, file, s->readcxt);
 		int			r = b->nrows;
+
+		if (!row)
+			break;
+		bytes += row->t_len + sizeof(HjKeyVal) * s->nkeys;
 
 		vexec_batch_add_values(b, side->readslot->tts_values, side->readslot->tts_isnull);
 		spill_keys(s, side, &hb->keys[r * s->nkeys], &hb->hashes[r], hb->keycxt);
@@ -2485,6 +2495,10 @@ load_partition(HjState *s, HjPart *part)
 	HjSide	   *in = &s->side[1];
 	int			rows[VEXEC_BATCH_ROWS];
 
+	bool		uniform = true;
+	uint32		first_hash = 0;
+
+	part->more = false;
 	for (int r = 0; r < VEXEC_BATCH_ROWS; r++)
 		rows[r] = r;
 	table_reset(s);
@@ -2494,7 +2508,19 @@ load_partition(HjState *s, HjPart *part)
 
 		while ((n = file_batch(s, in, part->inner, &in->cur, in->rowbatch)) > 0)
 		{
+			if (s->nrows == 0)
+				first_hash = in->cur.hashes[0];
+			if (s->jointype == JOIN_INNER && !part->blocked && uniform)
+				for (int r = 0; r < n && uniform; r++)
+					uniform = in->cur.hashes[r] == first_hash;
 			table_add(s, &in->cur, rows, n);
+			if (table_full(s) && s->jointype == JOIN_INNER &&
+				(part->blocked || uniform || part->depth == HJ_MAX_DEPTH))
+			{
+				part->blocked = true;
+				part->more = true;
+				break;
+			}
 			if (part->depth < HJ_MAX_DEPTH && table_full(s))
 			{
 				table_reset(s);
@@ -2504,6 +2530,8 @@ load_partition(HjState *s, HjPart *part)
 			CHECK_FOR_INTERRUPTS();
 		}
 	}
+	if (part->blocked && s->nrows)
+		s->blocked_builds++;
 	s->inner_rows += s->nrows;
 	table_link(s);
 	return true;
@@ -4310,17 +4338,25 @@ next_partition(HjState *s)
 	{
 		HjPart	   *part;
 
-		if (s->curpart != NULL)
+		if (s->curpart && s->curpart->more)
 		{
-			part_close(s->curpart);
-			pfree(s->curpart);
-			s->curpart = NULL;
+			part = s->curpart;
+			spill_rewind(part->outer);
 		}
-		if (s->pending == NIL)
-			return false;
-		part = linitial(s->pending);
-		s->pending = list_delete_first(s->pending);
-		s->curpart = part;
+		else
+		{
+			if (s->curpart)
+			{
+				part_close(s->curpart);
+				pfree(s->curpart);
+				s->curpart = NULL;
+			}
+			if (s->pending == NIL)
+				return false;
+			part = linitial(s->pending);
+			s->pending = list_delete_first(s->pending);
+			s->curpart = part;
+		}
 
 		/* a side with no rows: nothing to join, nothing to keep */
 		if (part->inner == NULL && !s->fill_outer)
@@ -4334,6 +4370,8 @@ next_partition(HjState *s)
 			s->curpart = NULL;
 			continue;
 		}
+		if (part->blocked && s->nrows == 0)
+			continue;
 		s->ob = NULL;
 		s->opos = 0;
 		s->in_one = false;
@@ -5224,6 +5262,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyInteger("Spilled Partitions", NULL, s->spilled_parts, es);
 			ExplainPropertyInteger("Spilled Rows", NULL, s->spilled_rows, es);
 			ExplainPropertyInteger("Spill Depth", NULL, s->max_depth, es);
+			if (s->blocked_builds)
+				ExplainPropertyInteger("Skew Build Blocks", NULL, s->blocked_builds, es);
 		}
 		if (es->verbose)
 		{
