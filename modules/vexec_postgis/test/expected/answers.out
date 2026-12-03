@@ -311,6 +311,32 @@ SELECT vexec_check('SELECT count(*), sum(ST_SRID(g)) FROM shapes WHERE ST_Inters
  (195,843570)
 (1 row)
 
+-- Prepared multipolygons, holes, vertices, horizontal edges and adjacent floats.
+CREATE TABLE probes (id integer, g geometry);
+INSERT INTO probes
+SELECT i, ST_Point((i % 43) * 0.25, (i / 43) * 0.25)
+FROM generate_series(0, 1848) i;
+INSERT INTO probes VALUES
+  (2000, ST_Point(2, 2 + 1e-15)), (2001, ST_Point(2, 2 - 1e-15)),
+  (2002, 'POINT EMPTY'), (2003, NULL), (2004, 'POINT Z (2 3 4)'),
+  (2005, 'LINESTRING(1 2, 3 4)'), (2006, 'SRID=3857;POINT(1 1)');
+ANALYZE probes;
+WITH polys(wkt) AS (VALUES
+  ('MULTIPOLYGON(((0 0,6 0,6 6,0 6,0 0),(1 1,4 4,4 1,1 1)),((7 7,10 7,10 10,7 7)))'),
+  ('POLYGON((0 0,6 6,0 6,6 0,0 0))'),
+  ('POLYGON((0 0,0 0,8 0,8 8,0 8,0 0))')),
+queries(q) AS (
+  SELECT format('SELECT id, ST_Intersects(g,%1$L),ST_Disjoint(%1$L,g),ST_Within(g,%1$L),ST_Contains(%1$L,g),ST_Covers(%1$L,g),ST_CoveredBy(g,%1$L) FROM probes WHERE id < 2006', wkt)
+  FROM polys
+  UNION ALL SELECT 'SELECT ST_Intersects(g,ST_MakeEnvelope(0,0,9,9)) FROM probes ORDER BY id'
+  UNION ALL SELECT 'SELECT ST_Intersects(g,ST_MakeEnvelope(0,0,9,9)) FROM probes LIMIT 1')
+SELECT count(*) FILTER (WHERE vexec_check(q) LIKE 'DIFFERS%') AS differences FROM queries;
+ differences 
+-------------
+           0
+(1 row)
+
+DROP TABLE probes;
 DROP TABLE places, shapes;
 DROP FUNCTION vexec_check(text);
 DROP FUNCTION vexec_run(text, text, text);

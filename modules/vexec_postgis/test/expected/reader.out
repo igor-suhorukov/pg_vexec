@@ -20,34 +20,34 @@ CREATE EXTENSION vexec_postgis;
 RESET client_min_messages;
 SELECT name, argtypes, symbol, declaration, versions FROM vexec_postgis.declarations()
 ORDER BY declaration, name;
-        name         |      argtypes       |          symbol          |             declaration             |  versions  
----------------------+---------------------+--------------------------+-------------------------------------+------------
- st_x                | {geometry}          | LWGEOM_x_point           | check: a point                      | {3.7.0rc2}
- st_y                | {geometry}          | LWGEOM_y_point           | check: a point                      | {3.7.0rc2}
- geometry_above      | {geometry,geometry} | gserialized_above_2d     | never raises                        | {3.7.0rc2}
- geometry_below      | {geometry,geometry} | gserialized_below_2d     | never raises                        | {3.7.0rc2}
- geometry_contains   | {geometry,geometry} | gserialized_contains_2d  | never raises                        | {3.7.0rc2}
- geometry_left       | {geometry,geometry} | gserialized_left_2d      | never raises                        | {3.7.0rc2}
- geometry_overabove  | {geometry,geometry} | gserialized_overabove_2d | never raises                        | {3.7.0rc2}
- geometry_overbelow  | {geometry,geometry} | gserialized_overbelow_2d | never raises                        | {3.7.0rc2}
- geometry_overlaps   | {geometry,geometry} | gserialized_overlaps_2d  | never raises                        | {3.7.0rc2}
- geometry_overleft   | {geometry,geometry} | gserialized_overleft_2d  | never raises                        | {3.7.0rc2}
- geometry_overright  | {geometry,geometry} | gserialized_overright_2d | never raises                        | {3.7.0rc2}
- geometry_right      | {geometry,geometry} | gserialized_right_2d     | never raises                        | {3.7.0rc2}
- geometry_same       | {geometry,geometry} | gserialized_same_2d      | never raises                        | {3.7.0rc2}
- geometry_within     | {geometry,geometry} | gserialized_within_2d    | never raises                        | {3.7.0rc2}
- st_srid             | {geometry}          | LWGEOM_get_srid          | never raises                        | {3.7.0rc2}
- st_contains         | {geometry,geometry} | contains                 | prefilter: the boxes' short-circuit | {3.7.0rc2}
- st_containsproperly | {geometry,geometry} | containsproperly         | prefilter: the boxes' short-circuit | {3.7.0rc2}
- st_coveredby        | {geometry,geometry} | coveredby                | prefilter: the boxes' short-circuit | {3.7.0rc2}
- st_covers           | {geometry,geometry} | covers                   | prefilter: the boxes' short-circuit | {3.7.0rc2}
- st_crosses          | {geometry,geometry} | crosses                  | prefilter: the boxes' short-circuit | {3.7.0rc2}
- st_disjoint         | {geometry,geometry} | disjoint                 | prefilter: the boxes' short-circuit | {3.7.0rc2}
- st_equals           | {geometry,geometry} | ST_Equals                | prefilter: the boxes' short-circuit | {3.7.0rc2}
- st_intersects       | {geometry,geometry} | ST_Intersects            | prefilter: the boxes' short-circuit | {3.7.0rc2}
- st_overlaps         | {geometry,geometry} | overlaps                 | prefilter: the boxes' short-circuit | {3.7.0rc2}
- st_touches          | {geometry,geometry} | touches                  | prefilter: the boxes' short-circuit | {3.7.0rc2}
- st_within           | {geometry,geometry} | within                   | prefilter: the boxes' short-circuit | {3.7.0rc2}
+        name         |      argtypes       |          symbol          |             declaration             |     versions     
+---------------------+---------------------+--------------------------+-------------------------------------+------------------
+ st_x                | {geometry}          | LWGEOM_x_point           | check: a point                      | {3.7.0rc2,3.7.0}
+ st_y                | {geometry}          | LWGEOM_y_point           | check: a point                      | {3.7.0rc2,3.7.0}
+ geometry_above      | {geometry,geometry} | gserialized_above_2d     | never raises                        | {3.7.0rc2,3.7.0}
+ geometry_below      | {geometry,geometry} | gserialized_below_2d     | never raises                        | {3.7.0rc2,3.7.0}
+ geometry_contains   | {geometry,geometry} | gserialized_contains_2d  | never raises                        | {3.7.0rc2,3.7.0}
+ geometry_left       | {geometry,geometry} | gserialized_left_2d      | never raises                        | {3.7.0rc2,3.7.0}
+ geometry_overabove  | {geometry,geometry} | gserialized_overabove_2d | never raises                        | {3.7.0rc2,3.7.0}
+ geometry_overbelow  | {geometry,geometry} | gserialized_overbelow_2d | never raises                        | {3.7.0rc2,3.7.0}
+ geometry_overlaps   | {geometry,geometry} | gserialized_overlaps_2d  | never raises                        | {3.7.0rc2,3.7.0}
+ geometry_overleft   | {geometry,geometry} | gserialized_overleft_2d  | never raises                        | {3.7.0rc2,3.7.0}
+ geometry_overright  | {geometry,geometry} | gserialized_overright_2d | never raises                        | {3.7.0rc2,3.7.0}
+ geometry_right      | {geometry,geometry} | gserialized_right_2d     | never raises                        | {3.7.0rc2,3.7.0}
+ geometry_same       | {geometry,geometry} | gserialized_same_2d      | never raises                        | {3.7.0rc2,3.7.0}
+ geometry_within     | {geometry,geometry} | gserialized_within_2d    | never raises                        | {3.7.0rc2,3.7.0}
+ st_srid             | {geometry}          | LWGEOM_get_srid          | never raises                        | {3.7.0rc2,3.7.0}
+ st_contains         | {geometry,geometry} | contains                 | prefilter: the boxes' short-circuit | {3.7.0rc2,3.7.0}
+ st_containsproperly | {geometry,geometry} | containsproperly         | prefilter: the boxes' short-circuit | {3.7.0rc2,3.7.0}
+ st_coveredby        | {geometry,geometry} | coveredby                | prefilter: the boxes' short-circuit | {3.7.0rc2,3.7.0}
+ st_covers           | {geometry,geometry} | covers                   | prefilter: the boxes' short-circuit | {3.7.0rc2,3.7.0}
+ st_crosses          | {geometry,geometry} | crosses                  | prefilter: the boxes' short-circuit | {3.7.0rc2,3.7.0}
+ st_disjoint         | {geometry,geometry} | disjoint                 | prefilter: the boxes' short-circuit | {3.7.0rc2,3.7.0}
+ st_equals           | {geometry,geometry} | ST_Equals                | prefilter: the boxes' short-circuit | {3.7.0rc2,3.7.0}
+ st_intersects       | {geometry,geometry} | ST_Intersects            | prefilter: the boxes' short-circuit | {3.7.0rc2,3.7.0}
+ st_overlaps         | {geometry,geometry} | overlaps                 | prefilter: the boxes' short-circuit | {3.7.0rc2,3.7.0}
+ st_touches          | {geometry,geometry} | touches                  | prefilter: the boxes' short-circuit | {3.7.0rc2,3.7.0}
+ st_within           | {geometry,geometry} | within                   | prefilter: the boxes' short-circuit | {3.7.0rc2,3.7.0}
 (26 rows)
 
 -- the functions of this database they name: PostGIS's own, by name,

@@ -4,7 +4,7 @@
  * vexec_postgis.c
  *	  vexec's kernel pack for PostGIS (pg_vector_executor.md §3.17, VK).
  *
- * It declares, of PostGIS 3.7.0rc2's geometry functions, read in its code
+ * It declares, of PostGIS 3.7.0's geometry functions, read in its code
  * (postgis/gserialized_gist_2d.c, postgis/lwgeom_ogc.c,
  * postgis/lwgeom_geos_predicates.c, and the liblwgeom functions they call):
  *
@@ -26,14 +26,14 @@
  *					ST_Covers, ST_Within, ST_CoveredBy and ST_Equals, which
  *					each raise on geometries of different SRIDs, answer for
  *					an empty one, and then short-circuit on their two boxes
- *					before GEOS is called.  The prefilter gives those
+ *					before GEOS is called.  The scalar prefilter gives those
  *					answers alone, and reports every other row undecided --
  *					different SRIDs, so that PostGIS raises its error; an
  *					empty geometry; boxes that do not decide; and a value
  *					its reader does not know -- which vexec then sends to
  *					PostGIS's own function.
  *
- *	  The short-circuits, as PostGIS 3.7.0rc2 has them:
+ *	  The short-circuits, as PostGIS 3.7.0 has them:
  *
  *	  | ST_Intersects, _Touches, _Overlaps, _Crosses | boxes do not overlap | false |
  *	  | ST_Disjoint                                  | boxes do not overlap | true  |
@@ -52,14 +52,19 @@
  * for the box operators, ST_SRID, and ST_X and ST_Y where the check passes;
  * by PostgreSQL's evaluator for the rows the prefilters leave undecided.
  *
- * Versions.  The pack names PostGIS 3.7.0rc2, whose code was read.  PostGIS's
- * master at e08d79a is the same in every file read, but its version,
- * 3.7.0dev, names every commit of master, so the pack does not name it.
+ * For a polygon literal, the prepared prefilter also tests finite planar
+ * points using the edge index in pip.c. Boundary and ambiguous rows use
+ * the original predicate in the ordered evaluator.
+ *
+ * The serialized geometry format, the declared functions and their box
+ * short-circuits on PostgreSQL 19 are the same in 3.7.0rc2 and 3.7.0.
  *
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
 
+#include <math.h>
+#include "access/detoast.h"
 #include "access/htup_details.h"
 #include "catalog/pg_type.h"
 #include "fmgr.h"
@@ -73,6 +78,7 @@
 #include "vexec_kernels.h"
 
 #include "reader.h"
+#include "pip.h"
 
 PG_MODULE_MAGIC_EXT(
 					.name = "vexec_postgis",
@@ -229,7 +235,108 @@ static const VexecKernelDecl decls[] = {
 	PREDICATE("st_equals", "ST_Equals", pf_equals),
 };
 
-static const char *const versions[] = {"3.7.0rc2", NULL};
+static const char *const versions[] = {"3.7.0rc2", "3.7.0", NULL};
+
+typedef struct PreparedPolygon
+{
+	GsInfo		box;
+	GsPolygon  *polygon;
+	double		xlo, xhi, ylo, yhi;
+	bool		disjoint;
+	PGFunction	predicate;
+} PreparedPolygon;
+
+static bool
+polygon_predicate(void *state, Datum value, bool *answer)
+{
+	const PreparedPolygon *s = state;
+	const GsInfo *box = &s->box;
+	GsInfo		other;
+	double		x, y;
+
+	if (gs_point_xy(value, box->srid, &x, &y))
+	{
+		bool		inside;
+
+		/* A point's cached-equivalent box rounds outwards to float.
+		 * Leave the one-float fringe to the regular box comparison. */
+		if (x <= s->xlo || x >= s->xhi || y <= s->ylo || y >= s->yhi)
+		{
+			*answer = s->disjoint;
+			return true;
+		}
+		if (x >= box->xmin && x <= box->xmax && y >= box->ymin && y <= box->ymax)
+		{
+			if (!gs_point_inside(s->polygon, x, y, &inside))
+				return false;
+			*answer = s->disjoint ? !inside : inside;
+			return true;
+		}
+	}
+	gs_read(value, &other);
+	if (!other.known || other.empty || !other.has_box ||
+		memcmp(other.srid, box->srid, sizeof(other.srid)) != 0)
+		return false;
+	if (s->predicate == pf_intersects || s->disjoint)
+	{
+		if (boxes_overlap(box, &other))
+			return false;
+	}
+	else if (box_inside(&other, box))
+		return false;
+	*answer = s->disjoint;
+	return true;
+}
+
+static bool
+pip_predicate(PGFunction fn, int literal_arg)
+{
+	return fn == pf_intersects || fn == pf_disjoint ||
+		((fn == pf_covers || fn == pf_contains) && literal_arg == 0) ||
+		((fn == pf_within || fn == pf_coveredby) && literal_arg == 1);
+}
+
+static bool
+estimate_prepared(const VexecKernelDecl *decl, int literal_arg,
+				  Datum literal, int32 column_typmod)
+{
+	GsInfo		box;
+
+	/* The low byte encodes the geometry type followed by the Z/M bits. */
+	if (column_typmod < 0 || (column_typmod & 255) != (GS_POINT << 2) ||
+		!pip_predicate(decl->fn, literal_arg) || toast_raw_datum_size(literal) > GS_PREPARED_LIMIT)
+		return false;
+	gs_read(literal, &box);
+	return box.known && box.has_box && !box.empty &&
+		(box.type == GS_POLYGON || box.type == GS_MULTIPOLYGON);
+}
+
+static VexecPreparedPredicate
+prepare_predicate(const VexecKernelDecl *decl, int literal_arg, Datum literal, void **state)
+{
+	PGFunction	fn = decl->fn;
+	GsInfo		box;
+	GsPolygon  *polygon;
+	PreparedPolygon *s;
+
+	if (!pip_predicate(fn, literal_arg))
+		return NULL;
+	gs_read(literal, &box);
+	polygon = gs_prepare_polygon(literal, &box);
+	if (!polygon)
+		return NULL;
+	s = palloc(sizeof(*s));
+	s->box = box;
+	s->polygon = polygon;
+	s->disjoint = fn == pf_disjoint;
+	s->predicate = fn;
+	s->xlo = nextafterf(box.xmin, -INFINITY);
+	s->xhi = nextafterf(box.xmax, INFINITY);
+	s->ylo = nextafterf(box.ymin, -INFINITY);
+	s->yhi = nextafterf(box.ymax, INFINITY);
+	*state = s;
+	return polygon_predicate;
+}
 
 static const VexecKernelPack pack = {
 	.size = sizeof(VexecKernelPack),
@@ -239,6 +346,8 @@ static const VexecKernelPack pack = {
 	.versions = versions,
 	.ndecls = lengthof(decls),
 	.decls = decls,
+	.prepare_predicate = prepare_predicate,
+	.estimate_prepared = estimate_prepared,
 };
 
 /*

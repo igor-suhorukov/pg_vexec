@@ -310,20 +310,20 @@ gs_read(Datum d, GsInfo *info)
 	struct varlena *v = (struct varlena *) DatumGetPointer(d);
 	Bytes		b;
 	uint8		flags;
-	Size		off = 8;
+	Size		off = 4;
 	uint32		type;
 	uint32		count;
 	int			empty;
 
 	memset(info, 0, sizeof(GsInfo));
-	if (VARATT_IS_EXTENDED(v))
+	if (VARATT_IS_EXTERNAL(v) || VARATT_IS_COMPRESSED(v))
 		v = (struct varlena *) PG_DETOAST_DATUM_SLICE(d, 0, GS_PREFIX);
-	b.p = (const uint8 *) v;
-	b.len = VARSIZE(v);
-	if (b.len < 8)
+	b.p = (const uint8 *) VARDATA_ANY(v);
+	b.len = VARSIZE_ANY_EXHDR(v);
+	if (b.len < 4)
 		return;
-	memcpy(info->srid, b.p + 4, 3);
-	flags = b.p[7];
+	memcpy(info->srid, b.p, 3);
+	flags = b.p[3];
 	if ((flags & GF_VERSION) != GF_V2 || (flags & (GF_RESERVED | GF_GEODETIC)) != 0)
 		return;
 	if (flags & GF_EXTENDED)

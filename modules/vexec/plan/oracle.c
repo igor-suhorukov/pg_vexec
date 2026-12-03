@@ -71,12 +71,14 @@ typedef struct OracleContext
  * A call: a kernel step where one is bound, a declared step where a kernel
  * pack declares the function, else a fallback step.  A kernel's share is
  * priced as PostgreSQL prices the call (add_function_cost), so the cost
- * model can scale it; a declared step's and a fallback step's are not.
+ * model can scale it. A pack may identify a prepared literal predicate
+ * for the same costing. Ordinary declared calls keep their scalar cost.
  */
 static void
 oracle_call(OracleContext *ctx, Oid funcid, Node *node, List *args, Oid collation)
 {
 	Oid			inputtype = args != NIL ? exprType(linitial(args)) : InvalidOid;
+	VexecDeclared binding;
 
 	if (vexec_kernel_bound(funcid, inputtype, collation))
 	{
@@ -89,8 +91,30 @@ oracle_call(OracleContext *ctx, Oid funcid, Node *node, List *args, Oid collatio
 		ctx->steps->kernel_cost += qc.per_tuple;
 	}
 	else if ((IsA(node, FuncExpr) || IsA(node, OpExpr)) &&
-			 list_length(args) <= VEXEC_KERNEL_MAXARGS && vexec_declared_find(funcid, NULL))
+			 list_length(args) <= VEXEC_KERNEL_MAXARGS && vexec_declared_find(funcid, &binding))
+	{
+		const VexecKernelPack *pack = binding.pack;
+
 		ctx->steps->declared++;
+		if (ctx->root && binding.decl->kind == VEXEC_DECL_PREFILTER &&
+			list_length(args) == 2 && pack->minor >= 2 &&
+			VEXEC_KERNEL_PACK_HAS(pack, estimate_prepared) && pack->estimate_prepared)
+		{
+			int			pos = IsA(linitial(args), Const) ? 0 : 1;
+			Node	   *literal = list_nth(args, pos);
+			Node	   *column = list_nth(args, 1 - pos);
+
+			if (IsA(literal, Const) && !((Const *) literal)->constisnull &&
+				IsA(column, Var) && pack->estimate_prepared(binding.decl, pos,
+					((Const *) literal)->constvalue, exprTypmod(column)))
+			{
+				QualCost	qc = {0, 0};
+
+				add_function_cost(ctx->root, funcid, node, &qc);
+				ctx->steps->kernel_cost += qc.per_tuple;
+			}
+		}
+	}
 	else
 		ctx->steps->fallback++;
 }

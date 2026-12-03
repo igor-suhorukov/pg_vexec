@@ -13,8 +13,8 @@
 #     the leg's containers have no network;
 #   - stock PostGIS, for the module's tests of geometry read from GeoParquet
 #     files through the type's receive function (test/sql/geo.sql): built by
-#     PGXS against this image's server, from the tag and commit the port's
-#     image pins (pg19/docker/Dockerfile.cbext), without raster (GDAL) and
+#     PGXS against this image's server, from the same tag and commit as
+#     the port images in compose.yml, without raster (GDAL) and
 #     protobuf, which those tests do not use.
 #
 #   BASE_IMAGE      pg_accel/vexec-dev:vanilla-arrow
@@ -24,7 +24,7 @@
 #                   apt would take a later release's libarrow2600 (26.0.1 since
 #                   November 2026), which libarrow-dev=26.0.0-1 refuses
 #   MOTO_VERSION    5.2.4
-#   POSTGIS_TAG     3.7.0rc2, its commit checked as POSTGIS_COMMIT
+#   POSTGIS_TAG     3.7.0, its commit checked as POSTGIS_COMMIT
 
 ARG BASE_IMAGE=pg_accel/vexec-dev:vanilla-arrow
 
@@ -46,8 +46,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 ARG MOTO_VERSION=5.2.4
 RUN /opt/arrow/bin/pip install --no-cache-dir "moto[server]==${MOTO_VERSION}" \
     && /opt/arrow/bin/python -c 'import moto, pyarrow; print("moto", moto.__version__, "pyarrow", pyarrow.__version__)'
-ARG POSTGIS_TAG=3.7.0rc2
-ARG POSTGIS_COMMIT=e2ea03ad0bfcf4b15ccb748113be3c5741809a08
+ARG POSTGIS_TAG=3.7.0
+ARG POSTGIS_COMMIT=1fdbb1cbb0e076816be06c401c5a5a2cf2c487f9
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential pkg-config git ca-certificates autoconf automake libtool bison flex \
         libxml2-dev libgeos-dev libproj-dev libjson-c-dev \

@@ -666,6 +666,24 @@ compile_call(VexecCompileContext *cc, Expr *expr, VexecExprKind kind, Oid funcid
 		e->finfo = palloc0(sizeof(FmgrInfo));
 		fmgr_info(funcid, e->finfo);
 		fmgr_info_set_expr((Node *) expr, e->finfo);
+		if (e->decl && e->decl->kind == VEXEC_DECL_PREFILTER && e->strict &&
+			e->nargs == 2 && e->type->typid == BOOLOID && e->pack->minor >= 2 &&
+			VEXEC_KERNEL_PACK_HAS(e->pack, prepare_predicate) && e->pack->prepare_predicate)
+		{
+			for (i = 0; i < 2; i++)
+			{
+				if (e->args[i]->kind == VE_CONST)
+				{
+					Const	   *c = (Const *) e->args[i]->expr;
+
+					if (!c->constisnull)
+						e->prepared_predicate = e->pack->prepare_predicate(
+							e->decl, i, c->constvalue, &e->extra);
+					e->predicate_input = 1 - i;
+					break;
+				}
+			}
+		}
 		if (e->decl != NULL)
 			cc->declared = lappend(cc->declared, e);
 		MemoryContextSwitchTo(old);

@@ -12,11 +12,20 @@ called by vexec through fmgr.
 |---|---|---|
 | never raises | `&&` and the other eleven 2-D box operators (`geometry_overlaps`, `_same`, `_contains`, `_within`, `_left`, `_overleft`, `_below`, `_overbelow`, `_overright`, `_right`, `_overabove`, `_above`); `ST_SRID(geometry)` | calls PostGIS's function on every row |
 | check: the value is a point | `ST_X`, `ST_Y` | calls PostGIS's function where the check passes; any other row goes to PostgreSQL's evaluator, where PostGIS raises its error |
-| prefilter: the boxes' short-circuit | `ST_Intersects`, `ST_Touches`, `ST_Overlaps`, `ST_Crosses`, `ST_Disjoint`, `ST_Contains`, `ST_ContainsProperly`, `ST_Covers`, `ST_Within`, `ST_CoveredBy`, `ST_Equals` | takes the prefilter's answer where the two boxes decide, as PostGIS's own short-circuit would before GEOS; any other row -- other SRIDs, an empty geometry, boxes that do not decide -- goes to PostGIS's function, through PostgreSQL's evaluator |
+| prefilter: the boxes' short-circuit | `ST_Intersects`, `ST_Touches`, `ST_Overlaps`, `ST_Crosses`, `ST_Disjoint`, `ST_Contains`, `ST_ContainsProperly`, `ST_Covers`, `ST_Within`, `ST_CoveredBy`, `ST_Equals` | evaluates the bounding-box checks and eligible point-in-polygon tests described below. PostgreSQL evaluates undecided rows in order |
 
-- **For which PostGIS.**  3.7.0rc2, whose code was read.  Another version
-  binds nothing, and the calls run as without the pack: the same answers,
-  row by row.  So does a server without the pack.
+For a constant polygon or multipolygon of up to 1 MiB with finite, closed
+2-D rings and a cached box, the pack builds a Y-interval index once per
+expression. For each planar point, it skips edge ranges outside the point's
+latitude or Y coordinate, then checks the winding number against the exterior
+and interior rings. Boundary points and uncertain floating-point signs go
+through PostGIS. This applies to `ST_Intersects`, `ST_Disjoint`, polygon-first
+`ST_Contains` and `ST_Covers`, and point-first `ST_Within` and `ST_CoveredBy`.
+The planner accounts for this path when the column has a 2-D point typmod.
+
+- **PostGIS versions.** The pack supports 3.7.0 and 3.7.0rc2. Both use the
+  same serialized geometry format and box checks for the declared functions.
+  Calls on other versions go through PostgreSQL's row evaluator.
 - **A reader of its own** (`src/reader.c`), written from the format's
   description, PostGIS's `liblwgeom/gserialized.txt`: the header, the
   version 2 flags, the extended flags, the cached box, and the bodies of
@@ -35,7 +44,7 @@ called by vexec through fmgr.
   vexec_postgis` adds only what a person and the tests ask of it:
   `declarations()`, `prefilter()`, `is_point()` and `reader()`.
 
-PostGIS 3.7.0rc2's `ST_Equals` compares its two boxes through
+PostGIS 3.7.0's `ST_Equals` compares its two boxes through
 `gbox_same_2d_float()`, whose tests of the minimums compare one box's value
 with itself, so only the maximums decide (`liblwgeom/gbox.c:195-203`).  The
 prefilter decides exactly where PostGIS does, and no more.
@@ -50,8 +59,21 @@ test/run.sh corpus     # PostGIS's own core regression tests, off, force, and fo
 test/run.sh cluster    # a coordinator and its segments of the Cloudberry port
 ```
 
+To benchmark a constant polygon against a point table, supply a headerless
+CSV containing a bigint ID and a hex WKB point in each row.
+
+```sh
+psql -X -d bench -f test/bench.sql < points.csv
+psql -X -d bench -v joins=1 -f test/bench.sql < points.csv
+```
+
+The point benchmark compares the auto and force results with PostgreSQL with `EXCEPT ALL` and alternates
+five timed runs per mode after warmup. The optional polygon benchmark measures
+a temporary GiST on the smaller input and tile ranges for touched and interior
+cells. It reports preparation time separately and checks every matching ID pair.
+
 The legs run in containers of pg_accel's port image, which carries PostGIS
-3.7.0rc2 and its build tree as the port pins them.  The suites:
+3.7.0 and its build tree.
 
 - `reader` -- the reader against PostGIS over a corpus of random geometries
   and edges: for every value it knows, its type, its emptiness and its box

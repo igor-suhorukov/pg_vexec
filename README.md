@@ -212,8 +212,8 @@ vexec.mode = auto                    # off (the default), explain, auto or force
   SQL functions that list the batch sources and sinks, the kernels and the
   packs' declared calls, and `vexec.ingest_stream()`, which `vexec_flight`'s
   bulk ingestion needs in the database it loads into.
-- The packs bind to pgvector 0.8.6 and 0.8.7 and to PostGIS 3.7.0rc2; with
-  another version they bind nothing, and those calls run row by row.
+- The packs bind to pgvector 0.8.6 and 0.8.7 and to PostGIS 3.7.0 and
+  3.7.0rc2. Calls on other versions run row by row.
 - `vexec_flight` listens only when `vexec_flight.listen_addresses` names an
   address (port 32010), and runs a statement only while `vexec.mode` is
   `auto` or `force` in its session.

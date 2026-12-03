@@ -41,6 +41,12 @@ x-port-ext: &port-ext
     cbsrc: ${CB_SRC:-${HOME}/.cache/pg_accel/cloudberry}
     pgsrc: ${PG_SRC:-${HOME}/.cache/pg_accel/postgres}
 
+# Dockerfile.cbext comes from the port. Pin its PostGIS build to the same
+# release as the vanilla GeoParquet image (Dockerfile.parquet).
+x-postgis-args: &postgis-args
+  POSTGIS_TAG: "3.7.0"
+  POSTGIS_COMMIT: 1fdbb1cbb0e076816be06c401c5a5a2cf2c487f9
+
 # A run's container: the suite read-only, ClickBench's checkout read-only, the
 # data cache, the servers' data directories on disk (a cold run reads them from
 # the disk), and the run's results.  Within the port's tests' memory cap
@@ -111,6 +117,7 @@ services:
     build:
       <<: *port-ext
       args:
+        <<: *postgis-args
         PG_IMAGE: pg_accel/pg19-patched:${PG_PATCHED_COMMIT:-unset}
         CB_REF: ${CB_COMMIT:-unset}
       labels:
@@ -123,6 +130,7 @@ services:
     build:
       <<: *port-ext
       args:
+        <<: *postgis-args
         PG_IMAGE: pg_accel/pg19-patched-noassert:${PG_PATCHED_COMMIT:-unset}
         CB_REF: ${CB_COMMIT:-unset}
       labels:

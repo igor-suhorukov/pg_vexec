@@ -3,7 +3,7 @@
 #
 # vexec_postgis's legs on the host (pg_vector_executor.md §5, VK), each in
 # a container of pg_accel's port image, pg_accel/vexec-dev:port-<CB_COMMIT>,
-# which carries PostGIS as the port pins it -- 3.7.0rc2 -- and its build
+# which carries the project's PostGIS 3.7.0 build and its source
 # tree, with its own regression suite; the results in a run of the cache.
 # Nothing is installed on the host; it needs docker.
 #

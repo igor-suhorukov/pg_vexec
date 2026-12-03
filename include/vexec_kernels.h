@@ -105,6 +105,7 @@
  *
  * Minor 1 permits a pack to evaluate checked distances against a constant
  * over a block of selected rows, with the same row-ordered error handling.
+ * Minor 2 permits a prepared Boolean prefilter for a literal on either side.
  *
  * vexec installs this header with itself, into the server's include
  * directory under extension/vexec/, so that a pack built elsewhere can
@@ -121,7 +122,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			1
+#define VEXEC_KERNELS_MINOR			2
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -153,6 +154,10 @@ typedef struct VexecKernelDecl
 								 * VEXEC_DECL_NEVER_RAISES */
 } VexecKernelDecl;
 
+/* Prepared evaluation of a strict binary Boolean prefilter with a SQL
+ * literal on either side. Return false when the row needs ordered redo. */
+typedef bool (*VexecPreparedPredicate) (void *state, Datum value, bool *result);
+
 /* A pack: the extension it serves, its versions, its declarations. */
 typedef struct VexecKernelPack
 {
@@ -172,6 +177,14 @@ typedef struct VexecKernelPack
 	 * on a failed check. A successful row must equal the original call. */
 	void		(*batch_right_const) (FunctionCallInfo call, int n, const Datum *left,
 									  NullableDatum *results);
+	/* Minor 2. The plan literal and state live for the expression's lifetime.
+	 * Return NULL to use the ordinary prefilter. No PARAM is a literal. */
+	VexecPreparedPredicate (*prepare_predicate) (const VexecKernelDecl *decl,
+												 int literal_arg, Datum literal,
+												 void **state);
+	/* Planner estimate for a literal paired with a column of this typmod. */
+	bool		(*estimate_prepared) (const VexecKernelDecl *decl, int literal_arg,
+									  Datum literal, int32 column_typmod);
 } VexecKernelPack;
 
 /*

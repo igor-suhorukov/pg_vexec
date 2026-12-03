@@ -14,7 +14,7 @@
 #                                      installed: test/run.sh makes one)
 
 MODULE_big = vexec_postgis
-OBJS = src/reader.o src/vexec_postgis.o
+OBJS = src/reader.o src/pip.o src/vexec_postgis.o
 PGFILEDESC = "vexec_postgis - vexec's kernel pack for PostGIS"
 
 EXTENSION = vexec_postgis

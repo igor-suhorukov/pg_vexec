@@ -11,9 +11,9 @@ CREATE EXTENSION IF NOT EXISTS vexec;
 CREATE EXTENSION IF NOT EXISTS postgis;
 RESET client_min_messages;
 SELECT pack, extension, versions, declarations FROM vexec.kernel_packs();
-     pack      | extension |  versions  | declarations 
----------------+-----------+------------+--------------
- vexec_postgis | postgis   | {3.7.0rc2} |           26
+     pack      | extension |     versions     | declarations 
+---------------+-----------+------------------+--------------
+ vexec_postgis | postgis   | {3.7.0rc2,3.7.0} |           26
 (1 row)
 
 SELECT function, declaration FROM vexec.declared_calls() ORDER BY function COLLATE "C";
@@ -109,8 +109,8 @@ SELECT * FROM vexec_how('SELECT id FROM places WHERE ST_Intersects(g, ST_MakeEnv
  Vector Quals: 1 of 1
  Fallback Steps: 0
  Declared Calls: st_intersects(geometry,geometry) [vexec_postgis: prefilter]
- Rows Sent to PostgreSQL: 44
- Rows Through Declared Calls: 2956
+ Rows Sent to PostgreSQL: 36
+ Rows Through Declared Calls: 2964
 (6 rows)
 
 SELECT * FROM vexec_how('SELECT ST_Contains(ST_MakeEnvelope(10, 10, 60, 60, 4326), g), ST_Within(g, ST_MakeEnvelope(10, 10, 60, 60, 4326)), ST_Equals(g, g), ST_Disjoint(g, g) FROM places');

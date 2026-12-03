@@ -53,6 +53,7 @@
 #include "nodes/primnodes.h"
 
 #include "vexec.h"
+#include "vexec_kernels.h"
 #include "batch/batch.h"
 
 struct VexecKernelDef;
@@ -158,6 +159,8 @@ typedef struct VexecExpr
 	/* VE_CALL bound to a kernel pack's declaration (packs.c), else NULL */
 	const struct VexecKernelPack *pack;
 	const struct VexecKernelDecl *decl;
+	VexecPreparedPredicate prepared_predicate;
+	int			predicate_input;
 	bool		useOr;			/* VE_SAOP: ANY */
 	VexecSaop  *saop;			/* VE_SAOP: the array's elements */
 	/* VE_NULLTEST, VE_BOOLTEST */

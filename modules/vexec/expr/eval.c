@@ -1176,6 +1176,37 @@ call_declared(VexecEval *ev, VexecExpr *e, VexecVec **args, const uint64 *comput
 
 	if (validity)
 		v->validity = vexec_bits_copy(ev->work, validity, ev->nrows);
+	if (e->prepared_predicate)
+	{
+		VexecVec   *input = args[e->predicate_input];
+		MemoryContext old = MemoryContextSwitchTo(rowcxt);
+		int			pending = 0;
+
+		for (r = vexec_bits_next(compute, ev->nrows, 0); r >= 0;
+			 r = vexec_bits_next(compute, ev->nrows, r + 1))
+		{
+			bool		isnull;
+			bool		result = false;
+			Datum		value = vexec_vec_datum(ev->work, input, r, &isnull);
+			bool		decided = e->prepared_predicate(e->extra, value, &result);
+
+			Assert(!isnull);
+			if (decided)
+				computed++;
+			else
+				vexec_bit_set(ev->redo, r);
+			register_store(ev, v, r, BoolGetDatum(result), !decided);
+			if (++pending == 16)
+			{
+				ResetExprContext(ev->econtext);
+				pending = 0;
+			}
+		}
+		MemoryContextSwitchTo(old);
+		ResetExprContext(ev->econtext);
+		vexec_node_count_declared(ev->node, computed);
+		return v;
+	}
 	InitFunctionCallInfoData(*fcinfo, e->finfo, e->nargs, e->collation, NULL, NULL);
 	/* the pack's function's frame: no catalog entry, no state */
 	MemSet(&pflinfo, 0, sizeof(pflinfo));
