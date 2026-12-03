@@ -2737,6 +2737,19 @@ SELECT agg_check('SELECT id % 100, count(DISTINCT k), count(DISTINCT k) + 1 FROM
  same, VecAgg
 (1 row)
 
+-- Separate pair sets with mixed aggregates and empty input.
+SELECT agg_check('SELECT k, count(DISTINCT s), count(DISTINCT t), sum(n), count(*) FROM at GROUP BY k');
+  agg_check   
+--------------
+ same, VecAgg
+(1 row)
+
+SELECT agg_check('SELECT count(DISTINCT s), count(DISTINCT t), count(*) FROM ae');
+  agg_check   
+--------------
+ same, VecAgg
+(1 row)
+
 -- left to PostgreSQL's Agg: any other DISTINCT aggregate, one beside a
 -- float's sum, which a second stage would add in another order, ORDER BY in
 -- an aggregate, ordered-set aggregates, grouping sets
@@ -2753,9 +2766,9 @@ SELECT agg_check('SELECT k, count(DISTINCT s), avg(f) FROM at GROUP BY k');
 (1 row)
 
 SELECT agg_check('SELECT k, count(DISTINCT s), count(DISTINCT t) FROM at GROUP BY k');
-    agg_check    
------------------
- same, no VecAgg
+  agg_check   
+--------------
+ same, VecAgg
 (1 row)
 
 EXPLAIN (VEXEC, COSTS OFF) SELECT k, count(DISTINCT s), avg(f) FROM at GROUP BY k;

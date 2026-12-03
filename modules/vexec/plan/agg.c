@@ -2538,7 +2538,7 @@ device_split_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_r
 static void
 consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_rel,
 					   VexecPlanState *ps, VexecAlt *alt, AggScan *as, List *groupclause,
-					   List *having, double numgroups, bool add)
+					   List *having, double numgroups, bool add, PathTarget *target, Path **single)
 {
 	Path	   *input = input_rel->cheapest_total_path;
 	Aggref	   *d = NULL;
@@ -2637,6 +2637,8 @@ consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *out
 	gexprs = lappend(list_copy(as->groupexprs), x);
 	lgroups = Min(estimate_num_groups(root, gexprs, input->rows, NULL, NULL), input->rows);
 
+	if (single)
+		input = vexec_branch_scan(root, input, lt);
 	stage_costs(root, others, AGGSPLIT_INITIAL_SERIAL, &pcosts);
 	MemSet(&fcosts, 0, sizeof(AggClauseCosts));
 	get_agg_clause_costs(root, AGGSPLIT_FINAL_DESERIAL, &fcosts);
@@ -2654,7 +2656,7 @@ consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *out
 	if (!linfo.device)
 		price_states(lower, false);
 
-	urow = create_agg_path(root, output_rel, lower, output_rel->reltarget, strategy,
+	urow = create_agg_path(root, output_rel, lower, target, strategy,
 						   AGGSPLIT_FINAL_DESERIAL, groupclause, having, &fcosts,
 						   strategy == AGG_PLAIN ? 1 : numgroups);
 	vexec_cost_agg(root, &urow->path, lower, false, list_length(groupclause), 0,
@@ -2677,7 +2679,12 @@ consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *out
 						 psprintf("two stages for count(DISTINCT): %s, the argument a key of the lower one; %s",
 								  count_of(list_length(groupclause), "grouping column", "grouping columns"),
 								  count_of(list_length(as->aggrefs), "aggregate", "aggregates")));
-		newpaths = list_make1(agg_path(root, output_rel, lower, output_rel->reltarget, &winfo, &wcost));
+		newpaths = list_make1(agg_path(root, output_rel, lower, target, &winfo, &wcost));
+		if (single)
+		{
+			*single = linitial(newpaths);
+			return;
+		}
 	}
 
 	/*
@@ -2838,6 +2845,115 @@ consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *out
 	foreach(lc, newpaths)
 		add_path(output_rel, lfirst(lc));
 	ps->npossible++;
+}
+
+/* Each argument needs its own set of (group, value) pairs. The final
+ * branches have one row per group, including the NULL grouping key. */
+static bool
+multi_distinct(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output,
+			   VexecPlanState *ps, VexecAlt *alt, AggScan *as, List *groups,
+			   List *having, double numgroups, bool add)
+{
+	PathTarget *keys = create_empty_pathtarget();
+	PathTarget *joined;
+	Path	   *left = NULL;
+	List	   *companions = NIL;
+	List	   *eqops = NIL;
+	List	   *collations = NIL;
+	ListCell   *lc;
+
+	if (list_length(as->distinct) < 2 || as->extras ||
+		input->reloptkind != RELOPT_BASEREL || input->rtekind != RTE_RELATION ||
+		planner_rt_fetch(input->relid, root)->tablesample ||
+		contain_subplans((Node *) input->baserestrictinfo) ||
+		contain_volatile_functions((Node *) input->baserestrictinfo) ||
+		contain_volatile_functions((Node *) input->reltarget->exprs))
+		return false;
+	foreach(lc, as->aggrefs)
+	{
+		Aggref	   *agg = lfirst(lc);
+
+		if (agg->aggdistinct == NIL)
+		{
+			if (agg_split_refusal(agg))
+				return false;
+			companions = lappend(companions, agg);
+		}
+	}
+	foreach(lc, groups)
+	{
+		SortGroupClause *g = lfirst(lc);
+		Expr	   *expr = list_nth(as->groupexprs, foreach_current_index(lc));
+
+		if (!IsA(expr, Var) || !g->hashable)
+			return false;
+		add_column_to_pathtarget(keys, expr, g->tleSortGroupRef);
+		eqops = lappend_oid(eqops, g->eqop);
+		collations = lappend_oid(collations, exprCollation((Node *) expr));
+	}
+	joined = copy_pathtarget(keys);
+	foreach(lc, as->distinct)
+	{
+		Aggref	   *d = lfirst(lc);
+		AggScan		one = *as;
+		PathTarget *target = copy_pathtarget(keys);
+		Path	   *right = NULL;
+		CustomPath *cp;
+		bool		last = foreach_current_index(lc) + 1 == list_length(as->distinct);
+
+		one.distinct = list_make1(d);
+		one.aggrefs = list_make1(d);
+		if (!left)
+		{
+			ListCell   *ac;
+
+			one.aggrefs = list_concat(one.aggrefs, list_copy(companions));
+			foreach(ac, companions)
+			{
+				add_column_to_pathtarget(target, lfirst(ac), 0);
+				add_column_to_pathtarget(joined, lfirst(ac), 0);
+			}
+		}
+		if (distinct_refusal(&one, input->cheapest_total_path->pathtarget, &d) ||
+			!IsA(linitial_node(TargetEntry, d->args)->expr, Var))
+			return false;
+		add_column_to_pathtarget(target, (Expr *) d, 0);
+		set_pathtarget_cost_width(root, target);
+		consider_distinct_pair(root, input, output, ps, alt, &one, groups, NIL,
+							   numgroups, false, target, &right);
+		if (!right)
+			return false;
+		add_column_to_pathtarget(joined, (Expr *) d, 0);
+		if (!left)
+		{
+			left = right;
+			continue;
+		}
+		cp = makeNode(CustomPath);
+		cp->path.pathtype = T_CustomScan;
+		cp->path.parent = output;
+		cp->path.pathtarget = last ? output->reltarget : copy_pathtarget(joined);
+		if (!last)
+			set_pathtarget_cost_width(root, cp->path.pathtarget);
+		cp->path.rows = numgroups;
+		cp->path.disabled_nodes = left->disabled_nodes + right->disabled_nodes;
+		cp->path.startup_cost = left->startup_cost + right->total_cost;
+		cp->path.total_cost = left->total_cost + right->total_cost + 2 * cpu_tuple_cost * numgroups;
+		cp->flags = CUSTOMPATH_SUPPORT_PROJECTION;
+		cp->custom_paths = list_make2(left, right);
+		cp->custom_private = list_make4(last ? having : NIL, makeInteger(list_length(groups)), eqops, collations);
+		cp->methods = &vecaggjoin_path_methods;
+		left = &cp->path;
+	}
+	if (add)
+	{
+		if (ps->mode == VEXEC_MODE_FORCE)
+			output->pathlist = NIL;
+		add_path(output, left);
+		ps->sorts_built = true;
+		ps->npossible++;
+	}
+	return true;
 }
 
 /*
@@ -3042,8 +3158,9 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 		/* a DISTINCT aggregate, and nothing else in the way: H3 */
 		if (as.distinct != NIL && as.refusal == NULL)
 		{
-			consider_distinct_pair(root, input_rel, output_rel, ps, alt, &as, groupclause,
-								   having, numgroups, add);
+			if (!multi_distinct(root, input_rel, output_rel, ps, alt, &as, groupclause, having, numgroups, add))
+				consider_distinct_pair(root, input_rel, output_rel, ps, alt, &as, groupclause,
+									   having, numgroups, add, output_rel->reltarget, NULL);
 			return;
 		}
 	}

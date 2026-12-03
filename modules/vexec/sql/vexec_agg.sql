@@ -963,6 +963,9 @@ SELECT agg_check('SELECT count(DISTINCT u), sum(u) FROM at');
 SELECT agg_check('SELECT count(DISTINCT s) FROM ae');
 SELECT agg_check('SELECT k, count(DISTINCT s) FROM ae GROUP BY k');
 SELECT agg_check('SELECT id % 100, count(DISTINCT k), count(DISTINCT k) + 1 FROM at GROUP BY 1');
+-- Separate pair sets with mixed aggregates and empty input.
+SELECT agg_check('SELECT k, count(DISTINCT s), count(DISTINCT t), sum(n), count(*) FROM at GROUP BY k');
+SELECT agg_check('SELECT count(DISTINCT s), count(DISTINCT t), count(*) FROM ae');
 -- left to PostgreSQL's Agg: any other DISTINCT aggregate, one beside a
 -- float's sum, which a second stage would add in another order, ORDER BY in
 -- an aggregate, ordered-set aggregates, grouping sets
