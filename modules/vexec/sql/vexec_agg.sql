@@ -926,15 +926,15 @@ RESET max_parallel_workers_per_gather;
 -- C6: a hashed VecAgg's table begins as large as the same node's grew to
 -- the last time (exec/aggsizes.c): the planner's estimate of the rows a
 -- filter on an expression passes, 0.5%, is 66 times low here.  Off, the
--- table begins at the estimate and grows every time.
+-- sparse integer keys keep this on the hash path where the table grows.
 SET max_parallel_workers_per_gather = 0;
 SET vexec.remember_agg_sizes = off;
-SELECT agg_explain('SELECT id, count(*) FROM ah WHERE id % 3 = 0 GROUP BY id', 'Vec|Buckets');
-SELECT agg_explain('SELECT id, count(*) FROM ah WHERE id % 3 = 0 GROUP BY id', 'Buckets');
+SELECT agg_explain('SELECT id * 19, count(*) FROM ah WHERE id % 3 = 0 GROUP BY 1', 'Vec|Buckets');
+SELECT agg_explain('SELECT id * 19, count(*) FROM ah WHERE id % 3 = 0 GROUP BY 1', 'Buckets');
 RESET vexec.remember_agg_sizes;
-SELECT count(*) FROM agg_explain('SELECT id, count(*) FROM ah WHERE id % 3 = 0 GROUP BY id', 'Buckets');
-SELECT agg_explain('SELECT id, count(*) FROM ah WHERE id % 3 = 0 GROUP BY id', 'Buckets');
-SELECT agg_check('SELECT id, count(*) FROM ah WHERE id % 3 = 0 GROUP BY id');
+SELECT count(*) FROM agg_explain('SELECT id * 19, count(*) FROM ah WHERE id % 3 = 0 GROUP BY 1', 'Buckets');
+SELECT agg_explain('SELECT id * 19, count(*) FROM ah WHERE id % 3 = 0 GROUP BY 1', 'Buckets');
+SELECT agg_check('SELECT id * 19, count(*) FROM ah WHERE id % 3 = 0 GROUP BY 1');
 RESET max_parallel_workers_per_gather;
 
 -- rescanned: in a correlated subquery, a parameter changing each time
@@ -1138,5 +1138,26 @@ BEGIN
                          WINDOW w AS (PARTITION BY g ORDER BY i ROWS UNBOUNDED PRECEDING))
              (TABLE got EXCEPT ALL TABLE running_ref) UNION ALL (TABLE running_ref EXCEPT ALL TABLE got))
   THEN RAISE EXCEPTION 'running window differs'; END IF;
+END $$;
+ROLLBACK;
+-- A growing dense domain extends the initial array in either direction; an outlier falls back.
+BEGIN;
+CREATE TEMP TABLE dense_keys(k int) USING vexec_test_am;
+INSERT INTO dense_keys SELECT CASE WHEN i%71=0 THEN NULL ELSE (i/50)*(1-2*(i%2)) END FROM generate_series(1,16000) i;
+SET LOCAL max_parallel_workers_per_gather=0;
+DO $$
+DECLARE p json;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  CREATE TEMP TABLE dense_ref AS SELECT k,count(*),sum(k) FROM dense_keys GROUP BY k;
+  SET LOCAL vexec.mode=force;
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT k,count(*),sum(k) FROM dense_keys GROUP BY k' INTO p;
+  IF p::text NOT LIKE '%array of %' OR p::text LIKE '%then hashed%' THEN RAISE EXCEPTION 'expected dense array'; END IF;
+  IF EXISTS (WITH got AS (SELECT k,count(*),sum(k) FROM dense_keys GROUP BY k)
+    (TABLE got EXCEPT ALL TABLE dense_ref) UNION ALL (TABLE dense_ref EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'dense groups differ'; END IF;
+  INSERT INTO dense_keys VALUES (2147483647);
+  IF (SELECT count(*) FROM (SELECT k FROM dense_keys GROUP BY k) g) <> (SELECT count(*)+1 FROM dense_ref)
+  THEN RAISE EXCEPTION 'outlier lost a group'; END IF;
 END $$;
 ROLLBACK;

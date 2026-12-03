@@ -2374,6 +2374,46 @@ array_decide(VexecAggState *s, int nlist)
 	s->array_slots = Max(s->array_slots, s->nslots);
 }
 
+/* A single integer domain can continue growing beyond the sample. Grow
+ * geometrically, keeping NULL at slot zero. Sparse jumps and tables near
+ * their memory budget take the normal hash fallback. */
+static bool
+array_extend(VexecAggState *s, const VexecAggProbe *probe, int64 *slot)
+{
+	int64		v;
+	int128		lo, hi, width, wanted;
+	char	  **slots;
+
+	if (s->nkeys != 1 || probe->isnull)
+		return false;
+	v = key_int(probe->value, s->keys[0].typlen);
+	lo = Min(v, s->alo[0]);
+	hi = Max(v, s->ahi[0]);
+	width = hi - lo + 2;
+	wanted = Max(width, (int128) s->nslots * 2);
+	if (wanted > VEXEC_AGG_ARRAY_SLOTS ||
+		wanted > Max(INT64CONST(128), s->nmade * 8) ||
+		table_memory(s) + (Size) wanted * sizeof(char *) > s->memlimit)
+		return false;
+	if (v < s->alo[0])
+		lo = Max((int128) PG_INT64_MIN, hi - wanted + 2);
+	else
+		hi = Min((int128) PG_INT64_MAX, lo + wanted - 2);
+	width = hi - lo + 2;
+	slots = MemoryContextAllocZero(s->hashcxt, (Size) width * sizeof(char *));
+	slots[0] = s->slots[0];
+	memcpy(slots + (Size) (s->alo[0] - lo) + 1, s->slots + 1,
+		   (s->nslots - 1) * sizeof(char *));
+	pfree(s->slots);
+	s->slots = slots;
+	s->alo[0] = (int64) lo;
+	s->ahi[0] = (int64) hi;
+	s->nslots = s->awidth[0] = (int64) width;
+	s->array_slots = Max(s->array_slots, s->nslots);
+	*slot = v - s->alo[0] + 1;
+	return true;
+}
+
 /*
  * The array given up for the hash table: a key out of its range, or the
  * table past its memory, about to spill.  Its groups go into the hash
@@ -2699,7 +2739,7 @@ row_group(VexecAggState *s, TupleTableSlot *slot, int row, uint32 hash)
 	if (s->array_mode)
 	{
 		/* X5: the key's slot, where it is in range; else the hash table */
-		if (array_slot(s, s->probe, &si))
+		if (array_slot(s, s->probe, &si) || array_extend(s, s->probe, &si))
 		{
 			char	   *g = s->slots[si];
 
