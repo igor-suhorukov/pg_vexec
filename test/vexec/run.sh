@@ -13,12 +13,12 @@
 #                                on to the branch's head (checkouts.sh)
 #   run.sh postgres [update]     the port's fork of PostgreSQL the build
 #                                uses, PG_SRC: REL_19_STABLE_CLOUDBERRY and
-#                                REL_19_STABLE of
+#                                the REL_19_0 tag of
 #                                github.com/igor-suhorukov/postgres, the same
 #                                way; the images take PostgreSQL's regression
 #                                suite from it
 #   run.sh images                the dev images: the vanilla leg's, from the
-#                                port's cloudberry/pg19-vanilla; the port's,
+#                                pg_accel/pg19-vanilla:19.0; the port's,
 #                                from VB's pg_accel/cb-ext at CB_COMMIT, and
 #                                the port's build tools on it (portdev)
 #   run.sh portbuild             the port's modules built from its sources,
@@ -88,13 +88,13 @@
 #                                pyarrow's, isolation specs -- and the
 #                                differential runner's sessions over its
 #                                tables, on the vanilla leg's -parquet image,
-#                                built first where it is not there
+#                                rebuilt when missing or still on a prerelease
 #                                (parquet.sh; PARQUET_PARTS)
 #   run.sh v0                    V0's "done when": checks; the suite, the
 #                                states, pgregress and differential on both
 #                                legs; the cluster leg
 #
-# A leg is vanilla (REL_19_STABLE as it is, vexec built by PGXS) or port (the
+# A leg is vanilla (REL_19_0, vexec built by PGXS) or port (the
 # patched server with the port's modules); both when not given.
 #
 # Settings, from the environment:
@@ -184,6 +184,18 @@ in_leg() {					# in_leg <leg> <run dir> <command>: RESULTS_DIR, the run, for eve
 
 legs() { [ $# -gt 0 ] && echo "$@" || echo "vanilla port"; }
 
+# Dockerfile.vexec reads PostgreSQL's regression sources even when the
+# caller supplies a server image. Build the pinned base locally on first use.
+build_vanilla_dev() {
+	local base="pg19-vanilla${VEXEC_CBEXT_SUFFIX:-}"
+	"$here/checkouts.sh" postgres > /dev/null || return 1
+	if [ -z "${PG_VANILLA_IMAGE:-}" ] && ! docker image inspect "pg_accel/$base:19.0" > /dev/null 2>&1; then
+		"$here/checkouts.sh" cloudberry > /dev/null || return 1
+		docker compose -f "$ROOT/docker/compose.yml" --profile build build "$base" || return 1
+	fi
+	docker compose -f "$COMPOSE" --profile build build vexec-dev-vanilla
+}
+
 cmd="${1:-}"
 [ $# -gt 0 ] && shift
 
@@ -196,10 +208,7 @@ case "$cmd" in
 	portbuild|orcabuild|orca|shm|checks)
 		"$here/checkouts.sh" cloudberry > /dev/null || die "no checkout of the port at $CB_SRC"
 		;;
-	images)
-		"$here/checkouts.sh" postgres > /dev/null || die "no checkout of PostgreSQL's fork at $PG_SRC"
-		;;
-	cloudberry|postgres)
+	cloudberry|postgres|images)
 		;;
 	*)
 		[ -d "$VEXEC_PORT_SRC" ] || export VEXEC_PORT_SRC=/nonexistent
@@ -214,7 +223,7 @@ case "$cmd" in
 		exec "$here/checkouts.sh" "$cmd" "$@"
 		;;
 	images)
-		docker compose -f "$COMPOSE" --profile build build vexec-dev-vanilla || exit 1
+		build_vanilla_dev || exit 1
 		[ -n "$CB_COMMIT" ] || die "no pg_accel/cb-ext image: run test/clickbench/run.sh images"
 		docker compose -f "$COMPOSE" --profile build build vexec-dev-port || exit 1
 		docker compose -f "$COMPOSE" --profile build build vexec-dev-portdev
@@ -359,10 +368,13 @@ case "$cmd" in
 		exit "${PIPESTATUS[0]}"
 		;;
 	parquet)
-		if ! docker image inspect "pg_accel/vexec-dev:${VEXEC_VANILLA_FLAVOR:-vanilla}-parquet" > /dev/null 2>&1; then
-			docker image inspect "pg_accel/vexec-dev:${VEXEC_VANILLA_FLAVOR:-vanilla}-arrow" > /dev/null 2>&1 ||
-				docker compose -f "$COMPOSE" --profile build build vexec-dev-vanillaarrow || exit 1
-			docker compose -f "$COMPOSE" --profile build build vexec-dev-vanillaparquet || exit 1
+		image="pg_accel/vexec-dev:${VEXEC_VANILLA_FLAVOR:-vanilla}-parquet"
+		if ! docker run --rm --pull=never --network none --entrypoint pg_config "$image" --version 2>/dev/null |
+				grep -Eq '^PostgreSQL 19\.[0-9]+([[:space:]]|$)'; then
+			build_vanilla_dev || exit 1
+			for service in vexec-dev-vanillaarrow vexec-dev-vanillaparquet; do
+				docker compose -f "$COMPOSE" --profile build build "$service" || exit 1
+			done
 		fi
 		run="$(new_run parquet)"
 		echo "== vexec_parquet's leg: $run"

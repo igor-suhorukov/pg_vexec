@@ -14,8 +14,8 @@
 #   postgres     the port's fork of PostgreSQL: the branch
 #                REL_19_STABLE_CLOUDBERRY of
 #                https://github.com/igor-suhorukov/postgres, the core series
-#                the port's servers are built from, and REL_19_STABLE,
-#                vanilla PostgreSQL, as origin/REL_19_STABLE.  The servers of
+#                the port's servers are built from, and the upstream release
+#                tag REL_19_0 for vanilla PostgreSQL.  The servers of
 #                ClickBench's images are built from it, and the dev images
 #                take PostgreSQL's regression suite from it at their servers'
 #                commits (test/vexec/run.sh images).
@@ -32,10 +32,11 @@
 #   CB_SRC, CB_URL, CB_BRANCH    ~/.cache/pg_accel/cloudberry,
 #                                https://github.com/igor-suhorukov/cloudberry.git,
 #                                extension_postgresql_19
-#   PG_SRC, PG_URL, PG_BRANCH, PG_VANILLA_BRANCH
+#   PG_SRC, PG_URL, PG_BRANCH
 #                                ~/.cache/pg_accel/postgres,
 #                                https://github.com/igor-suhorukov/postgres.git,
-#                                REL_19_STABLE_CLOUDBERRY, REL_19_STABLE
+#                                REL_19_STABLE_CLOUDBERRY
+#   PG_VANILLA_BRANCH            optional additional branch to track
 set -eu
 
 name="${1:-}"
@@ -50,7 +51,7 @@ case "$name" in
 		src="${PG_SRC:-$HOME/.cache/pg_accel/postgres}"
 		url="${PG_URL:-https://github.com/igor-suhorukov/postgres.git}"
 		branch="${PG_BRANCH:-REL_19_STABLE_CLOUDBERRY}"
-		also="${PG_VANILLA_BRANCH:-REL_19_STABLE}"
+		also="${PG_VANILLA_BRANCH:-}"
 		;;
 	*)
 		sed -n '3,/^set -eu/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -85,6 +86,12 @@ if [ "${2:-}" = update ]; then
 	git -C "$src" fetch --quiet origin || die "could not fetch from $url"
 	git -C "$src" merge --quiet --ff-only "origin/$branch" \
 		|| die "$src's $branch does not fast-forward to origin's"
+fi
+
+if [ "$name" = postgres ] && ! git -C "$src" show-ref --verify --quiet refs/tags/REL_19_0; then
+	# A cached single-branch clone can predate the release. Fetch its tag
+	# without moving the user's checked-out branch.
+	git -C "$src" fetch --quiet origin tag REL_19_0 || die "could not fetch REL_19_0 from origin"
 fi
 
 if [ "$name" = cloudberry ]; then

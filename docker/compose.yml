@@ -15,11 +15,10 @@
 #                                          with assertions and without
 #   cb-ext, cb-ext-noassert               the port's modules on each: ORCA,
 #                                          gp_ao, PAX, and DuckDB in /opt/duckdb
-#   clickbench-vanilla                    the vanilla leg (pg_vector_executor.md
-#                                          §6.4): the port's two builds of
-#                                          REL_19_STABLE, cloudberry/pg19-vanilla
-#                                          and -noassert, in /pg/vanilla and
-#                                          /pg/vanilla-noassert, with DuckDB
+#   pg19-vanilla, pg19-vanilla-noassert    upstream PostgreSQL 19.0, built from
+#                                          REL_19_0 with and without assertions
+#   clickbench-vanilla                    both vanilla builds with DuckDB for
+#                                          ClickBench's check and time modes
 #
 # The checkouts are build contexts; their paths are all there is to change if
 # they live elsewhere: CB_SRC and PG_SRC, the build's clones of the port and
@@ -67,6 +66,25 @@ x-run: &run
     CLICKBENCH_HOST: ${CLICKBENCH_HOST:-}
 
 services:
+  pg19-vanilla:
+    image: pg_accel/pg19-vanilla:19.0
+    build:
+      <<: *port-pg
+      args:
+        PG_REF: refs/tags/REL_19_0
+        PG_TEST_PATCHES: "false"
+    profiles: ["build"]
+
+  pg19-vanilla-noassert:
+    image: pg_accel/pg19-vanilla-noassert:19.0
+    build:
+      <<: *port-pg
+      args:
+        PG_REF: refs/tags/REL_19_0
+        PG_TEST_PATCHES: "false"
+        PG_CASSERT: "false"
+    profiles: ["build"]
+
   pg19-patched:
     image: pg_accel/pg19-patched:${PG_PATCHED_COMMIT:-unset}
     build:
@@ -118,8 +136,8 @@ services:
       context: .
       dockerfile: Dockerfile.clickbench
       args:
-        PG_VANILLA_IMAGE: ${PG_VANILLA_IMAGE:-cloudberry/pg19-vanilla:latest}
-        PG_VANILLA_NOASSERT_IMAGE: ${PG_VANILLA_NOASSERT_IMAGE:-cloudberry/pg19-vanilla-noassert:latest}
+        PG_VANILLA_IMAGE: ${PG_VANILLA_IMAGE:-pg_accel/pg19-vanilla:19.0}
+        PG_VANILLA_NOASSERT_IMAGE: ${PG_VANILLA_NOASSERT_IMAGE:-pg_accel/pg19-vanilla-noassert:19.0}
     profiles: ["build"]
 
   # ClickBench's vanilla image with Apache Arrow C++'s runtime libraries, for

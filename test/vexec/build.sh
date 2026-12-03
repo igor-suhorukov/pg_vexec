@@ -20,6 +20,12 @@ SRC="${VEXEC_SRC:-/src}"
 BUILD="${VEXEC_BUILD:-/tmp/vexec-build}"
 PG_CONFIG="${PG_CONFIG:-/usr/local/pgsql/bin/pg_config}"
 
+pg_version="$("$PG_CONFIG" --version)"
+if [[ ! $pg_version =~ ^PostgreSQL\ 19\.[0-9]+($|[[:space:]]) ]]; then
+	echo "Expected a PostgreSQL 19 release, found $pg_version. Rebuild the test image." >&2
+	exit 1
+fi
+
 rm -rf "$BUILD"
 mkdir -p "$BUILD"
 cp -a "$SRC/include" "$SRC/modules" "$BUILD/"
@@ -41,7 +47,7 @@ if [ -d /orcastage/usr/local/pgsql ] && [ ! -d /cb/pg19 ] && [ ! -f /tmp/.vexec-
 	echo "gp_orca built alone, from the stage: $(cat /orcastage/COMMIT 2> /dev/null || echo '?')"
 fi
 
-echo "building against $("$PG_CONFIG" --version) at $(cat "$("$PG_CONFIG" --bindir)/../.pg_ref_commit" 2>/dev/null || echo '?')"
+echo "building against $pg_version at $(cat "$("$PG_CONFIG" --bindir)/../.pg_ref_commit" 2>/dev/null || echo '?')"
 # vexec, the tests' modules, and the extensions beside vexec, against
 # include/ here: the kernel packs on every image, vexec_flight where its
 # dependencies are -- its own dev images (modules/vexec_flight/docker) --

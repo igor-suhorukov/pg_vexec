@@ -5,10 +5,10 @@
 # installed on the host.
 #
 #   vexec-dev-vanilla   the vanilla leg (pg_vector_executor.md §6.4): the
-#                       port's build of REL_19_STABLE, cloudberry/pg19-vanilla,
+#                       release build of REL_19_0, pg_accel/pg19-vanilla:19.0,
 #                       with a C toolchain and PostgreSQL's regression suite;
 #                       with VEXEC_NOASSERT=1, its build without assertions,
-#                       cloudberry/pg19-vanilla-noassert, under the tag
+#                       pg_accel/pg19-vanilla-noassert:19.0, under the tag
 #                       vanilla-noassert
 #   chte                ch_table_engines' leg, on the extension's own dev image
 #   vexec-dev-port      the port: pg_accel/cb-ext at CB_COMMIT, VB's build of
@@ -89,7 +89,7 @@ services:
     build:
       <<: *dev
       args:
-        BASE_IMAGE: ${PG_VANILLA_IMAGE:-cloudberry/pg19-vanilla${VEXEC_CBEXT_SUFFIX:-}:latest}
+        BASE_IMAGE: ${PG_VANILLA_IMAGE:-pg_accel/pg19-vanilla${VEXEC_CBEXT_SUFFIX:-}:19.0}
     profiles: ["build"]
 
   vexec-dev-port:

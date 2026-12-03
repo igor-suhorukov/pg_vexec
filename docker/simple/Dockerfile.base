@@ -12,8 +12,7 @@
 #
 #   REF         the branch or tag to build: main
 #   REPO        its repository: this project's on GitHub
-#   BASE_IMAGE  the server's image: postgres:19-trixie, PostgreSQL 19's latest
-#               minor release; postgres:19.0-trixie and the like hold one
+#   BASE_IMAGE  the server image, pinned to PostgreSQL 19.0 on Debian trixie
 #
 # Docker keeps the clone's layer: after a push, build with --no-cache, or it
 # builds what it cloned before.  The image says which commit it holds, in
@@ -37,7 +36,7 @@
 # /src; the image it ends in is the base with the extensions and what
 # vexec_flight loads.
 
-ARG BASE_IMAGE=postgres:19-trixie
+ARG BASE_IMAGE=postgres:19.0-trixie
 
 FROM ${BASE_IMAGE} AS build
 ARG REPO=https://github.com/igor-suhorukov/pg_vexec.git

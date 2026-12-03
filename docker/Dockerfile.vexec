@@ -6,8 +6,7 @@
 # server's own tree, and its suites run.  The tree is not copied in: the
 # suites bind-mount it and build from it (test/vexec/run.sh).
 #
-#   BASE_IMAGE=cloudberry/pg19-vanilla:latest   the vanilla leg: REL_19_STABLE
-#                                                as it is, the port's own build
+#   BASE_IMAGE=pg_accel/pg19-vanilla:19.0      the vanilla leg, from REL_19_0
 #   BASE_IMAGE=pg_accel/cb-ext:<commit>          the port: the patched server
 #                                                and the port's modules
 #
@@ -18,7 +17,7 @@
 # the binaries under them -- as the port's cb-ext image takes it
 # (pg19/docker/Dockerfile.cbext).
 
-ARG BASE_IMAGE=cloudberry/pg19-vanilla:latest
+ARG BASE_IMAGE=pg_accel/pg19-vanilla:19.0
 
 FROM ${BASE_IMAGE}
 USER root

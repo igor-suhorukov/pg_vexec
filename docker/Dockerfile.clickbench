@@ -2,13 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The vanilla leg of pg_vector_executor.md §6.4 for ClickBench's suite: the
-# port's two builds of vanilla PostgreSQL 19 (REL_19_STABLE), with assertions
-# for check mode and without them for time mode, in one image as the port's
-# compare image has them (pg19/docker/Dockerfile.compare); and DuckDB, pinned
-# as the port's tpc suite pins it, which gives the suite its reference answers.
+# PostgreSQL 19.0 built with assertions for check mode and without them for
+# time mode. DuckDB supplies the reference answers at the version pinned by
+# the port's TPC suite.
 
-ARG PG_VANILLA_IMAGE=cloudberry/pg19-vanilla:latest
-ARG PG_VANILLA_NOASSERT_IMAGE=cloudberry/pg19-vanilla-noassert:latest
+ARG PG_VANILLA_IMAGE=pg_accel/pg19-vanilla:19.0
+ARG PG_VANILLA_NOASSERT_IMAGE=pg_accel/pg19-vanilla-noassert:19.0
 
 FROM ${PG_VANILLA_IMAGE} AS vanilla
 FROM ${PG_VANILLA_NOASSERT_IMAGE} AS vanilla-noassert

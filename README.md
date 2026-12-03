@@ -127,8 +127,8 @@ environment](#the-development-environment)).
 
 They need:
 
-- PostgreSQL 19, installed with its server headers and `pg_config`: vanilla
-  `REL_19_STABLE`, or the Cloudberry port's server, the fork's
+- PostgreSQL 19.0, installed with its server headers and `pg_config`: vanilla
+  `REL_19_0`, or the Cloudberry port's server, the fork's
   [`REL_19_STABLE_CLOUDBERRY`](https://github.com/igor-suhorukov/postgres/tree/REL_19_STABLE_CLOUDBERRY)
   with the port's modules;
 - a C compiler and GNU make;
@@ -153,11 +153,11 @@ modules and packs built elsewhere find them too.
 
 `docker/simple/Dockerfile.base` builds those four extensions on vanilla
 PostgreSQL 19 as the PostgreSQL Global Development Group packages it for
-Debian trixie, `postgres:19-trixie`, from this repository on GitHub. It
+Debian trixie, `postgres:19.0-trixie`, from this repository on GitHub. It
 takes no build context, and needs none of the images or checkouts of [the
 development environment](#the-development-environment); what the base lacks
-comes from Debian's and PGDG's packages. That tag follows PostgreSQL 19's
-minor releases; `--build-arg BASE_IMAGE=postgres:19.0-trixie` holds one.
+comes from Debian's and PGDG's packages. Use `--build-arg BASE_IMAGE=postgres:19-trixie`
+to follow PostgreSQL 19's minor releases.
 
 ```sh
 docker build -t pg_vexec:19 - < docker/simple/Dockerfile.base
@@ -241,11 +241,7 @@ and BuildKit, git and python3.  On a clean machine, in this order:
 test/vexec/run.sh cloudberry       # the port's checkout: ~/.cache/pg_accel/cloudberry
 test/vexec/run.sh postgres         # the port's fork of PostgreSQL: ~/.cache/pg_accel/postgres
 
-# vanilla PostgreSQL 19, with assertions and without, from the port's Dockerfile
-docker compose -f ~/.cache/pg_accel/cloudberry/pg19/docker/compose.yml --profile compare \
-    build pg19-vanilla pg19-vanilla-noassert
-
-test/clickbench/run.sh images      # the patched servers and the port's images (cb-ext), with assertions and without
+test/clickbench/run.sh images      # PostgreSQL 19.0, the patched servers and cb-ext, with and without assertions
 test/vexec/run.sh images           # vexec's dev images: vanilla, the port's, and the port's build tools
 CB_COMMIT="$(git -C ~/.cache/pg_accel/cloudberry rev-parse extension_postgresql_19)" \
     docker compose -f docker/vexec.yml --profile build build vexec-dev-vanillaarrow vexec-dev-portarrow
@@ -267,12 +263,13 @@ fast-forward).  The port's images are built from it, and so are its modules
 port gives its worktree of the port as `VEXEC_PORT_SRC`.  The port's fork of
 PostgreSQL is a checkout the same way, in `~/.cache/pg_accel/postgres`
 (`PG_SRC`, `run.sh postgres update`): its `REL_19_STABLE_CLOUDBERRY`, the core
-series the port's servers are built from, and `REL_19_STABLE`, from which the
-dev images take PostgreSQL's regression suite at their servers' commits.
+series the port's servers are built from, and the upstream release tag
+`REL_19_0` for vanilla builds. Each dev image takes PostgreSQL's regression
+suite from its server's commit.
 
-The vanilla servers keep the port's own tags
-(`cloudberry/pg19-vanilla:latest`, `-noassert`); the other images are tagged
-by the commits they are built from (`pg_accel/pg19-patched:<fork commit>`,
+The vanilla servers are tagged `pg_accel/pg19-vanilla:19.0` and
+`pg_accel/pg19-vanilla-noassert:19.0`. The port's images are tagged by commit
+(`pg_accel/pg19-patched:<fork commit>`,
 `pg_accel/cb-ext:<port commit>`, `pg_accel/vexec-dev:port-<port commit>`),
 and the legs take the newest `pg_accel/cb-ext`.  Timed runs use the builds
 without assertions: `VEXEC_NOASSERT=1 test/vexec/run.sh images` and

@@ -53,7 +53,7 @@
 #                      and moves on (test/vexec/run.sh cloudberry update):
 #                      ~/.cache/pg_accel/cloudberry
 #   PG_SRC             the checkout of the port's fork of PostgreSQL:
-#                      REL_19_STABLE_CLOUDBERRY and REL_19_STABLE of
+#                      REL_19_STABLE_CLOUDBERRY and the REL_19_0 tag of
 #                      github.com/igor-suhorukov/postgres, the same way
 #                      (test/vexec/run.sh postgres update):
 #                      ~/.cache/pg_accel/postgres
@@ -155,6 +155,13 @@ compose() { docker compose -f "$COMPOSE" "$@"; }
 py() { compose --profile run run --rm -T --entrypoint /opt/duckdb/bin/python vanilla /clickbench/clickbench.py "$@"; }
 
 images() {
+	# Dockerfile.clickbench copies the two local builds in a subsequent step.
+	local bases=()
+	[ -n "${PG_VANILLA_IMAGE:-}" ] || bases+=(pg19-vanilla)
+	[ -n "${PG_VANILLA_NOASSERT_IMAGE:-}" ] || bases+=(pg19-vanilla-noassert)
+	if [ "${#bases[@]}" -gt 0 ]; then
+		compose --profile build build "${bases[@]}" || return 1
+	fi
 	compose --profile build build pg19-patched pg19-patched-noassert clickbench-vanilla &&
 	compose --profile build build cb-ext cb-ext-noassert
 }
@@ -225,7 +232,7 @@ environment() {
 		for img in "$VANILLA_IMAGE" "$ORCA_CHECK_IMAGE" "$ORCA_TIME_IMAGE"; do
 			echo "   \"$img\": \"$(docker image inspect -f '{{.Id}}' "$img")\","
 		done
-		echo "   \"vanilla from\": \"$(docker image inspect -f '{{.Id}}' cloudberry/pg19-vanilla:latest) $(docker image inspect -f '{{.Id}}' cloudberry/pg19-vanilla-noassert:latest)\"},"
+		echo "   \"vanilla from\": \"$(docker image inspect -f '{{.Id}}' "${PG_VANILLA_IMAGE:-pg_accel/pg19-vanilla:19.0}") $(docker image inspect -f '{{.Id}}' "${PG_VANILLA_NOASSERT_IMAGE:-pg_accel/pg19-vanilla-noassert:19.0}")\"},"
 		echo " \"data\": $(cat "$CLICKBENCH_CACHE/subsets.json")"
 		echo "}"
 	} > "$f"
