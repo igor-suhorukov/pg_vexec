@@ -365,6 +365,7 @@ typedef const VpqStat *(*VpqStatFn) (void *arg, AttrNumber attnum);
 typedef bool (*VpqBloomFn) (void *arg, AttrNumber attnum, const int64 *values, int n);
 extern VpqPruner *vpq_pruner_make(VpqTable *t, List *quals, int nkeys, const ScanKeyData *keys);
 extern void vpq_pruner_set_keys(VpqPruner *p, int which, int nkeys, const ScanKeyData *keys);
+extern const double *vpq_pruner_box(VpqPruner *p, AttrNumber attnum);
 extern bool vpq_pruner_active(VpqPruner *p);
 extern bool vpq_pruner_uses_column(VpqPruner *p, AttrNumber attnum);
 extern bool vpq_pruner_may_match(VpqPruner *p, VpqStatFn stat, VpqBloomFn bloom, void *arg, int64 rows);
@@ -416,6 +417,7 @@ typedef struct VpqReadCol
 	FmgrInfo	input;			/* VPQ_RM_TEXT_INPUT, VPQ_RM_RECV's receive function */
 	Oid			ioparam;
 	bool		own;			/* an own file's: its values checked as they were written */
+	const char *cover[4][2];
 	int32		geo_srid;		/* PQ17: the file's SRID, given to a geometry's WKB that has none; 0 none */
 	const char *fname;			/* VPQ_RM_RECV: the file's column's name and the file, for its errors' context */
 	const char *location;
@@ -453,6 +455,7 @@ typedef struct VpqGeoFacts
 	bool		spherical;		/* Parquet's GEOGRAPHY, or GeoParquet's edges "spherical" */
 	bool		wkb;			/* of WKB: Parquet's types, GeoParquet's encoding "WKB" */
 	int32		srid;			/* its CRS's SRID; 0 unknown */
+	const char *cover[4][2];
 	bool		has_bbox;		/* GeoParquet's bbox of the file's column */
 	double		bbox[4];		/* xmin, xmax, ymin, ymax */
 	const char *typmod_type;	/* GeoParquet's geometry_types as PostGIS's typmod names them, or NULL */

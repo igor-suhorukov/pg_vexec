@@ -451,6 +451,8 @@ typedef struct vpq_int_page
 	bool all_null;
 } vpq_int_page;
 
+extern int vpq_cover_rows(vpq_file *file, int rg, const char *paths[4][2], int64_t lo, int64_t end,
+						  const double box[4], bool (*overlap)(const double *, const double *), uint8_t *keep);
 extern int vpq_reader_int_pages(vpq_reader *reader, int rg, int col, const vpq_int_page **pages, int *n);
 extern int vpq_reader_indexed_span(vpq_reader *reader, int rg, const int *cols, int ncols,
 								   int64_t lo, int64_t hi, vpq_chunk **out);

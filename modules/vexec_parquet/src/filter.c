@@ -691,3 +691,30 @@ vpq_pruner_may_match(VpqPruner *p, VpqStatFn stat, VpqBloomFn bloom, void *arg, 
 	}
 	return true;
 }
+
+/* Only a required conjunct can eliminate rows by itself. */
+static const double *
+required_box(PNode *n, AttrNumber att)
+{
+	ListCell *lc;
+
+	if (!n || n->kind == NODE_OR)
+		return NULL;
+	if (n->kind == NODE_ATOM)
+		return n->atom->attnum == att && n->atom->strategy == ATOM_GEO_OVERLAPS &&
+			!n->atom->isnull ? n->atom->box : NULL;
+	foreach(lc, n->args)
+	{
+		const double *box = required_box(lfirst(lc), att);
+
+		if (box)
+			return box;
+	}
+	return NULL;
+}
+
+const double *
+vpq_pruner_box(VpqPruner *p, AttrNumber att)
+{
+	return p ? required_box(p->quals, att) : NULL;
+}

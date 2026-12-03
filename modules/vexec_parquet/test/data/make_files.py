@@ -232,3 +232,14 @@ for year, month in [(2025, 12), (2026, 1), (2026, 12)]:
     os.makedirs(directory, exist_ok=True)
     pq.write_table(pa.table({"k": [month * 100 + i for i in range(8)]}),
                    os.path.join(directory, "data.parquet"))
+
+# One row group; an unknown covering box must still reach PostGIS.
+fields = ["xmin", "xmax", "ymin", "ymax"]
+points = [wkb(1, [(float(i), 0.)]) for i in range(4096)]
+cover = [None if i == 1025 else dict(xmin=float(i), xmax=float(i), ymin=0., ymax=0.)
+         for i in range(len(points))]
+meta = geo_meta("1.1.0", geometry_types=["Point"], bbox=[0., 0., 4095., 0.],
+                covering={"bbox": {f: ["bounds", f] for f in fields}})
+covered = pa.table({"id": range(len(points)), "g": points, "bounds": cover})
+pq.write_table(covered.replace_schema_metadata({b"geo": json.dumps(meta).encode()}),
+               os.path.join(geo_dir, "cover.parquet"), write_page_index=True, data_page_size=1024)

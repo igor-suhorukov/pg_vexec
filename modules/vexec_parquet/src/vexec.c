@@ -523,6 +523,55 @@ page_stat(void *arg, AttrNumber attnum)
 	return p->attnum == attnum ? &p->stat : NULL;
 }
 
+/* Limit work and fragmentation before scheduling payload reads. */
+static void
+cover_spans(SrcState *st, VpqReadCol *col, AttrNumber att, int unit, int64 lo, int64 end, int64 *best)
+{
+	VpqUnitRef *ref = &st->listing->units[unit];
+	VpqFileEntry *file = &st->listing->files[ref->file];
+	const double *box = vpq_pruner_box(st->pruner, att);
+	SrcPart spans[128];
+	int used = 0;
+	int64 kept = 0;
+	uint8 *keep;
+	int status;
+
+	if (!box || end <= lo || file->unit_rows[ref->rg] > 2 * 1024 * 1024)
+		return;
+	keep = palloc(end - lo);
+	status = vpq_cover_rows(st->handle, ref->rg, col->cover,
+							lo, end, box, vpq_geo_boxes_overlap, keep);
+	if (status != VPQ_NOT_FOUND)
+	{
+		VPQ_CHECK(status, "reading GeoParquet covering bounds");
+		for (int64 row = lo; row < end; row++)
+		{
+			if (!keep[row-lo])
+				continue;
+			if (used && spans[used-1].hi == row)
+				spans[used-1].hi++;
+			else if (used < lengthof(spans))
+				spans[used++] = (SrcPart) {unit, row, row+1};
+			else
+			{
+				kept = *best;
+				break;
+			}
+			kept++;
+		}
+		if (kept < *best)
+		{
+			if (st->page_spans)
+				pfree(st->page_spans);
+			st->page_spans = MemoryContextAlloc(st->cxt, sizeof(SrcPart) * Max(1, used));
+			memcpy(st->page_spans, spans, sizeof(SrcPart) * used);
+			st->nspans = used;
+			*best = kept;
+		}
+	}
+	pfree(keep);
+}
+
 /* Pick the indexed predicate column retaining the fewest physical rows.
  * Unknown columns in a disjunction keep a page. Keep disjoint matching
  * runs separate, so interior pages can be skipped too. */
@@ -552,6 +601,8 @@ plan_page_spans(SrcState *st, int unit, int64 lo, int64 hi)
 			continue;
 		open_file(st, ref->file);
 		rc = &st->rcols[i];
+		if (rc->cover[0][0])
+			cover_spans(st, rc, att, unit, lo, end, &best);
 		if (rc->mode != VPQ_RM_FIXED ||
 			(rc->ftype.id != VPQ_T_INT16 && rc->ftype.id != VPQ_T_INT32 && rc->ftype.id != VPQ_T_INT64) ||
 			(rc->col->basetype != INT2OID && rc->col->basetype != INT4OID && rc->col->basetype != INT8OID))

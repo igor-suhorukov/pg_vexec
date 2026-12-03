@@ -271,6 +271,35 @@ json_key(JsonbContainer *c, const char *key, JsonbValue *out)
 	return getKeyJsonValueFromContainer(c, key, strlen(key), out) != NULL;
 }
 
+/* GeoParquet 1.1 covering paths name a struct and one floating-point field. */
+static bool
+cover_paths(JsonbContainer *col, const char *paths[4][2])
+{
+	static const char *const keys[] = {"xmin", "xmax", "ymin", "ymax"};
+	JsonbValue cover, bbox;
+
+	if (!json_key(col, "covering", &cover) || cover.type != jbvBinary ||
+		!json_key(cover.val.binary.data, "bbox", &bbox) || bbox.type != jbvBinary)
+		return false;
+	for (int i = 0; i < 4; i++)
+	{
+		JsonbValue path;
+
+		if (!json_key(bbox.val.binary.data, keys[i], &path) || path.type != jbvBinary ||
+			!JsonContainerIsArray(path.val.binary.data) || JsonContainerSize(path.val.binary.data) != 2)
+			return false;
+		for (int j = 0; j < 2; j++)
+		{
+			JsonbValue *v = getIthJsonbValueFromContainer(path.val.binary.data, j);
+
+			if (!v || v->type != jbvString)
+				return false;
+			paths[i][j] = pnstrdup(v->val.string.val, v->val.string.len);
+		}
+	}
+	return true;
+}
+
 /* A JSON string's or number's text, NUL-terminated; NULL for another value */
 static char *
 json_text(JsonbValue *v)
@@ -545,6 +574,8 @@ vpq_geo_facts(vpq_file *file, int fcol, const char *name, VpqGeoFacts *g)
 		g->spherical = true;
 	if (json_key(col, "bbox", &v) && v.type == jbvBinary)
 		g->has_bbox = json_bbox(v.val.binary.data, g->bbox);
+	if (!cover_paths(col, g->cover))
+		g->cover[0][0] = NULL;
 	if (json_key(col, "geometry_types", &v) && v.type == jbvBinary)
 		g->typmod_type = json_typmod_type(v.val.binary.data);
 }
@@ -573,6 +604,8 @@ vpq_geo_read_setup(VpqReadCol *rc, vpq_file *file, const char *fname)
 				 errdetail("The file's column has spherical edges, as Parquet's GEOGRAPHY or GeoParquet's \"edges\" says. The file is \"%s\".",
 						   vpq_file_location(file)),
 				 errhint("Declare the column geography.")));
+	if (g.wkb && g.cover[0][0])
+		memcpy(rc->cover, g.cover, sizeof(rc->cover));
 	if (g.srid <= 0)
 		return;
 	srid = typmod_srid(col->typmod);

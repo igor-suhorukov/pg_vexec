@@ -429,3 +429,21 @@ DROP FUNCTION geo_scan(text);
 DROP FUNCTION geo_error(text);
 DROP TABLE g_v1, g_both, g_v2, g_none, g_3857, g_srid, g_projjson, g_crs_null, t_v1, t_crs_null, t_3857, s_geog,
 	c_any, c_bytes, c_line, c_one, c_ewkb, c_short, r_recv, r_long;
+-- GeoParquet 1.1 covering boxes prune within a single row group.
+SELECT :'data' || '/geo/cover.parquet' AS cover_file \gset
+CREATE TABLE g_cover(id bigint,g geometry) USING vexec_parquet WITH (location=:'cover_file');
+SET vexec.mode=force;
+SET max_parallel_workers_per_gather=0;
+SELECT * FROM vexec_parquet.scan_stats(true) \gset
+DO $$
+DECLARE ids bigint[];
+BEGIN
+  SELECT array_agg(id ORDER BY id) INTO ids FROM g_cover WHERE g && ST_MakeEnvelope(1024,-1,1026,1);
+  IF ids IS DISTINCT FROM ARRAY[1024,1025,1026]::bigint[] OR
+     (SELECT units_cut FROM vexec_parquet.scan_stats()) = 0 THEN
+    RAISE EXCEPTION 'GeoParquet covering scan differs';
+  END IF;
+END $$;
+DROP TABLE g_cover;
+RESET vexec.mode;
+RESET max_parallel_workers_per_gather;

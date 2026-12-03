@@ -4195,6 +4195,73 @@ vpq_reader_open_cols(vpq_file *file, const bool *dictionaries, const int *cols, 
 	return vpq_reader_open(file, dictionaries, reader);
 }
 
+// Read just the four covering leaves. Unknown, empty and wrapped boxes must
+// reach the exact geometry predicate, as must rows with a missing bound.
+extern "C" int
+vpq_cover_rows(vpq_file *file, int rg, const char *paths[4][2], int64_t lo, int64_t end,
+			   const double box[4], bool (*overlap)(const double *, const double *), uint8_t *keep)
+{
+	ENGINE_TRY
+	{
+		vpq_reader *raw = nullptr;
+		int status = vpq_reader_open(file, nullptr, &raw);
+		if (status != VPQ_OK)
+			return status;
+		std::unique_ptr<vpq_reader> reader(raw);
+		auto schema = reader->md->schema();
+		std::vector<int> leaves;
+		for (int i = 0; i < 4; ++i)
+		{
+			std::vector<std::string> path{paths[i][0], paths[i][1]};
+			int leaf = schema->ColumnIndex(parquet::schema::ColumnPath(path).ToDotString());
+			if (leaf < 0 || schema->Column(leaf)->path()->ToDotVector() != path ||
+				schema->Column(leaf)->max_repetition_level() != 0 ||
+				(schema->Column(leaf)->physical_type() != parquet::Type::FLOAT &&
+				 schema->Column(leaf)->physical_type() != parquet::Type::DOUBLE))
+				return VPQ_NOT_FOUND;
+			leaves.push_back(leaf);
+		}
+		ASSIGN_OR_FAIL(auto table, reader->reader->ReadRowGroup(rg, leaves));
+		if (end > table->num_rows())
+			return fail("covering columns are shorter than their row group");
+		ASSIGN_OR_FAIL(table, table->CombineChunks(pool()));
+		std::shared_ptr<arrow::Array> bounds[4];
+		for (int i = 0; i < 4; ++i)
+		{
+			auto col = table->GetColumnByName(paths[i][0]);
+			if (!col || col->num_chunks() != 1 || col->type()->id() != arrow::Type::STRUCT)
+				return VPQ_NOT_FOUND;
+			auto parent = std::static_pointer_cast<arrow::StructArray>(col->chunk(0));
+			int field = parent->struct_type()->GetFieldIndex(paths[i][1]);
+			if (field < 0)
+				return VPQ_NOT_FOUND;
+			ASSIGN_OR_FAIL(bounds[i], parent->GetFlattenedField(field, pool()));
+			if (bounds[i]->type_id() != arrow::Type::DOUBLE && bounds[i]->type_id() != arrow::Type::FLOAT)
+				return VPQ_NOT_FOUND;
+		}
+		for (int64_t row = lo; row < end; ++row)
+		{
+			double b[4];
+			bool valid = true;
+			for (int i = 0; i < 4 && valid; ++i)
+			{
+				if (bounds[i]->IsNull(row))
+					valid = false;
+				else
+				{
+					b[i] = bounds[i]->type_id() == arrow::Type::DOUBLE ?
+						static_cast<arrow::DoubleArray &>(*bounds[i]).Value(row) :
+						static_cast<arrow::FloatArray &>(*bounds[i]).Value(row);
+					valid = std::isfinite(b[i]);
+				}
+			}
+			keep[row-lo] = !valid || b[0] > b[1] || b[2] > b[3] || overlap(b, box);
+		}
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
 extern "C" void
 vpq_reader_close(vpq_reader *reader)
 {
