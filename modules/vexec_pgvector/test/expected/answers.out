@@ -317,3 +317,33 @@ BEGIN
   THEN RAISE EXCEPTION 'nearest neighbors differ'; END IF;
 END $$;
 ROLLBACK;
+-- Compare all query heaps to independent exact orders including ties and NULLs.
+CREATE TEMP TABLE batch_candidates(id int, v vector(2));
+INSERT INTO batch_candidates
+  SELECT i, ARRAY[i % 11, i % 5]::vector FROM generate_series(1,600) AS i;
+INSERT INTO batch_candidates VALUES (NULL,'[0,0]'), (0,NULL);
+DO $$
+DECLARE qs vector[] := ARRAY['[0,0]','[4,2]','[0,0]']::vector[];
+DECLARE mismatch boolean;
+BEGIN
+  WITH got AS (SELECT * FROM vexec_pgvector.batch_topk('batch_candidates','id','v',qs,13)),
+  reference AS (SELECT i AS query_index, q.id::bigint, q.distance FROM generate_subscripts(qs,1) i
+    CROSS JOIN LATERAL (SELECT id,v <-> qs[i] AS distance FROM batch_candidates
+      WHERE v IS NOT NULL AND id IS NOT NULL ORDER BY distance,id LIMIT 13) q)
+  SELECT EXISTS ((TABLE got EXCEPT ALL TABLE reference) UNION ALL (TABLE reference EXCEPT ALL TABLE got))
+    INTO mismatch;
+  IF mismatch THEN RAISE EXCEPTION 'batch top-k differs'; END IF;
+  IF EXISTS (SELECT FROM vexec_pgvector.batch_topk('batch_candidates','id','v',ARRAY[]::vector[],1))
+  THEN RAISE EXCEPTION 'empty batch returned rows'; END IF;
+END $$;
+CREATE TEMP VIEW half_candidates AS
+  SELECT id,v::halfvec AS h FROM batch_candidates WHERE id < 3;
+DO $$
+DECLARE ids bigint[];
+BEGIN
+  SELECT array_agg(id ORDER BY distance,id) INTO ids FROM vexec_pgvector.batch_topk(
+    'half_candidates','id','h','[0:0]={"[0,0]"}'::halfvec[],10) WHERE query_index=0;
+  IF ids IS DISTINCT FROM ARRAY[1,2]::bigint[] THEN RAISE EXCEPTION 'halfvec batch differs'; END IF;
+END $$;
+DROP VIEW half_candidates;
+DROP TABLE batch_candidates;

@@ -14,11 +14,11 @@
 #                                      installed: test/run.sh makes one)
 
 MODULE_big = vexec_pgvector
-OBJS = src/vexec_pgvector.o
+OBJS = src/vexec_pgvector.o src/batch_topk.o
 PGFILEDESC = "vexec_pgvector - vexec's kernel pack for pgvector"
 
 EXTENSION = vexec_pgvector
-DATA = vexec_pgvector--1.0.sql
+DATA = vexec_pgvector--1.0.sql vexec_pgvector--1.0--1.1.sql
 
 REGRESS = declarations answers versions
 REGRESS_OPTS = --inputdir=test --outputdir=test

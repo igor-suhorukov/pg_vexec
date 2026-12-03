@@ -64,3 +64,17 @@ The legs run in containers of pg_accel's port image, which carries pgvector
 
 Apache-2.0.  pgvector is under the PostgreSQL licence; nothing of its code
 is copied here.
+
+### Exact batch nearest neighbors
+
+`batch_topk` scans the candidate relation once and retains up to `k` rows for
+each query vector. It returns the array subscript, integer candidate ID and L2
+distance. Ties use ascending ID. NULL candidates and NULL IDs are skipped.
+Both `vector[]` and `halfvec[]` are supported. A view can supply a filtered
+candidate set. The scan uses the caller's privileges and row visibility.
+
+```sql
+SELECT * FROM vexec_pgvector.batch_topk(
+  'items', 'id', 'embedding', ARRAY['[0,1]', '[1,0]']::vector[], 10)
+ORDER BY query_index, distance, id;
+```
