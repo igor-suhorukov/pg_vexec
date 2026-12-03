@@ -405,6 +405,7 @@ typedef struct HjState
 	bool		jf_chain;
 	bool		filtered_build;	/* a parent may change the keys between rescans */
 	bool		jf_lent;
+	bool		jf_spill;
 	bool		jf_source;		/* VC3: the scan's source takes them */
 
 	/*
@@ -2199,6 +2200,17 @@ part_file(HjState *s, int sidx, int p)
 	return s->parts[sidx][p];
 }
 
+static inline void
+bloom_insert(VexecJoinFilter *f, int64 v)
+{
+	uint64		h = (uint64) v * UINT64CONST(0x9E3779B97F4A7C15);
+	uint32		a = (uint32) (h >> 32) & f->bloom_mask;
+	uint32		b = (uint32) h & f->bloom_mask;
+
+	f->bloom[a / 64] |= UINT64CONST(1) << (a % 64);
+	f->bloom[b / 64] |= UINT64CONST(1) << (b % 64);
+}
+
 /* A side's row, its keys and its hash, to the level's file its hash picks. */
 static void
 spill_write(HjState *s, HjSide *side, TupleTableSlot *row, const HjKeyVal *kv, uint32 hash)
@@ -2207,6 +2219,15 @@ spill_write(HjState *s, HjSide *side, TupleTableSlot *row, const HjKeyVal *kv, u
 	MinimalTuple tup;
 	bool		shouldFree;
 
+	if (s->jf_spill && side->sidx == 1)
+	{
+		VexecJoinFilter *f = s->jfilter;
+		int64		v = kv[s->jf_key].u.i;
+
+		f->min = Min(f->min, v);
+		f->max = Max(f->max, v);
+		bloom_insert(f, v);
+	}
 	slot_getallattrs(row);
 	ExecClearTuple(out);
 	memcpy(out->tts_values, row->tts_values, sizeof(Datum) * side->ncols);
@@ -2583,6 +2604,23 @@ maybe_spill(HjState *s)
 	if (s->spilled || !table_full(s))
 		return;
 	s->spilled = true;
+	if (s->jfilter && s->jointype == JOIN_INNER && !s->jf_chain)
+	{
+		VexecJoinFilter *f = s->jfilter;
+		/* Eight KiB including at minimum work_mem. All first-level inner
+		 * writes, including the resident table, pass through spill_write. */
+		if (f->bits)
+			pfree(f->bits);
+		if (f->bloom)
+			pfree(f->bloom);
+		f->bits = NULL;
+		f->bloom = MemoryContextAllocZero(s->node.mcxt, 8192);
+		f->bloom_mask = 8192 * 8 - 1;
+		f->min = PG_INT64_MAX;
+		f->max = PG_INT64_MIN;
+		f->nvalues = 0;
+		s->jf_spill = true;
+	}
 	s->level = 1;
 	spill_table(s);
 }
@@ -2820,6 +2858,9 @@ spill_outer(HjState *s)
 			continue;
 		}
 		s->outer_not_empty = true;
+		if (s->jf_spill && s->jfilter &&
+			!vexec_join_filter_has(s->jfilter, ob->keys[row * s->nkeys + s->jf_key].u.i))
+			continue;
 		spill_write(s, out, batch_row_slot(out, ob, row), &ob->keys[row * s->nkeys],
 					ob->hashes[row]);
 	}
@@ -3013,6 +3054,24 @@ join_filter_values(HjState *s, VexecJoinFilter *f)
 #define VEXEC_JOIN_BLOOM_BITS	(UINT64CONST(1) << 22)
 
 static void
+join_filter_publish(HjState *s, VexecJoinFilter *f)
+{
+	f->version++;
+	f->off = 0;
+	f->active = true;
+	if (!s->jf_lent)
+	{
+		s->jf_lent = vexec_scan_set_join_filter(s->jf_scan, f);
+		if (!s->jf_lent)
+		{
+			/* the scan cannot take it: none from now on */
+			s->jfilter = NULL;
+			f->active = false;
+		}
+	}
+}
+
+static void
 join_filter_lend(HjState *s)
 {
 	VexecJoinFilter *f = s->jfilter;
@@ -3022,6 +3081,11 @@ join_filter_lend(HjState *s)
 	if (f == NULL)
 		return;
 	f->active = false;
+	if (s->jf_spill)
+	{
+		join_filter_publish(s, f);
+		return;
+	}
 	if (s->spilled || s->nrows == 0)
 		return;
 	for (int c = 0; c < s->nchunks; c++)
@@ -3067,31 +3131,12 @@ join_filter_lend(HjState *s)
 				f->bits[i / 64] |= UINT64CONST(1) << (i % 64);
 			}
 			else
-			{
-				uint64		h = (uint64) v * UINT64CONST(0x9E3779B97F4A7C15);
-				uint32		a = (uint32) (h >> 32) & f->bloom_mask;
-				uint32		b = (uint32) h & f->bloom_mask;
-
-				f->bloom[a / 64] |= UINT64CONST(1) << (a % 64);
-				f->bloom[b / 64] |= UINT64CONST(1) << (b % 64);
-			}
+				bloom_insert(f, v);
 		}
 	}
 	if (s->jf_source)
 		join_filter_values(s, f);
-	f->version++;
-	f->off = 0;
-	f->active = true;
-	if (!s->jf_lent)
-	{
-		s->jf_lent = vexec_scan_set_join_filter(s->jf_scan, f);
-		if (!s->jf_lent)
-		{
-			/* the scan cannot take it: none from now on */
-			s->jfilter = NULL;
-			f->active = false;
-		}
-	}
+	join_filter_publish(s, f);
 }
 
 /*
@@ -4872,6 +4917,7 @@ hj_rescan(CustomScanState *css)
 		table_reset(s);
 		spill_close_all(s);
 		s->spilled = false;
+		s->jf_spill = false;
 		s->built = false;
 		/* X6: the keys of the table made again, once it is */
 		if (s->jfilter != NULL)
