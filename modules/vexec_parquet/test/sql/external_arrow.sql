@@ -73,3 +73,22 @@ SELECT count(*) AS rows, (SELECT count(*) FROM ((TABLE fetched_paged EXCEPT ALL
 	(SELECT * FROM arrow_all WHERE id % 37 = 0 OR id IN (0, 399, 400, 999))) UNION ALL
 	((SELECT * FROM arrow_all WHERE id % 37 = 0 OR id IN (0, 399, 400, 999)) EXCEPT ALL TABLE fetched_paged)) x) AS differ
 FROM fetched_paged;
+-- Preserve the Arrow dictionary across the batch source boundary.
+SET vexec.mode = force;
+SET vexec.batch_dictionary = on;
+SET vexec.batch_varlena_layout = offsets;
+DO $$
+DECLARE
+  p json;
+  n int;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) SELECT id FROM arrow_all WHERE dict = ''cat4''' INTO p;
+  IF p::text NOT LIKE '%Batches With Dictionaries%' THEN
+    RAISE EXCEPTION 'expected a dictionary scan';
+  END IF;
+  SELECT count(*) INTO n FROM arrow_all WHERE dict = 'cat4';
+  IF n <> 172 THEN RAISE EXCEPTION 'unexpected dictionary matches %', n; END IF;
+END $$;
+RESET vexec.batch_varlena_layout;
+RESET vexec.batch_dictionary;
+RESET vexec.mode;

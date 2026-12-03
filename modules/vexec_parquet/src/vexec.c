@@ -149,6 +149,9 @@ typedef struct SrcState
 	int			ncols;
 	AttrNumber *attnums;
 	uint8	   *want;
+	bool		allow_dict;
+	uint64	   *batch_dict_ids;	/* last handoff, independent of batch retention */
+	uint64	   *dict_ids;		/* identity of each resident unit dictionary */
 	bool		any_nested;		/* PQ21: a nested layout asked for */
 	int			nsteps;			/* 1 without VEXEC_SRC_STEPS */
 	int		   *col_step;
@@ -230,6 +233,7 @@ release_unit(SrcState *st)
 		st->whole[s] = false;
 		st->base[s] = 0;
 	}
+	memset(st->dict_ids, 0, sizeof(uint64) * st->ncols);
 	st->unit = -1;
 	st->lo = 0;
 	st->rows = 0;
@@ -298,6 +302,9 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 	st->stat_file = -1;
 	st->unit = -1;
 	st->ncols = spec->ncolumns;
+	st->allow_dict = (flags & VEXEC_SRC_DICT) != 0;
+	st->dict_ids = palloc0(sizeof(uint64) * Max(st->ncols, 1));
+	st->batch_dict_ids = palloc0(sizeof(uint64) * Max(st->ncols, 1));
 	st->attnums = palloc(sizeof(AttrNumber) * Max(st->ncols, 1));
 	st->want = palloc(Max(st->ncols, 1));
 	st->col_step = palloc0(sizeof(int) * Max(st->ncols, 1));
@@ -1115,6 +1122,73 @@ strings_as_they_lie(SrcState *st, int i, const vpq_array *a, int64 pos, int64 up
 	return true;
 }
 
+/* Arrow owns the offsets and bytes for the same lifetime as the retained chunk. */
+static bool
+dictionary_column(SrcState *st, SrcOut *out, int i, const vpq_array *a, int64 pos, int n)
+{
+	static uint64 next_id;
+	VpqReadCol *rc = &st->rcols[i];
+	const vpq_array *d = a->dictionary;
+	VexecColumn *vc = &out->columns[i];
+	VexecColumn *dict;
+	const int32 *offsets;
+	const void **buffers;
+	int64	   *sizes;
+	int32	   *codes;
+	bool		resident = out->rest[st->col_step[i]] == NULL;
+
+	if (!st->allow_dict || st->want[i] != VEXEC_OFFSETS || !d || d->length <= 0 ||
+		d->length > PG_INT32_MAX || d->null_count != 0 ||
+		(d->type.id != VPQ_T_STRING && d->type.id != VPQ_T_BINARY))
+		return false;
+	offsets = (const int32 *) d->values + d->offset;
+	if (rc->col->kind != VPQ_K_BYTEA &&
+		(rc->col->kind != VPQ_K_TEXT || GetDatabaseEncoding() != PG_UTF8 ||
+		 (rc->col->basetype == VARCHAROID && rc->col->typmod >= 0) ||
+		 (!(resident && st->dict_ids[i]) &&
+		  !text_whole(d->data ? (const char *) d->data : zeros, offsets, NULL, d->length))))
+		return false;
+	codes = MemoryContextAlloc(out->cxt, sizeof(int32) * Max(n, 1));
+	for (int k = 0; k < n; k++)
+	{
+		int64		code = vpq_array_null(a, pos + k) ? 0 : vpq_dict_index(a, a->offset + pos + k);
+
+		if (code < 0 || code >= d->length)
+			elog(ERROR, "invalid Parquet dictionary index");
+		codes[k] = (int32) code;
+	}
+	dict = MemoryContextAllocZero(out->cxt, sizeof(*dict));
+	buffers = MemoryContextAlloc(out->cxt, sizeof(*buffers));
+	sizes = MemoryContextAlloc(out->cxt, sizeof(*sizes));
+	buffers[0] = d->data ? (const void *) d->data : (const void *) zeros;
+	sizes[0] = d->data_size;
+	set_shape(dict, VEXEC_OFFSETS, 0, 0);
+	dict->values = offsets;
+	dict->buffers = buffers;
+	dict->buffer_sizes = sizes;
+	dict->nbuffers = 1;
+	set_shape(vc, VEXEC_OFFSETS, 0, 0);
+	vc->encoding = VEXEC_DICT;
+	vc->codes = codes;
+	vc->dictionary = dict;
+	vc->ndictionary = d->length;
+	vc->validity = validity_of(out, a, pos, n);
+	if (rc->col->kind == VPQ_K_TEXT)
+		vc->flags = dict->flags = VEXEC_COL_TEXT_WHOLE;
+	if (resident && !st->dict_ids[i] && next_id != PG_UINT64_MAX)
+		st->dict_ids[i] = ++next_id;
+	st->batch_dict_ids[i] = resident ? st->dict_ids[i] : 0;
+	return true;
+}
+
+static uint64
+src_dictionary_id(void *state, int column)
+{
+	SrcState   *st = state;
+
+	return st->batch_dict_ids[column];
+}
+
 /* Column i of the spec for rows [pos, pos + n) of the unit, into the batch */
 static void
 fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
@@ -1151,6 +1225,8 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 	check_not_null(rc, a, pos, n);
 	memset(vc, 0, sizeof(*vc));
 	start = a->offset + pos;
+	if (rc->mode == VPQ_RM_DICT && dictionary_column(st, out, i, a, pos, n))
+		return;
 	/* PQ21 (§3.40): a list or a map vexec asked for nested, as Arrow holds it */
 	if ((st->want[i] == VEXEC_LIST || st->want[i] == VEXEC_MAP) && nested_as_it_lies(st, i, rc, a))
 	{
@@ -2388,7 +2464,7 @@ static VexecSourceRoutine source = {
 	.estimate = src_estimate,
 	.aggregate = src_aggregate,
 	.set_keys = src_set_keys,
-	.dictionary_id = NULL,
+	.dictionary_id = src_dictionary_id,
 	.estimate_ex = src_estimate_ex,
 	.fetch_columns = src_fetch_columns,
 	.ordering = NULL,
