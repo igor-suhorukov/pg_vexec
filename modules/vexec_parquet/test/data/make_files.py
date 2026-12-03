@@ -217,3 +217,12 @@ for name, filters in [("bloom", {"i": {"ndv": 32}, "b": {"ndv": 32}}),
                       ("no_bloom", {})]:
     pq.write_table(bloom_table, os.path.join(out, name + ".parquet"), row_group_size=512,
                    use_dictionary=False, write_statistics=False, bloom_filter_options=filters)
+
+# Different page boundaries in the key and projected payload in a single row group.
+rows = range(65536)
+indexed = pa.table({
+    "k": pa.array([None if i % 4093 == 0 else i - 32768 for i in rows], pa.int32()),
+    "v": pa.array([("payload-%d" % i) * (1 + i % 7) for i in rows]),
+})
+pq.write_table(indexed, os.path.join(out, "page_bounds.parquet"), row_group_size=len(rows),
+               write_page_index=True, use_dictionary=False, data_page_size=2048, write_batch_size=256)

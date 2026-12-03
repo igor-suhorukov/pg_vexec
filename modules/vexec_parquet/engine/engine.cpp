@@ -2198,6 +2198,7 @@ struct vpq_reader
 	std::shared_ptr<arrow::io::RandomAccessFile> input;	// the file, for point reads' pages
 	// W55: a local file's point reads' pages walked through a buffered stream, its footer the reader's
 	std::once_flag walk_once;
+	std::vector<vpq_int_page> int_pages;
 	std::unique_ptr<parquet::ParquetFileReader> walk;
 	// PQ11: a reader over a footer of some columns -- its metadata, and each file column's place in it, -1 none
 	bool		projected = false;
@@ -4743,28 +4744,87 @@ page_array(parquet::internal::RecordReader &rr, const parquet::ColumnDescriptor 
 }								// namespace
 
 extern "C" int
+vpq_reader_int_pages(vpq_reader *reader, int rg, int col, const vpq_int_page **pages, int *n)
+{
+	ENGINE_TRY
+	{
+		*n = 0;
+		int leaf = reader_column(reader, col);
+		if (leaf < 0)
+			return VPQ_NOT_FOUND;
+		auto group = reader->md->RowGroup(rg);
+		auto chunk = group->ColumnChunk(leaf);
+		auto type = chunk->type();
+		if ((type != parquet::Type::INT32 && type != parquet::Type::INT64) ||
+			reader->md->schema()->Column(leaf)->max_repetition_level() ||
+			!chunk->GetColumnIndexLocation() || !chunk->GetOffsetIndexLocation())
+			return VPQ_NOT_FOUND;
+		auto index = reader->reader->parquet_reader()->GetPageIndexReader();
+		auto rowgroup = index ? index->RowGroup(rg) : nullptr;
+		auto column = rowgroup ? rowgroup->GetColumnIndex(leaf) : nullptr;
+		auto offsets = rowgroup ? rowgroup->GetOffsetIndex(leaf) : nullptr;
+		if (!column || !offsets)
+			return VPQ_NOT_FOUND;
+		const auto &locs = offsets->page_locations();
+		const auto &nulls = column->null_pages();
+		const auto &mins = column->encoded_min_values();
+		const auto &maxs = column->encoded_max_values();
+		if (locs.empty() || locs.front().first_row_index != 0 || locs.size() != nulls.size() ||
+			locs.size() != mins.size() || locs.size() != maxs.size() || locs.size() > INT32_MAX)
+			return VPQ_NOT_FOUND;
+		auto &bounds = reader->int_pages;
+		bounds.clear();
+		for (size_t i = 0; i < locs.size(); i++)
+		{
+			vpq_int_page p{};
+			p.first = locs[i].first_row_index;
+			p.end = i + 1 == locs.size() ? group->num_rows() : locs[i + 1].first_row_index;
+			p.all_null = nulls[i];
+			if (p.first < 0 || p.end <= p.first || p.end > group->num_rows())
+				return VPQ_NOT_FOUND;
+			if (!p.all_null)
+			{
+				size_t width = type == parquet::Type::INT32 ? 4 : 8;
+				if (mins[i].size() != width || maxs[i].size() != width)
+					return VPQ_NOT_FOUND;
+				auto decode = [width](const std::string &bytes) -> int64_t {
+					uint64_t v = 0;
+					for (size_t k = 0; k < width; k++)
+						v |= static_cast<uint64_t>(static_cast<uint8_t>(bytes[k])) << (8 * k);
+					return width == 4 ? static_cast<int32_t>(v) : static_cast<int64_t>(v);
+				};
+				p.min = decode(mins[i]);
+				p.max = decode(maxs[i]);
+				if (p.min > p.max)
+					return VPQ_NOT_FOUND;
+			}
+			bounds.push_back(p);
+		}
+		*pages = bounds.data();
+		*n = static_cast<int>(bounds.size());
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+extern "C" int
 vpq_reader_read_page(vpq_reader *reader, int rg, int col, int64_t row, vpq_chunk **chunk,
 					 int64_t *first, int64_t *nrows, bool *indexed)
 {
 	ENGINE_TRY
 	{
-		/* a fetch's reader: its file's footer whole (PQ11's readers are a scan's) */
-		if (reader->projected || !reader->file->footer)
-			return VPQ_NOT_FOUND;
-
-		const Footer &f = *reader->file->footer;
-
 		*chunk = nullptr;
 		*first = *nrows = 0;
 		*indexed = false;
-		if (col < 0 || col >= (int) f.leaf_of.size() || f.leaf_of[col] < 0 || reader->input == nullptr ||
-			rg < 0 || rg >= f.md->num_row_groups())
+		int leaf = reader_column(reader, col);
+		int field = reader->projected ? leaf : col;
+		if (leaf < 0 || field < 0 || field >= reader->schema->num_fields() || reader->input == nullptr ||
+			rg < 0 || rg >= reader->md->num_row_groups())
 			return VPQ_NOT_FOUND;
 
-		int			leaf = f.leaf_of[col];
-		const parquet::ColumnDescriptor *descr = f.md->schema()->Column(leaf);
-		const std::shared_ptr<arrow::DataType> &target = f.schema->field(col)->type();
-		auto		rgmd = f.md->RowGroup(rg);
+		const parquet::ColumnDescriptor *descr = reader->md->schema()->Column(leaf);
+		const std::shared_ptr<arrow::DataType> &target = reader->schema->field(field)->type();
+		auto		rgmd = reader->md->RowGroup(rg);
 		auto		cc = rgmd->ColumnChunk(leaf);
 		int64_t		rg_rows = rgmd->num_rows();
 		int64_t		page_first = -1;
@@ -4836,7 +4896,7 @@ vpq_reader_read_page(vpq_reader *reader, int rg, int col, int64_t row, vpq_chunk
 					parquet::ReaderProperties bp(pool());
 
 					bp.enable_buffered_stream();
-					reader->walk = parquet::ParquetFileReader::Open(reader->input, bp, f.md);
+					reader->walk = parquet::ParquetFileReader::Open(reader->input, bp, reader->md);
 				});
 				if (reader->walk)
 					walker = reader->walk.get();
@@ -4911,6 +4971,58 @@ namespace
 std::shared_ptr<arrow::internal::ThreadPool> fetch_pool;
 
 }								// namespace
+
+/* Use each projected column's own offset index. Page boundaries of different
+ * columns need not coincide. Gather exactly the requested physical rows. */
+extern "C" int
+vpq_reader_indexed_span(vpq_reader *r, int rg, const int *cols, int ncols,
+						int64_t lo, int64_t hi, vpq_chunk **out)
+{
+	ENGINE_TRY
+	{
+		auto result = std::make_unique<vpq_chunk>();
+		*out = nullptr;
+		result->rows = hi - lo;
+		for (int i = 0; i < ncols; i++)
+		{
+			int leaf = reader_column(r, cols[i]);
+			if (leaf < 0 || !r->md->RowGroup(rg)->ColumnChunk(leaf)->GetOffsetIndexLocation())
+				return VPQ_NOT_FOUND;
+			arrow::ArrayVector pieces;
+			for (int64_t pos = lo; pos < hi;)
+			{
+				vpq_chunk *raw = nullptr;
+				int64_t first, rows;
+				bool indexed;
+				int rc = vpq_reader_read_page(r, rg, cols[i], pos, &raw, &first, &rows, &indexed);
+				std::unique_ptr<vpq_chunk> chunk(raw);
+				if (rc != VPQ_OK)
+					return rc;
+				if (!indexed || pos < first || pos - first >= rows)
+					return VPQ_NOT_FOUND;
+				int64_t len = std::min(hi - pos, rows - (pos - first));
+				pieces.push_back(chunk->arrays[0]->Slice(pos - first, len));
+				pos += len;
+			}
+			if (pieces.size() == 1)
+				result->arrays.push_back(pieces.front());
+			else
+			{
+				ASSIGN_OR_FAIL(auto array, arrow::Concatenate(pieces, pool()));
+				result->arrays.push_back(array);
+			}
+		}
+		for (const auto &array : result->arrays)
+		{
+			auto &d = result->desc.emplace_back();
+			fill_array(result.get(), array->data(), &d);
+			result->columns.push_back(&d);
+		}
+		*out = result.release();
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
 
 extern "C" int
 vpq_reader_read_pages(vpq_reader *reader, int rg, int n, const int *cols, int64_t row, int threads,

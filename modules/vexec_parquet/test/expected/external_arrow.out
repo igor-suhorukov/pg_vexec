@@ -274,3 +274,27 @@ END $$;
 RESET vexec.batch_varlena_layout;
 RESET vexec.batch_dictionary;
 RESET vexec.mode;
+-- Use page statistics within one row group and preserve payload positions and TIDs.
+SELECT :'data' || '/page_bounds.parquet' AS page_bounds_file \gset
+CREATE TABLE page_bounds (k int, v text) USING vexec_parquet WITH (location = :'page_bounds_file');
+SET vexec.mode = off;
+CREATE TEMP TABLE page_ref AS SELECT ctid AS tid,k,v FROM page_bounds WHERE k BETWEEN -130 AND 391;
+SET vexec.mode = force;
+SET max_parallel_workers_per_gather = 0;
+SELECT * FROM vexec_parquet.scan_stats(true) \gset
+DO $$
+BEGIN
+  IF EXISTS (WITH got AS (SELECT ctid AS tid,k,v FROM page_bounds WHERE k BETWEEN -130 AND 391)
+             (TABLE got EXCEPT ALL TABLE page_ref) UNION ALL (TABLE page_ref EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'page selection differs'; END IF;
+  IF (SELECT units_cut FROM vexec_parquet.scan_stats()) = 0 THEN RAISE EXCEPTION 'no page range selected'; END IF;
+END $$;
+SELECT * FROM vexec_parquet.scan_stats(true) \gset
+DO $$
+DECLARE keys int[];
+BEGIN
+  SELECT array_agg(k ORDER BY k) INTO keys FROM page_bounds WHERE k IN (-31001, 31001);
+  IF keys IS DISTINCT FROM ARRAY[-31001,31001] OR (SELECT units_cut FROM vexec_parquet.scan_stats()) < 2
+  THEN RAISE EXCEPTION 'expected two disjoint page ranges'; END IF;
+END $$;
+DROP TABLE page_bounds;

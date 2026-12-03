@@ -176,6 +176,10 @@ typedef struct SrcState
 	vpq_range  *ranges[MAX_STEPS];	/* PQ13: a later step's columns read by their pages */
 	bool		whole[MAX_STEPS];	/* a step's columns read whole, not by pages */
 	int64		rows;
+	SrcPart    *page_spans;		/* selected runs of the claimed unit, in physical row order */
+	int			nspans;
+	int			next_span;
+	bool		indexed_span;	/* page statistics trimmed this unit */
 	uint64		first_rowid;
 	int64		pos;
 	vpq_chunk  *chunks[MAX_STEPS];
@@ -423,6 +427,25 @@ open_reader(SrcState *st)
 		vpq_file_index_keep(f, st->handle);
 }
 
+/* Read the page-selected span once per step. Later batches reuse it even
+ * after an earlier batch was retained by a parent. */
+static bool
+indexed_step(SrcState *st, int step)
+{
+	VpqUnitRef *ref = &st->listing->units[st->unit];
+	int			rc;
+
+	if (!st->indexed_span || !st->step_nfcols[step] || st->whole[step])
+		return false;
+	open_reader(st);
+	rc = vpq_reader_indexed_span(st->reader, ref->rg, st->step_fcols[step], st->step_nfcols[step],
+								 st->lo, st->lo + st->rows, &st->chunks[step]);
+	if (rc == VPQ_NOT_FOUND)
+		return false;
+	VPQ_CHECK(rc, "reading indexed Parquet pages");
+	return true;
+}
+
 /* A step's columns of the unit's row group, read whole as first asked for */
 static void
 read_step(SrcState *st, int step)
@@ -486,9 +509,111 @@ read_range(SrcState *st, int step, int64 lo, int64 n)
 	return chunk;
 }
 
+typedef struct PageStat
+{
+	AttrNumber	attnum;
+	VpqStat		stat;
+} PageStat;
+
+static const VpqStat *
+page_stat(void *arg, AttrNumber attnum)
+{
+	PageStat   *p = arg;
+
+	return p->attnum == attnum ? &p->stat : NULL;
+}
+
+/* Pick the indexed predicate column retaining the fewest physical rows.
+ * Unknown columns in a disjunction keep a page. Keep disjoint matching
+ * runs separate, so interior pages can be skipped too. */
+static bool
+plan_page_spans(SrcState *st, int unit, int64 lo, int64 hi)
+{
+	VpqUnitRef *ref = &st->listing->units[unit];
+	VpqFileEntry *file = &st->listing->files[ref->file];
+	int64		end = hi < 0 ? file->unit_rows[ref->rg] : hi;
+	int64		best = end - lo;
+
+	if (!vpq_enable_row_ranges || !vpq_pruner_active(st->pruner))
+		return false;
+	for (int i = 0; i < st->ncols && best > 0; i++)
+	{
+		const vpq_int_page *pages;
+		AttrNumber	att = st->attnums[i];
+		PageStat	p = {0};
+		VpqReadCol *rc;
+		int64		kept = 0;
+		int			used = 0;
+		SrcPart    *spans;
+		int			n;
+		int			status;
+
+		if (att < 1 || !vpq_pruner_uses_column(st->pruner, att))
+			continue;
+		open_file(st, ref->file);
+		rc = &st->rcols[i];
+		if (rc->mode != VPQ_RM_FIXED ||
+			(rc->ftype.id != VPQ_T_INT16 && rc->ftype.id != VPQ_T_INT32 && rc->ftype.id != VPQ_T_INT64) ||
+			(rc->col->basetype != INT2OID && rc->col->basetype != INT4OID && rc->col->basetype != INT8OID))
+			continue;
+		open_reader(st);
+		status = vpq_reader_int_pages(st->reader, ref->rg, rc->fcol, &pages, &n);
+		if (status == VPQ_NOT_FOUND)
+			continue;
+		VPQ_CHECK(status, "reading Parquet page statistics");
+		if (n <= 0 || n > MaxAllocSize / sizeof(SrcPart))
+			continue;
+		spans = MemoryContextAlloc(st->cxt, sizeof(SrcPart) * n);
+		p.attnum = att;
+		for (int j = 0; j < n; j++)
+		{
+			const vpq_int_page *v = &pages[j];
+			int64		rows = v->end - v->first;
+
+			if (v->end <= lo || v->first >= end)
+				continue;
+			p.stat.nulls = v->all_null ? rows : -1;
+			p.stat.has_minmax = !v->all_null;
+			p.stat.min = Int64GetDatum(v->min);
+			p.stat.max = Int64GetDatum(v->max);
+			if (vpq_pruner_may_match(st->pruner, page_stat, NULL, &p, rows))
+			{
+				int64		first = Max(lo, v->first);
+				int64		last = Min(end, v->end);
+
+				if (used && spans[used - 1].hi == first)
+					spans[used - 1].hi = last;
+				else
+					spans[used++] = (SrcPart) {unit, first, last};
+				kept += last - first;
+			}
+		}
+		if (kept < best)
+		{
+			if (st->page_spans)
+				pfree(st->page_spans);
+			st->page_spans = spans;
+			st->nspans = used;
+			best = kept;
+		}
+		else
+			pfree(spans);
+	}
+	return best < end - lo;
+}
+
+static void
+clear_spans(SrcState *st)
+{
+	if (st->page_spans)
+		pfree(st->page_spans);
+	st->page_spans = NULL;
+	st->nspans = st->next_span = 0;
+}
+
 /* A unit made the current one -- rows [lo, hi) of its row group, all of them where hi is -1 -- its first step read */
 static void
-begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi)
+begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi, bool indexed)
 {
 	VpqUnitRef *ref = &st->listing->units[unit];
 	VpqFileEntry *f = &st->listing->files[ref->file];
@@ -504,6 +629,7 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi)
 	st->unit = unit;
 	st->lo = lo;
 	st->rows = hi - lo;
+	st->indexed_span = indexed && st->rows <= rg_rows / 2;
 	st->first_rowid = f->first_rowid + (uint64) f->unit_first[ref->rg] + (uint64) lo;
 	st->pos = 0;
 	/* PQ14: each column's text, whether a reader found its chunk UTF-8 whole before */
@@ -519,7 +645,8 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi)
 	{
 		/* PQ12: a range of the row group's rows, its first step's pages alone where they can be */
 		vpq_scan_stats.units_cut++;
-		st->chunks[0] = read_range(st, 0, lo, hi - lo);
+		if (!indexed_step(st, 0))
+			st->chunks[0] = read_range(st, 0, lo, hi - lo);
 		if (st->ranges[0] != NULL)
 		{
 			vpq_range_close(st->ranges[0]);
@@ -604,7 +731,7 @@ unit_may_match(SrcState *st, int unit)
 static void
 begin_unit(SrcState *st, int unit)
 {
-	begin_unit_rows(st, unit, 0, -1);
+	begin_unit_rows(st, unit, 0, -1, false);
 }
 
 /*
@@ -1552,9 +1679,18 @@ src_next(void *arg, VexecSourceBatch *batch)
 				return false;
 			}
 		}
+		if (st->next_span < st->nspans)
+		{
+			SrcPart    *span = &st->page_spans[st->next_span++];
+
+			begin_unit_rows(st, span->unit, span->lo, span->hi, true);
+			continue;
+		}
+		clear_spans(st);
 		if (!claim_unit(st, &unit, &lo, &hi))
 			return false;
-		begin_unit_rows(st, unit, lo, hi);
+		if (!plan_page_spans(st, unit, lo, hi))
+			begin_unit_rows(st, unit, lo, hi, false);
 	}
 	n = (int) Min((int64) st->max_rows, st->rows - st->pos);
 	out = next_out(st);
@@ -1612,7 +1748,8 @@ src_next_rest(void *arg, VexecSourceBatch *batch, int step, const uint64 *select
 
 	if (step <= 0 || step >= st->nsteps)
 		elog(ERROR, "vexec_parquet: no step %d of a scan of %d", step, st->nsteps);
-	if (vpq_enable_step_pages && st->chunks[step] == NULL && out->rest[step] == NULL)
+	if (vpq_enable_step_pages && st->chunks[step] == NULL && out->rest[step] == NULL &&
+		!indexed_step(st, step))
 	{
 		out->rest[step] = read_range(st, step, st->lo + out->pos, out->n);
 		if (out->rest[step] != NULL)
@@ -1673,6 +1810,7 @@ src_rescan(void *arg)
 	SrcState   *st = arg;
 
 	release_unit(st);
+	clear_spans(st);
 	st->one_unit = false;
 	st->stat_file = -1;
 	vpq_scan_rescan(st->scan, NULL, false, false, false, false);
@@ -1942,7 +2080,7 @@ src_aggregate(void *arg, int nreqs, const VexecSourceAgg *reqs, VexecSourceAggAn
 	int64		lo;
 	int64		hi;
 
-	if (st->unit >= 0 && st->pos < st->rows)
+	if (st->next_span < st->nspans || (st->unit >= 0 && st->pos < st->rows))
 		return false;			/* inside a unit: its rows come first */
 	if (st->unit >= 0)
 		release_unit(st);
@@ -1953,7 +2091,7 @@ src_aggregate(void *arg, int nreqs, const VexecSourceAgg *reqs, VexecSourceAggAn
 	if (hi >= 0)
 	{
 		/* a range of a row group's rows (PQ12), which its statistics do not tell of: read by next() */
-		begin_unit_rows(st, unit, lo, hi);
+		begin_unit_rows(st, unit, lo, hi, false);
 		return false;
 	}
 	if (st->listing->any_dead)
@@ -2186,6 +2324,15 @@ src_next_unit(void *arg, VexecSourceUnit *u)
 	int64		lo;
 	int64		hi;
 
+	if (st->next_span < st->nspans)
+	{
+		SrcPart    *span = &st->page_spans[st->next_span++];
+
+		begin_unit_rows(st, span->unit, span->lo, span->hi, true);
+		st->one_unit = true;
+		u->format = VEXEC_UNIT_CPU;
+		return true;
+	}
 	if (st->unit >= 0)
 		release_unit(st);
 	if (!claim_unit(st, &unit, &lo, &hi))
@@ -2196,7 +2343,7 @@ src_next_unit(void *arg, VexecSourceUnit *u)
 	if (hi >= 0)
 	{
 		/* a range of a row group's rows (PQ12, cut where no device reads): the CPU's */
-		begin_unit_rows(st, unit, lo, hi);
+		begin_unit_rows(st, unit, lo, hi, false);
 		st->one_unit = true;
 		u->format = VEXEC_UNIT_CPU;
 		return true;

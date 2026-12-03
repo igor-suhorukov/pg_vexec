@@ -519,6 +519,35 @@ vpq_pruner_active(VpqPruner *p)
 	return false;
 }
 
+static bool
+uses_column(PNode *n, AttrNumber attnum)
+{
+	ListCell   *lc;
+
+	if (!n)
+		return false;
+	if (n->kind == NODE_ATOM)
+		return n->atom->attnum == attnum;
+	foreach(lc, n->args)
+		if (uses_column(lfirst(lc), attnum))
+			return true;
+	return false;
+}
+
+bool
+vpq_pruner_uses_column(VpqPruner *p, AttrNumber attnum)
+{
+	ListCell   *lc;
+
+	if (uses_column(p->quals, attnum))
+		return true;
+	for (int i = 0; i < NKEYSETS; i++)
+		foreach(lc, p->keysets[i])
+			if (((Atom *) lfirst(lc))->attnum == attnum)
+				return true;
+	return false;
+}
+
 /* The stat's value against the atom's constant: <0, 0, >0 */
 static int
 compare(Atom *a, const VpqStat *s, Datum stat, Datum value)

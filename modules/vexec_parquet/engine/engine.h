@@ -443,6 +443,17 @@ extern int	vpq_file_index(vpq_file *file, char **index, size_t *len);
 typedef struct vpq_range vpq_range;
 
 extern int	vpq_range_open(vpq_reader *reader, int rg, const int *cols, int ncols, vpq_range **range);
+/* Signed integer page bounds, valid until the reader's next index lookup. */
+typedef struct vpq_int_page
+{
+	int64_t first, end;
+	int64_t min, max;
+	bool all_null;
+} vpq_int_page;
+
+extern int vpq_reader_int_pages(vpq_reader *reader, int rg, int col, const vpq_int_page **pages, int *n);
+extern int vpq_reader_indexed_span(vpq_reader *reader, int rg, const int *cols, int ncols,
+								   int64_t lo, int64_t hi, vpq_chunk **out);
 extern int	vpq_range_read(vpq_range *range, int64_t lo, int64_t n, vpq_chunk **chunk);
 extern void vpq_range_close(vpq_range *range);
 
