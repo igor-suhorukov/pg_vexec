@@ -1,0 +1,106 @@
+name: Publish Docker image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+concurrency:
+  group: publish-image-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and test linux/${{ matrix.arch }}
+    if: ${{ !github.event.deleted && (github.event_name == 'push' || github.ref == 'refs/heads/main') }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      amd64: ${{ steps.push.outputs.amd64 }}
+      arm64: ${{ steps.push.outputs.arm64 }}
+      amd64-parquet: ${{ steps.push.outputs.amd64-parquet }}
+      arm64-parquet: ${{ steps.push.outputs.arm64-parquet }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image from the triggering commit
+        run: |
+          git archive "$GITHUB_SHA" | docker build --pull --platform "linux/$ARCH" \
+            --file docker/simple/Dockerfile.base \
+            --build-arg BASE_IMAGE=postgres:19-trixie \
+            --build-arg REVISION="$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag pg-vexec:ci -
+
+      - name: Build the Parquet image on the local base
+        run: |
+          git archive "$GITHUB_SHA" | docker build --platform "linux/$ARCH" \
+            --file docker/simple/Dockerfile.execparquet \
+            --build-arg BASE_IMAGE=pg-vexec:ci \
+            --build-arg REVISION="$GITHUB_SHA" \
+            --tag pg-vexec:ci-parquet -
+
+      - name: Start PostgreSQL and test both images
+        run: |
+          bash .github/scripts/test-image.sh pg-vexec:ci
+          bash .github/scripts/test-image.sh pg-vexec:ci-parquet vexec_parquet
+
+      - name: Push the tested architecture images
+        id: push
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for suffix in '' '-parquet'; do
+            ref="ghcr.io/${GITHUB_REPOSITORY,,}:sha-$GITHUB_SHA$suffix-$ARCH"
+            docker tag "pg-vexec:ci$suffix" "$ref"
+            docker push "$ref"
+            digest_ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref")
+            echo "$ARCH$suffix=$digest_ref" >> "$GITHUB_OUTPUT"
+          done
+
+  publish:
+    name: Publish multi-platform tags
+    needs: build
+    strategy:
+      matrix:
+        suffix: ['', '-parquet']
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: Publish both architectures under the shared tags
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUFFIX: ${{ matrix.suffix }}
+          AMD64_IMAGE: ${{ needs.build.outputs[format('amd64{0}', matrix.suffix)] }}
+          ARM64_IMAGE: ${{ needs.build.outputs[format('arm64{0}', matrix.suffix)] }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tags=(--tag "$image:sha-$GITHUB_SHA$SUFFIX")
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tags+=(--tag "$image:$GITHUB_REF_NAME$SUFFIX")
+          else
+            tags+=(--tag "$image:19$SUFFIX" --tag "$image:latest$SUFFIX")
+          fi
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create "${tags[@]}" "$AMD64_IMAGE" "$ARM64_IMAGE"

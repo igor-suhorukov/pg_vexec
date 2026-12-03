@@ -3,16 +3,18 @@
 # vexec_parquet on pg_vexec's image (docker/simple/Dockerfile.base): tables of Parquet
 # files, read and written by Apache Arrow C++.  Built from the commit the base
 # image says it holds, its pg_vexec.commit, so that vexec_parquet and the vexec
-# it runs beside are of one commit whatever the branch has moved to since.  It
-# takes no build context:
+# it runs beside are of one commit whatever the branch has moved to since.
+# The standalone build needs only this Dockerfile. GitHub Actions supplies the
+# same git archive and REVISION as for the base image.
 #
 #   docker build -t pg_vexec:19 - < docker/simple/Dockerfile.base
 #   docker build -t pg_vexec:19-parquet - < docker/simple/Dockerfile.execparquet
 #   docker run -d --name vexec -e POSTGRES_PASSWORD=<password> pg_vexec:19-parquet \
-#       -c shared_preload_libraries=vexec,vexec_parquet -c vexec.mode=auto
+#       -c vexec.mode=auto
 #
 #   BASE_IMAGE     Dockerfile.base's image: pg_vexec:19
 #   REPO           the repository holding its commit: this project's on GitHub
+#   REVISION       build from the supplied git archive, matching the base's commit
 #   ARROW_VERSION  26.0.0-1, as docker/Dockerfile.parquet's; the packages'
 #                  names, libarrow2600 and the others, carry its major version.
 #                  Each stage pins the libraries with it, not the -dev packages
@@ -38,7 +40,7 @@
 # too, and the module's Makefile gives C++20 and Arrow's flags to engine.o alone.
 #
 # The build stage (--target build) has the compilers, Arrow's headers and the
-# repository at /src; the image it ends in is the base with vexec_parquet and
+# source tree at /src; the image it ends in is the base with vexec_parquet and
 # what it loads.
 
 ARG BASE_IMAGE=pg_vexec:19
@@ -58,13 +60,19 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         "libarrow-dev=$ARROW_VERSION" "libparquet-dev=$ARROW_VERSION" "libarrow-s3-dev=$ARROW_VERSION" \
         "libarrow2600=$ARROW_VERSION" "libparquet2600=$ARROW_VERSION" "libarrow-s3-2600=$ARROW_VERSION"
+COPY . /build-context/
+ARG REVISION
 RUN pg_config="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
  && commit="$(cat "$("$pg_config" --sharedir)/pg_vexec.commit")" \
- && git init -q /src \
- && git -C /src remote add origin "$REPO" \
- && git -C /src fetch -q --depth 1 origin "$commit" \
- && git -C /src -c advice.detachedHead=false checkout -q FETCH_HEAD \
- && git -C /src log -1 --format='building %h %s' \
+ && if [ -n "$REVISION" ]; then \
+        test "$REVISION" = "$commit" && mv /build-context /src; \
+    else \
+        git init -q /src \
+        && git -C /src remote add origin "$REPO" \
+        && git -C /src fetch -q --depth 1 origin "$commit" \
+        && git -C /src -c advice.detachedHead=false checkout -q FETCH_HEAD \
+        && git -C /src log -1 --format='building %h %s'; \
+    fi \
  && make -C /src -j"$(nproc)" PG_CONFIG="$pg_config" EXTENSIONS=vexec_parquet with_llvm=no \
  && make -C /src PG_CONFIG="$pg_config" EXTENSIONS=vexec_parquet with_llvm=no DESTDIR=/out install
 
@@ -82,3 +90,6 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /
 RUN ! ldd "/usr/lib/postgresql/$PG_MAJOR/lib/vexec_parquet.so" | grep 'not found'
+RUN sed -Ei --follow-symlinks \
+        "s/^#?shared_preload_libraries[[:space:]]*=.*/shared_preload_libraries = 'vexec,vexec_pgvector,vexec_postgis,vexec_flight,vexec_parquet'/" \
+        "$(pg_config --sharedir)/postgresql.conf.sample"

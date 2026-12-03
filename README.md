@@ -149,6 +149,55 @@ modules/vexec_pgvector PG_CONFIG=...`), against the headers `vexec` installs
 under `$(pg_config --includedir-server)/extension/vexec`, where storage
 modules and packs built elsewhere find them too.
 
+### Docker image on GitHub Container Registry
+
+The base image preloads `vexec`, `vexec_pgvector`, `vexec_postgis` and
+`vexec_flight` on `postgres:19-trixie`. Each shared tag supports
+`linux/amd64` and `linux/arm64`. Docker selects the image for the host. To run it,
+export `POSTGRES_PASSWORD` in your shell and pass it to the container.
+
+```sh
+docker pull ghcr.io/igor-suhorukov/pg_vexec:19
+docker run -d --name vexec -e POSTGRES_PASSWORD ghcr.io/igor-suhorukov/pg_vexec:19 \
+    -c vexec.mode=auto
+docker exec -it vexec psql -U postgres
+```
+
+The `19-parquet` image also preloads `vexec_parquet` and includes the Apache
+Arrow C++ libraries for local files and S3. Enable the table access method
+in each database that uses Parquet.
+
+```sh
+docker run -d --name vexec-parquet -e POSTGRES_PASSWORD ghcr.io/igor-suhorukov/pg_vexec:19-parquet \
+    -c vexec.mode=auto
+# Once PostgreSQL is ready:
+docker exec vexec-parquet psql -U postgres -c 'CREATE EXTENSION vexec_parquet'
+```
+
+PostgreSQL writes the image's `shared_preload_libraries` setting when it
+initializes a data directory. For an existing data volume, add the desired
+modules to that cluster's `shared_preload_libraries` and restart PostgreSQL.
+The examples set `vexec.mode=auto` to enable the vectorized planner.
+
+The **Publish Docker image** workflow builds both variants on native AMD64
+and ARM64 runners. Each runner starts both images and checks that the Parquet
+variant can write and read a table. After the checks pass, the workflow
+publishes these multi-platform tags to `ghcr.io/<owner>/<repository>`.
+
+| Source | Base image tags | Parquet image tags |
+|---|---|---|
+| `main` | `19`, `latest` | `19-parquet`, `latest-parquet` |
+| Git release tag, e.g. `v1.2.3` | `v1.2.3` | `v1.2.3-parquet` |
+| Every published commit | `sha-<full-SHA>` | `sha-<full-SHA>-parquet` |
+
+To publish the current `main` manually, use
+**Actions → Publish Docker image → Run workflow** and select `main`.
+
+The workflow authenticates with the repository's built-in `GITHUB_TOKEN`
+and requests `packages: write`. GHCR creates new packages as private. To
+allow anonymous pulls, set the package visibility to **Public** after the
+first publication. [GitHub Container Registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+
 ### An image on Docker Hub's postgres
 
 `docker/simple/Dockerfile.base` builds those four extensions on vanilla
@@ -163,7 +212,7 @@ to follow PostgreSQL 19's minor releases.
 docker build -t pg_vexec:19 - < docker/simple/Dockerfile.base
 docker build -t pg_vexec:19 --build-arg REF=<branch or tag> --no-cache - < docker/simple/Dockerfile.base
 docker run -d --name vexec -e POSTGRES_PASSWORD=<password> pg_vexec:19 \
-    -c shared_preload_libraries=vexec -c vexec.mode=auto
+    -c vexec.mode=auto
 ```
 
 After a push, build with `--no-cache`: Docker otherwise keeps the clone it made
@@ -177,7 +226,7 @@ packages, which neither Debian trixie nor PGDG packages:
 ```sh
 docker build -t pg_vexec:19-parquet - < docker/simple/Dockerfile.execparquet
 docker run -d --name vexec -e POSTGRES_PASSWORD=<password> pg_vexec:19-parquet \
-    -c shared_preload_libraries=vexec,vexec_parquet -c vexec.mode=auto
+    -c vexec.mode=auto
 ```
 
 `docker/simple/Dockerfile.mergetree` adds to that image, instead, the extension
