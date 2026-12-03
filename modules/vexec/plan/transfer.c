@@ -10,6 +10,10 @@
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_type_d.h"
+#include "catalog/pg_statistic.h"
+#include "parser/analyze.h"
+#include "parser/parser.h"
+#include "utils/fmgroids.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
@@ -235,6 +239,107 @@ transfer_to_leaf(JoinGraph *g, int leaf, int anchor, int *parent)
 	g->query->hasSubLinks = true;
 }
 
+static bool
+repeated_key(JoinGraph *g, Var *key)
+{
+	RangeTblEntry *rte = rt_fetch(key->varno, g->query->rtable);
+	HeapTuple tuple = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(rte->relid),
+									 Int16GetDatum(key->varattno), BoolGetDatum(false));
+	double rows = g->rows[key->varno];
+	double distinct;
+	double nonnull;
+
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	distinct = ((Form_pg_statistic) GETSTRUCT(tuple))->stadistinct;
+	nonnull = rows * (1.0 - ((Form_pg_statistic) GETSTRUCT(tuple))->stanullfrac);
+	ReleaseSysCache(tuple);
+	if (distinct < 0)
+		distinct *= -rows;
+	return rows >= 256 && distinct > 0 && nonnull >= 4 * distinct;
+}
+
+/* The parser supplies the server version's grouping Vars, coercions and
+ * aggregate metadata. Both placeholder inputs are replaced by copies of the
+ * original range entries, including their permission checks and filters.
+ * The template contains only built-in types, operators and aggregates. */
+static Query *
+frequency_input(JoinGraph *g, Var *key)
+{
+	Query *input = makeNode(Query);
+	RangeTblRef *ref = makeNode(RangeTblRef);
+	RangeTblEntry *rte = copyObject(rt_fetch(key->varno, g->query->rtable));
+	RTEPermissionInfo *perm = getRTEPermissionInfo(g->query->rteperminfos, rte);
+	int map[GRAPH_LIMIT] = {0};
+
+	map[key->varno] = ref->rtindex = rte->perminfoindex = 1;
+	input->commandType = CMD_SELECT;
+	input->querySource = QSRC_ORIGINAL;
+	input->canSetTag = true;
+	input->rtable = list_make1(rte);
+	input->rteperminfos = list_make1(copyObject(perm));
+	input->jointree = makeFromExpr(list_make1(ref),
+		map_vars((Node *) make_ands_explicit(g->filters[key->varno]), map));
+	input->targetList = list_make1(makeTargetEntry((Expr *) map_vars((Node *) key, map), 1, pstrdup("k"), false));
+	return input;
+}
+
+static void
+frequency_count(Query *q, JoinGraph *g)
+{
+	TargetEntry *target;
+	Aggref *count;
+	OpExpr *edge = NULL;
+	Var *keys[2];
+	const char *type;
+	char *sql;
+	RawStmt *raw;
+	ParseState *state;
+	Query *replacement;
+
+	if (!q->hasAggs || list_length(q->targetList) != 1 || q->groupClause || q->groupingSets ||
+		q->havingQual || q->windowClause || q->distinctClause || q->sortClause || q->limitCount ||
+		q->limitOffset || q->hasTargetSRFs || q->hasGroupRTE || q->constraintDeps)
+		return;
+	target = linitial_node(TargetEntry, q->targetList);
+	if (target->resjunk || !IsA(target->expr, Aggref))
+		return;
+	count = (Aggref *) target->expr;
+	if (count->aggfnoid != F_COUNT_ || !count->aggstar || count->aggfilter ||
+		count->aggdistinct || count->aggorder || count->aggargtypes)
+		return;
+	for (int a = 1; !edge && a < GRAPH_LIMIT; a++)
+		for (int b = a+1; !edge && b < GRAPH_LIMIT; b++)
+			edge = g->edge[a][b];
+	if (!edge)
+		return;
+	keys[0] = linitial_node(Var, edge->args);
+	keys[1] = lsecond_node(Var, edge->args);
+	if (!repeated_key(g, keys[0]) || !repeated_key(g, keys[1]))
+		return;
+	type = keys[0]->vartype == INT2OID ? "int2" : keys[0]->vartype == INT4OID ? "int4" : "int8";
+	sql = psprintf("SELECT COALESCE(pg_catalog.sum(l.n::pg_catalog.numeric OPERATOR(pg_catalog.*) "
+				   "r.n::pg_catalog.numeric),0)::pg_catalog.int8 "
+				   "FROM (SELECT k,pg_catalog.count(*) AS n FROM (SELECT 0::pg_catalog.%s AS k) inp GROUP BY k) l "
+				   "JOIN (SELECT k,pg_catalog.count(*) AS n FROM (SELECT 0::pg_catalog.%s AS k) inp GROUP BY k) r "
+				   "ON l.k OPERATOR(pg_catalog.=) r.k", type, type);
+	raw = linitial_node(RawStmt, raw_parser(sql, RAW_PARSE_DEFAULT));
+	state = make_parsestate(NULL);
+	state->p_sourcetext = sql;
+	replacement = transformStmt(state, raw->stmt);
+	free_parsestate(state);
+	for (int i = 0; i < 2; i++)
+	{
+		Query *grouped = rt_fetch(i+1, replacement->rtable)->subquery;
+
+		rt_fetch(1, grouped->rtable)->subquery = frequency_input(g, keys[i]);
+	}
+	target->expr = linitial_node(TargetEntry, replacement->targetList)->expr;
+	q->rtable = replacement->rtable;
+	q->rteperminfos = replacement->rteperminfos;
+	q->jointree = replacement->jointree;
+}
+
 void
 vexec_transfer_predicates(Query *q)
 {
@@ -243,8 +348,13 @@ vexec_transfer_predicates(Query *q)
 	int tail = 0;
 	int anchor = 0;
 
-	if (list_length(q->rtable) < 3 || !join_graph(q, &g) || g.nrels < 3)
+	if (list_length(q->rtable) < 2 || !join_graph(q, &g))
 		return;
+	if (g.nrels == 2)
+	{
+		frequency_count(q, &g);
+		return;
+	}
 	for (int i = 1; i < GRAPH_LIMIT; i++)
 		if (g.filters[i] && (!anchor || g.rows[i] < g.rows[anchor]))
 			anchor = i;

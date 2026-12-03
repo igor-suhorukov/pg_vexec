@@ -1175,3 +1175,26 @@ BEGIN
   THEN RAISE EXCEPTION 'transfer changed join multiplicity'; END IF;
 END $$;
 ROLLBACK;
+-- Multiply group frequencies for duplicate-heavy exact count joins.
+BEGIN;
+CREATE TEMP TABLE freq_l AS SELECT i%11 AS k,i AS v FROM generate_series(1,1000) i;
+CREATE TEMP TABLE freq_r AS SELECT i%13 AS k,i AS v FROM generate_series(1,1300) i;
+INSERT INTO freq_l VALUES (NULL,0),(NULL,0);
+INSERT INTO freq_r VALUES (NULL,0);
+ANALYZE freq_l;
+ANALYZE freq_r;
+SET LOCAL vexec.mode=off;
+CREATE TEMP TABLE freq_expected AS SELECT count(*) AS n FROM freq_l l JOIN freq_r r USING(k)
+  WHERE l.v>=15 AND r.v<860;
+SET LOCAL vexec.mode=force;
+DO $$
+DECLARE p json; n bigint;
+BEGIN
+  EXECUTE 'EXPLAIN (VERBOSE, FORMAT JSON) SELECT count(*) FROM freq_l JOIN freq_r USING(k)' INTO p;
+  IF regexp_count(p::text,'Group Key') < 2 THEN RAISE EXCEPTION 'missing frequency groups'; END IF;
+  SELECT count(*) INTO n FROM freq_l l JOIN freq_r r USING(k) WHERE l.v>=15 AND r.v<860;
+  IF n IS DISTINCT FROM (SELECT e.n FROM freq_expected e) THEN RAISE EXCEPTION 'frequency count differs'; END IF;
+  SELECT count(*) INTO n FROM freq_l l JOIN freq_r r USING(k) WHERE l.v<0;
+  IF n IS DISTINCT FROM 0 THEN RAISE EXCEPTION 'empty frequency count differs'; END IF;
+END $$;
+ROLLBACK;
