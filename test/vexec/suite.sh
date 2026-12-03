@@ -39,5 +39,8 @@ if [ -n "${RESULTS_DIR:-}" ]; then
 	cp "$D/log" "$RESULTS_DIR/server.log"
 fi
 [ $rc -ne 0 ] && [ -f "$BUILD/modules/vexec/regression.diffs" ] && head -200 "$BUILD/modules/vexec/regression.diffs"
+if [ "$rc" -eq 0 ]; then
+	PGHOST="$D/sock" PGUSER=postgres PGDATABASE=contrib_regression python3 "$here/metamorphic.py" || rc=1
+fi
 server_stop "$D"
 exit $rc
