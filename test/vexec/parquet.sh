@@ -49,7 +49,8 @@ import boto3, sys
 s3 = boto3.client('s3', endpoint_url='http://127.0.0.1:9000', region_name='us-east-1')
 if 'vpq-test' not in [b['Name'] for b in s3.list_buckets()['Buckets']]:
     s3.create_bucket(Bucket='vpq-test')
-s3.upload_file(sys.argv[1], 'vpq-test', 'bloom.parquet')" "$W/data/bloom.parquet"
+for name in ('bloom.parquet', 'page_bounds.parquet'):
+    s3.upload_file(sys.argv[1] + '/' + name, 'vpq-test', name)" "$W/data"
 }
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/vexec-parquet-XXXXXX")"

@@ -5,6 +5,19 @@ SET vexec_parquet.s3_endpoint = 'http://127.0.0.1:9000';
 SET vexec_parquet.s3_access_key_id = 'test';
 SET vexec_parquet.s3_secret_access_key = 'test';
 SET vexec_parquet.s3_region = 'us-east-1';
+CREATE TABLE s3pages (k int, v text) USING vexec_parquet WITH (location='s3://vpq-test/page_bounds.parquet');
+SET vexec.mode = force;
+SET vexec_parquet.s3_prefetch = off;
+CREATE TEMP TABLE unmerged AS SELECT k, v FROM s3pages WHERE k BETWEEN -900 AND 600;
+SET vexec_parquet.s3_prefetch = on;
+DO $$
+BEGIN
+  IF EXISTS (WITH got AS (SELECT k, v FROM s3pages WHERE k BETWEEN -900 AND 600)
+             (TABLE got EXCEPT ALL TABLE unmerged) UNION ALL (TABLE unmerged EXCEPT ALL TABLE got))
+     OR (SELECT count(*) FROM unmerged) <> 1500 THEN RAISE EXCEPTION 'coalesced range mismatch'; END IF;
+END $$;
+RESET vexec.mode;
+DROP TABLE s3pages;
 CREATE TABLE s3t (id int8, name text, v numeric(10,3)) USING vexec_parquet
 	WITH (storage = 's3://vpq-test/root', codec = 'lz4', row_group_rows = 10000);
 INSERT INTO s3t SELECT g, 'n' || g, g / 7.0 FROM generate_series(1, 50000) g;

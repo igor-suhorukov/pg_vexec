@@ -4807,8 +4807,95 @@ vpq_reader_int_pages(vpq_reader *reader, int rg, int col, const vpq_int_page **p
 	ENGINE_CATCH
 }
 
-extern "C" int
-vpq_reader_read_page(vpq_reader *reader, int rg, int col, int64_t row, vpq_chunk **chunk,
+namespace
+{
+// Immutable for the duration of one fetch, including parallel column readers.
+class PageRanges
+{
+	std::map<int64_t, std::shared_ptr<arrow::Buffer>> buffers;
+
+  public:
+	arrow::Status prepare(vpq_reader *r, int rg, const int *cols, int ncols, int64_t lo, int64_t hi)
+	{
+		if (!r->file->loc.s3 || !config.prefetch || !r->input || lo < 0 || hi <= lo ||
+			rg < 0 || rg >= r->md->num_row_groups())
+			return arrow::Status::OK();
+		auto index = r->reader->parquet_reader()->GetPageIndexReader();
+		auto group = index ? index->RowGroup(rg) : nullptr;
+		if (!group)
+			return arrow::Status::OK();
+		auto md = r->md->RowGroup(rg);
+		std::map<int64_t, int64_t> ranges;
+		for (int i = 0; i < ncols; ++i)
+		{
+			int leaf = reader_column(r, cols[i]);
+			if (leaf < 0)
+				continue;
+			auto offsets = group->GetOffsetIndex(leaf);
+			if (!offsets || offsets->page_locations().empty())
+				continue;
+			const auto &pages = offsets->page_locations();
+			auto cc = md->ColumnChunk(leaf);
+			if (cc->has_dictionary_page())
+				ranges[cc->dictionary_page_offset()] = pages.front().offset;
+			auto it = std::upper_bound(pages.begin(), pages.end(), lo,
+				[](int64_t row, const auto &page) { return row < page.first_row_index; });
+			if (it != pages.begin())
+				--it;
+			for (; it != pages.end() && it->first_row_index < hi; ++it)
+			{
+				if (it->offset < 0 || it->compressed_page_size <= 0 ||
+					it->offset > r->file->size - it->compressed_page_size)
+					return arrow::Status::Invalid("invalid Parquet page location");
+				ranges[it->offset] = it->offset + it->compressed_page_size;
+			}
+		}
+		// Small holes cost less than another ranged GET. Cap both a single
+		// request and the bytes held alongside the decoder's own buffers.
+		int64_t budget = 16 * 1024 * 1024;
+		for (auto it = ranges.begin(); it != ranges.end();)
+		{
+			auto start = it->first, end = it->second;
+			if (start < 0 || end < start || end > r->file->size)
+				return arrow::Status::Invalid("invalid Parquet page range");
+			++it;
+			bool merged = false;
+			while (it != ranges.end() && it->first >= end && it->first - end <= 65536 &&
+				   it->second >= it->first && it->second <= r->file->size &&
+				   it->second - start <= std::min<int64_t>(budget, 4 * 1024 * 1024))
+			{
+				end = it++->second;
+				merged = true;
+			}
+			if (merged)
+			{
+				ARROW_ASSIGN_OR_RAISE(auto data, r->input->ReadAt(start, end - start));
+				if (data->size() != end - start)
+					return arrow::Status::IOError("short coalesced Parquet read");
+				buffers.emplace(start, std::move(data));
+				budget -= end - start;
+			}
+		}
+		return arrow::Status::OK();
+	}
+
+	arrow::Result<std::shared_ptr<arrow::Buffer>> read(vpq_reader *r, int64_t offset, int64_t n) const
+	{
+		auto it = buffers.upper_bound(offset);
+		if (it != buffers.begin())
+		{
+			--it;
+			auto relative = offset - it->first;
+			if (relative <= it->second->size() - n)
+				return arrow::SliceBuffer(it->second, relative, n);
+		}
+		return r->input->ReadAt(offset, n);
+	}
+};
+}
+
+static int
+read_page(const PageRanges &ranges, vpq_reader *reader, int rg, int col, int64_t row, vpq_chunk **chunk,
 					 int64_t *first, int64_t *nrows, bool *indexed)
 {
 	ENGINE_TRY
@@ -4861,13 +4948,13 @@ vpq_reader_read_page(vpq_reader *reader, int rg, int col, int64_t row, vpq_chunk
 
 				if (doff <= 0 || doff >= locs[0].offset)
 					return VPQ_NOT_FOUND;
-				ASSIGN_OR_FAIL(std::shared_ptr<arrow::Buffer> dict, reader->input->ReadAt(doff, locs[0].offset - doff));
+				ASSIGN_OR_FAIL(std::shared_ptr<arrow::Buffer> dict, ranges.read(reader, doff, locs[0].offset - doff));
 				if (dict->size() != locs[0].offset - doff)
 					return fail("a dictionary page read short");
 				parts.push_back(dict);
 			}
 			ASSIGN_OR_FAIL(std::shared_ptr<arrow::Buffer> page,
-						   reader->input->ReadAt(locs[p].offset, locs[p].compressed_page_size));
+						   ranges.read(reader, locs[p].offset, locs[p].compressed_page_size));
 			if (page->size() != locs[p].compressed_page_size)
 				return fail("a data page read short");
 			parts.push_back(page);
@@ -4963,6 +5050,20 @@ vpq_reader_read_page(vpq_reader *reader, int rg, int col, int64_t row, vpq_chunk
 	ENGINE_CATCH
 }
 
+extern "C" int
+vpq_reader_read_page(vpq_reader *r, int rg, int col, int64_t row, vpq_chunk **chunk,
+					 int64_t *first, int64_t *rows, bool *indexed)
+{
+	ENGINE_TRY
+	{
+		PageRanges ranges;
+		if (row >= 0 && row < INT64_MAX)
+			CHECK_OK(ranges.prepare(r, rg, &col, 1, row, row + 1));
+		return read_page(ranges, r, rg, col, row, chunk, first, rows, indexed);
+	}
+	ENGINE_CATCH
+}
+
 namespace
 {
 
@@ -4982,6 +5083,8 @@ vpq_reader_indexed_span(vpq_reader *r, int rg, const int *cols, int ncols,
 	{
 		auto result = std::make_unique<vpq_chunk>();
 		*out = nullptr;
+		PageRanges ranges;
+		CHECK_OK(ranges.prepare(r, rg, cols, ncols, lo, hi));
 		result->rows = hi - lo;
 		for (int i = 0; i < ncols; i++)
 		{
@@ -4994,7 +5097,7 @@ vpq_reader_indexed_span(vpq_reader *r, int rg, const int *cols, int ncols,
 				vpq_chunk *raw = nullptr;
 				int64_t first, rows;
 				bool indexed;
-				int rc = vpq_reader_read_page(r, rg, cols[i], pos, &raw, &first, &rows, &indexed);
+				int rc = read_page(ranges, r, rg, cols[i], pos, &raw, &first, &rows, &indexed);
 				std::unique_ptr<vpq_chunk> chunk(raw);
 				if (rc != VPQ_OK)
 					return rc;
@@ -5031,6 +5134,9 @@ vpq_reader_read_pages(vpq_reader *reader, int rg, int n, const int *cols, int64_
 	ENGINE_TRY
 	{
 		std::vector<std::string> errs(n);
+		PageRanges ranges;
+		if (row >= 0 && row < INT64_MAX)
+			CHECK_OK(ranges.prepare(reader, rg, cols, n, row, row + 1));
 
 		for (int i = 0; i < n; i++)
 			chunks[i] = nullptr;
@@ -5050,7 +5156,7 @@ vpq_reader_read_pages(vpq_reader *reader, int rg, int n, const int *cols, int64_
 		/* OT4: the backend waits for the threads' reads under VPQ_WAIT_FETCH */
 		WaitScope	fetch_wait(VPQ_WAIT_FETCH);
 		arrow::Status st = arrow::internal::ParallelFor(n, [&](int i) {
-			rcs[i] = vpq_reader_read_page(reader, rg, cols[i], row, &chunks[i], &firsts[i], &nrows[i], &indexed[i]);
+			rcs[i] = read_page(ranges, reader, rg, cols[i], row, &chunks[i], &firsts[i], &nrows[i], &indexed[i]);
 			if (rcs[i] == VPQ_ERROR)
 				errs[i] = vpq_error();
 			return arrow::Status::OK();
