@@ -1161,3 +1161,21 @@ BEGIN
   THEN RAISE EXCEPTION 'outlier lost a group'; END IF;
 END $$;
 ROLLBACK;
+-- A bounded frame crosses input batches and restarts at NULL-safe partition boundaries.
+BEGIN;
+CREATE TEMP TABLE sliding_input AS SELECT i, i/3200 AS g, nullif(i%13,0) AS x FROM generate_series(1,12000)i;
+SET LOCAL vexec.mode=off;
+CREATE TEMP TABLE window_ref AS SELECT i, count(x) OVER w, sum(x) OVER w, count(*) OVER w AS rows
+  FROM sliding_input WINDOW w AS (PARTITION BY g ORDER BY i ROWS 63 PRECEDING);
+SET LOCAL vexec.mode=force;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (VERBOSE,FORMAT JSON) SELECT sum(x) OVER (ORDER BY i ROWS 63 PRECEDING) FROM sliding_input' INTO p;
+  IF p::text NOT LIKE '%Window Frame Rows%' THEN RAISE EXCEPTION 'missing bounded window'; END IF;
+  IF EXISTS (WITH got AS (SELECT i,count(x) OVER w,sum(x) OVER w,count(*) OVER w AS rows FROM sliding_input
+                           WINDOW w AS (PARTITION BY g ORDER BY i ROWS 63 PRECEDING))
+             (TABLE got EXCEPT ALL TABLE window_ref) UNION ALL (TABLE window_ref EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'bounded window differs'; END IF;
+END $$;
+ROLLBACK;

@@ -6,6 +6,8 @@
 #include "catalog/pg_type_d.h"
 #include "commands/explain_format.h"
 #include "executor/executor.h"
+#include "miscadmin.h"
+#include "utils/memutils.h"
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -21,6 +23,16 @@
 #include "exec/exec.h"
 #include "plan/plan.h"
 
+typedef struct StreamAggregate
+{
+	Oid			function;
+	AttrNumber	argument;
+	int64		sum;
+	int64		count;
+	int32	   *values;
+	bool	   *present;
+} StreamAggregate;
+
 typedef struct StreamState
 {
 	CustomScanState css;
@@ -32,6 +44,8 @@ typedef struct StreamState
 	Datum	   *previous;
 	bool	   *nulls;
 	List	   *outputs;
+	int			width;
+	StreamAggregate *aggs;
 } StreamState;
 
 static Plan *
@@ -41,12 +55,14 @@ stream_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *tlist,
 	CustomScan *scan = makeNode(CustomScan);
 	Plan	   *child = linitial(children);
 	List	   *outputs = NIL;
+	List	   *functions = NIL;
+	List	   *arguments = NIL;
 	List	   *keys = NIL;
 	List	   *equal = NIL;
 	List	   *collations = NIL;
 	ListCell   *lc;
 
-	foreach(lc, path->custom_private)
+	foreach(lc, (List *) linitial(path->custom_private))
 	{
 		SortGroupClause *group = lfirst(lc);
 		TargetEntry *tle = get_sortgroupref_tle(group->tleSortGroupRef, child->targetlist);
@@ -60,15 +76,21 @@ stream_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *tlist,
 		Expr	   *e = lfirst(lc);
 		TargetEntry *input = tlist_member(e, child->targetlist);
 
-		if (!input && !IsA(e, WindowFunc))
-			elog(ERROR, "streaming window input missing from child");
+		WindowFunc *w = input ? NULL : (WindowFunc *) e;
+		TargetEntry *arg = w && w->args ? tlist_member(linitial(w->args), child->targetlist) : NULL;
+
+		if (w && w->args && !arg)
+			elog(ERROR, "streaming window argument missing from input");
+		functions = lappend_oid(functions, w ? w->winfnoid : InvalidOid);
+		arguments = lappend_int(arguments, arg ? arg->resno : 0);
 		outputs = lappend_int(outputs, input ? input->resno : 0);
 		scan->custom_scan_tlist = lappend(scan->custom_scan_tlist,
 			makeTargetEntry(copyObject(e), list_length(outputs), NULL, false));
 	}
 	scan->scan.plan.targetlist = tlist;
 	scan->scan.plan.lefttree = child;
-	scan->custom_private = list_make4(keys, equal, collations, outputs);
+	scan->custom_private = list_make5(keys, equal, collations, outputs,
+		list_make3(functions, arguments, lsecond(path->custom_private)));
 	scan->methods = vexec_stream_window_methods();
 	return &scan->scan.plan;
 }
@@ -98,9 +120,18 @@ vexec_stream_window_finish(CustomScan *scan)
 		{
 			Aggref	   *count = makeNode(Aggref);
 
-			count->aggfnoid = F_COUNT_;
+			WindowFunc *w = (WindowFunc *) tle->expr;
+			int arg = list_nth_int(lsecond((List *) list_nth(scan->custom_private, 4)), foreach_current_index(lc));
+
+			count->aggfnoid = w->winfnoid;
+			if (arg)
+			{
+				Var *v = makeVarFromTargetEntry(OUTER_VAR, get_tle_by_resno(scan->scan.plan.lefttree->targetlist, arg));
+				count->args = list_make1(makeTargetEntry((Expr *) v, 1, NULL, false));
+				count->aggargtypes = list_make1_oid(v->vartype);
+			}
 			count->aggtype = INT8OID;
-			count->aggstar = true;
+			count->aggstar = w->winstar;
 			count->aggkind = AGGKIND_NORMAL;
 			tle->expr = (Expr *) count;
 		}
@@ -112,27 +143,56 @@ static const CustomPathMethods stream_path = {
 };
 
 static bool
-streamable(WindowAggPath *wp)
+streamable(WindowAggPath *wp, int *width)
 {
 	WindowClause *win = wp->winclause;
-	int			frame = FRAMEOPTION_ROWS | FRAMEOPTION_START_UNBOUNDED_PRECEDING | FRAMEOPTION_END_CURRENT_ROW;
+	int			frame = FRAMEOPTION_ROWS | FRAMEOPTION_END_CURRENT_ROW;
+	int			nargs = 0;
 	bool		found = false;
 	ListCell   *lc;
 
-	if (wp->runCondition || wp->qual || win->startOffset || win->endOffset)
+	if (wp->runCondition || wp->qual || win->endOffset)
 		return false;
+	*width = 0;
+	if (win->startOffset)
+	{
+		Const *n = (Const *) win->startOffset;
+		int64 offset;
+
+		if (!IsA(n, Const) || n->constisnull || n->consttype != INT8OID ||
+			(win->frameOptions & (frame | FRAMEOPTION_START_OFFSET_PRECEDING)) !=
+			(frame | FRAMEOPTION_START_OFFSET_PRECEDING) || (win->frameOptions & FRAMEOPTION_EXCLUSION))
+			return false;
+		offset = DatumGetInt64(n->constvalue);
+		if (offset < 0 || offset >= PG_INT32_MAX)
+			return false;
+		*width = (int) offset + 1;
+	}
 	foreach(lc, wp->path.pathtarget->exprs)
 	{
 		WindowFunc *f = (WindowFunc *) lfirst(lc);
 
 		if (list_member(wp->subpath->pathtarget->exprs, f))
 			continue;
-		if (!IsA(f, WindowFunc) || f->winref != win->winref || f->aggfilter || f->args)
+		if (!IsA(f, WindowFunc) || f->winref != win->winref || f->aggfilter)
 			return false;
-		if (f->winfnoid != F_ROW_NUMBER &&
-			(f->winfnoid != F_COUNT_ || !f->winstar || (win->frameOptions & frame) != frame ||
-			 (win->frameOptions & FRAMEOPTION_EXCLUSION)))
-			return false;
+		if (f->winfnoid != F_ROW_NUMBER)
+		{
+			if ((win->frameOptions & frame) != frame || (win->frameOptions & FRAMEOPTION_EXCLUSION) ||
+				(!*width && !(win->frameOptions & FRAMEOPTION_START_UNBOUNDED_PRECEDING)))
+				return false;
+			if (f->winfnoid != F_COUNT_ || !f->winstar)
+			{
+				if ((f->winfnoid != F_COUNT_ANY && f->winfnoid != F_SUM_INT4) ||
+					(f->winfnoid == F_SUM_INT4 && (!*width || (Size) *width > MaxAllocSize / sizeof(int32))) ||
+					(Size) *width > MaxAllocSize / sizeof(bool) ||
+					list_length(f->args) != 1 || !IsA(linitial(f->args), Var) ||
+					!list_member(wp->subpath->pathtarget->exprs, linitial(f->args)))
+					return false;
+				if (++nargs * (int64) *width * (sizeof(int32) + sizeof(bool)) > work_mem * INT64CONST(1024))
+					return false;
+			}
+		}
 		found = true;
 	}
 	foreach(lc, win->partitionClause)
@@ -167,8 +227,9 @@ vexec_consider_stream_window(RelOptInfo *rel, VexecPlanState *ps)
 	{
 		WindowAggPath *wp = lfirst(lc);
 		CustomPath *p;
+		int width;
 
-		if (!IsA(wp, WindowAggPath) || !streamable(wp))
+		if (!IsA(wp, WindowAggPath) || !streamable(wp, &width))
 			continue;
 		p = makeNode(CustomPath);
 		p->path.pathtype = T_CustomScan;
@@ -181,7 +242,7 @@ vexec_consider_stream_window(RelOptInfo *rel, VexecPlanState *ps)
 		p->path.total_cost = wp->subpath->total_cost + cpu_operator_cost *
 			(1 + list_length(wp->winclause->partitionClause)) * wp->path.rows;
 		p->custom_paths = list_make1(wp->subpath);
-		p->custom_private = wp->winclause->partitionClause;
+		p->custom_private = list_make2(wp->winclause->partitionClause, makeInteger(width));
 		p->methods = &stream_path;
 		paths = lappend(paths, p);
 	}
@@ -197,10 +258,25 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 	StreamState *s = (StreamState *) css;
 	List	   *priv = ((CustomScan *) css->ss.ps.plan)->custom_private;
 	List	   *keys = linitial(priv);
+	List	   *spec = list_nth(priv, 4);
 
 	outerPlanState(css) = ExecInitNode(outerPlan(css->ss.ps.plan), estate, flags);
 	s->nkeys = list_length(keys);
 	s->outputs = lfourth(priv);
+	s->width = intVal(lthird(spec));
+	s->aggs = palloc0(sizeof(StreamAggregate) * list_length(s->outputs));
+	for (int i = 0; i < list_length(s->outputs); i++)
+	{
+		StreamAggregate *a = &s->aggs[i];
+		a->function = list_nth_oid(linitial(spec), i);
+		a->argument = list_nth_int(lsecond(spec), i);
+		if (s->width && a->argument)
+		{
+			a->present = palloc0(sizeof(bool) * s->width);
+			if (a->function == F_SUM_INT4)
+				a->values = palloc0(sizeof(int32) * s->width);
+		}
+	}
 	s->keys = palloc(sizeof(AttrNumber) * Max(s->nkeys, 1));
 	s->equal = palloc(sizeof(FmgrInfo) * Max(s->nkeys, 1));
 	s->collations = palloc(sizeof(Oid) * Max(s->nkeys, 1));
@@ -246,7 +322,44 @@ stream_exec(CustomScanState *css)
 		int			attno = lfirst_int(lc);
 
 		scan->tts_isnull[i] = false;
-		scan->tts_values[i] = attno ? slot_getattr(slot, attno, &scan->tts_isnull[i]) : Int64GetDatum(s->position);
+		if (attno)
+			scan->tts_values[i] = slot_getattr(slot, attno, &scan->tts_isnull[i]);
+		else
+		{
+			StreamAggregate *a = &s->aggs[i];
+			int64 result = s->position;
+
+			if (a->argument)
+			{
+				bool isnull;
+				Datum v = slot_getattr(slot, a->argument, &isnull);
+				int at = s->width ? (s->position - 1) % s->width : 0;
+				int32 value = !isnull && a->function == F_SUM_INT4 ? DatumGetInt32(v) : 0;
+
+				if (!same)
+					a->sum = a->count = 0;
+				if (s->width && s->position > s->width && a->present[at])
+				{
+					a->count--;
+					if (a->values)
+						a->sum -= a->values[at];
+				}
+				if (s->width)
+				{
+					a->present[at] = !isnull;
+					if (a->values)
+						a->values[at] = value;
+				}
+				a->count += !isnull;
+				/* A bounded frame holds at most INT32_MAX int4 values. */
+				a->sum += value;
+				result = a->function == F_SUM_INT4 ? a->sum : a->count;
+				scan->tts_isnull[i] = a->function == F_SUM_INT4 && !a->count;
+			}
+			else if (a->function == F_COUNT_ && s->width)
+				result = Min(s->position, s->width);
+			scan->tts_values[i] = Int64GetDatum(result);
+		}
 	}
 	ExecStoreVirtualTuple(scan);
 	ec->ecxt_scantuple = scan;
@@ -271,7 +384,11 @@ stream_end(CustomScanState *css)
 static void
 stream_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 {
-	ExplainPropertyText("Calculation", "running row count within each partition", es);
+	StreamState *s = (StreamState *) css;
+	if (s->width)
+		ExplainPropertyInteger("Window Frame Rows", NULL, s->width, es);
+	else
+		ExplainPropertyText("Calculation", "running aggregates within each partition", es);
 }
 
 static const CustomExecMethods stream_exec_methods = {
