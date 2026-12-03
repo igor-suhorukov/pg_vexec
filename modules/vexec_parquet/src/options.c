@@ -87,6 +87,7 @@ typedef struct OptionName
 
 static const OptionName option_names[] = {
 	{"location", true},
+	{"hive_partitioning", true},
 	{"storage", false},
 	{"codec", false},
 	{"compression_level", false},
@@ -228,7 +229,7 @@ validate_options(List *defs, bool creating, bool *external)
 			if (strcmp(option_names[i].name, def->defname) == 0)
 			{
 				if (option_names[i].external)
-					has_location = true;
+					has_location |= strcmp(def->defname, "location") == 0;
 				else
 					has_own = true;
 			}
@@ -243,6 +244,8 @@ validate_options(List *defs, bool creating, bool *external)
 						 errdetail("Only roles with privileges of the \"%s\" role may read files of the server.",
 								   "pg_read_server_files")));
 		}
+		else if (strcmp(def->defname, "hive_partitioning") == 0)
+			(void) defGetBoolean(def);
 		else if (strcmp(def->defname, "storage") == 0)
 		{
 			check_location(def_string(def), "storage");
@@ -291,6 +294,8 @@ apply_option(VpqOptions *opts, const char *name, const char *value)
 {
 	if (strcmp(name, "location") == 0)
 		opts->location = pstrdup(value);
+	else if (strcmp(name, "hive_partitioning") == 0)
+		(void) parse_bool(value, &opts->hive_partitioning);
 	else if (strcmp(name, "storage") == 0)
 		opts->storage = pstrdup(value);
 	else if (strcmp(name, "codec") == 0)
@@ -775,6 +780,7 @@ vpq_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTre
 	bool		outermost = (utility_depth == 0);
 	List	   *after_strip = NIL;
 	List	   *external_checks = NIL;
+	RangeVar   *hive_check = NULL;
 
 	if (IsA(parsetree, CreateStmt))
 	{
@@ -789,8 +795,24 @@ vpq_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTre
 			/* a partition of a partitioned table of ours is ours by its parent's AM */
 			if (ours != NIL || am_is_ours(stmt->accessMethod))
 			{
+				bool hive_leaf = false;
+				ListCell *lc;
+
 				validate_options(ours, true, &external);
-				if (external && (stmt->partspec != NULL || stmt->partbound != NULL))
+				foreach(lc, ours)
+				{
+					DefElem *opt = lfirst_node(DefElem, lc);
+
+					if (strcmp(opt->defname, "hive_partitioning") == 0)
+						hive_leaf = defGetBoolean(opt);
+				}
+				if (hive_leaf)
+				{
+					if (!external || !stmt->partbound || stmt->partspec)
+						ereport(ERROR, (errmsg("hive_partitioning requires an external leaf partition")));
+					hive_check = stmt->relation;
+				}
+				if (external && (stmt->partspec != NULL || (stmt->partbound != NULL && !hive_leaf)))
 					ereport(ERROR,
 							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							 errmsg("a vexec_parquet table that reads files cannot be partitioned or a partition")));
@@ -1011,6 +1033,11 @@ vpq_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTre
 		pending_create = false;
 	}
 
+	if (hive_check)
+	{
+		CommandCounterIncrement();
+		external_checks = lappend_oid(external_checks, RangeVarGetRelid(hive_check, NoLock, false));
+	}
 	if (external_checks != NIL)
 	{
 		ListCell   *lc;
@@ -1085,7 +1112,10 @@ vpq_object_access(ObjectAccessType access, Oid classId, Oid objectId, int subId,
 				PG_TRY();
 				{
 					if (opts.location != NULL)
-						vpq_external_check(rel);
+					{
+						if (!opts.hive_partitioning)
+							vpq_external_check(rel);
+					}
 					else
 						(void) vpq_table(rel);
 				}

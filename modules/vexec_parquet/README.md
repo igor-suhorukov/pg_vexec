@@ -467,3 +467,12 @@ The leg (`test/vexec/parquet.sh`):
 ## Licence
 
 Apache-2.0, as Apache Arrow C++ is.
+
+For a Hive dataset such as `/data/events/year=2026/month=12/*.parquet`,
+create its parent with `PARTITION BY LIST (year)`, including both directory
+keys in the schema. Run `CALL vexec_parquet.refresh_hive('events', '/data/events',
+ARRAY['year','month']::name[])` to register the directories and again after
+adding partitions. PostgreSQL prunes the registered partitions. Their typed
+partition bounds supply the directory columns. Row identity is the usual
+partitioned-table pair `(tableoid, ctid)`. For S3 use the endpoint GUC and an
+`s3://bucket/prefix` root.

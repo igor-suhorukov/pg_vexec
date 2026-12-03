@@ -226,3 +226,9 @@ indexed = pa.table({
 })
 pq.write_table(indexed, os.path.join(out, "page_bounds.parquet"), row_group_size=len(rows),
                write_page_index=True, use_dictionary=False, data_page_size=2048, write_batch_size=256)
+
+for year, month in [(2025, 12), (2026, 1), (2026, 12)]:
+    directory = os.path.join(out, "hive", f"y={year}", f"m={month}")
+    os.makedirs(directory, exist_ok=True)
+    pq.write_table(pa.table({"k": [month * 100 + i for i in range(8)]}),
+                   os.path.join(directory, "data.parquet"))

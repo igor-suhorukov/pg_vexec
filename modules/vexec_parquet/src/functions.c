@@ -47,6 +47,37 @@ check_file_access(void)
 						   "pg_read_server_files")));
 }
 
+PG_FUNCTION_INFO_V1(vexec_parquet_hive_paths);
+
+Datum
+vexec_parquet_hive_paths(PG_FUNCTION_ARGS)
+{
+	char *location = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	ReturnSetInfo *rs = (ReturnSetInfo *) fcinfo->resultinfo;
+	vpq_entry *entries = NULL;
+	int64 n = 0;
+	check_file_access();
+	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+	vpq_engine_ready();
+	VPQ_CHECK(vpq_list(location, &entries, &n), "listing Hive partitions");
+	PG_TRY();
+	{
+		for (int64 i = 0; i < n; ++i)
+		{
+			Datum value = CStringGetTextDatum(entries[i].path);
+			bool isnull = false;
+			tuplestore_putvalues(rs->setResult, rs->setDesc, &value, &isnull);
+			pfree(DatumGetPointer(value));
+		}
+	}
+	PG_FINALLY();
+	{
+		vpq_list_free(entries, n);
+	}
+	PG_END_TRY();
+	return (Datum) 0;
+}
+
 /* The first file a location names */
 static vpq_file *
 first_file(const char *location)

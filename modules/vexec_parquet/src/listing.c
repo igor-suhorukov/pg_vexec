@@ -654,6 +654,19 @@ ensure_stats(VpqTable *t, VpqFileEntry *f, AttrNumber attnum)
 	}
 	if (attnum < 1 || attnum > t->natts || f->stat_attnums[attnum - 1] != VPQ_STAT_UNREAD)
 		return;
+	if (t->cols[attnum-1].hive_key)
+	{
+		VpqColumn *col = &t->cols[attnum-1];
+		for (int g = 0; g < f->nunits; g++)
+		{
+			VpqStat *stat = &f->stats[g * t->natts + attnum - 1];
+			stat->nulls = col->missing_null ? f->unit_rows[g] : 0;
+			stat->has_minmax = !col->missing_null;
+			stat->min = stat->max = col->missing;
+		}
+		f->stat_attnums[attnum-1] = VPQ_STAT_READ;
+		return;
+	}
 	old = MemoryContextSwitchTo(cxt);
 	if (!t->external)
 	{

@@ -298,3 +298,22 @@ BEGIN
   THEN RAISE EXCEPTION 'expected two disjoint page ranges'; END IF;
 END $$;
 DROP TABLE page_bounds;
+-- Native LIST bounds supply Hive keys and prune unrelated directories.
+SELECT :'data' || '/hive' AS hive_dir \gset
+CREATE TABLE hive_root (k bigint, y int, m int) PARTITION BY LIST(y);
+CALL vexec_parquet.refresh_hive('hive_root', :'hive_dir', ARRAY['y','m']::name[]);
+CALL vexec_parquet.refresh_hive('hive_root', :'hive_dir', ARRAY['y','m']::name[]);
+CREATE TEMP TABLE hive_all AS SELECT tableoid AS rel,ctid AS tid,k,y,m FROM hive_root;
+DO $$
+DECLARE p json;
+BEGIN
+  IF (SELECT count(*) FROM hive_all) <> 24 OR
+     (SELECT count(*) FROM hive_root WHERE y=2026 AND m=12) <> 8
+  THEN RAISE EXCEPTION 'Hive rows differ'; END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT k FROM hive_root WHERE y=2026 AND m=12' INTO p;
+  IF p::text LIKE '%Append%' THEN RAISE EXCEPTION 'Hive partitions not pruned'; END IF;
+  IF EXISTS ((SELECT tableoid,ctid,k FROM hive_root WHERE y=2026 AND m=12)
+             EXCEPT ALL (SELECT rel,tid,k FROM hive_all WHERE y=2026 AND m=12))
+  THEN RAISE EXCEPTION 'Hive row identity changed'; END IF;
+END $$;
+DROP TABLE hive_root;

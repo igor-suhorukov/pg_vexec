@@ -139,6 +139,7 @@ extern void vpq_slot_set_xmax(TupleTableSlot *slot, TransactionId xmax);
  */
 typedef struct VpqOptions
 {
+	bool		hive_partitioning;
 	char	   *location;		/* external: where it reads */
 	char	   *storage;		/* own: the files' root, NULL for the default */
 	char	   *codec;			/* own: the next files' */
@@ -211,6 +212,7 @@ typedef struct VpqColumn
 	bool		json;
 	Datum		missing;		/* its value in a file that lacks it */
 	bool		missing_null;
+	bool		hive_key;
 	bool		recv;			/* PQ15: its type has a binary receive function */
 	int			geo;			/* PQ16: PostGIS's geometry or geography (VPQ_GEO_*), else VPQ_GEO_NONE */
 	Oid			elemtype;		/* PQ20: an array's element type, else InvalidOid */

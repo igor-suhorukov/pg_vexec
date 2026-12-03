@@ -31,6 +31,9 @@
 #include <limits.h>
 
 #include "access/xact.h"
+#include "access/table.h"
+#include "catalog/partition.h"
+#include "utils/partcache.h"
 #include "access/xlog.h"
 #include "catalog/pg_type.h"
 #include "common/relpath.h"
@@ -345,6 +348,51 @@ vpq_type_has_receive(Oid typid)
 	return has;
 }
 
+/* Read typed partition constants once. The same catalog bounds prune
+ * partitions before the planner asks a leaf for its Parquet listing. */
+static void
+hive_keys(VpqTable *t, Relation leaf)
+{
+	Oid child = RelationGetRelid(leaf);
+	while (true)
+	{
+		HeapTuple tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(child));
+		Datum datum;
+		PartitionBoundSpec *bound;
+		Relation parent;
+		PartitionKey key;
+		Const *value;
+		AttrNumber att;
+		VpqColumn *col;
+
+		if (!HeapTupleIsValid(tuple))
+			elog(ERROR, "partition disappeared");
+		if (!((Form_pg_class) GETSTRUCT(tuple))->relispartition)
+		{
+			ReleaseSysCache(tuple);
+			break;
+		}
+		datum = SysCacheGetAttrNotNull(RELOID, tuple, Anum_pg_class_relpartbound);
+		bound = castNode(PartitionBoundSpec, stringToNode(TextDatumGetCString(datum)));
+		ReleaseSysCache(tuple);
+		child = get_partition_parent(child, false);
+		parent = table_open(child, AccessShareLock);
+		key = RelationGetPartitionKey(parent);
+		if (bound->strategy != PARTITION_STRATEGY_LIST || bound->is_default ||
+			key->partnatts != 1 || key->partattrs[0] <= 0 || list_length(bound->listdatums) != 1)
+			ereport(ERROR, (errmsg("Hive partitions require a single LIST value per directory level")));
+		att = get_attnum(t->relid, NameStr(TupleDescAttr(RelationGetDescr(parent), key->partattrs[0]-1)->attname));
+		if (att < 1)
+			elog(ERROR, "Hive partition key missing from leaf");
+		value = linitial_node(Const, bound->listdatums);
+		col = &t->cols[att - 1];
+		col->hive_key = true;
+		col->missing_null = value->constisnull;
+		col->missing = value->constisnull ? (Datum) 0 : datumCopy(value->constvalue, col->typbyval, col->typlen);
+		table_close(parent, AccessShareLock);
+	}
+}
+
 static VpqTable *
 build_table(Relation rel, TupleDesc desc, MemoryContext parent)
 {
@@ -399,6 +447,8 @@ build_table(Relation rel, TupleDesc desc, MemoryContext parent)
 			c->missing = isnull ? (Datum) 0 : datumCopy(missing, c->typbyval, c->typlen);
 		}
 	}
+	if (t->external && t->opts.hive_partitioning && rel->rd_rel->relispartition)
+		hive_keys(t, rel);
 	MemoryContextSwitchTo(old);
 	return t;
 }

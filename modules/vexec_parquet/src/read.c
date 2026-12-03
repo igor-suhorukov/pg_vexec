@@ -407,6 +407,11 @@ vpq_read_col_setup(VpqTable *t, VpqColumn *col, vpq_file *file, VpqReadCol *rc, 
 	rc->col = col;
 	rc->fcol = -1;
 	rc->own = own;
+	if (col->hive_key)
+	{
+		rc->mode = VPQ_RM_MISSING;
+		return;
+	}
 	for (int i = 0; i < ncols; i++)
 	{
 		vpq_type	type;
