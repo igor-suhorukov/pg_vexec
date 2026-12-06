@@ -52,6 +52,7 @@
 #include "catalog/pg_class.h"
 #include "commands/explain_state.h"
 #include "nodes/makefuncs.h"
+#include "catalog/pg_am_d.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
@@ -354,6 +355,21 @@ source_estimate(RelOptInfo *rel, Relation relation, const VexecSourceRoutine *sr
 	else
 		src->estimate(relation, ActiveSnapshotSet() ? GetActiveSnapshot() : NULL, &spec,
 					  &est->rows, &est->bytes);
+}
+
+/* Cost one index candidate fetched through a registered table source. */
+Cost
+vexec_index_fetch_cost(PlannerInfo *root, RelOptInfo *rel, Bitmapset *attrs)
+{
+	Relation relation = table_open(planner_rt_fetch(rel->relid, root)->relid, NoLock);
+	const char *how;
+	const VexecSourceRoutine *src = vexec_source_for(relation, &how);
+	VexecSourceEstimate est = {0};
+
+	if (src && VEXEC_SOURCE_HAS(src, estimate_ex))
+		source_estimate(rel, relation, src, attrs, &est);
+	table_close(relation, NoLock);
+	return Max(est.fetch, 0);
 }
 
 /*
@@ -1061,6 +1077,50 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 	}
 }
 
+static int
+path_total_cmp(const ListCell *a, const ListCell *b)
+{
+	return compare_path_costs(lfirst(a), lfirst(b), TOTAL_COST);
+}
+
+/* Cost the table fetch in ordinary parameterized GiST paths too: a
+ * parallel nested loop can probe either side of the same spatial join.
+ * indextotalcost belongs to the index alone and is used by bitmap scans. */
+static void
+cost_gist_fetches(PlannerInfo *root, RelOptInfo *rel)
+{
+	ListCell *lc;
+	bool changed = false;
+
+	foreach(lc, rel->pathlist)
+	{
+		IndexPath *ip = lfirst(lc);
+		Bitmapset *attrs;
+		ListCell *ic;
+		Cost fetch;
+
+		if (!IsA(ip, IndexPath) || ip->path.pathtype != T_IndexScan ||
+			!ip->path.param_info || ip->indexinfo->relam != GIST_AM_OID ||
+			ip->indexclauses == NIL)
+			continue;
+		attrs = needed_attrs(rel);
+		foreach(ic, ip->indexclauses)
+		{
+			IndexClause *clause = lfirst_node(IndexClause, ic);
+
+			pull_varattnos((Node *) clause->rinfo->clause, rel->relid, &attrs);
+		}
+		fetch = vexec_index_fetch_cost(root, rel, attrs);
+		if (fetch > 0)
+		{
+			ip->path.total_cost += clamp_row_est(ip->indexselectivity * rel->tuples) * fetch;
+			changed = true;
+		}
+	}
+	if (changed)
+		list_sort(rel->pathlist, path_total_cmp);
+}
+
 static void
 vexec_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
 {
@@ -1069,7 +1129,12 @@ vexec_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEn
 	if (ps != NULL && rte->rtekind == RTE_FUNCTION)
 		vexec_consider_ingest(root, rel, rte, ps);
 	else if (ps != NULL)
+	{
+		if ((ps->mode == VEXEC_MODE_AUTO || ps->mode == VEXEC_MODE_FORCE) &&
+			rte->rtekind == RTE_RELATION && !rte->inh && rel->reloptkind == RELOPT_BASEREL)
+			cost_gist_fetches(root, rel);
 		consider_scan(root, rel, rti, rte, ps);
+	}
 
 	if (prev_set_rel_pathlist)
 		prev_set_rel_pathlist(root, rel, rti, rte);

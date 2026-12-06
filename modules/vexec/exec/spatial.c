@@ -317,6 +317,33 @@ extent_index_path(PlannerInfo *root, CustomPath *filtered, RelOptInfo *polygons,
 		filtered->custom_private = lappend(filtered->custom_private, chosen);
 }
 
+/* The parameterized index selectivity averages over all polygons. Runtime
+ * extent pruning concentrates the same candidate pairs in fewer probes.
+ * Keep the parent's IndexPath intact: other joins still see its own cost. */
+static IndexPath *
+extent_probe_cost(PlannerInfo *root, RelOptInfo *join, IndexPath *ip,
+				  RelOptInfo *points, RelOptInfo *polygons, double probes,
+				  RestrictInfo *qual)
+{
+	Bitmapset *attrs = bms_make_singleton(0 - FirstLowInvalidHeapAttributeNumber);
+	Cost fetch = vexec_index_fetch_cost(root, points, attrs);
+	double average, pairs, per_probe;
+	QualCost exact;
+	IndexPath *priced;
+
+	if (fetch <= 0)
+		return ip;
+	average = clamp_row_est(points->tuples * ip->indexselectivity);
+	pairs = Max(join->rows, polygons->rows * average);
+	per_probe = Min(points->tuples, pairs / probes);
+	cost_qual_eval_node(&exact, (Node *) qual, root);
+	priced = palloc(sizeof(*priced));
+	memcpy(priced, ip, sizeof(*priced));
+	priced->path.total_cost += Max(0.0, per_probe - average) *
+		(fetch + cpu_tuple_cost + exact.per_tuple);
+	return priced;
+}
+
 static void
 consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 				RelOptInfo *points, Var *polygon, Var *point, RestrictInfo *ri,
@@ -397,6 +424,7 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 		filtered->custom_paths = list_make2(poly_scan, point_scan);
 		filtered->custom_private = list_make3(polygon, point, predicate);
 		extent_index_path(root, filtered, polygons, polygon, restriction, bound.pack);
+		ip = extent_probe_cost(root, join, ip, points, polygons, filtered->path.rows, ri);
 		initial_cost_nestloop(root, &workspace, JOIN_INNER,
 							  PGS_NESTLOOP_PLAIN | PGS_CONSIDER_NONPARTIAL,
 							  &filtered->path, &ip->path, extra);
