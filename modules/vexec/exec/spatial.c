@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* A bounded, packed bounding-box tree for inner joins. The kernel pack
+/* A bounded, packed bounding-box tree for spatial joins. The kernel pack
  * supplies conservative boxes; the original SQL predicate decides matches. */
 #include "postgres.h"
 
@@ -48,13 +48,15 @@ typedef struct SpatialRow
 	pgoff_t		offset;
 	int			fileno;
 	uint32		len;
+	bool		matched;
 } SpatialRow;
 
 typedef struct SpatialState
 {
 	CustomScanState css;
 	VexecJoinBoxReader reader;
-	bool		strict;
+	bool		strict, anti, emitting;
+	int			next_unmatched, remaining;
 	AttrNumber	probe_key,
 				build_key;
 	TupleTableSlot *probe,
@@ -133,7 +135,8 @@ spatial_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *target,
 	scan->scan.plan.targetlist = target;
 	/* Keep the inexpensive overlap guard first, as in the native plan.
 	 * Only pairs for which the guard is true reach the exact predicate. */
-	scan->scan.plan.qual = list_length(keys) == 4 ?
+	scan->custom_private = lappend_int(scan->custom_private, intVal(llast(keys)));
+	scan->scan.plan.qual = lfourth(keys) ?
 		list_make2(lfourth(keys), lthird(keys)) : list_make1(lthird(keys));
 	scan->scan.plan.lefttree = linitial(children);
 	scan->scan.plan.righttree = lsecond(children);
@@ -419,16 +422,26 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	QualCost	test;
 	Cost		packing, traversal;
 	double		probes, hit_fraction;
-	double		spill_pages;
+	double		spill_pages, spill_reads;
 	double		blocks,
 				levels,
 				candidates;
 
 	if ((ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE) ||
-		type != JOIN_INNER || IS_GROUPED_REL(join) || join->lateral_relids ||
+		(type != JOIN_INNER && type != JOIN_ANTI) || IS_GROUPED_REL(join) || join->lateral_relids ||
 		root->parse->hasRowSecurity || extra->restrictlist == NIL ||
 		list_length(extra->restrictlist) > 2)
 		return;
+	/* An anti join may also carry post-join filters. Only its ON
+	 * conditions participate in deciding whether an outer row survives. */
+	if (type == JOIN_ANTI)
+	{
+		ListCell *lc;
+
+		foreach(lc, extra->restrictlist)
+			if (RINFO_IS_PUSHED_DOWN(lfirst_node(RestrictInfo, lc), join->relids))
+				return;
+	}
 	ri = linitial_node(RestrictInfo, extra->restrictlist);
 	if (list_length(extra->restrictlist) == 2)
 	{
@@ -481,9 +494,21 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 		!box_reader(predicate, guard))
 		return;
 
-	if (!guard)
+	if (!guard && type == JOIN_INNER)
 		consider_extent(root, join, outer, inner, a, b, ri, extra);
 
+	/* Pack a block of preserved outer rows for NOT EXISTS. A matched
+	 * bit then lives only as long as this block, even when estimates
+	 * understate the build size. Scan all inner rows before emitting it. */
+	if (type == JOIN_ANTI)
+	{
+		Var *tmp = a;
+
+		a = b;
+		b = tmp;
+		probe = inner->cheapest_total_path;
+		build = outer->cheapest_total_path;
+	}
 	blocks = Max(1, ceil(build->rows / block_capacity()));
 	levels = log2(Max(2.0, build->rows / blocks));
 	cost_qual_eval(&test, extra->restrictlist, root);
@@ -517,15 +542,16 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	path->path.total_cost = build->total_cost + blocks * probe->total_cost + test.startup +
 		packing + traversal +
 		candidates * (cpu_tuple_cost + test.per_tuple);
+	if (type == JOIN_ANTI)
+		path->path.startup_cost += probe->total_cost - probe->startup_cost + traversal / blocks;
+	spill_reads = candidates + (type == JOIN_ANTI ? join->rows : 0);
 	path->path.total_cost += seq_page_cost * spill_pages + random_page_cost *
-		(Min(spill_pages, candidates) + Max(0.0, candidates - spill_pages) *
+		(Min(spill_pages, spill_reads) + Max(0.0, spill_reads - spill_pages) *
 		 Max(0.0, 1.0 - effective_cache_size / Max(1.0, spill_pages)));
 	path->flags = CUSTOMPATH_SUPPORT_PROJECTION;
 	path->methods = &spatial_path;
 	path->custom_paths = list_make2(probe, build);
-	path->custom_private = list_make3(a, b, predicate);
-	if (guard)
-		path->custom_private = lappend(path->custom_private, guard);
+	path->custom_private = list_make5(a, b, predicate, guard, makeInteger(type));
 	add_path(join, &path->path);
 	ps->joins_built = true;
 }
@@ -639,7 +665,7 @@ load_block(SpatialState *s)
 		s->spill = NULL;
 	}
 	MemoryContextReset(s->tuples);
-	s->nrows = 0;
+	s->nrows = s->remaining = 0;
 	while (!s->build_done && s->nrows < s->capacity)
 	{
 		TupleTableSlot *slot = ExecProcNode(innerPlanState(&s->css));
@@ -658,7 +684,13 @@ load_block(SpatialState *s)
 		matchable = slot_box(s, slot, s->build_key, &row->box);
 		MemoryContextSwitchTo(old);
 		if (!matchable)
-			continue;
+		{
+			if (!s->anti)
+				continue;
+			row->box = (VexecBox2D){INFINITY, -INFINITY, INFINITY, -INFINITY};
+		}
+		s->remaining += matchable;
+		row->matched = false;
 		old = MemoryContextSwitchTo(s->tuples);
 		row->tuple = ExecCopySlotMinimalTuple(slot);
 		row->len = row->tuple->t_len;
@@ -704,6 +736,7 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 	s->strict = func_strict(f->funcid);
 	s->probe_key = linitial_int(scan->custom_private);
 	s->build_key = lsecond_int(scan->custom_private);
+	s->anti = lthird_int(scan->custom_private) == JOIN_ANTI;
 	s->build = ExecInitExtraTupleSlot(estate, ExecGetResultType(innerPlanState(css)), &TTSOpsMinimalTuple);
 	s->capacity = block_capacity();
 	while (max_leaves * LEAF_ROWS < s->capacity)
@@ -712,6 +745,44 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 	s->rows = palloc(sizeof(SpatialRow) * s->capacity);
 	s->hits = palloc(sizeof(int) * s->capacity);
 	s->tuples = AllocSetContextCreate(CurrentMemoryContext, "spatial join tuples", ALLOCSET_DEFAULT_SIZES);
+}
+
+static TupleTableSlot *
+spatial_tuple(SpatialState *s, SpatialRow *row, TupleTableSlot *probe)
+{
+	CustomScanState *css = &s->css;
+	TupleTableSlot *scan = css->ss.ss_ScanTupleSlot;
+	ExprContext *ec = css->ss.ps.ps_ExprContext;
+	int nprobe = ExecGetResultType(outerPlanState(css))->natts;
+
+	if (row->tuple)
+		ExecStoreMinimalTuple(row->tuple, s->build, false);
+	else
+	{
+		MinimalTuple tuple;
+
+		if (BufFileSeek(s->spill, row->fileno, row->offset, SEEK_SET) != 0)
+			ereport(ERROR, (errcode_for_file_access(),
+							errmsg("could not seek in spatial join temporary file")));
+		tuple = MemoryContextAlloc(s->build->tts_mcxt, row->len);
+		BufFileReadExact(s->spill, tuple, row->len);
+		ExecStoreMinimalTuple(tuple, s->build, true);
+	}
+	if (probe)
+		slot_getallattrs(probe);
+	slot_getallattrs(s->build);
+	ExecClearTuple(scan);
+	for (int i = 0; i < scan->tts_tupleDescriptor->natts; i++)
+	{
+		TupleTableSlot *src = i < nprobe ? probe : s->build;
+		int			k = i < nprobe ? i : i - nprobe;
+
+		scan->tts_isnull[i] = !src || src->tts_isnull[k];
+		scan->tts_values[i] = src ? src->tts_values[k] : (Datum) 0;
+	}
+	ExecStoreVirtualTuple(scan);
+	ec->ecxt_scantuple = scan;
+	return scan;
 }
 
 static TupleTableSlot *
@@ -731,48 +802,45 @@ spatial_exec(CustomScanState *css)
 		ResetExprContext(ec);
 		if (s->next_hit < s->nhits)
 		{
-			int			nprobe = s->probe->tts_tupleDescriptor->natts;
-			int			hit = s->hits[s->next_hit++];
+			SpatialRow *row = &s->rows[s->hits[s->next_hit++]];
 
-			SpatialRow *row = &s->rows[hit];
-
-			if (row->tuple)
-				ExecStoreMinimalTuple(row->tuple, s->build, false);
-			else
-			{
-				MinimalTuple tuple;
-
-				if (BufFileSeek(s->spill, row->fileno, row->offset, SEEK_SET) != 0)
-					ereport(ERROR, (errcode_for_file_access(),
-									errmsg("could not seek in spatial join temporary file")));
-				tuple = MemoryContextAlloc(s->build->tts_mcxt, row->len);
-				BufFileReadExact(s->spill, tuple, row->len);
-				ExecStoreMinimalTuple(tuple, s->build, true);
-			}
-			slot_getallattrs(s->probe);
-			slot_getallattrs(s->build);
-			ExecClearTuple(scan);
-			for (int i = 0; i < scan->tts_tupleDescriptor->natts; i++)
-			{
-				TupleTableSlot *src = i < nprobe ? s->probe : s->build;
-				int			k = i < nprobe ? i : i - nprobe;
-
-				scan->tts_values[i] = src->tts_values[k];
-				scan->tts_isnull[i] = src->tts_isnull[k];
-			}
-			ExecStoreVirtualTuple(scan);
-			ec->ecxt_scantuple = scan;
+			if (s->anti && row->matched)
+				continue;
+			scan = spatial_tuple(s, row, s->probe);
 			s->exact_tests++;
 			if (ExecQual(css->ss.ps.qual, ec))
-				return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo) : scan;
+			{
+				if (s->anti)
+				{
+					row->matched = true;
+					s->remaining--;
+				}
+				else
+					return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo) : scan;
+			}
 			continue;
+		}
+		if (s->emitting)
+		{
+			while (s->next_unmatched < s->nrows)
+			{
+				SpatialRow *row = &s->rows[s->next_unmatched++];
+
+				if (row->matched)
+					continue;
+				scan = spatial_tuple(s, row, NULL);
+				return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo) : scan;
+			}
+			s->emitting = false;
 		}
 		if (!s->block_ready && !load_block(s))
 			return NULL;
-		s->probe = ExecProcNode(outerPlanState(css));
+		s->probe = s->anti && !s->remaining ? NULL : ExecProcNode(outerPlanState(css));
 		if (TupIsNull(s->probe))
 		{
 			s->block_ready = false;
+			s->emitting = s->anti;
+			s->next_unmatched = 0;
 			continue;
 		}
 		s->next_hit = s->nhits = 0;
@@ -789,7 +857,7 @@ spatial_rescan(CustomScanState *css)
 {
 	SpatialState *s = (SpatialState *) css;
 
-	s->block_ready = s->probed = s->build_done = false;
+	s->emitting = s->block_ready = s->probed = s->build_done = false;
 	s->next_hit = s->nhits = 0;
 	if (!outerPlanState(css)->chgParam)
 		ExecReScan(outerPlanState(css));
@@ -815,6 +883,8 @@ spatial_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 {
 	SpatialState *s = (SpatialState *) css;
 
+	if (s->anti)
+		ExplainPropertyText("Join Type", "Anti", es);
 	if (es->analyze)
 	{
 		ExplainPropertyUInteger("Build Blocks", NULL, s->blocks_built, es);

@@ -145,3 +145,27 @@ END $$;
 SELECT * FROM pg_temp.count_strategy();
 SELECT NOT EXISTS ((TABLE per_cell EXCEPT ALL TABLE reference_counts)
   UNION ALL (TABLE reference_counts EXCEPT ALL TABLE per_cell)) AS counts_agree;
+-- Anti join packs the preserved side. Every outer row must survive an
+-- empty inner, including the duplicates and the NULL and empty geometries.
+CREATE TEMP TABLE anti_inner AS SELECT id,g,payload FROM regions;
+ANALYZE anti_inner;
+CREATE TEMP VIEW uncovered AS
+SELECT s.id,md5(s.payload) AS h FROM segments s WHERE NOT EXISTS (
+  SELECT FROM anti_inner b WHERE s.g && b.g AND ST_Intersects(b.g,s.g) AND b.id % 3 = 0);
+SET work_mem = '64kB';
+SET vexec.mode = off;
+CREATE TEMP TABLE anti_reference AS TABLE uncovered;
+SET vexec.mode = auto;
+CREATE FUNCTION pg_temp.anti_strategy(OUT anti boolean, OUT multiblock boolean)
+LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE uncovered' INTO p;
+  anti := jsonb_path_exists(p, '$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin" && @."Join Type" == "Anti")');
+  multiblock := jsonb_path_exists(p, '$.**."Build Blocks" ? (@ > 1)');
+END $$;
+SELECT * FROM pg_temp.anti_strategy();
+SELECT NOT EXISTS ((TABLE uncovered EXCEPT ALL TABLE anti_reference)
+  UNION ALL (TABLE anti_reference EXCEPT ALL TABLE uncovered)) AS anti_agrees;
+TRUNCATE anti_inner;
+SELECT (SELECT count(*) FROM uncovered) = (SELECT count(*) FROM segments) AS empty_inner_agrees;
