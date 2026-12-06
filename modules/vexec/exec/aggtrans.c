@@ -60,6 +60,7 @@
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "common/int.h"
+#include "port/pg_bitutils.h"
 #include "executor/execExpr.h"
 #include "executor/executor.h"
 #include "executor/nodeAgg.h"
@@ -289,6 +290,16 @@ setup_pertrans(AggStatePerTrans pertrans, AggState *aggstate, Aggref *aggref,
 	pertrans->sortstates = palloc0_array(Tuplesortstate *, 1);
 }
 
+/* Only PostgreSQL's built-in equality and count use this physical state. */
+bool
+vexec_int2_distinct(const Aggref *agg)
+{
+	return agg->aggfnoid == F_COUNT_ANY && agg->aggkind == AGGKIND_NORMAL &&
+		agg->aggorder == NIL && !agg->aggfilter && list_length(agg->aggargtypes) == 1 &&
+		linitial_oid(agg->aggargtypes) == INT2OID && list_length(agg->aggdistinct) == 1 &&
+		get_opcode(linitial_node(SortGroupClause, agg->aggdistinct)->eqop) == F_INT2EQ;
+}
+
 /*
  * The aggregates, as ExecInitAgg() sets them up (nodeAgg.c:3746-4040): the
  * permission checks, the functions, the initial values, the checks on
@@ -329,7 +340,7 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, EState *estate, int *ntrans
 			elog(ERROR, "vexec: aggregate %d of transition %d out of range",
 				 aggref->aggno, aggref->aggtransno);
 		/* never an answer without the DISTINCT or the ORDER BY asked for */
-		if (aggref->aggdistinct != NIL || aggref->aggorder != NIL ||
+		if ((aggref->aggdistinct != NIL && !vexec_int2_distinct(aggref)) || aggref->aggorder != NIL ||
 			aggref->aggkind != AGGKIND_NORMAL)
 			elog(ERROR, "vexec: VecAgg was given an aggregate with DISTINCT, ORDER BY or WITHIN GROUP");
 		peragg = &aggstate->peragg[aggref->aggno];
@@ -699,6 +710,13 @@ void
 vexec_aggtrans_choose(VexecAggTrans *t, AggSplit split, Oid argtype, int32 argtypmod)
 {
 	(void) argtypmod;
+	if (vexec_int2_distinct(t->aggref))
+	{
+		if (argtype != (DO_AGGSPLIT_COMBINE(split) ? BYTEAOID : INT2OID))
+			elog(ERROR, "vexec: unexpected bitmap distinct input type %u", argtype);
+		set_kind(t, VEXEC_AGG_DISTINCT_INT2, "smallint distinct bitmap", VEXEC_INT2_BITMAP_BYTES);
+		return;
+	}
 	if (DO_AGGSPLIT_COMBINE(split))
 		choose_combine_kind(t, aggregate_transfn(t->aggref->aggfnoid),
 							t->pertrans->transfn_oid, t->pertrans->aggtranstype,
@@ -1355,6 +1373,24 @@ vexec_aggtrans_advance(VexecAggTrans *t, AggState *aggstate, void *state,
 	{
 		case VEXEC_AGG_FMGR:
 			fmgr_advance(t, aggstate, (AggStatePerGroup) state, args, nulls);
+			break;
+		case VEXEC_AGG_DISTINCT_INT2:
+			if (!nulls[0])
+			{
+				if (DO_AGGSPLIT_COMBINE(t->aggref->aggsplit))
+				{
+					bytea *bits = DatumGetByteaPP(args[0]);
+					const unsigned char *src = (const unsigned char *) VARDATA_ANY(bits);
+					unsigned char *dest = state;
+
+					if (VARSIZE_ANY_EXHDR(bits) != VEXEC_INT2_BITMAP_BYTES)
+						elog(ERROR, "vexec: invalid partial distinct bitmap size");
+					for (int j = 0; j < VEXEC_INT2_BITMAP_BYTES; j++)
+						dest[j] |= src[j];
+				}
+				else
+					vexec_bit_set((uint64 *) state, (uint16) DatumGetInt16(args[0]));
+			}
 			break;
 		case VEXEC_AGG_COUNT_STAR:
 			count_one((CountState *) state);
@@ -2053,6 +2089,20 @@ vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 		take = vexec_bits_copy(work, called, nrows);
 	drop_nulls(take, nrows, arg);
 
+	if (t->kind == VEXEC_AGG_DISTINCT_INT2)
+	{
+		if (!DO_AGGSPLIT_COMBINE(t->aggref->aggsplit) && arg->encoding == VEXEC_FLAT &&
+			arg->shape.layout == VEXEC_FIXED && arg->shape.stride == sizeof(int16) &&
+			arg->shape.width == sizeof(int16))
+		{
+			VEXEC_FOREACH_ROW(take, nrows, i)
+				vexec_bit_set(STATE(uint64), ((const uint16 *) arg->values)[i]);
+		}
+		else
+			batch_by_datum(t, aggstate, work, groups, off, plain, take, nrows, arg);
+		return;
+	}
+
 	if (t->kind == VEXEC_AGG_COMBINE_AVG_INT || t->kind == VEXEC_AGG_COMBINE_INT128)
 	{
 		if (arg->encoding == VEXEC_FLAT &&
@@ -2372,6 +2422,19 @@ pg_state(VexecAggTrans *t, AggState *aggstate, void *state, bool internal,
 				*value = pergroup->transValue;
 				*isnull = pergroup->transValueIsNull;
 			}
+			break;
+		case VEXEC_AGG_DISTINCT_INT2:
+			*isnull = false;
+			if (DO_AGGSPLIT_SKIPFINAL(t->aggref->aggsplit))
+			{
+				bytea *result = palloc(VARHDRSZ + VEXEC_INT2_BITMAP_BYTES);
+
+				SET_VARSIZE(result, VARHDRSZ + VEXEC_INT2_BITMAP_BYTES);
+				memcpy(VARDATA(result), state, VEXEC_INT2_BITMAP_BYTES);
+				*value = PointerGetDatum(result);
+			}
+			else
+				*value = Int64GetDatum(pg_popcount(state, VEXEC_INT2_BITMAP_BYTES));
 			break;
 		case VEXEC_AGG_COUNT_STAR:
 		case VEXEC_AGG_COUNT:

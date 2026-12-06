@@ -73,8 +73,9 @@ typedef enum VexecAggKind
 	VEXEC_AGG_COMBINE_SUM_INT,	/* int8pl over sum(int2/int4)'s: an int8,
 								 * NULL until a state */
 	VEXEC_AGG_COMBINE_AVG_INT,	/* int4_avg_combine over int8[2] states */
-	VEXEC_AGG_COMBINE_INT128	/* int8_avg_combine over Int128AggStates,
+	VEXEC_AGG_COMBINE_INT128,	/* int8_avg_combine over Int128AggStates,
 								 * serialized */
+	VEXEC_AGG_DISTINCT_INT2		/* exact set of smallint values */
 } VexecAggKind;
 
 /* MINMAX: how the values compare. */
@@ -150,6 +151,9 @@ extern AggState *vexec_agg_context_create(PlanState *parent, EState *estate,
  */
 extern VexecAggTrans *vexec_aggtrans_setup(AggState *aggstate, List *aggs,
 										   EState *estate, int *ntrans);
+
+#define VEXEC_INT2_BITMAP_BYTES (65536 / 8)
+extern bool vexec_int2_distinct(const Aggref *agg);
 
 /* A kind for the transition, from its function and its argument's type. */
 extern void vexec_aggtrans_choose(VexecAggTrans *t, AggSplit split, Oid argtype,

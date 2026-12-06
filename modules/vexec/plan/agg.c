@@ -111,6 +111,7 @@ typedef struct AggPathInfo
 	Bitmapset  *kept_attrs;		/* W11: the relation's attributes another
 								 * device task of the statement reads first,
 								 * which the device then keeps (W5) */
+	bool		bitmap_distinct;
 	bool		distinct_whole;	/* W19: priced as the device's whole grouping
 								 * of the keys, the other aggregates and one
 								 * count(DISTINCT x), a count of x's pairs */
@@ -1203,6 +1204,8 @@ agg_path(PlannerInfo *root, RelOptInfo *rel, Path *input, PathTarget *target,
 									 cp->custom_private);
 	cp->custom_private = lappend(cp->custom_private, makeInteger(info->whole ? 1 : 0));
 	cp->custom_private = lappend(cp->custom_private, makeFloat(psprintf("%.1f", info->group_bytes)));
+	if (info->bitmap_distinct)
+		cp->custom_private = lappend(cp->custom_private, makeBoolean(true));
 	cp->methods = &vecagg_path_methods;
 	return &cp->path;
 }
@@ -2530,6 +2533,76 @@ device_split_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_r
 	return &cp->path;
 }
 
+/* The serialized bytea is private to the pair of bitmap VecAggs. The Gather
+ * transports it as a normal typed value. Distinct values may overlap across
+ * workers, so the final stage unions the sets before counting. */
+static Path *
+bitmap_stage(PlannerInfo *root, RelOptInfo *rel, Path *input, PathTarget *target,
+			 AggSplit split, List *keys, List *having, double groups)
+{
+	AggPathInfo info = {0};
+	AggClauseCosts costs = {0};
+	AggPath *row;
+	VexecCost cost;
+
+	info.strategy = root->parse->groupClause ? AGG_HASHED : AGG_PLAIN;
+	info.split = split;
+	info.numgroups = groups;
+	info.groupclause = keys;
+	info.having = having;
+	info.bitmap_distinct = true;
+	get_agg_clause_costs(root, split, &costs);
+	row = create_agg_path(root, rel, input, target, info.strategy, split, keys, having, &costs, groups);
+	vexec_cost_agg(root, &row->path, input, vexec_is_vector_path(input),
+				   list_length(keys), 0, 1, groups, &cost);
+	/* Touch the group's bitmap at initialization and at finalization. */
+	cost.total += groups * (VEXEC_INT2_BITMAP_BYTES / 64) * cpu_operator_cost;
+	return agg_path(root, rel, input, target, &info, &cost);
+}
+
+static List *
+bitmap_distinct_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
+					  AggScan *as, Aggref *d, List *keys, List *having, double groups, PathTarget *target)
+{
+	Path *input = input_rel->cheapest_total_path;
+	List *paths;
+	PathTarget *partial_target;
+	Aggref *pa;
+	Path *partial, *gather;
+	ListCell *lc;
+	double gathered;
+
+	if (!vexec_int2_distinct(d) || list_length(as->aggrefs) != 1 || as->extras)
+		return NIL;
+	/* HAVING can reduce output rows without reducing the number of states. */
+	if (keys && having)
+		groups = estimate_num_groups(root, as->groupexprs, input->rows, NULL, NULL);
+	if (groups * (VEXEC_INT2_BITMAP_BYTES + 128) > get_hash_memory_limit())
+		return NIL;
+	paths = list_make1(bitmap_stage(root, rel, input, target, AGGSPLIT_SIMPLE, keys, having, groups));
+	if (!rel->consider_parallel || !input_rel->partial_pathlist)
+		return paths;
+	input = linitial(input_rel->partial_pathlist);
+	if (input->parallel_workers <= 0 || PATH_REQ_OUTER(input) ||
+		!equal(input->pathtarget->exprs, input_rel->cheapest_total_path->pathtarget->exprs))
+		return paths;
+	partial_target = create_empty_pathtarget();
+	foreach(lc, keys)
+		add_column_to_pathtarget(partial_target, list_nth(as->groupexprs, foreach_current_index(lc)),
+								 lfirst_node(SortGroupClause, lc)->tleSortGroupRef);
+	pa = copyObject(d);
+	mark_partial_aggref(pa, AGGSPLIT_INITIAL_SERIAL);
+	pa->aggtype = BYTEAOID;
+	add_column_to_pathtarget(partial_target, (Expr *) pa, 0);
+	set_pathtarget_cost_width(root, partial_target);
+	partial_target->width += VEXEC_INT2_BITMAP_BYTES;
+	partial = bitmap_stage(root, rel, input, partial_target, AGGSPLIT_INITIAL_SERIAL, keys, NIL,
+						   Min(groups, input->rows));
+	gathered = partial->rows * vexec_parallel_divisor(input);
+	gather = (Path *) create_gather_path(root, rel, partial, partial_target, NULL, &gathered);
+	return lappend(paths, bitmap_stage(root, rel, gather, target, AGGSPLIT_FINAL_DESERIAL, keys, having, groups));
+}
+
 /*
  * H3's two stages: a lower VecAgg grouping by the keys and the DISTINCT
  * argument, the other aggregates' partial states beside, and an upper one
@@ -2832,6 +2905,8 @@ consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *out
 				newpaths = lappend(newpaths, split);
 		}
 	}
+	newpaths = list_concat(newpaths, bitmap_distinct_paths(root, input_rel, output_rel, as, d,
+														   groupclause, having, strategy == AGG_PLAIN ? 1 : numgroups, target));
 	if (dpair != NULL)
 		newpaths = lappend(newpaths, dpair);
 	if (mixed != NULL)
@@ -3565,7 +3640,7 @@ to_outer(Node *node, List *child_tlist)
  * internal, as the child hands it on.
  */
 static Aggref *
-exec_aggref(Aggref *aggref, AggSplit split, List *child_tlist)
+exec_aggref(Aggref *aggref, AggSplit split, List *child_tlist, bool bitmap)
 {
 	Aggref	   *a = makeNode(Aggref);
 
@@ -3579,6 +3654,8 @@ exec_aggref(Aggref *aggref, AggSplit split, List *child_tlist)
 			child = makeNode(Aggref);
 			memcpy(child, aggref, sizeof(Aggref));
 			mark_partial_aggref(child, AGGSPLIT_INITIAL_SERIAL);
+			if (bitmap)
+				child->aggtype = BYTEAOID;
 		}
 		a->args = list_make1(makeTargetEntry((Expr *) to_outer((Node *) child, child_tlist),
 											 1, NULL, false));
@@ -3739,6 +3816,7 @@ plan_vecagg(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 	List	   *groupclause = lfourth(priv);
 	List	   *having = list_nth(priv, 4);
 	Index		distinct_ref = list_length(priv) > 5 ? intVal(list_nth(priv, 5)) : 0;
+	bool		bitmap = list_length(priv) > 11 && boolVal(list_nth(priv, 11));
 	bool		distinct_combine = list_length(priv) > 6 && intVal(list_nth(priv, 6)) != 0;
 	bool		sorted_input = list_length(priv) > 7 && intVal(list_nth(priv, 7)) != 0;
 	bool		device = list_length(priv) > 8 && intVal(list_nth(priv, 8)) != 0;
@@ -3819,7 +3897,7 @@ plan_vecagg(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 		}
 		else
 		{
-			Aggref	   *a = exec_aggref(aggref, plan.split, child->targetlist);
+			Aggref	   *a = exec_aggref(aggref, plan.split, child->targetlist, bitmap);
 
 			if (distinct_combine && a->aggdistinct != NIL)
 			{

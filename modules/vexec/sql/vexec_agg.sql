@@ -1179,3 +1179,49 @@ BEGIN
   THEN RAISE EXCEPTION 'bounded window differs'; END IF;
 END $$;
 ROLLBACK;
+-- A bytea bitmap crosses the Gather; overlapping values in different workers
+-- and NULL-only groups must count exactly once or zero.
+BEGIN;
+CREATE TABLE bitmap_input AS SELECT (i % 5)::smallint AS g, CASE WHEN i % 5 = 0 THEN NULL
+  WHEN i % 13 = 0 THEN -32768 WHEN i % 17 = 0 THEN 32767 ELSE i % 257 - 128 END::smallint AS x
+  FROM generate_series(1,120000) i;
+ANALYZE bitmap_input;
+SET LOCAL vexec.mode=off;
+CREATE TEMP TABLE bitmap_ref AS SELECT g,count(DISTINCT x) FROM bitmap_input GROUP BY g;
+SET LOCAL vexec.mode=force;
+SET LOCAL max_parallel_workers_per_gather=0;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT count(DISTINCT x) FROM bitmap_input' INTO p;
+  IF p::text NOT LIKE '%smallint distinct bitmap%' THEN RAISE EXCEPTION 'expected distinct bitmap'; END IF;
+  IF (SELECT count(DISTINCT x) FROM bitmap_input) <> 259 OR
+     (SELECT count(DISTINCT x) FROM bitmap_input WHERE g=9) <> 0
+  THEN RAISE EXCEPTION 'plain bitmap count differs'; END IF;
+  IF EXISTS (WITH got AS (SELECT g,count(DISTINCT x) FROM bitmap_input GROUP BY g)
+    (TABLE got EXCEPT ALL TABLE bitmap_ref) UNION ALL (TABLE bitmap_ref EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'grouped bitmap counts differ'; END IF;
+END $$;
+SET LOCAL min_parallel_table_scan_size=0;
+SET LOCAL parallel_setup_cost=0;
+SET LOCAL parallel_tuple_cost=0;
+SET LOCAL max_parallel_workers_per_gather=2;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT g,count(DISTINCT x) FROM bitmap_input GROUP BY g' INTO p;
+  IF p::text NOT LIKE '%Gather%' OR regexp_count(p::text, 'smallint distinct bitmap') <> 2
+  THEN RAISE EXCEPTION 'expected parallel bitmap aggregation'; END IF;
+  IF EXISTS (WITH got AS (SELECT g,count(DISTINCT x) FROM bitmap_input GROUP BY g)
+    (TABLE got EXCEPT ALL TABLE bitmap_ref) UNION ALL (TABLE bitmap_ref EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'parallel bitmap counts differ'; END IF;
+END $$;
+SET LOCAL work_mem='64kB';
+SET LOCAL max_parallel_workers_per_gather=0;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT x,count(DISTINCT g) FROM bitmap_input GROUP BY x' INTO p;
+  IF p::text LIKE '%smallint distinct bitmap%' THEN RAISE EXCEPTION 'bitmap exceeds group budget'; END IF;
+END $$;
+ROLLBACK;
