@@ -415,6 +415,12 @@ extern void vpq_reader_close(vpq_reader *reader);
 /* The columns cols[0 .. ncols) of row group rg, in that order */
 extern int	vpq_reader_read(vpq_reader *reader, int rg, const int *cols, int ncols, vpq_chunk **chunk);
 
+/* A forward-only reader of projected columns, one bounded Arrow batch per chunk. */
+typedef struct vpq_stream vpq_stream;
+extern int vpq_stream_open(vpq_reader *reader, int rg, const int *cols, int ncols, int batch_rows, vpq_stream **out);
+extern int vpq_stream_next(vpq_stream *stream, vpq_chunk **out, const uint8_t **same_dictionary);
+extern void vpq_stream_close(vpq_stream *stream);
+
 /*
  * PQ11 (pg_vector_executor.md §3.37): a reader of the columns cols[] alone --
  * over a footer of the file's row groups and those columns, made of the

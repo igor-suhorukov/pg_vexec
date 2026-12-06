@@ -246,9 +246,10 @@ pq.write_table(covered.replace_schema_metadata({b"geo": json.dumps(meta).encode(
                os.path.join(geo_dir, "cover.parquet"), write_page_index=True, data_page_size=1024)
 
 # A plain Arrow field with different physical dictionary codes in each row group.
-rows = range(16384)
+# Each row group spans two default decode batches.
+rows = range(4 * 32768)
 categories = pa.table({"id": rows, "category": [
     None if i % 17 == 0 else "cat" + str((i + i // 4096) % 5) for i in rows],
     "url": ["url/%08d" % i for i in rows]})
-pq.write_table(categories, os.path.join(out, "categories.parquet"), row_group_size=4096,
+pq.write_table(categories, os.path.join(out, "categories.parquet"), row_group_size=32768,
                use_dictionary=["category"], store_schema=False)

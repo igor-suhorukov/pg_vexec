@@ -4314,6 +4314,116 @@ vpq_reader_close(vpq_reader *reader)
 	delete reader;
 }
 
+static arrow::Status
+project_leaves(vpq_reader *reader, const int *cols, int ncols, std::vector<int> &leaves)
+{
+	for (int i = 0; i < ncols; i++)
+	{
+		int			leaf = reader_column(reader, cols[i]);
+		const Footer *f = reader->file->footer.get();
+
+		/* PQ19: a nested column of flat children, every leaf of it: Arrow's reader makes the field of them */
+		if (leaf < 0 && !reader->projected && f != nullptr && cols[i] >= 0 &&
+			cols[i] < (int) f->children.size() && !f->children[cols[i]].empty())
+		{
+			for (int k = 0; k < f->leaf_count[cols[i]]; k++)
+				leaves.push_back(f->leaf_first[cols[i]] + k);
+			continue;
+		}
+		if (leaf < 0)
+			return arrow::Status::Invalid("column ", cols[i], " of the file cannot be read");
+		leaves.push_back(leaf);
+	}
+	return arrow::Status::OK();
+}
+
+static void
+describe_chunk(vpq_chunk *c)
+{
+	for (const auto &array : c->arrays)
+	{
+		vpq_array &desc = c->desc.emplace_back();
+		fill_array(c, array->data(), &desc);
+		c->columns.push_back(&desc);
+	}
+}
+
+struct vpq_stream
+{
+	std::unique_ptr<arrow::RecordBatchReader> batches;
+	int columns;
+	int64_t remaining;
+	std::vector<std::shared_ptr<arrow::Array>> dictionaries;
+	std::vector<uint8_t> same_dictionary;
+};
+
+extern "C" int
+vpq_stream_open(vpq_reader *reader, int rg, const int *cols, int ncols, int batch_rows, vpq_stream **out)
+{
+	ENGINE_TRY
+	{
+		*out = nullptr;
+		std::vector<int> leaves;
+		CHECK_OK(project_leaves(reader, cols, ncols, leaves));
+		auto stream = std::make_unique<vpq_stream>();
+		stream->columns = ncols;
+		stream->dictionaries.resize(ncols);
+		stream->same_dictionary.resize(ncols);
+		stream->remaining = reader->md->RowGroup(rg)->num_rows();
+		reader->reader->set_batch_size(batch_rows);
+		ASSIGN_OR_FAIL(stream->batches, reader->reader->GetRecordBatchReader({rg}, leaves));
+		*out = stream.release();
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+extern "C" int
+vpq_stream_next(vpq_stream *stream, vpq_chunk **out, const uint8_t **same_dictionary)
+{
+	ENGINE_TRY
+	{
+		*out = nullptr;
+		std::shared_ptr<arrow::RecordBatch> batch;
+		do
+		{
+			CHECK_OK(stream->batches->ReadNext(&batch));
+		} while (batch && batch->num_rows() == 0);
+		if (!batch || batch->num_rows() > stream->remaining ||
+			batch->num_columns() != stream->columns)
+			return fail("record batch does not match its Parquet row group");
+		auto chunk = std::make_unique<vpq_chunk>();
+		chunk->rows = batch->num_rows();
+		chunk->arrays = batch->columns();
+		/* Only the dictionary buffers outlive the current record batch. The
+		 * same code in two Arrow arrays is interchangeable only if every
+		 * entry has the same value at the same index. */
+		for (int i = 0; i < stream->columns; ++i)
+		{
+			const auto &array = chunk->arrays[i];
+			auto &previous = stream->dictionaries[i];
+			auto dict = array->type_id() == arrow::Type::DICTIONARY ?
+				static_cast<const arrow::DictionaryArray &>(*array).dictionary() : nullptr;
+			stream->same_dictionary[i] = dict && previous &&
+				(dict == previous || (dict->length() <= batch->num_rows() && dict->Equals(*previous)));
+			previous = std::move(dict);
+		}
+		*same_dictionary = stream->same_dictionary.data();
+		describe_chunk(chunk.get());
+		stream->remaining -= chunk->rows;
+		*out = chunk.release();
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+extern "C" void
+vpq_stream_close(vpq_stream *stream)
+{
+	SignalBlock signal_block;
+	delete stream;
+}
+
 extern "C" int
 vpq_reader_read(vpq_reader *reader, int rg, const int *cols, int ncols, vpq_chunk **chunk)
 {
@@ -4323,23 +4433,7 @@ vpq_reader_read(vpq_reader *reader, int rg, const int *cols, int ncols, vpq_chun
 		auto		c = std::make_unique<vpq_chunk>();
 
 		*chunk = nullptr;
-		for (int i = 0; i < ncols; i++)
-		{
-			int			leaf = reader_column(reader, cols[i]);
-			const Footer *f = reader->file->footer.get();
-
-			/* PQ19: a nested column of flat children, every leaf of it: Arrow's reader makes the field of them */
-			if (leaf < 0 && !reader->projected && f != nullptr && cols[i] >= 0 &&
-				cols[i] < (int) f->children.size() && !f->children[cols[i]].empty())
-			{
-				for (int k = 0; k < f->leaf_count[cols[i]]; k++)
-					leaves.push_back(f->leaf_first[cols[i]] + k);
-				continue;
-			}
-			if (leaf < 0)
-				return fail("column " + std::to_string(cols[i]) + " of the file cannot be read");
-			leaves.push_back(leaf);
-		}
+		CHECK_OK(project_leaves(reader, cols, ncols, leaves));
 		c->rows = reader->md->RowGroup(rg)->num_rows();
 		if (ncols > 0)
 		{
@@ -4369,13 +4463,7 @@ vpq_reader_read(vpq_reader *reader, int rg, const int *cols, int ncols, vpq_chun
 								" values where it has " + std::to_string(c->rows) + " rows");
 				c->arrays.push_back(a);
 			}
-			for (int i = 0; i < ncols; i++)
-			{
-				vpq_array  &d = c->desc.emplace_back();
-
-				fill_array(c.get(), c->arrays[i]->data(), &d);
-				c->columns.push_back(&d);
-			}
+			describe_chunk(c.get());
 		}
 		*chunk = c.release();
 		return VPQ_OK;

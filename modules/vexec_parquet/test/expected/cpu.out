@@ -430,3 +430,20 @@ SELECT count(*) FROM cpu_nul WHERE t <> '';
 ERROR:  invalid byte sequence for encoding "UTF8": 0x00
 DROP TABLE cpu_ext, cpu_cut, cpu_nul, cpu_arrow, cpu_large, cpu_dict, cpu_ext2;
 DROP TABLE cpu_own, cpu_own2;
+-- Fetch through several Arrow batches, across deleted rows and NULLs.
+CREATE TABLE stream_input(k int, payload text) USING vexec_parquet WITH (row_group_rows=65536);
+INSERT INTO stream_input SELECT i, CASE WHEN i%17<>0 THEN repeat(i::text,8) END
+  FROM generate_series(1,65533) i;
+DELETE FROM stream_input WHERE k IN (2,16384,32769);
+SET vexec.mode=off;
+CREATE TEMP TABLE stream_ref AS SELECT ctid AS tid,payload,k FROM stream_input;
+SET vexec.mode=force;
+DO $$
+BEGIN
+  IF EXISTS (WITH got AS (SELECT ctid AS tid,payload,k FROM stream_input)
+    (TABLE got EXCEPT ALL TABLE stream_ref) UNION ALL (TABLE stream_ref EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'streamed row positions or values differ'; END IF;
+  IF (SELECT sum(k) FROM (SELECT k FROM stream_input LIMIT 100) early) <> 5149
+  THEN RAISE EXCEPTION 'early streamed rows differ'; END IF;
+END $$;
+DROP TABLE stream_input;

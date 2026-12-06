@@ -185,6 +185,8 @@ typedef struct SrcState
 	uint64		first_rowid;
 	int64		pos;
 	vpq_chunk  *chunks[MAX_STEPS];
+	vpq_stream *stream;			/* first-step columns of a full row group */
+	int64		stream_end;		/* first physical row past the current chunk */
 	uint64	   *dead;
 	int			ndead;
 	int			deadpos;
@@ -229,6 +231,10 @@ release_unit(SrcState *st)
 	/* PQ14: not as the scan is cleaned up, an error's perhaps */
 	if (!st->ended)
 		mark_text(st);
+	if (st->stream)
+		vpq_stream_close(st->stream);
+	st->stream = NULL;
+	st->stream_end = 0;
 	for (int s = 0; s < MAX_STEPS; s++)
 	{
 		if (st->chunks[s])
@@ -778,7 +784,15 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi, bool indexed)
 		}
 		st->whole[0] = false;
 	}
-	if (st->chunks[0] == NULL)
+	/* Amortize decoder calls over a few executor batches, while allowing
+	 * an early LIMIT to stop well before the end of a large row group. */
+	if (lo == 0 && hi == rg_rows && st->step_nfcols[0] && rg_rows > 4 * (int64) st->max_rows)
+	{
+		open_reader(st);
+		VPQ_CHECK(vpq_stream_open(st->reader, ref->rg, st->step_fcols[0], st->step_nfcols[0],
+								  4 * st->max_rows, &st->stream), "opening Parquet record batches");
+	}
+	else if (st->chunks[0] == NULL)
 		read_step(st, 0);
 	old = MemoryContextSwitchTo(st->unit_cxt);
 	st->dead = vpq_scan_dead_rows(st->scan, f, st->first_rowid, st->first_rowid + (uint64) st->rows - 1,
@@ -1828,6 +1842,25 @@ src_next(void *arg, VexecSourceBatch *batch)
 			begin_unit_rows(st, unit, lo, hi, false);
 	}
 	n = (int) Min((int64) st->max_rows, st->rows - st->pos);
+	if (st->stream)
+	{
+		if (st->pos == st->stream_end)
+		{
+			const uint8 *same_dictionary;
+
+			if (st->chunks[0])
+				vpq_chunk_release(st->chunks[0]);
+			st->chunks[0] = NULL;
+			VPQ_CHECK(vpq_stream_next(st->stream, &st->chunks[0], &same_dictionary), "reading Parquet record batch");
+			st->base[0] = -st->pos;
+			st->stream_end += vpq_chunk_rows(st->chunks[0]);
+			/* Retain identities only for the exact same code-to-value mapping. */
+			for (int i = 0; i < st->ncols; i++)
+				if (st->col_step[i] == 0 && st->dict_ids[i] && !same_dictionary[st->chunk_pos[i]])
+					st->dict_ids[i] = 0;
+		}
+		n = Min(n, st->stream_end - st->pos);
+	}
 	out = next_out(st);
 	out->pos = st->pos;
 	out->n = n;
