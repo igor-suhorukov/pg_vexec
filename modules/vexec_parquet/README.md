@@ -203,7 +203,7 @@ pg_vector_executor.md §3.37 (PQ8, PQ9, PQ12 to PQ14):
 | `vexec_parquet.enable_pruning` | whether a scan passes over row groups by their statistics (on) |
 | `vexec_parquet.enable_device_units` | whether vexec's GPU tier may read a scan's local files itself (on) |
 | `vexec_parquet.enable_point_reads` | whether a fetch by TID reads each column's data page holding its row alone (on) |
-| `vexec_parquet.enable_fetch_columns` | whether a fetch by TID reads only the columns vexec names for its slot -- a bounded sort's late columns (on) |
+| `vexec_parquet.enable_fetch_columns` | read the projected columns for late sort fetches and read-only GiST scans, including index rechecks and ordering expressions (on) |
 | `vexec_parquet.fetch_threads` | the threads a fetch by TID reads its columns' data pages on, at once, the engine's own; 1, a page at a time (16) |
 | `vexec_parquet.footer_cache_size` | the shared memory keeping external files' facts, so that a process reads no footer another has read (64 MB; 0 none; at server start) |
 | `vexec_parquet.enable_footer_cache` | whether a scan reads and fills it (on) |

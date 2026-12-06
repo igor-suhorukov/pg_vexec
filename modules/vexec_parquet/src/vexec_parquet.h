@@ -666,6 +666,7 @@ extern bool vpq_scan_sample_next_tuple(TableScanDesc scan, struct SampleScanStat
 									   TupleTableSlot *slot);
 extern bool vpq_fetch_row(Relation rel, ItemPointer tid, Snapshot snapshot, TupleTableSlot *slot);
 extern void vpq_fetch_reset(void);
+extern void vpq_scan_init(void);
 extern void vpq_fetch_set_columns(Relation rel, TupleTableSlot *slot, int n, const AttrNumber *attnums);
 
 /* The process's fetches by TID (scan.c), as vexec_parquet.fetch_stats() shows them */

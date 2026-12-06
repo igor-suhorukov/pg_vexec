@@ -40,6 +40,7 @@
 #include "exec/exec.h"
 #include "expr/kernel.h"
 #include "plan/plan.h"
+#include "source/source.h"
 
 #define LEAF_ROWS 8
 
@@ -341,12 +342,15 @@ extent_probe_cost(PlannerInfo *root, RelOptInfo *join, IndexPath *ip,
 				  RelOptInfo *points, RelOptInfo *polygons, double probes,
 				  RestrictInfo *qual)
 {
-	Bitmapset *attrs = bms_make_singleton(0 - FirstLowInvalidHeapAttributeNumber);
-	Cost fetch = vexec_index_fetch_cost(root, points, attrs);
+	Bitmapset *attrs = NULL;
+	Cost fetch;
 	double average, pairs, per_probe;
 	QualCost exact;
 	IndexPath *priced;
 
+	pull_varattnos((Node *) points->reltarget->exprs, points->relid, &attrs);
+	pull_varattnos((Node *) qual->clause, points->relid, &attrs);
+	fetch = vexec_index_fetch_cost(root, points, attrs);
 	if (fetch <= 0)
 		return ip;
 	average = clamp_row_est(points->tuples * ip->indexselectivity);
@@ -1057,12 +1061,31 @@ extent_begin(CustomScanState *css, EState *estate, int flags)
 			s->envelope = bound.pack->extent_envelope(exprType(linitial(f->args)));
 		if (OidIsValid(s->envelope))
 		{
+			const VexecSourceRoutine *src;
+			const char *how;
+
 			s->heap = table_open(linitial_oid(index), NoLock);
 			s->index = index_open(lsecond_oid(index), AccessShareLock);
 			s->heap_slot = table_slot_create(s->heap, &estate->es_tupleTable);
 			s->overlap = lthird_oid(index);
 			s->strategy = lfourth_oid(index);
 			s->attrs = lfourth(plan->custom_private);
+			src = vexec_source_for(s->heap, &how);
+			if (src && VEXEC_SOURCE_HAS(src, fetch_columns))
+			{
+				Bitmapset *needed = NULL;
+				AttrNumber *attrs = palloc(sizeof(AttrNumber) * list_length(s->attrs));
+				ListCell *lc;
+				int n = 0, i = -1;
+
+				foreach(lc, s->attrs)
+					needed = bms_add_member(needed, lfirst_int(lc));
+				while ((i = bms_next_member(needed, i)) >= 0)
+					attrs[n++] = i;
+				src->fetch_columns(s->heap, s->heap_slot, n, attrs);
+				bms_free(needed);
+				pfree(attrs);
+			}
 			s->search_context = AllocSetContextCreate(estate->es_query_cxt,
 													  "spatial extent index key", ALLOCSET_SMALL_SIZES);
 		}

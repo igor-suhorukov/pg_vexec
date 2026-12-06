@@ -27,14 +27,19 @@
 #include "access/tableam.h"
 #include "access/tsmapi.h"
 #include "access/xact.h"
+#include "catalog/pg_am_d.h"
+#include "executor/executor.h"
 #include "executor/tuptable.h"
 #include "miscadmin.h"
 #include "nodes/execnodes.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
 #include "nodes/tidbitmap.h"
 #include "pgstat.h"
 #include "port/atomics.h"
 #include "storage/predicate.h"
 #include "storage/read_stream.h"
+#include "utils/fmgroids.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
@@ -752,6 +757,93 @@ vpq_fetch_set_columns(Relation rel, TupleTableSlot *slot, int n, const AttrNumbe
 		if (attnums[i] > 0)
 			fs->attrs = bms_add_member(fs->attrs, attnums[i]);
 	MemoryContextSwitchTo(old);
+}
+
+/* PostgreSQL can give the child of COUNT(*) a physical target list: the
+ * aggregate counts slots and consumes none of those output attributes. */
+static bool
+plain_count_star(Plan *plan)
+{
+	Agg *agg;
+	Expr *expr;
+	Aggref *count;
+
+	if (!IsA(plan, Agg) || plan->qual || list_length(plan->targetlist) != 1)
+		return false;
+	agg = (Agg *) plan;
+	expr = linitial_node(TargetEntry, plan->targetlist)->expr;
+	if (agg->aggstrategy != AGG_PLAIN || agg->numCols || agg->chain || !IsA(expr, Aggref))
+		return false;
+	count = (Aggref *) expr;
+	return count->aggfnoid == F_COUNT_ && count->aggstar && !count->args && !count->aggfilter;
+}
+
+/* A native GiST scan can recheck both lossy index quals and KNN ordering
+ * against the fetched tuple. Its target alone is not the full projection. */
+static bool
+project_index_fetches(PlanState *ps, PlanState *parent)
+{
+	if (IsA(ps, IndexScanState))
+	{
+		IndexScanState *state = (IndexScanState *) ps;
+		IndexScan *scan = (IndexScan *) ps->plan;
+		Relation rel = state->ss.ss_currentRelation;
+
+		if (vpq_is_vpq_rel(rel) && state->iss_RelationDesc &&
+			state->iss_RelationDesc->rd_rel->relam == GIST_AM_OID)
+		{
+			Bitmapset *attrs = NULL;
+			int rti = scan->scan.scanrelid;
+
+			if (ps->ps_ProjInfo || !parent || ps != outerPlanState(parent) ||
+				!plain_count_star(parent->plan))
+				pull_varattnos((Node *) ps->plan->targetlist, rti, &attrs);
+			pull_varattnos((Node *) ps->plan->qual, rti, &attrs);
+			pull_varattnos((Node *) scan->indexqualorig, rti, &attrs);
+			pull_varattnos((Node *) scan->indexorderbyorig, rti, &attrs);
+			if (!bms_is_member(0 - FirstLowInvalidHeapAttributeNumber, attrs))
+			{
+				AttrNumber *cols = palloc(sizeof(AttrNumber) * RelationGetDescr(rel)->natts);
+				int n = 0;
+				int i = -1;
+
+				while ((i = bms_next_member(attrs, i)) >= 0)
+				{
+					AttrNumber attno = i + FirstLowInvalidHeapAttributeNumber;
+
+					if (attno > 0)
+						cols[n++] = attno;
+				}
+				vpq_fetch_set_columns(rel, state->ss.ss_ScanTupleSlot, n, cols);
+				pfree(cols);
+			}
+			bms_free(attrs);
+		}
+	}
+	return planstate_tree_walker(ps, project_index_fetches, ps);
+}
+
+static ExecutorStart_hook_type prev_executor_start;
+
+static void
+vpq_executor_start(QueryDesc *query, int flags)
+{
+	if (prev_executor_start)
+		prev_executor_start(query, flags);
+	else
+		standard_ExecutorStart(query, flags);
+
+	if (vpq_enable_fetch_columns && query->operation == CMD_SELECT &&
+		!(flags & EXEC_FLAG_EXPLAIN_ONLY) && !query->plannedstmt->hasModifyingCTE &&
+		query->plannedstmt->rowMarks == NIL && query->planstate)
+		project_index_fetches(query->planstate, NULL);
+}
+
+void
+vpq_scan_init(void)
+{
+	prev_executor_start = ExecutorStart_hook;
+	ExecutorStart_hook = vpq_executor_start;
 }
 
 /* The columns a fetch into the slot reads: false where every one */

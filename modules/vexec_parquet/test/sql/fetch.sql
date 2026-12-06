@@ -101,3 +101,30 @@ RESET vexec_parquet.enable_fetch_columns;
 RESET vexec.mode;
 RESET max_parallel_workers_per_gather;
 DROP TABLE ft;
+\pset format unaligned
+-- Native GiST tuple fetches need the index recheck, filter and output.
+-- A whole-row reference must read the payload as well.
+SET vexec.mode = off;
+SET enable_seqscan = off;
+SET enable_indexonlyscan = off;
+SET enable_bitmapscan = off;
+CREATE TEMP TABLE projected_gist (id int, p point, label text, payload text) USING vexec_parquet;
+INSERT INTO projected_gist SELECT i, point(i,i), 'p' || i, repeat('x',200)
+  FROM generate_series(1,100) i;
+CREATE INDEX ON projected_gist USING gist (p);
+ANALYZE projected_gist;
+SELECT count(*) FROM vexec_parquet.fetch_stats(true);
+SELECT count(*) FROM projected_gist WHERE p <@ box(point(1,1),point(9,9));
+SELECT fetches > 0 AND values = fetches AS point_only FROM vexec_parquet.fetch_stats(true);
+SELECT array_agg(label ORDER BY label) FROM projected_gist
+WHERE p <@ box(point(1,1),point(9,9)) AND id % 4 = 0;
+SELECT fetches > 0 AND values = 3 * fetches AS filter_and_output FROM vexec_parquet.fetch_stats(true);
+SELECT label FROM projected_gist ORDER BY p <-> point(2,2) LIMIT 1;
+SELECT fetches > 0 AND values = 2 * fetches AS knn_order_and_output FROM vexec_parquet.fetch_stats(true);
+SELECT length(to_jsonb(t)->>'payload') FROM projected_gist t WHERE p ~= point(2,2);
+SELECT fetches > 0 AND values = 4 * fetches AS whole_row FROM vexec_parquet.fetch_stats(true);
+RESET enable_seqscan;
+RESET enable_indexonlyscan;
+RESET enable_bitmapscan;
+RESET vexec.mode;
+\pset format aligned

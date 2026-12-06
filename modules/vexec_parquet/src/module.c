@@ -306,6 +306,7 @@ _PG_init(void)
 	vpq_catalog_init();
 	vpq_options_init();
 	vpq_write_init();
+	vpq_scan_init();
 	RegisterXactCallback(xact_callback, NULL);
 
 	if (vpq_preloaded)
