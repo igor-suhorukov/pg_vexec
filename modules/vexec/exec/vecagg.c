@@ -380,6 +380,7 @@ struct VexecAggState
 	VexecAggProbe *probe_slot;	/* a row PostgreSQL's evaluator has */
 	VexecAggProbe *rowkeys;		/* a batch's keys, nkeys a row */
 	uint32	   *rowhash;		/* and their hashes */
+	bool		packed_int4;	/* private CPU table with two int4 grouping keys */
 	bool		hashes_from_child;	/* C4: a VecRepartition child deals out
 									 * rows by these keys and hands up their
 									 * hashes, which are this node's */
@@ -947,6 +948,12 @@ probe_numeric(VexecAggState *s, VexecAggProbe *p)
 	}
 }
 
+static inline uint64
+int4_pair(uint32 a, uint32 b)
+{
+	return ((uint64) a << 32) | b;
+}
+
 /* Whether a group's keys are the probe's: NULLs group together. */
 static bool
 group_equal(VexecAggState *s, const char *group)
@@ -956,6 +963,9 @@ group_equal(VexecAggState *s, const char *group)
 	bool		packed = group_packed(group);	/* D2: a batch table's */
 	int			i;
 
+	if (s->packed_int4 && !s->probe[0].isnull && !s->probe[1].isnull)
+		return !gn[0] && !gn[1] &&
+			int4_pair(gk[0], gk[1]) == int4_pair(s->probe[0].value, s->probe[1].value);
 	for (i = 0; i < s->nkeys; i++)
 	{
 		VexecAggKeyCol *k = &s->keys[i];
@@ -1025,11 +1035,20 @@ probes_hash(VexecAggKeyCol *keys, VexecAggProbe *probe, int nkeys)
 	return murmurhash32(h);
 }
 
+/* NULL-bearing keys keep the ordinary component hash and NULL equality. */
+static inline uint32
+pair_probe_hash(VexecAggState *s, VexecAggProbe *p)
+{
+	if (p[0].isnull || p[1].isnull)
+		return probes_hash(s->keys, p, 2);
+	return (uint32) murmurhash64(int4_pair(p[0].value, p[1].value));
+}
+
 /* The probe's hash. */
 static uint32
 probe_hash(VexecAggState *s)
 {
-	return probes_hash(s->keys, s->probe, s->nkeys);
+	return s->packed_int4 ? pair_probe_hash(s, s->probe) : probes_hash(s->keys, s->probe, s->nkeys);
 }
 
 /*
@@ -1208,7 +1227,7 @@ batch_keys(VexecAggState *s, const int *rows, int nlist)
 				probe_set(k, p, d, isnull);
 			}
 			/* VC4: in the keys' order, a row is compared, not hashed */
-			if (!p->isnull && hashes == NULL && !s->sorted)
+			if (!p->isnull && hashes == NULL && !s->sorted && !s->packed_int4)
 				h ^= key_hash(k, p);
 			s->rowhash[row] = h;
 		}
@@ -1218,7 +1237,7 @@ batch_keys(VexecAggState *s, const int *rows, int nlist)
 	if (!s->sorted)
 		for (j = 0; j < nlist; j++)
 			s->rowhash[rows[j]] = hashes != NULL ? hashes[rows[j]] :
-				murmurhash32(s->rowhash[rows[j]]);
+				s->packed_int4 ? pair_probe_hash(s, &s->rowkeys[2 * rows[j]]) : murmurhash32(s->rowhash[rows[j]]);
 }
 
 static void
@@ -1882,12 +1901,16 @@ static void
 spill_row(VexecAggState *s, uint32 hash, TupleTableSlot *slot, int row)
 {
 	int			shift = 32 - VEXEC_AGG_PARTITION_BITS * (s->depth + 1);
-	VexecAggPartition *part = &s->parts[(hash >> shift) & (VEXEC_AGG_PARTITIONS - 1)];
+	VexecAggPartition *part;
 	TupleTableSlot *out = s->spillslot;
 	MinimalTuple tup;
 	bool		shouldFree;
 	int			i;
 
+	/* Keep the external partition convention independent of the table's key. */
+	if (s->packed_int4)
+		hash = probes_hash(s->keys, s->probe, 2);
+	part = &s->parts[(hash >> shift) & (VEXEC_AGG_PARTITIONS - 1)];
 	ExecClearTuple(out);
 	for (i = 0; i < s->indesc->natts; i++)
 	{
@@ -2954,6 +2977,18 @@ vector_keys(VexecAggState *s, const int *rows, int nlist)
 		for (int j = 0; j < nlist; j++)
 			s->rowhash[rows[j]] = hashes[rows[j]];
 	}
+	else if (s->packed_int4)
+	{
+		const uint32 *a = in->cols[s->keys[0].col].values;
+		const uint32 *b = in->cols[s->keys[1].col].values;
+
+		for (int j = 0; j < nlist; j++)
+		{
+			int			r = rows[j];
+
+			s->rowhash[r] = (uint32) murmurhash64(int4_pair(a[r], b[r]));
+		}
+	}
 	else if (nk == 1 && in->cols[s->keys[0].col].shape.width == 8)
 	{
 		const int64 *vals = (const int64 *) in->cols[s->keys[0].col].values;
@@ -3336,6 +3371,22 @@ key_runs(VexecAggState *s, const int *rows, int nlist)
 		int			row = rows[s->run_begin[r]];
 		uint32		h = 0;
 
+		if (s->packed_int4)
+		{
+			VexecAggProbe *p = &s->rowkeys[row * 2];
+
+			for (int i = 0; i < 2; i++)
+			{
+				const VexecVec *v = &in->cols[s->keys[i].col];
+
+				p[i].isnull = v->validity && !vexec_bit(v->validity, row);
+				p[i].scaled = false;
+				if (!p[i].isnull)
+					p[i].value = ((const uint32 *) v->values)[row];
+			}
+			s->rowhash[row] = pair_probe_hash(s, p);
+			continue;
+		}
 		for (int i = 0; i < nk; i++)
 		{
 			VexecAggKeyCol *k = &s->keys[i];
@@ -8075,6 +8126,7 @@ vexec_agg_deal(VexecNode *node, int npartitions, int (*deal) (void *arg, uint32 
 	for (int p = 0; p < npartitions; p++)
 		if (s->dealt[p] != NULL)
 			vexec_batch_reset(s->dealt[p]);
+	s->packed_int4 = false;
 	s->ndeal = npartitions;
 	s->deal = deal;
 	s->deal_arg = arg;
@@ -8312,6 +8364,7 @@ vexec_agg_hashes_keys(VexecNode *node, List *keycols, List *eqops, List *collati
 			s->keys[i].collation != list_nth_oid(collations, i))
 			return false;
 	}
+	s->packed_int4 = false;	/* the parent consumes the canonical component hash */
 	s->hashes_read = true;		/* W1: a streamed group's hash computed for it */
 	return true;
 }
@@ -8910,6 +8963,10 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 
 	/* V8b: the device strategy, where the node may take it */
 	device_setup(s);
+	s->packed_int4 = s->strategy == AGG_HASHED && s->split == AGGSPLIT_SIMPLE &&
+		s->dev == NULL && !s->hashes_from_child && !s->sorted_planned && s->topk == 0 &&
+		s->nkeys == 2 && s->keys[0].eq.fn_oid == F_INT4EQ && s->keys[1].eq.fn_oid == F_INT4EQ &&
+		s->keys[0].kind == KEY_BITS && s->keys[1].kind == KEY_BITS;
 
 	if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY) && s->sorted_decided)
 		table_reset(s);
@@ -9245,7 +9302,9 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyText("Output", "packed groups", es);
 		else if (es->analyze && node->stats.batches_out > 0)
 			ExplainPropertyText("Output", "batches", es);
-		if (s->hashes_from_child)
+		if (s->packed_int4)
+			ExplainPropertyText("Key Hashes", "packed int4 pair", es);
+		else if (s->hashes_from_child)
 			ExplainPropertyText("Key Hashes", "the child's", es);
 		if (s->nstats >= 0)
 			ExplainPropertyText("From Statistics",
