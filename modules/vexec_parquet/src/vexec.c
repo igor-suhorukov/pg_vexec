@@ -2798,6 +2798,7 @@ static VexecSourceRoutine source = {
 	.claim_alone = NULL,
 	.scan_figures = src_scan_figures,
 	.planning_figures = src_planning_figures,
+	.tid_fetch_locality = true,
 };
 
 static VexecSinkRoutine sink = {

@@ -99,6 +99,34 @@ SELECT fetches, "values" = fetches * 21 AS every_column FROM vexec_parquet.fetch
 SELECT count(*) AS differ FROM ((TABLE late EXCEPT ALL TABLE late_every) UNION ALL (TABLE late_every EXCEPT ALL TABLE late)) x;
 RESET vexec_parquet.enable_fetch_columns;
 RESET vexec.mode;
+-- Rank interleaves eight physical row groups. Include NULLs, a visible
+-- update, and an offset crossing a batch boundary.
+CREATE TABLE late_io (id int, rank_key int, payload text) USING vexec_parquet
+  WITH (row_group_rows=4096, page_bytes=4096);
+INSERT INTO late_io SELECT i, (i % 4096) * 8 + i / 4096,
+  CASE WHEN i % 13 <> 0 THEN repeat(md5(i::text), 4) END FROM generate_series(0,32767) i;
+UPDATE late_io SET payload='updated' WHERE id=4099;
+DELETE FROM late_io WHERE id=8195;
+ANALYZE late_io;
+SET random_page_cost=0.1;
+DO $$
+DECLARE q text := 'SELECT id, payload, ctid FROM late_io ORDER BY rank_key OFFSET 3 LIMIT 65';
+        ref text[] := '{}'; got text[] := '{}'; r record; p jsonb;
+BEGIN
+  PERFORM set_config('vexec.mode','off',true);
+  FOR r IN EXECUTE q LOOP ref := array_append(ref,r::text); END LOOP;
+  PERFORM set_config('vexec.mode','force',true);
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) ' || q INTO p;
+  IF NOT jsonb_path_exists(p,'$.**."Late Fetch Batches" ? (@ >= 2)')
+  THEN RAISE EXCEPTION 'expected batched late fetch'; END IF;
+  PERFORM * FROM vexec_parquet.fetch_stats(true);
+  FOR r IN EXECUTE q LOOP got := array_append(got,r::text); END LOOP;
+  IF NOT (SELECT fetches = 68 AND pages < 2 * fetches FROM vexec_parquet.fetch_stats())
+  THEN RAISE EXCEPTION 'expected nearby winners to reuse payload pages'; END IF;
+  IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION 'late fetch rank or payload differs'; END IF;
+END $$;
+RESET random_page_cost;
+DROP TABLE late_io;
 RESET max_parallel_workers_per_gather;
 DROP TABLE ft;
 \pset format unaligned

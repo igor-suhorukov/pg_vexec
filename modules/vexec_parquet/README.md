@@ -5,7 +5,7 @@ and written by [Apache Arrow C++](https://arrow.apache.org/docs/cpp/) alone
 (26.0, its Parquet and S3 libraries), on the local filesystem or S3, with
 [vexec](../../README.md)'s batch source and batch sink.  It serves vexec the
 same internal contracts as ch_table_engines' `parquet` access method does
-(`include/vexec_source.h` at minor 12, `include/vexec_sink.h` at minor 0),
+(`include/vexec_source.h` at minor 20, `include/vexec_sink.h` at minor 0),
 without ClickHouse: no engine library, no ClickHouse code, no ClickHouse
 setting.
 
@@ -59,6 +59,12 @@ Arrow's:
 | `fetch_columns`, `estimate_ex`'s `fetch` | a fetch's columns decoded alone (VC16), a row read where it lies (VC34) | a fetch's named columns alone, each from the data page holding its row -- found by the offset index, or by the pages' headers -- that page kept for the next fetch in it; priced as a page of each column |
 | `next_unit`, `read_unit`, `unit_tids` | the GPU tier's units | a local file's row group as `VEXEC_UNIT_PARQUET`, its deleted rows as bits, where the GPU's executor makes its values as the CPU's reader does (below) |
 | the sink | VecInsert into ClickHouse's columns | VecInsert into the write buffer by column, in its files' layouts |
+
+For a bounded sort that defers wide columns, VecSort fetches the winning
+Parquet rows in batches of up to 32 TIDs. Within each batch it reads in TID
+order so nearby winners can reuse decoded pages, then evaluates the output
+in sort order. `EXPLAIN (ANALYZE, VERBOSE)` reports `Late Fetch Batches`
+when multiple rows were fetched together.
 
 Each row group is pruned by its statistics against the spec's quals:
 comparisons of a column with a constant (commuted too, and across the types

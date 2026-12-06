@@ -36,7 +36,7 @@ RESET client_min_messages;
 SELECT * FROM vexec.sources() WHERE source = 'vexec_test';
    source   | access_method | minor | estimates | aggregates | bounds | dictionaries 
 ------------+---------------+-------+-----------+------------+--------+--------------
- vexec_test | vexec_test_am |    19 | t         | t          | t      | t
+ vexec_test | vexec_test_am |    20 | t         | t          | t      | t
 (1 row)
 
 SELECT * FROM vexec.sinks() WHERE sink = 'vexec_test';

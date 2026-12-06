@@ -117,6 +117,9 @@
 #include "expr/expr.h"
 #include "source/source.h"
 
+/* Bound the number of additional AM slots holding wide rows at once. */
+#define LATE_FETCH_BATCH 32
+
 typedef struct VexecSortState
 {
 	VexecNode	node;			/* first */
@@ -134,7 +137,12 @@ typedef struct VexecSortState
 
 	/* late columns (H6) */
 	Relation	late_rel;		/* the child's relation */
-	TupleTableSlot *late_slot;	/* a row fetched by its TID */
+	TupleTableSlot *late_slots[LATE_FETCH_BATCH]; /* rank order */
+	int			nlate_slots;
+	const VexecSourceRoutine *locality_source;
+	AttrNumber *late_attrs;
+	int			nlate_attrs;	/* -1 for all attributes */
+	int64		late_fetch_batches;
 	ExprState **late_exprs;		/* the scan tuple's columns, over it */
 	int			nlate;
 	Datum	   *late_values;
@@ -304,6 +312,11 @@ late_columns(VexecSortState *s, CustomScan *cscan, Index relid)
 
 	if (src == NULL || !VEXEC_SOURCE_HAS(src, fetch_columns))
 		return;
+	if (s->plan.bound > 1 && src->minor >= 20 &&
+		src->size >= offsetof(VexecSourceRoutine, tid_fetch_locality) + sizeof(src->tid_fetch_locality) &&
+		src->tid_fetch_locality)
+		s->locality_source = src;
+	s->nlate_attrs = -1;
 	pull_varattnos((Node *) cscan->custom_scan_tlist, relid, &attrs);
 	if (bms_is_member(0 - FirstLowInvalidHeapAttributeNumber, attrs))
 		return;
@@ -315,8 +328,9 @@ late_columns(VexecSortState *s, CustomScan *cscan, Index relid)
 		if (attno > 0)
 			attnums[n++] = attno;
 	}
-	src->fetch_columns(s->late_rel, s->late_slot, n, attnums);
-	pfree(attnums);
+	src->fetch_columns(s->late_rel, s->late_slots[0], n, attnums);
+	s->late_attrs = attnums;
+	s->nlate_attrs = n;
 }
 
 static void
@@ -353,7 +367,8 @@ sort_begin(CustomScanState *css, EState *estate, int eflags)
 			s->plan.late_tidcol > s->desc->natts)
 			elog(ERROR, "vexec: a VecSort of late columns over no scan");
 		s->late_rel = ExecOpenScanRelation(estate, childscan->scanrelid, eflags);
-		s->late_slot = ExecInitExtraTupleSlot(estate, RelationGetDescr(s->late_rel),
+		s->nlate_slots = 1;
+		s->late_slots[0] = ExecInitExtraTupleSlot(estate, RelationGetDescr(s->late_rel),
 											  table_slot_callbacks(s->late_rel));
 		s->nlate = list_length(cscan->custom_scan_tlist);
 		s->late_exprs = palloc(sizeof(ExprState *) * Max(s->nlate, 1));
@@ -1714,29 +1729,84 @@ coop_attach(VexecSortState *s)
 	}
 }
 
-/* An entry's row fetched by its TID, its scan tuple's columns into the DSA. */
+static int
+late_tid_cmp(const void *a, const void *b, void *arg)
+{
+	const ItemPointerData *tids = arg;
+
+	return ItemPointerCompare(&tids[*(const int *) a], &tids[*(const int *) b]);
+}
+
+/* Fetch the batch into independent AM slots, preserving system attributes
+ * and the scan snapshot. Only the I/O order changes. */
 static void
-coop_fetch(VexecSortState *s, VexecLateEntry *e)
+fetch_late_rows(VexecSortState *s, ItemPointerData *tids, int n)
 {
 	EState	   *estate = s->node.css.ss.ps.state;
+	int			order[LATE_FETCH_BATCH];
+	bool		ordered = true;
+
+	Assert(n > 0 && n <= LATE_FETCH_BATCH && (n == 1 || s->locality_source));
+	if (n > s->nlate_slots)
+	{
+		MemoryContext old = MemoryContextSwitchTo(estate->es_query_cxt);
+
+		while (s->nlate_slots < n)
+		{
+			TupleTableSlot *slot = ExecInitExtraTupleSlot(estate, RelationGetDescr(s->late_rel),
+														  table_slot_callbacks(s->late_rel));
+
+			if (s->nlate_attrs >= 0)
+				s->locality_source->fetch_columns(s->late_rel, slot, s->nlate_attrs, s->late_attrs);
+			s->late_slots[s->nlate_slots++] = slot;
+		}
+		MemoryContextSwitchTo(old);
+	}
+	for (int i = 0; i < n; i++)
+	{
+		order[i] = i;
+		if (i > 0 && ItemPointerCompare(&tids[i - 1], &tids[i]) > 0)
+			ordered = false;
+	}
+	if (!ordered)
+		qsort_arg(order, n, sizeof(int), late_tid_cmp, tids);
+	for (int i = 0; i < n; i++)
+	{
+		int			idx = order[i];
+
+		if (!table_tuple_fetch_row_version(s->late_rel, &tids[idx], estate->es_snapshot, s->late_slots[idx]))
+			elog(ERROR, "vexec: a row a sort kept is not visible by its TID");
+	}
+	if (n > 1)
+		s->late_fetch_batches++;
+}
+
+static void
+project_late_row(VexecSortState *s, TupleTableSlot *slot)
+{
 	ExprContext *econtext = s->node.css.ss.ps.ps_ExprContext;
+
+	ResetExprContext(econtext);
+	econtext->ecxt_scantuple = slot;
+	for (int i = 0; i < s->nlate; i++)
+		s->late_values[i] = ExecEvalExprSwitchContext(s->late_exprs[i], econtext, &s->late_nulls[i]);
+}
+
+/* Publish a fetched candidate to its owner at its original rank. */
+static void
+coop_store(VexecSortState *s, VexecLateEntry *e, TupleTableSlot *slot)
+{
 	TupleDesc	desc = s->node.css.ss.ss_ScanTupleSlot->tts_tupleDescriptor;
 	MinimalTuple mt;
 	dsa_pointer dp;
 
-	if (!table_tuple_fetch_row_version(s->late_rel, &e->tid, estate->es_snapshot, s->late_slot))
-		elog(ERROR, "vexec: a row a sort kept is not visible by its TID");
-	ResetExprContext(econtext);
-	econtext->ecxt_scantuple = s->late_slot;
-	for (int i = 0; i < s->nlate; i++)
-		s->late_values[i] = ExecEvalExprSwitchContext(s->late_exprs[i], econtext,
-													  &s->late_nulls[i]);
+	project_late_row(s, slot);
 	mt = heap_form_minimal_tuple(desc, s->late_values, s->late_nulls, 0);
 	dp = dsa_allocate(s->coop_dsa, mt->t_len);
 	memcpy(dsa_get_address(s->coop_dsa, dp), mt, mt->t_len);
 	e->row = dp;
 	heap_free_minimal_tuple(mt);
-	ExecClearTuple(s->late_slot);
+	ExecClearTuple(slot);
 	s->coop_fetched++;
 }
 
@@ -1765,6 +1835,7 @@ coop_run(VexecSortState *s)
 	int		   *cands;
 	int			nkeys = 0;
 	int			ncands = 0;
+	int			claim = 1;
 	int			n = 0;
 
 	while (n < s->plan.bound && tuplesort_gettupleslot(s->sort, true, false, s->get_slot, NULL))
@@ -1811,14 +1882,24 @@ coop_run(VexecSortState *s)
 		for (int i = 0; i < counts[p]; i++)
 			if (all[(Size) p * ls->n + i].key <= s->coop_boundary)
 				cands[ncands++] = p * ls->n + i;
+	/* Keep small exchanges distributed. Larger claims share pages locally. */
+	if (s->locality_source)
+		claim = Min(LATE_FETCH_BATCH, Max(1, ncands / (2 * ls->nslots)));
 	for (;;)
 	{
-		uint32		j = pg_atomic_fetch_add_u32(&ls->next, 1);
+		uint32		j = pg_atomic_fetch_add_u32(&ls->next, claim);
+		ItemPointerData tids[LATE_FETCH_BATCH];
+		int			count;
 
 		if (j >= (uint32) ncands)
 			break;
 		CHECK_FOR_INTERRUPTS();
-		coop_fetch(s, &all[cands[j]]);
+		count = Min(claim, ncands - (int) j);
+		for (int i = 0; i < count; i++)
+			tids[i] = all[cands[j + i]].tid;
+		fetch_late_rows(s, tids, count);
+		for (int i = 0; i < count; i++)
+			coop_store(s, &all[cands[j + i]], s->late_slots[i]);
 	}
 	pfree(cands);
 	BarrierArriveAndWait(&ls->barrier, sort_wait_event);
@@ -1856,30 +1937,18 @@ coop_emit(VexecSortState *s, VexecBatch *in)
 	return true;
 }
 
-/*
- * A kept row of late columns: fetched by its TID, and its scan tuple's
- * columns computed over it into the batch.
- */
+/* Append the fetched rows in result order, evaluating the original scan
+ * expressions against each row's AM slot. */
 static void
-add_late_row(VexecSortState *s, VexecBatch *in)
+add_late_rows(VexecSortState *s, VexecBatch *in, ItemPointerData *tids, int n)
 {
-	EState	   *estate = s->node.css.ss.ps.state;
-	ExprContext *econtext = s->node.css.ss.ps.ps_ExprContext;
-	bool		isnull;
-	Datum		tid = slot_getattr(s->get_slot, s->plan.late_tidcol, &isnull);
-	int			i;
-
-	if (isnull ||
-		!table_tuple_fetch_row_version(s->late_rel, (ItemPointer) DatumGetPointer(tid),
-									   estate->es_snapshot, s->late_slot))
-		elog(ERROR, "vexec: a row a sort kept is not visible by its TID");
-	ResetExprContext(econtext);
-	econtext->ecxt_scantuple = s->late_slot;
-	for (i = 0; i < s->nlate; i++)
-		s->late_values[i] = ExecEvalExprSwitchContext(s->late_exprs[i], econtext,
-													  &s->late_nulls[i]);
-	vexec_batch_add_values(in, s->late_values, s->late_nulls);
-	ExecClearTuple(s->late_slot);
+	fetch_late_rows(s, tids, n);
+	for (int i = 0; i < n; i++)
+	{
+		project_late_row(s, s->late_slots[i]);
+		vexec_batch_add_values(in, s->late_values, s->late_nulls);
+		ExecClearTuple(s->late_slots[i]);
+	}
 }
 
 /*
@@ -1892,6 +1961,8 @@ sort_fetch(VexecNode *node)
 {
 	VexecSortState *s = (VexecSortState *) node;
 	VexecBatch *in = node->in;
+	ItemPointerData tids[LATE_FETCH_BATCH];
+	int			ntids = 0;
 
 	if (!s->sorted)
 	{
@@ -1924,12 +1995,15 @@ sort_fetch(VexecNode *node)
 		vexec_batch_apply_config(in, &node->layout);
 		return true;
 	}
-	while (in->nrows < in->room && !s->out_done &&
+	while (in->nrows + ntids < in->room && !s->out_done &&
 		   (s->plan.bound <= 0 || s->rows_out < s->plan.bound) &&
 		   tuplesort_gettupleslot(s->sort, true, false, s->get_slot, NULL))
 	{
 		if (s->late_rel != NULL)
 		{
+			bool		isnull;
+			Datum		tid;
+
 			/*
 			 * Past the participants' bound, this row and those after it,
 			 * sorted, are none of the LIMIT's: none is fetched
@@ -1940,12 +2014,22 @@ sort_fetch(VexecNode *node)
 				s->rows_unfetched = Min(s->rows_sorted, s->plan.bound) - s->rows_out;
 				break;
 			}
-			add_late_row(s, in);
+			tid = slot_getattr(s->get_slot, s->plan.late_tidcol, &isnull);
+			if (isnull)
+				elog(ERROR, "vexec: a row a sort kept has no TID");
+			tids[ntids++] = *(ItemPointer) DatumGetPointer(tid);
+			if (ntids == LATE_FETCH_BATCH || !s->locality_source)
+			{
+				add_late_rows(s, in, tids, ntids);
+				ntids = 0;
+			}
 		}
 		else
 			vexec_batch_add_slot(in, s->get_slot, NULL);
 		s->rows_out++;
 	}
+	if (ntids > 0)
+		add_late_rows(s, in, tids, ntids);
 	ExecClearTuple(s->get_slot);
 	if (in->nrows == 0)
 		return false;
@@ -2129,6 +2213,8 @@ sort_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		if (es->verbose && s->late_rel != NULL)
 			ExplainPropertyInteger("Rows Fetched by TID", NULL,
 								   s->coop != NULL ? s->coop_fetched : s->rows_out, es);
+		if (es->verbose && s->late_fetch_batches > 0)
+			ExplainPropertyInteger("Late Fetch Batches", NULL, s->late_fetch_batches, es);
 		if (es->verbose && s->coop != NULL)
 			ExplainPropertyText("Late Columns", "fetched for the whole sort's rows alone, by any participant", es);
 		if (es->verbose && s->rows_unfetched > 0)

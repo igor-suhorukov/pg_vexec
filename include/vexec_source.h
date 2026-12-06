@@ -46,7 +46,7 @@
 
 #define VEXEC_SOURCE_RENDEZVOUS	"vexec/source_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_SOURCE_MINOR		19	/* 1: aggregate; 2: set_keys; 3:
+#define VEXEC_SOURCE_MINOR		20	/* 1: aggregate; 2: set_keys; 3:
 									 * dictionary_id, estimate_ex; 4:
 									 * fetch_columns, ordering, a fetch's
 									 * price; 5: columns in steps; 6:
@@ -65,7 +65,8 @@
 									 * set_keys() by granules; 18: an
 									 * estimate's raw bytes and parallel
 									 * units; 19: count(*) under a scan's
-									 * qual by aggregate() */
+									 * qual by aggregate(); 20: TID fetch
+									 * locality */
 
 /*
  * How a column holds its values (§3.4).  A format -- PostgreSQL's or
@@ -802,6 +803,10 @@ typedef struct VexecSourceRoutine
 	 * to next(), whose rows the scan judges by the qual as ever.
 	 */
 	bool		(*count_under_quals) (void *state);
+
+	/* From minor 20: nearby TIDs share storage pages. A bounded sort may
+	 * fetch winners in TID order and project the saved slots in rank order. */
+	bool		tid_fetch_locality;
 } VexecSourceRoutine;
 
 /*
