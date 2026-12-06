@@ -325,12 +325,12 @@ mode_for(VpqColumn *col, const vpq_type *ft, bool own, VpqReadMode *mode)
 		return true;
 	}
 	/* PQ20 (§3.40): from elsewhere, a list as an array of its elements' type, a map as hstore or jsonb */
-	if (!own && (id == VPQ_T_LIST || id == VPQ_T_LARGE_LIST) && OidIsValid(col->elemtype))
+	if ((id == VPQ_T_LIST || id == VPQ_T_LARGE_LIST) && OidIsValid(col->elemtype))
 	{
 		*mode = VPQ_RM_LIST;
 		return true;
 	}
-	if (!own && id == VPQ_T_MAP && (col->hstore || col->basetype == JSONBOID))
+	if (id == VPQ_T_MAP && (col->hstore || (!own && col->basetype == JSONBOID)))
 	{
 		*mode = col->hstore ? VPQ_RM_MAP_HSTORE : VPQ_RM_MAP_JSONB;
 		return true;
@@ -453,7 +453,7 @@ vpq_read_col_setup(VpqTable *t, VpqColumn *col, vpq_file *file, VpqReadCol *rc, 
 	rc->fcol = found;
 	flat = vpq_file_column(file, found, &name, &field_id, &rc->ftype, &nullable);
 	/* PQ20: a nested column of flat children is not flat, and read by its own modes */
-	if (!flat && !own && (rc->ftype.id == VPQ_T_LIST || rc->ftype.id == VPQ_T_LARGE_LIST || rc->ftype.id == VPQ_T_MAP))
+	if (!flat && (rc->ftype.id == VPQ_T_LIST || rc->ftype.id == VPQ_T_LARGE_LIST || rc->ftype.id == VPQ_T_MAP))
 		flat = true;
 	if (!flat || !mode_for(col, &rc->ftype, own, &rc->mode))
 		ereport(ERROR,

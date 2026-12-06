@@ -36,6 +36,8 @@
 #include "catalog/pg_type.h"
 #include "commands/extension.h"
 #include "nodes/value.h"
+#include "libpq/pqformat.h"
+#include "mb/pg_wchar.h"
 #include "parser/parse_func.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -458,4 +460,144 @@ vpq_nested_type_sql(vpq_file *file, int fcol, const vpq_type *type)
 		}
 	}
 	return pstrdup("jsonb");
+}
+
+/* Child buffers are built in the flush context. Keep the original column
+ * image when PostgreSQL array dimensions or encodings cannot round trip. */
+void
+vpq_nested_write(const VpqColumn *col, int64 rows, vpq_column_spec *spec, vpq_column_data *data)
+{
+	int width = col->elemtype == INT2OID ? 2 : col->elemtype == INT4OID ? 4 :
+		col->elemtype == INT8OID ? 8 : 0;
+	bool map = col->hstore && GetDatabaseEncoding() == PG_UTF8 && pg_get_client_encoding() == PG_UTF8;
+	const int32 *input = (const int32 *) data->values;
+	int32 *offsets;
+	int32 count = 0, zero = 0;
+	int64 nulls = 0;
+	StringInfoData values, keys, key_ends, value_ends, valid, image;
+	FmgrInfo send;
+	vpq_column_data *kids;
+
+	if (!map && !width)
+		return;
+	if (map)
+	{
+		Oid send_oid;
+		bool isvarlena;
+
+		getTypeBinaryOutputInfo(col->basetype, &send_oid, &isvarlena);
+		fmgr_info(send_oid, &send);
+	}
+	offsets = palloc(sizeof(int32) * (rows + 1));
+	offsets[0] = 0;
+	initStringInfo(&values);
+	initStringInfo(&valid);
+	initStringInfo(&image);
+	if (map)
+	{
+		initStringInfo(&keys);
+		initStringInfo(&key_ends);
+		initStringInfo(&value_ends);
+		appendBinaryStringInfo(&key_ends, (char *) &zero, sizeof(zero));
+		appendBinaryStringInfo(&value_ends, (char *) &zero, sizeof(zero));
+	}
+	for (int64 i = 0; i < rows; i++)
+	{
+		int len = input[i + 1] - input[i];
+		int n;
+		ArrayType *arr = NULL;
+		uint8 *bitmap = NULL;
+		char *elements = NULL;
+		bytea *wire = NULL;
+		StringInfoData msg;
+
+		offsets[i + 1] = count;
+		if (data->validity && !(data->validity[i >> 3] & (1 << (i & 7))))
+			continue;
+		/* Aligned varlena header for the array accessor or type send function. */
+		resetStringInfo(&image);
+		enlargeStringInfo(&image, VARHDRSZ + len);
+		SET_VARSIZE(image.data, VARHDRSZ + len);
+		memcpy(VARDATA(image.data), data->data + input[i], len);
+		if (map)
+		{
+			wire = SendFunctionCall(&send, PointerGetDatum(image.data));
+			initReadOnlyStringInfo(&msg, VARDATA(wire), VARSIZE(wire) - VARHDRSZ);
+			n = pq_getmsgint(&msg, 4);
+		}
+		else
+		{
+			arr = (ArrayType *) image.data;
+			if (ARR_NDIM(arr) > 1 || (ARR_NDIM(arr) == 1 && ARR_LBOUND(arr)[0] != 1))
+				return;
+			n = ArrayGetNItems(ARR_NDIM(arr), ARR_DIMS(arr));
+			elements = ARR_DATA_PTR(arr);
+			bitmap = ARR_NULLBITMAP(arr);
+		}
+		if (n < 0 || (int64) count + n >= MaxAllocSize / Max(width, 4))
+			return;
+		for (int j = 0; j < n; j++, count++)
+		{
+			bool present;
+
+			if (!(count & 7))
+				appendStringInfoCharMacro(&valid, 0);
+			if (map)
+			{
+				int keylen = pq_getmsgint(&msg, 4);
+				int vallen;
+
+				appendBinaryStringInfo(&keys, pq_getmsgbytes(&msg, keylen), keylen);
+				vallen = pq_getmsgint(&msg, 4);
+				present = vallen >= 0;
+				if (present)
+					appendBinaryStringInfo(&values, pq_getmsgbytes(&msg, vallen), vallen);
+				appendBinaryStringInfo(&key_ends, (char *) &keys.len, sizeof(int32));
+				appendBinaryStringInfo(&value_ends, (char *) &values.len, sizeof(int32));
+			}
+			else
+			{
+				int64 placeholder = 0;
+
+				present = !bitmap || (bitmap[j >> 3] & (1 << (j & 7)));
+				appendBinaryStringInfo(&values, present ? elements : (char *) &placeholder, width);
+				if (present)
+					elements += width;
+			}
+			if (present)
+				valid.data[count >> 3] |= 1 << (count & 7);
+			else
+				nulls++;
+		}
+		if (wire)
+			pfree(wire);
+		offsets[i + 1] = count;
+	}
+
+	kids = palloc0(sizeof(*kids) * (map ? 2 : 1));
+	data->children = kids;
+	data->values = (uint8 *) offsets;
+	data->values_size = sizeof(int32) * (rows + 1);
+	if (map)
+	{
+		spec->type.id = VPQ_T_MAP;
+		kids[0].data = (uint8 *) keys.data;
+		kids[0].data_size = keys.len;
+		kids[0].values = (uint8 *) key_ends.data;
+		kids[0].values_size = key_ends.len;
+		kids++;
+		kids->data = (uint8 *) values.data;
+		kids->data_size = values.len;
+		kids->values = (uint8 *) value_ends.data;
+		kids->values_size = value_ends.len;
+	}
+	else
+	{
+		spec->type.id = VPQ_T_LIST;
+		spec->type.value_id = width == 2 ? VPQ_T_INT16 : width == 4 ? VPQ_T_INT32 : VPQ_T_INT64;
+		kids->values = (uint8 *) values.data;
+		kids->values_size = values.len;
+	}
+	kids->validity = (uint8 *) valid.data;
+	kids->null_count = nulls;
 }

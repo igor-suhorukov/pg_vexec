@@ -507,6 +507,7 @@ typedef struct vpq_column_data
 	int64_t		values_size;
 	const uint8_t *data;		/* a binary's or string's bytes */
 	int64_t		data_size;
+	struct vpq_column_data *children; /* one list element, or map keys and values */
 } vpq_column_data;
 
 #define VPQ_DEFAULT_CODEC "lz4"

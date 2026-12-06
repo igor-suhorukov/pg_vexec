@@ -5279,6 +5279,11 @@ storage_type(const vpq_column_spec &s)
 			return arrow::utf8();
 		case VPQ_T_BINARY:
 			return arrow::binary();
+		case VPQ_T_MAP:
+			return arrow::map(arrow::utf8(), arrow::utf8());
+		case VPQ_T_LIST:
+			return arrow::list(s.type.value_id == VPQ_T_INT16 ? arrow::int16() :
+							   s.type.value_id == VPQ_T_INT32 ? arrow::int32() : arrow::int64());
 		case VPQ_T_FIXED_BINARY:
 			return arrow::fixed_size_binary(s.type.byte_width);
 		default:
@@ -5372,6 +5377,29 @@ vpq_write_file(const char *path, int ncols, const vpq_column_spec *specs,
 				buffers.push_back(borrow(c.data, c.data_size));
 
 			auto		data = arrow::ArrayData::Make(type, nrows, std::move(buffers), c.null_count);
+			if (c.children)
+			{
+				const bool map = s.type.id == VPQ_T_MAP;
+				const int32_t count = reinterpret_cast<const int32_t *>(c.values)[nrows];
+				std::vector<std::shared_ptr<arrow::ArrayData>> children;
+
+				for (int k = 0; k < (map ? 2 : 1); k++)
+				{
+					const auto &child = c.children[k];
+					std::vector<std::shared_ptr<arrow::Buffer>> parts{
+						child.null_count ? borrow(child.validity, (int64_t(count) + 7) / 8) : nullptr,
+						borrow(child.values, child.values_size)};
+					if (map)
+						parts.push_back(borrow(child.data, child.data_size));
+					children.push_back(arrow::ArrayData::Make(map ? arrow::utf8() : type->field(0)->type(),
+															 count, std::move(parts), child.null_count));
+				}
+				if (map)
+					data->child_data.push_back(arrow::ArrayData::Make(type->field(0)->type(), count,
+																	 {nullptr}, std::move(children), 0));
+				else
+					data->child_data = std::move(children);
+			}
 			std::shared_ptr<arrow::Array> array = arrow::MakeArray(data);
 
 			CHECK_OK(array->Validate());
@@ -5451,8 +5479,14 @@ vpq_write_file(const char *path, int ncols, const vpq_column_spec *specs,
 			{
 				auto		rg = md->RowGroup(g);
 
-				for (int c = 0; c < ncols && c < rg->num_columns(); c++)
-					chunk_bytes[(int64_t) g * ncols + c] = rg->ColumnChunk(c)->total_compressed_size();
+				int leaf = 0;
+				for (int c = 0; c < ncols; c++)
+				{
+					int64_t bytes = rg->ColumnChunk(leaf++)->total_compressed_size();
+					if (specs[c].type.id == VPQ_T_MAP)
+						bytes += rg->ColumnChunk(leaf++)->total_compressed_size();
+					chunk_bytes[(int64_t) g * ncols + c] = bytes;
+				}
 			}
 		}
 		ASSIGN_OR_FAIL(int64_t size, sink->Tell());

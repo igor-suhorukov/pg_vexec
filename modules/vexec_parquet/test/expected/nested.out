@@ -479,3 +479,34 @@ SELECT id, l64, tags, scores FROM n_lists JOIN n_maps USING (id) ORDER BY id;
 (6 rows)
 
 DROP TABLE n_lists, n_maps, n_other, n_short, n_json, n_input;
+\pset format unaligned
+-- Read old binary files, new nested files, and arrays with nonstandard bounds together.
+SET vexec_parquet.write_nested = off;
+CREATE TEMP TABLE osm_nested (id int, tags hstore, units bigint[]) USING vexec_parquet;
+INSERT INTO osm_nested VALUES (1, 'route=>bus', ARRAY[1,2]);
+SET vexec_parquet.write_nested = on;
+INSERT INTO osm_nested VALUES (2, 'railway=>platform, x=>NULL', ARRAY[NULL,3,3]),
+  (3, ''::hstore, '{}'::bigint[]), (4, NULL, NULL);
+INSERT INTO osm_nested VALUES (5, 'route=>ferry', '[0:1]={4,5}'::bigint[]);
+SELECT count(*) = 1 AS one_list_file FROM vexec_parquet.files('osm_nested') f
+  CROSS JOIN LATERAL vexec_parquet.file_schema(f.path) c WHERE c.name = 'units' AND c.arrow_type LIKE 'list%';
+one_list_file
+t
+(1 row)
+SET vexec.mode = off;
+CREATE TEMP VIEW osm_results AS SELECT id, tags -> 'route' AS route, tags ? 'x' AS has_x,
+  exists_any(tags, ARRAY['route','railway']), units && ARRAY[NULL,2,3]::bigint[] AS overlaps,
+  array_dims(units) FROM osm_nested;
+CREATE TEMP TABLE osm_native AS TABLE osm_results;
+SET vexec.mode = force;
+SELECT NOT EXISTS ((TABLE osm_native EXCEPT ALL TABLE osm_results)
+  UNION ALL (TABLE osm_results EXCEPT ALL TABLE osm_native)) AS nested_agrees;
+nested_agrees
+t
+(1 row)
+SELECT count(*) FROM osm_nested WHERE units && ARRAY(SELECT 3::bigint);
+count
+1
+(1 row)
+RESET vexec.mode;
+RESET vexec_parquet.write_nested;

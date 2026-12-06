@@ -38,7 +38,8 @@ WHERE name LIKE 'vexec_parquet.%' ORDER BY name;
  vexec_parquet.s3_virtual_addressing    | off     |      | superuser  | bool
  vexec_parquet.storage                  |         |      | superuser  | string
  vexec_parquet.sync                     | off     |      | superuser  | bool
-(28 rows)
+ vexec_parquet.write_nested             | off     |      | user       | bool
+(29 rows)
 
 -- the secrets are not shown to anyone
 SHOW vexec_parquet.s3_secret_access_key;

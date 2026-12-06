@@ -82,6 +82,7 @@ extern bool vpq_sync;
 
 extern bool vpq_enable_pruning;
 extern bool vpq_enable_device_units;
+extern bool vpq_write_nested;
 extern bool vpq_enable_point_reads;
 extern bool vpq_enable_fetch_columns;
 extern int	vpq_fetch_threads;
@@ -472,6 +473,8 @@ extern bool vpq_geo_boxes_overlap(const double a[4], const double b[4]);
 extern char *vpq_geo_type_sql(vpq_file *file, int fcol, const char *name);
 
 /* A file's nested columns as arrays, hstore and jsonb (nested.c; pg_vector_executor.md §3.40, PQ20) */
+extern void vpq_nested_write(const VpqColumn *col, int64 rows,
+							 vpq_column_spec *spec, vpq_column_data *data);
 extern bool vpq_nested_is_hstore(Oid typid);
 extern Oid	vpq_nested_array_element(Oid typid);
 extern void vpq_nested_setup(VpqTable *t, VpqReadCol *rc, vpq_file *file, const char *fname);

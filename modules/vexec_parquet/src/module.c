@@ -41,6 +41,7 @@ int			vpq_buffer_mb = 256;
 bool		vpq_sync = true;
 bool		vpq_enable_pruning = true;
 bool		vpq_enable_device_units = true;
+bool		vpq_write_nested = false;
 bool		vpq_enable_point_reads = true;
 bool		vpq_enable_fetch_columns = true;
 int			vpq_fetch_threads = 16;
@@ -228,6 +229,9 @@ _PG_init(void)
 	DefineCustomBoolVariable("vexec_parquet.enable_device_units",
 							 "Whether vexec's GPU tier may read a scan's local files itself.",
 							 NULL, &vpq_enable_device_units, true, PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec_parquet.write_nested",
+							 "Write eligible integer arrays as lists and UTF-8 hstore as maps.",
+							 NULL, &vpq_write_nested, false, PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec_parquet.enable_point_reads",
 							 "Whether a fetch by TID reads each column's data page holding its row alone.",
 							 NULL, &vpq_enable_point_reads, true, PGC_USERSET, 0, NULL, NULL, NULL);

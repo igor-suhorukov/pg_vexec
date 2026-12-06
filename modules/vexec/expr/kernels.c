@@ -24,6 +24,8 @@
  */
 #include "postgres.h"
 
+#include "utils/fmgroids.h"
+
 #include "access/htup_details.h"
 #include "catalog/pg_proc.h"
 #include "funcapi.h"
@@ -106,8 +108,10 @@ vexec_kernel_find(Oid funcid, int nargs, const Oid *argtypes, Oid collation)
 {
 	VexecKernelEntry *e;
 
-	(void) nargs;
-	(void) argtypes;
+	if (funcid == F_ARRAYOVERLAP &&
+		(nargs != 2 || argtypes[0] != argtypes[1] ||
+		 (argtypes[0] != INT2ARRAYOID && argtypes[0] != INT4ARRAYOID && argtypes[0] != INT8ARRAYOID)))
+		return NULL;
 	(void) collation;
 	if (kernel_table == NULL)
 		build_table();

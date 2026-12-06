@@ -347,6 +347,15 @@ function of its own.
 
 ### Lists and maps
 
+Set `vexec_parquet.write_nested = on` in loading sessions to write integer arrays
+as Parquet LISTs and UTF-8 hstore as MAPs. This lets vector scans use the nested
+kernels directly, including integer-list overlap with a constant array. For
+hstore, both server and client encoding must be UTF-8. An array column with
+multiple dimensions or a nonstandard lower bound in any row keeps its binary
+representation for that file. Existing and new files may coexist. The default
+stays off because a random point read of a repeated field can decode its whole
+column chunk.
+
 A list (and a large list) of flat elements is read as an array of the
 declared element type, one-dimensional, of lower bound 1: each element as
 a column of that type reads it -- `bigint[]` of int64's, `smallint[]` or

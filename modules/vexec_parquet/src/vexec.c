@@ -967,7 +967,7 @@ nested_as_it_lies(SrcState *st, int i, VpqReadCol *rc, const vpq_array *a)
 {
 	int			want = st->want[i];
 
-	if (rc->own || a == NULL || a->child == NULL || rc->kids == NULL)
+	if (a == NULL || a->child == NULL || rc->kids == NULL)
 		return false;
 	if (want == VEXEC_LIST && rc->mode == VPQ_RM_LIST && a->type.id == VPQ_T_LIST)
 	{

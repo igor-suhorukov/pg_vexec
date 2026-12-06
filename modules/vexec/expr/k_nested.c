@@ -41,6 +41,7 @@
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
+#include "utils/typcache.h"
 #include "varatt.h"
 
 #include "vexec.h"
@@ -635,8 +636,87 @@ vexec_any_list_kernel(Oid opfuncid, Oid scalar_type, Oid array_type, Oid collati
 	return &any_entries[k];
 }
 
+static int
+compare_integer_keys(const void *a, const void *b)
+{
+	int64 left = *(const int64 *) a;
+	int64 right = *(const int64 *) b;
+
+	return (left > right) - (left < right);
+}
+
+static void
+overlap_list_kernel(VexecKernelCall *kc)
+{
+	const VexecVec *list = kc->args[0];
+	const VexecVec *child = list->children[0];
+	const int32 *offsets = list->values;
+	int width = child->shape.width;
+	MemoryContext old = MemoryContextSwitchTo(kc->work->mcxt);
+	ArrayType *rhs = DatumGetArrayTypeP(((const Datum *) kc->args[1]->values)[0]);
+	int nitems = ArrayGetNItems(ARR_NDIM(rhs), ARR_DIMS(rhs));
+	int64 *keys = palloc_array(int64, Max(1, nitems));
+	ArrayIterator it = array_create_iterator(rhs, 0, NULL);
+	Datum value;
+	bool isnull;
+	int nkeys = 0;
+
+	while (array_iterate(it, &value, &isnull))
+		if (!isnull)
+			keys[nkeys++] = width == 2 ? DatumGetInt16(value) :
+				width == 4 ? DatumGetInt32(value) : DatumGetInt64(value);
+	array_free_iterator(it);
+	qsort(keys, nkeys, sizeof(int64), compare_integer_keys);
+	MemoryContextSwitchTo(old);
+
+	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
+	{
+		bool found = false;
+
+		for (int j = offsets[i]; j < offsets[i+1] && !found; j++)
+		{
+			int64 key;
+
+			if (vexec_vec_isnull(child, j))
+				continue;
+			key = int_at(child->values, width, j);
+			found = bsearch(&key, keys, nkeys, sizeof(int64), compare_integer_keys) != NULL;
+		}
+		vexec_result_bit(kc->result, i, found);
+	}
+}
+
+static bool
+overlap_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
+{
+	const VexecVec *list = args[0];
+	Oid elem = get_element_type(args[1]->type->basetype);
+	Oid eq = elem == INT2OID ? F_INT2EQ : elem == INT4OID ? F_INT4EQ : F_INT8EQ;
+
+	if (!int_width(elem) || list->shape.layout != VEXEC_LIST || list->encoding != VEXEC_FLAT ||
+		list->children[0]->shape.layout != VEXEC_FIXED || list->children[0]->type->basetype != elem ||
+		args[1]->encoding != VEXEC_CONST || args[1]->shape.layout != VEXEC_DATUM ||
+		vexec_vec_isnull(args[1], 0) ||
+		lookup_type_cache(elem, TYPECACHE_EQ_OPR_FINFO)->eq_opr_finfo.fn_oid != eq)
+		return false;
+	{
+		ArrayType *rhs = DatumGetArrayTypeP(((const Datum *) args[1]->values)[0]);
+
+		if ((Size) ArrayGetNItems(ARR_NDIM(rhs), ARR_DIMS(rhs)) > MaxAllocSize / sizeof(int64))
+			return false;
+	}
+	v->result = vexec_bool_bits;
+	v->fn = overlap_list_kernel;
+	return true;
+}
+
+static const VexecKernelDef overlap_def = {
+	"integer array overlap", false, NULL, overlap_variant, 0, VEXEC_LIST
+};
+
 void
 vexec_kernels_nested(void (*add) (Oid, const VexecKernelDef *, const void *))
 {
+	add(F_ARRAYOVERLAP, &overlap_def, NULL);
 	add(F_CARDINALITY, &cardinality_def, NULL);
 }

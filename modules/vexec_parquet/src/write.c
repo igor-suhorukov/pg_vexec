@@ -820,6 +820,8 @@ buffer_flush(WriteBuffer *b)
 			c->width < 0 ? (nrows + 7) / 8 : (nrows + 1) * (int64) sizeof(int32);
 		data[i].data = (const uint8_t *) c->data;
 		data[i].data_size = (int64) c->data_len;
+		if (vpq_write_nested)
+			vpq_nested_write(&c->col, nrows, &specs[i], &data[i]);
 		for (int g = 0; g < nrg; g++)
 		{
 			int64		from = (int64) g * b->row_group_rows;
