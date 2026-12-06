@@ -5010,11 +5010,31 @@ class PageRanges
 		return r->input->ReadAt(offset, n);
 	}
 };
+
+// Owned by one column of one row group for an ascending sequence of reads.
+// Point reads and jumps seek by row. Adjacent pages only advance next.
+struct IndexedPageCursor
+{
+	std::shared_ptr<parquet::OffsetIndex> index;
+	size_t next = 0;
+
+	size_t locate(int64_t row)
+	{
+		const auto &pages = index->page_locations();
+		if (next < pages.size() && pages[next].first_row_index <= row &&
+			(next + 1 == pages.size() || row < pages[next + 1].first_row_index))
+			return next++;
+		auto it = std::upper_bound(pages.begin(), pages.end(), row,
+			[](int64_t pos, const auto &page) { return pos < page.first_row_index; });
+		next = it - pages.begin();
+		return next ? next - 1 : pages.size();
+	}
+};
 }
 
 static int
 read_page(const PageRanges &ranges, vpq_reader *reader, int rg, int col, int64_t row, vpq_chunk **chunk,
-					 int64_t *first, int64_t *nrows, bool *indexed)
+					 int64_t *first, int64_t *nrows, bool *indexed, IndexedPageCursor *cursor = nullptr)
 {
 	ENGINE_TRY
 	{
@@ -5038,25 +5058,27 @@ read_page(const PageRanges &ranges, vpq_reader *reader, int rg, int col, int64_t
 		std::shared_ptr<parquet::RowGroupReader> rgr;
 		parquet::ReaderProperties props(pool());
 		std::unique_ptr<parquet::PageReader> pager;
-		std::shared_ptr<parquet::OffsetIndex> oi;
+		IndexedPageCursor point;
+		IndexedPageCursor &pages = cursor ? *cursor : point;
 
 		if (row < 0 || row >= rg_rows || descr->max_repetition_level() > 0 ||
 			target->id() == arrow::Type::DICTIONARY || descr->physical_type() == parquet::Type::INT96)
 			return VPQ_NOT_FOUND;
 
 		/* the page by the file's offset index: its bytes and its dictionary page's alone */
-		if (auto pir = pq->GetPageIndexReader())
-			if (auto rgi = pir->RowGroup(rg))
-				oi = rgi->GetOffsetIndex(leaf);
-		if (oi != nullptr && !oi->page_locations().empty())
+		if (!pages.index)
 		{
-			const auto &locs = oi->page_locations();
+			if (auto pir = pq->GetPageIndexReader())
+				if (auto rgi = pir->RowGroup(rg))
+					pages.index = rgi->GetOffsetIndex(leaf);
+		}
+		if (pages.index && !pages.index->page_locations().empty())
+		{
+			const auto &locs = pages.index->page_locations();
 			std::vector<std::shared_ptr<arrow::Buffer>> parts;
-			auto next = std::upper_bound(locs.begin(), locs.end(), row,
-				[](int64_t pos, const auto &page) { return pos < page.first_row_index; });
-			if (next == locs.begin())
+			size_t p = pages.locate(row);
+			if (p == locs.size())
 				return VPQ_NOT_FOUND;
-			size_t p = next - locs.begin() - 1;
 			page_first = locs[p].first_row_index;
 			page_rows = (p + 1 < locs.size() ? locs[p + 1].first_row_index : rg_rows) - page_first;
 			if (page_first > row || page_rows <= 0 || locs[p].compressed_page_size <= 0)
@@ -5220,6 +5242,7 @@ vpq_reader_selected(vpq_reader *r, int rg, const int *cols, int ncols,
 		if (!group)
 			return VPQ_NOT_FOUND;
 		auto md = r->md->RowGroup(rg);
+		std::vector<IndexedPageCursor> cursors(ncols);
 		int64_t touched = 0, total = 0;
 		for (int i = 0; i < ncols; ++i)
 		{
@@ -5230,7 +5253,8 @@ vpq_reader_selected(vpq_reader *r, int rg, const int *cols, int ncols,
 			auto type = r->schema->field(r->projected ? leaf : cols[i])->type()->id();
 			if (type != arrow::Type::STRING && type != arrow::Type::BINARY)
 				return VPQ_NOT_FOUND;
-			auto offsets = group->GetOffsetIndex(leaf);
+			auto &offsets = cursors[i].index;
+			offsets = group->GetOffsetIndex(leaf);
 			if (!offsets || offsets->page_locations().empty())
 				return VPQ_NOT_FOUND;
 			const auto &pages = offsets->page_locations();
@@ -5268,7 +5292,7 @@ vpq_reader_selected(vpq_reader *r, int rg, const int *cols, int ncols,
 				int64_t first, count;
 				bool indexed;
 				vpq_chunk *raw = nullptr;
-				int rc = read_page(ranges, r, rg, cols[i], *row, &raw, &first, &count, &indexed);
+				int rc = read_page(ranges, r, rg, cols[i], *row, &raw, &first, &count, &indexed, &cursors[i]);
 				std::unique_ptr<vpq_chunk> page(raw);
 				if (rc != VPQ_OK)
 					return rc;
@@ -5319,13 +5343,14 @@ vpq_reader_indexed_span(vpq_reader *r, int rg, const int *cols, int ncols,
 			int leaf = reader_column(r, cols[i]);
 			if (leaf < 0 || !r->md->RowGroup(rg)->ColumnChunk(leaf)->GetOffsetIndexLocation())
 				return VPQ_NOT_FOUND;
+			IndexedPageCursor cursor;
 			arrow::ArrayVector pieces;
 			for (int64_t pos = lo; pos < hi;)
 			{
 				vpq_chunk *raw = nullptr;
 				int64_t first, rows;
 				bool indexed;
-				int rc = read_page(ranges, r, rg, cols[i], pos, &raw, &first, &rows, &indexed);
+				int rc = read_page(ranges, r, rg, cols[i], pos, &raw, &first, &rows, &indexed, &cursor);
 				std::unique_ptr<vpq_chunk> chunk(raw);
 				if (rc != VPQ_OK)
 					return rc;
