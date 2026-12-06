@@ -79,7 +79,9 @@ index scan and exact PostGIS recheck. Stale statistics affect the choice of
 plan only. EXPLAIN ANALYZE reports rows outside the point extent.
 
 For a point–polygon join, the same runtime extent can filter the polygon input
-before a `SpatialBoxJoin` builds its tree. Each build block streams the points
+before a `SpatialBoxJoin` builds its tree. Eligible build polygons get a
+prepared edge index within the block memory budget. EXPLAIN ANALYZE counts
+pairs decided by that index separately from exact PostGIS rechecks. Each build block streams the points
 and applies the original predicate. The planner also prices individual index
 fetches for table sources that report their cost.
 

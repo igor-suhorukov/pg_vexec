@@ -124,7 +124,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			6
+#define VEXEC_KERNELS_MINOR			7
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -211,6 +211,11 @@ typedef struct VexecKernelPack
 	/* Minor 6. Resolve the pack's geometry constructor for runtime GiST
 	 * extent keys, or return InvalidOid when the caller cannot use it. */
 	Oid         (*extent_envelope) (Oid type);
+	/* Minor 7. Like prepare_predicate, but the build-side Datum is transient.
+	 * Own any retained bytes in the caller's context. Decline large inputs
+	 * before detoasting if the remaining block budget is too small. */
+	VexecPreparedPredicate (*prepare_join) (const VexecKernelDecl *decl, int build_arg,
+											Datum value, Size budget, void **state);
 } VexecKernelPack;
 
 /*

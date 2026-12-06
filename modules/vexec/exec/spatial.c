@@ -52,12 +52,18 @@ typedef struct SpatialRow
 	int			fileno;
 	uint32		len;
 	bool		matched;
+	VexecPreparedPredicate test;
+	void	   *prepared;
 } SpatialRow;
 
 typedef struct SpatialState
 {
 	CustomScanState css;
 	VexecJoinBoxReader reader;
+	VexecDeclared binding;
+	int			build_arg;
+	int32		probe_typmod;
+	uint64		prepared_tests;
 	bool		strict, anti, emitting;
 	int			next_unmatched, remaining;
 	AttrNumber	probe_key,
@@ -748,6 +754,35 @@ search_tree(SpatialState *s, int node, const VexecBox2D *box)
 	}
 }
 
+/* Keep retained geometry and edge indexes for this build block only. */
+static Size
+prepare_build_row(SpatialState *s, SpatialRow *row, TupleTableSlot *slot, Size budget)
+{
+	MemoryContext ctx, old;
+	bool		isnull;
+	Datum		value;
+	Size		used;
+	const VexecKernelPack *pack = s->binding.pack;
+
+	row->test = NULL;
+	if (!pack || budget <= ALLOCSET_SMALL_INITSIZE)
+		return 0;
+	value = slot_getattr(slot, s->build_key, &isnull);
+	if (isnull || !pack->estimate_prepared(s->binding.decl, s->build_arg, value, s->probe_typmod))
+		return 0;
+
+	ctx = AllocSetContextCreate(s->tuples, "prepared spatial join row", ALLOCSET_SMALL_SIZES);
+	old = MemoryContextSwitchTo(ctx);
+	row->test = pack->prepare_join(s->binding.decl, s->build_arg, value, budget, &row->prepared);
+	MemoryContextSwitchTo(old);
+	used = MemoryContextMemAllocated(ctx, true);
+	if (row->test && used <= budget)
+		return used;
+	MemoryContextDelete(ctx);
+	row->test = NULL;
+	return 0;
+}
+
 static bool
 load_block(SpatialState *s)
 {
@@ -804,6 +839,8 @@ load_block(SpatialState *s)
 			row->tuple = NULL;
 			s->spilled_rows++;
 		}
+		MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
+		bytes += prepare_build_row(s, row, slot, Max(budget - bytes, 0));
 		MemoryContextSwitchTo(old);
 		s->nrows++;
 	}
@@ -835,6 +872,21 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 	s->probe_key = linitial_int(scan->custom_private);
 	s->build_key = lsecond_int(scan->custom_private);
 	s->anti = lthird_int(scan->custom_private) == JOIN_ANTI;
+	if (!guard && s->reader)
+	{
+		VexecDeclared binding;
+		Var *first = linitial_node(Var, f->args);
+		TupleDesc desc = ExecGetResultType(outerPlanState(css));
+
+		if (vexec_declared_find(f->funcid, &binding) &&
+			VEXEC_KERNEL_PACK_HAS(binding.pack, prepare_join) && binding.pack->prepare_join &&
+			binding.pack->estimate_prepared)
+		{
+			s->binding = binding;
+			s->build_arg = first->varattno > desc->natts ? 0 : 1;
+			s->probe_typmod = TupleDescAttr(desc, s->probe_key - 1)->atttypmod;
+		}
+	}
 	s->build = ExecInitExtraTupleSlot(estate, ExecGetResultType(innerPlanState(css)), &TTSOpsMinimalTuple);
 	s->capacity = block_capacity();
 	while (max_leaves * LEAF_ROWS < s->capacity)
@@ -902,11 +954,33 @@ spatial_exec(CustomScanState *css)
 		{
 			SpatialRow *row = &s->rows[s->hits[s->next_hit++]];
 
+			bool decided = false;
+			bool match = false;
+
 			if (s->anti && row->matched)
 				continue;
+			if (row->test)
+			{
+				bool isnull;
+				Datum value = slot_getattr(s->probe, s->probe_key, &isnull);
+
+				old = MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
+				decided = !isnull && row->test(row->prepared, value, &match);
+				MemoryContextSwitchTo(old);
+				if (decided)
+				{
+					s->prepared_tests++;
+					if (!match)
+						continue;
+				}
+			}
 			scan = spatial_tuple(s, row, s->probe);
-			s->exact_tests++;
-			if (ExecQual(css->ss.ps.qual, ec))
+			if (!decided)
+			{
+				s->exact_tests++;
+				match = ExecQual(css->ss.ps.qual, ec);
+			}
+			if (match)
 			{
 				if (s->anti)
 				{
@@ -987,6 +1061,8 @@ spatial_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	{
 		ExplainPropertyUInteger("Build Blocks", NULL, s->blocks_built, es);
 		ExplainPropertyUInteger("Spilled Rows", NULL, s->spilled_rows, es);
+		if (s->prepared_tests)
+			ExplainPropertyUInteger("Prepared Predicate Tests", NULL, s->prepared_tests, es);
 		ExplainPropertyUInteger("Exact Predicate Tests", NULL, s->exact_tests, es);
 	}
 }

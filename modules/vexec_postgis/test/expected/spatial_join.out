@@ -186,7 +186,7 @@ CREATE FUNCTION pg_temp.regional_build() RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE p jsonb;
 BEGIN
   EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE regional_counts' INTO p;
-  RETURN jsonb_path_exists(p, '$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin" && @."Build Blocks" == 1).Plans[*] ? (@."Custom Plan Provider" == "SpatialExtentFilter")');
+  RETURN jsonb_path_exists(p, '$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin" && @."Build Blocks" == 1 && @."Prepared Predicate Tests" > 0).Plans[*] ? (@."Custom Plan Provider" == "SpatialExtentFilter")');
 END $$;
 SELECT pg_temp.regional_build() AS regional_build;
 regional_build

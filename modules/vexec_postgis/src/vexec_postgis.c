@@ -344,6 +344,16 @@ prepare_predicate(const VexecKernelDecl *decl, int literal_arg, Datum literal, v
 	return polygon_predicate;
 }
 
+static VexecPreparedPredicate
+prepare_join(const VexecKernelDecl *decl, int build_arg, Datum value, Size budget, void **state)
+{
+	/* The detoasted copy, edge ranges, and rings together occupy less
+	 * than five times the polygon size. Allow for context overhead too. */
+	if (budget <= 8192 || toast_raw_datum_size(value) > (budget - 8192) / 5)
+		return NULL;
+	return prepare_predicate(decl, build_arg, PointerGetDatum(PG_DETOAST_DATUM_COPY(value)), state);
+}
+
 static bool
 read_join_box(Datum value, VexecBox2D *box)
 {
@@ -452,6 +462,7 @@ static const VexecKernelPack pack = {
 	.decls = decls,
 	.prepare_predicate = prepare_predicate,
 	.estimate_prepared = estimate_prepared,
+	.prepare_join = prepare_join,
 	.join_boxes = join_boxes,
 	.guarded_join_boxes = guarded_join_boxes,
 	.estimate_point_extent = estimate_point_extent,
