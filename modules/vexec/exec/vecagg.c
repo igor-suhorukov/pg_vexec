@@ -397,6 +397,10 @@ struct VexecAggState
 	 */
 	uint64	   *dict_hash_ids;
 	uint32	  **dict_hashes;
+	uint64		dict_group_id;
+	char	  **dict_groups;	/* one per code, then the NULL group, in hashcxt */
+	int64		dict_group_hits;
+	int64		dict_group_probes;
 	char	   *probe_group;	/* stands for the probe in the table */
 
 	/* the columns a group keeps from its first row */
@@ -1787,6 +1791,8 @@ table_reset(VexecAggState *s)
 	ReScanExprContext(s->aggcontext);	/* AggRegisterCallback()'s run */
 	MemoryContextReset(s->groupcxt);
 	MemoryContextReset(s->hashcxt);
+	s->dict_groups = NULL;
+	s->dict_group_id = 0;
 	s->table = NULL;
 	s->plaingroup = NULL;
 	s->made = NULL;
@@ -3402,6 +3408,55 @@ key_runs(VexecAggState *s, const int *rows, int nlist)
 	return true;
 }
 
+/* Codes have meaning only within one dictionary. Group pointers remain
+ * stable across hash table growth, but belong to this table's lifetime. */
+static const VexecVec *
+group_dictionary(VexecAggState *s)
+{
+	const VexecVec *v;
+	Size		bytes;
+
+	if (s->nkeys != 1 || s->keys[0].kind != KEY_BYTES || s->sorted || s->spilling || s->frozen)
+		return NULL;
+	v = &s->node.in->cols[s->keys[0].col];
+	if (v->encoding != VEXEC_DICT || v->dict_id == 0 ||
+		v->dictionary->nvalues > vexec_batch_rows)
+		return NULL;
+	if (s->dict_group_id != v->dict_id)
+	{
+		bytes = ((Size) v->dictionary->nvalues + 1) * sizeof(char *);
+		if (bytes > s->memlimit / 16)
+			return NULL;
+		if (s->dict_groups)
+			pfree(s->dict_groups);
+		s->dict_groups = MemoryContextAllocZero(s->hashcxt, bytes);
+		s->dict_group_id = v->dict_id;
+	}
+	return v;
+}
+
+static inline char *
+batch_row_group(VexecAggState *s, const VexecVec *dict, int row, uint32 hash)
+{
+	int			code;
+	char	   *group;
+
+	/* Inserting a group can freeze the table or start spilling mid-batch. */
+	if (dict == NULL || s->frozen || s->spilling)
+		return row_group(s, NULL, row, hash);
+	code = s->probe->isnull ? dict->dictionary->nvalues : dict->codes[row];
+	group = s->dict_groups[code];
+	if (group)
+		s->dict_group_hits++;
+	else
+	{
+		s->dict_group_probes++;
+		group = row_group(s, NULL, row, hash);
+		s->dict_groups[code] = group;
+	}
+	return group;
+}
+
 /*
  * F32: the runs key_runs() cut, each run's group looked up once and taken by
  * its rows at once: where every transition is count(*), the run's length added
@@ -3416,6 +3471,7 @@ static bool
 agg_runs(VexecAggState *s, int nlist, int n, uint64 *taken)
 {
 	const int  *rows = s->rows;
+	const VexecVec *dict = group_dictionary(s);
 	bool		dense = nlist == n;
 	bool		all_counts = true;
 	uint32		bound = s->topk_skip ? topk_bound(s) : PG_UINT32_MAX;
@@ -3434,7 +3490,7 @@ agg_runs(VexecAggState *s, int nlist, int n, uint64 *taken)
 		char	   *g;
 		int			j;
 
-		if (ri + 8 < s->nruns && s->table != NULL && !s->bypass)
+		if (!dict && ri + 8 < s->nruns && s->table != NULL && !s->bypass)
 			__builtin_prefetch(&s->table->data[s->rowhash[rows[s->run_begin[ri + 8]]] & s->table->sizemask]);
 		if (hash > bound)
 		{
@@ -3449,7 +3505,7 @@ agg_runs(VexecAggState *s, int nlist, int n, uint64 *taken)
 			continue;
 		}
 		s->probe = &s->rowkeys[row * s->nkeys];
-		g = row_group(s, NULL, row, hash);
+		g = batch_row_group(s, dict, row, hash);
 		if (g == NULL)
 		{
 			if (dense && !all_counts && untaken == NULL)
@@ -3667,6 +3723,7 @@ agg_batch(VexecAggState *s)
 		 * its function
 		 */
 		bool		consecutive = vexec_enable_consecutive_keys && !s->sorted && !s->bypass;
+		const VexecVec *dict = group_dictionary(s);
 		int			prev = -1;
 		char	   *prev_g = NULL;
 
@@ -3675,7 +3732,7 @@ agg_batch(VexecAggState *s)
 			char	   *g;
 
 			row = s->rows[j];
-			if (j + 8 < nlist && s->table != NULL)
+			if (!dict && j + 8 < nlist && s->table != NULL)
 				__builtin_prefetch(&s->table->data[s->rowhash[s->rows[j + 8]] & s->table->sizemask]);
 			if (s->keys_vectored ?
 				consecutive && prev_g != NULL && s->rowhash[row] == s->rowhash[prev] && vkeys_equal(s, row, prev) :
@@ -3696,7 +3753,7 @@ agg_batch(VexecAggState *s)
 			{
 				if (s->keys_vectored)
 					s->probe = vkeys_probe(s, row);	/* F30: the row's alone, as it is looked up */
-				g = row_group(s, NULL, row, s->rowhash[row]);
+				g = batch_row_group(s, dict, row, s->rowhash[row]);
 			}
 			prev = row;
 			prev_g = g;
@@ -9270,6 +9327,11 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			/* F26 */
 			if (s->consecutive_rows > 0)
 				ExplainPropertyInteger("Rows Taking the Row Before's Group", NULL, s->consecutive_rows, es);
+			if (s->dict_group_probes > 0)
+			{
+				ExplainPropertyInteger("Dictionary Group Probes", NULL, s->dict_group_probes, es);
+				ExplainPropertyInteger("Dictionary Group Cache Hits", NULL, s->dict_group_hits, es);
+			}
 			/* F31 */
 			if (s->one_key_batches > 0)
 				ExplainPropertyInteger("Batches of One Key", NULL, s->one_key_batches, es);
