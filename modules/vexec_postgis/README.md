@@ -70,8 +70,8 @@ The planner costs both input orientations alongside its usual paths. Use
 `EXPLAIN (ANALYZE, BUFFERS)` to see the chosen plan. A spatial join reports
 its build blocks, spilled rows, and exact predicate tests.
 
-To compare the plan and every matching pair on an existing OSM import, run
-this command from the module directory. Both tables must be on the search path.
+To compare every pair and the loader’s grouped, ordered cell arrays on an existing OSM import, run
+this command from the module directory. Both tables must be on the search path. The benchmark keeps the session’s parallel and JIT settings and alternates native and automatic plans. Inputs without `h3_3_multi_regions` run the pair comparison alone.
 
 ```sh
 psql -X -d osmworld -v ways=ways_32767 -v cells=h3_3_bounds_complex -f test/way_join_bench.sql
