@@ -2125,16 +2125,29 @@ struct vpq_file
 namespace
 {
 
-// The file's footer: from the process's cache, or read from the file and kept
+// Created on the backend thread under SignalBlock. File and page reads use
+// the same bounded pool and never submit work recursively.
+std::shared_ptr<arrow::internal::ThreadPool> fetch_pool;
+
 arrow::Status
-read_footer(vpq_file *f)
+size_fetch_pool(int threads)
 {
-	std::string key = footer_key(f->location, f->size, f->mtime);
+	auto cores = std::thread::hardware_concurrency();
+	if (cores)
+		threads = std::min(threads, static_cast<int>(cores));
+	if (!fetch_pool)
+	{
+		ARROW_ASSIGN_OR_RAISE(fetch_pool, arrow::internal::ThreadPool::Make(threads));
+	}
+	else if (fetch_pool->GetCapacity() != threads)
+		return fetch_pool->SetCapacity(threads);
+	return arrow::Status::OK();
+}
 
-	f->footer = footer_find(key);
-	if (f->footer)
-		return arrow::Status::OK();
-
+// Read a single immutable footer. Worker threads touch neither the LRU nor the scan counters.
+arrow::Result<std::shared_ptr<Footer>>
+load_footer(const vpq_file *f)
+{
 	fs::FileInfo info(f->loc.path, fs::FileType::File);
 
 	info.set_size(f->size);
@@ -2146,6 +2159,20 @@ read_footer(vpq_file *f)
 
 	footer->md = reader->metadata();
 	ARROW_RETURN_NOT_OK(describe_footer(*footer));
+	return footer;
+}
+
+// The file's footer: from the process's cache, or read from the file and kept
+arrow::Status
+read_footer(vpq_file *f)
+{
+	std::string key = footer_key(f->location, f->size, f->mtime);
+
+	f->footer = footer_find(key);
+	if (f->footer)
+		return arrow::Status::OK();
+
+	ARROW_ASSIGN_OR_RAISE(auto footer, load_footer(f));
 	counters.footers_read++;
 	if (f->facts)
 		counters.footers_late++;
@@ -2520,6 +2547,72 @@ vpq_file_open(const char *path, int64_t size, int64_t mtime_ns_, vpq_file **file
 		CHECK_OK(read_footer(f.get()));
 		f->created_by = f->footer->md->created_by();
 		*file = f.release();
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+/* Fill the listing window's missing handles. Resolve filesystems and inspect
+ * both caches on the backend; only independent reads run on workers. */
+extern "C" int
+vpq_file_open_listed(const vpq_entry *entries, int n, vpq_file **handles, int threads)
+{
+	ENGINE_TRY
+	{
+		std::vector<std::unique_ptr<vpq_file>> files(n);
+		std::vector<int> misses;
+
+		for (int i = 0; i < n; ++i)
+		{
+			if (handles[i])
+				continue;
+			auto f = std::make_unique<vpq_file>();
+			f->location = entries[i].path;
+			f->size = entries[i].size;
+			f->mtime = entries[i].mtime_ns;
+			ASSIGN_OR_FAIL(f->loc, locate(f->location));
+			f->footer = footer_find(footer_key(f->location, f->size, f->mtime));
+			if (!f->footer)
+				misses.push_back(i);
+			files[i] = std::move(f);
+		}
+
+		auto read = [&](int k) -> arrow::Status {
+			auto &f = files[misses[k]];
+			try
+			{
+				auto result = load_footer(f.get());
+				if (!result.ok())
+					return arrow::Status::IOError(f->location, ": ", result.status().ToString());
+				f->footer = std::move(result).ValueUnsafe();
+				return arrow::Status::OK();
+			}
+			catch (const std::exception &e)
+			{
+				return arrow::Status::IOError(f->location, ": ", e.what());
+			}
+		};
+		if (misses.size() > 1 && threads > 1)
+		{
+			CHECK_OK(size_fetch_pool(threads));
+			WaitScope wait(VPQ_WAIT_FETCH);
+			CHECK_OK(arrow::internal::ParallelFor(static_cast<int>(misses.size()), read, fetch_pool.get()));
+		}
+		else
+			for (size_t k = 0; k < misses.size(); ++k)
+				CHECK_OK(read(k));
+		for (int i : misses)
+		{
+			auto &f = files[i];
+			footer_keep(footer_key(f->location, f->size, f->mtime), f->footer);
+			++counters.footers_read;
+		}
+		for (auto &f : files)
+			if (f)
+				f->created_by = f->footer->md->created_by();
+		for (int i = 0; i < n; ++i)
+			if (files[i])
+				handles[i] = files[i].release();
 		return VPQ_OK;
 	}
 	ENGINE_CATCH
@@ -5293,14 +5386,6 @@ vpq_reader_read_page(vpq_reader *r, int rg, int col, int64_t row, vpq_chunk **ch
 	ENGINE_CATCH
 }
 
-namespace
-{
-
-// W55: the point reads' threads, apart from Arrow's CPU pool (one thread: vpq_configure()), made in the backend
-// as first asked for -- inside a call, so that they inherit its blocked signals
-std::shared_ptr<arrow::internal::ThreadPool> fetch_pool;
-
-}								// namespace
 
 /* Read sparse payloads only if their offset indexes predict a page saving.
  * Empty strings in discarded positions keep both the offsets layout and
@@ -5481,16 +5566,7 @@ vpq_reader_read_pages(vpq_reader *reader, int rg, int n, const int *cols, int64_
 
 		for (int i = 0; i < n; i++)
 			chunks[i] = nullptr;
-		/* no more threads than the machine's processors */
-		threads = std::max(threads, 1);
-		if (std::thread::hardware_concurrency() > 0)
-			threads = std::min(threads, (int) std::thread::hardware_concurrency());
-		if (!fetch_pool)
-		{
-			ASSIGN_OR_FAIL(fetch_pool, arrow::internal::ThreadPool::Make(threads));
-		}
-		else if (fetch_pool->GetCapacity() != threads)
-			CHECK_OK(fetch_pool->SetCapacity(threads));
+		CHECK_OK(size_fetch_pool(std::max(threads, 1)));
 		/* the page index's reader made once here, not by the threads at once */
 		if (reader->reader != nullptr)
 			reader->reader->parquet_reader()->GetPageIndexReader();

@@ -253,3 +253,11 @@ categories = pa.table({"id": rows, "category": [
     "url": ["url/%08d" % i for i in rows]})
 pq.write_table(categories, os.path.join(out, "categories.parquet"), row_group_size=32768,
                use_dictionary=["category"], store_schema=False)
+
+# Listing order determines TIDs. Vary both file and row-group lengths.
+many = os.path.join(out, "many-footers")
+os.makedirs(many, exist_ok=True)
+for i in reversed(range(17)):
+    values = [100 * i + j for j in range(i + 1)]
+    pq.write_table(pa.table({"id": values}), os.path.join(many, f"{i:02}.parquet"),
+                   row_group_size=3)

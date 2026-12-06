@@ -129,3 +129,25 @@ SELECT count(*), sum(id), max(day) FROM fext WHERE id > 1500;
 DROP TABLE fext, fsrc, fk, plain;
 
 RESET vexec.mode;
+-- Concurrent cold footer reads must produce the serial file and row-group order.
+\getenv data VPQ_TEST_DATA
+SELECT :'data' || '/many-footers' AS many_file_dir \gset
+CREATE TABLE many_files(id bigint) USING vexec_parquet WITH (location = :'many_file_dir');
+\c
+SET vexec_parquet.enable_footer_cache=off;
+SET vexec_parquet.footer_threads=1;
+CREATE TABLE many_ref USING heap AS SELECT ctid AS tid,id FROM many_files;
+\c
+SET vexec_parquet.enable_footer_cache=off;
+SET vexec_parquet.footer_threads=4;
+DO $$
+BEGIN
+  PERFORM * FROM vexec_parquet.read_stats(true);
+  IF EXISTS (WITH got AS (SELECT ctid AS tid,id FROM many_files)
+    (TABLE got EXCEPT ALL TABLE many_ref) UNION ALL (TABLE many_ref EXCEPT ALL TABLE got))
+       OR (SELECT count(*) FROM many_ref) <> 153
+  THEN RAISE EXCEPTION 'parallel footer listing changed row identity'; END IF;
+  IF (SELECT footers_read FROM vexec_parquet.read_stats()) <> 17
+  THEN RAISE EXCEPTION 'expected one cold footer read per file'; END IF;
+END $$;
+DROP TABLE many_files,many_ref;

@@ -194,6 +194,7 @@ typedef struct vpq_type
 typedef struct vpq_file vpq_file;
 
 /* size < 0: the file stat()ed first */
+extern int vpq_file_open_listed(const vpq_entry *entries, int n, vpq_file **handles, int threads);
 extern int	vpq_file_open(const char *path, int64_t size, int64_t mtime_ns, vpq_file **file);
 extern void vpq_file_close(vpq_file *file);
 extern const char *vpq_file_location(vpq_file *file);

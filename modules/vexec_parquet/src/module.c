@@ -45,6 +45,7 @@ bool		vpq_write_nested = false;
 bool		vpq_enable_point_reads = true;
 bool		vpq_enable_fetch_columns = true;
 int			vpq_fetch_threads = 16;
+int			vpq_footer_threads = 8;
 int			vpq_read_memory_mb = 256;
 bool		vpq_enable_row_ranges = true;
 bool		vpq_enable_step_pages = true;
@@ -238,6 +239,9 @@ _PG_init(void)
 	DefineCustomBoolVariable("vexec_parquet.enable_fetch_columns",
 							 "Whether a fetch by TID reads only the columns vexec names for its slot.",
 							 NULL, &vpq_enable_fetch_columns, true, PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("vexec_parquet.footer_threads",
+							"Maximum concurrent footer reads while listing external Parquet files.",
+							NULL, &vpq_footer_threads, 8, 1, 32, PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("vexec_parquet.fetch_threads",
 							"The threads a fetch by TID reads its columns' data pages on, at once.",
 							"1: one page at a time, on the backend's own.",

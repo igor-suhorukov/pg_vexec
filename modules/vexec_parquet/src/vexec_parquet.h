@@ -86,6 +86,7 @@ extern bool vpq_write_nested;
 extern bool vpq_enable_point_reads;
 extern bool vpq_enable_fetch_columns;
 extern int	vpq_fetch_threads;
+extern int	vpq_footer_threads;
 extern int	vpq_read_memory_mb;
 extern bool vpq_enable_row_ranges;
 extern bool vpq_enable_step_pages;

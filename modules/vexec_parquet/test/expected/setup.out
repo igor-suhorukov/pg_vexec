@@ -24,6 +24,7 @@ WHERE name LIKE 'vexec_parquet.%' ORDER BY name;
  vexec_parquet.enable_text_marks        | on      |      | user       | bool
  vexec_parquet.fetch_threads            | 16      |      | user       | integer
  vexec_parquet.footer_cache_size        | 65536   | kB   | postmaster | integer
+ vexec_parquet.footer_threads           | 8       |      | user       | integer
  vexec_parquet.read_memory_mb           | 256     | MB   | user       | integer
  vexec_parquet.row_group_rows           | 131072  |      | user       | integer
  vexec_parquet.s3_access_key_id         |         |      | superuser  | string
@@ -39,7 +40,7 @@ WHERE name LIKE 'vexec_parquet.%' ORDER BY name;
  vexec_parquet.storage                  |         |      | superuser  | string
  vexec_parquet.sync                     | off     |      | superuser  | bool
  vexec_parquet.write_nested             | off     |      | user       | bool
-(29 rows)
+(30 rows)
 
 -- the secrets are not shown to anyone
 SHOW vexec_parquet.s3_secret_access_key;

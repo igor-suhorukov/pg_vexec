@@ -159,6 +159,10 @@ row_groups_of_footer(VpqFileEntry *f, vpq_file *h)
 	f->rows = first;
 }
 
+static vpq_file *open_from_facts(VpqFileEntry *f);
+static void keep_footer_facts(VpqFileEntry *f, vpq_file *h);
+static void check_listed_size(VpqFileEntry *f, vpq_file *h);
+
 static VpqListing *
 list_external(Relation rel, VpqTable *t)
 {
@@ -167,6 +171,9 @@ list_external(Relation rel, VpqTable *t)
 	int64		n = 0;
 	int			rc;
 	uint64		next_rowid = 0;
+	int			window = vpq_footer_threads;
+	vpq_file  **handles;
+	bool	   *missing;
 	MemoryContext old;
 
 	vpq_engine_ready();
@@ -181,33 +188,61 @@ list_external(Relation rel, VpqTable *t)
 
 	l = new_listing();
 	old = MemoryContextSwitchTo(l->cxt);
+	handles = palloc0(sizeof(*handles) * window);
+	missing = palloc(sizeof(*missing) * window);
 	PG_TRY();
 	{
 		l->nfiles = (int) n;
 		l->files = palloc0(sizeof(VpqFileEntry) * Max(n, 1));
-		for (int64 i = 0; i < n; i++)
+		for (int64 base = 0; base < n; base += window)
 		{
-			VpqFileEntry *f = &l->files[i];
-			vpq_file   *h;
+			int			count = Min((int64) window, n - base);
+			int			misses = 0;
 
-			f->path = pstrdup(entries[i].path);
-			f->size = entries[i].size;
-			f->mtime = entries[i].mtime_ns;
-			f->file_id = i;
-			h = vpq_open_file(f);
-			row_groups_of_footer(f, h);
-			vpq_file_close(h);
-			f->first_rowid = next_rowid;
-			next_rowid += (uint64) f->rows;
-			l->rows += f->rows;
-			l->bytes += f->size;
+			CHECK_FOR_INTERRUPTS();
+			for (int j = 0; j < count; j++)
+			{
+				int64		i = base + j;
+				VpqFileEntry *f = &l->files[i];
+
+				f->path = pstrdup(entries[i].path);
+				f->size = entries[i].size;
+				f->mtime = entries[i].mtime_ns;
+				f->file_id = i;
+				handles[j] = open_from_facts(f);
+				missing[j] = handles[j] == NULL;
+				misses += missing[j];
+			}
+			if (misses)
+				VPQ_CHECK(vpq_file_open_listed(entries + base, count, handles, window),
+						  psprintf("reading footers at \"%s\"", t->opts.location));
+			for (int j = 0; j < count; j++)
+			{
+				VpqFileEntry *f = &l->files[base + j];
+
+				if (missing[j])
+					keep_footer_facts(f, handles[j]);
+				check_listed_size(f, handles[j]);
+				row_groups_of_footer(f, handles[j]);
+				vpq_file_close(handles[j]);
+				handles[j] = NULL;
+				f->first_rowid = next_rowid;
+				next_rowid += (uint64) f->rows;
+				l->rows += f->rows;
+				l->bytes += f->size;
+			}
 		}
 	}
 	PG_FINALLY();
 	{
+		for (int j = 0; j < window; j++)
+			if (handles[j])
+				vpq_file_close(handles[j]);
 		vpq_list_free(entries, n);
 	}
 	PG_END_TRY();
+	pfree(handles);
+	pfree(missing);
 	make_units(l);
 	MemoryContextSwitchTo(old);
 	return l;
@@ -476,19 +511,13 @@ vpq_listing_deserialize(Relation rel, VpqTable *t, const char *in, Snapshot snap
 	return l;
 }
 
-/*
- * A file of the listing, open: of its facts where the listing or shared
- * memory has them, no footer read (PQ1, PQ4); else its footer, read once in
- * the process, and an external file's facts kept in shared memory for the
- * next process
- */
-vpq_file *
-vpq_open_file(VpqFileEntry *f)
+/* Try the listing's or the shared cache's facts before issuing any I/O. */
+static vpq_file *
+open_from_facts(VpqFileEntry *f)
 {
 	vpq_file   *h = NULL;
 	int			rc;
 
-	vpq_engine_ready();
 	if (f->facts == NULL && f->mtime >= 0)
 	{
 		MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(f->path));
@@ -504,47 +533,81 @@ vpq_open_file(VpqFileEntry *f)
 		else if (rc != VPQ_OK)
 			vpq_engine_error(rc, psprintf("opening \"%s\"", f->path));
 	}
-	if (h == NULL)
+	return h;
+}
+
+static void
+keep_footer_facts(VpqFileEntry *f, vpq_file *h)
+{
+	if (f->mtime >= 0 && vpq_footers_enabled())
 	{
-		rc = vpq_file_open(f->path, f->size, f->mtime, &h);
-		if (rc != VPQ_OK)
-			vpq_engine_error(rc, psprintf("opening \"%s\"", f->path));
-		if (f->mtime >= 0 && vpq_footers_enabled())
+		char	   *facts;
+		size_t		len;
+
+		/* the next process's: every chunk's statistics, for its plan and its pruning */
+		if (vpq_file_facts(h, VPQ_FACTS_STATS, &facts, &len) == VPQ_OK)
 		{
-			char	   *facts;
-			size_t		len;
+			MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(f->path));
 
-			/* the next process's: every chunk's statistics, for its plan and its pruning */
-			if (vpq_file_facts(h, VPQ_FACTS_STATS, &facts, &len) == VPQ_OK)
-			{
-				MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(f->path));
-
-				vpq_footers_put(f->path, f->size, f->mtime, facts, len);
-				f->facts = palloc(len);
-				memcpy((char *) f->facts, facts, len);
-				f->facts_len = len;
-				free(facts);
-				MemoryContextSwitchTo(old);
-			}
-			/*
-			 * and its footer's index, for their readers of some of its
-			 * columns (PQ11) -- now where the session's scans read their
-			 * units on the CPU; where a device may read them, as a reader
-			 * on the CPU first reads the footer whole: the walk is about
-			 * 10 ms of ClickBench's footer, every device query's cold try
-			 */
-			if (!vpq_device_may_read())
-				vpq_file_index_keep(f, h);
+			vpq_footers_put(f->path, f->size, f->mtime, facts, len);
+			f->facts = palloc(len);
+			memcpy((char *) f->facts, facts, len);
+			f->facts_len = len;
+			free(facts);
+			MemoryContextSwitchTo(old);
 		}
+		/*
+		 * and its footer's index, for their readers of some of its
+		 * columns (PQ11) -- now where the session's scans read their
+		 * units on the CPU; where a device may read them, as a reader
+		 * on the CPU first reads the footer whole: the walk is about
+		 * 10 ms of ClickBench's footer, every device query's cold try
+		 */
+		if (!vpq_device_may_read())
+			vpq_file_index_keep(f, h);
 	}
+}
+
+static void
+check_listed_size(VpqFileEntry *f, vpq_file *h)
+{
 	/* an external file changed since the statement listed it is not the file it listed */
 	if (f->mtime >= 0 && vpq_file_size(h) != f->size)
 	{
-		vpq_file_close(h);
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("the file \"%s\" changed while the statement read it", f->path)));
 	}
+}
+
+vpq_file *
+vpq_open_file(VpqFileEntry *f)
+{
+	vpq_file   *h;
+	bool		opened_footer;
+
+	vpq_engine_ready();
+	h = open_from_facts(f);
+	opened_footer = h == NULL;
+	if (opened_footer)
+	{
+		int			rc = vpq_file_open(f->path, f->size, f->mtime, &h);
+
+		if (rc != VPQ_OK)
+			vpq_engine_error(rc, psprintf("opening \"%s\"", f->path));
+	}
+	PG_TRY();
+	{
+		if (opened_footer)
+			keep_footer_facts(f, h);
+		check_listed_size(f, h);
+	}
+	PG_CATCH();
+	{
+		vpq_file_close(h);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 	return h;
 }
 
