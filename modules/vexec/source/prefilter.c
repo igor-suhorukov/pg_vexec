@@ -368,14 +368,14 @@ check_saop(ScalarArrayOpExpr *saop, Index scanrelid, Relation rel, VexecHeapChec
 				k->ints[k->nvalues++] = int_value(elems[i], elemtype);
 		if (k->nvalues >= VEXEC_INSET_MIN)
 		{
-			k->set = vexec_inset_create(CurrentMemoryContext, VEXEC_INSET_INTS, k->nvalues);
-			for (int i = 0; i < k->nvalues; i++)
-				vexec_inset_add_int(k->set, k->ints[i]);
-			vexec_inset_finish(k->set);
-			if (k->set->bits == NULL && k->nvalues < VEXEC_INSET_MIN_HASHED_INTS)
-				k->set = NULL;
-			else
+			k->set = vexec_inset_build_ints(CurrentMemoryContext, k->ints, k->nvalues,
+											k->nvalues >= VEXEC_INSET_MIN_HASHED_INTS);
+			if (k->set != NULL)
+			{
+				pfree(k->ints);
+				k->ints = NULL;
 				k->kind = VEXEC_CHECK_INT_SET;
+			}
 		}
 		return true;
 	}

@@ -55,8 +55,8 @@ vexec_inset_create(MemoryContext mcxt, VexecInSetKind kind, int maxkeys)
 	return s;
 }
 
-void
-vexec_inset_add_int(VexecInSet *s, int64 key)
+static void
+inset_add_int(VexecInSet *s, int64 key)
 {
 	uint32		i;
 
@@ -111,28 +111,43 @@ vexec_inset_add_hashed(VexecInSet *s, uint32 hash, Datum value)
 	s->nkeys++;
 }
 
-/*
- * The keys given: an ints set whose keys' range spans at most
- * VEXEC_INSET_BITMAP_BITS values gets its bitmap, which its lookups read in
- * place of the slots.
- */
-void
-vexec_inset_finish(VexecInSet *s)
+/* Choose the representation before allocating slots. The subtraction stays
+ * unsigned so a list spanning both int64 extremes cannot overflow. */
+VexecInSet *
+vexec_inset_build_ints(MemoryContext mcxt, const int64 *values, int n, bool allow_hash)
 {
-	uint64		span;
-	uint32		i;
+	int64		lo = PG_INT64_MAX;
+	int64		hi = PG_INT64_MIN;
+	VexecInSet *s;
 
-	if (s->kind != VEXEC_INSET_INTS || s->nkeys == 0)
-		return;
-	span = (uint64) s->max - (uint64) s->min;
-	if (span >= VEXEC_INSET_BITMAP_BITS)
-		return;
-	s->bits = MemoryContextAllocZero(s->mcxt, sizeof(uint64) * ((span >> 6) + 1));
-	for (i = 0; i <= s->mask; i++)
-		if (s->used[i])
+	for (int i = 0; i < n; i++)
+	{
+		lo = Min(lo, values[i]);
+		hi = Max(hi, values[i]);
+	}
+	if (n > 0 && (uint64) hi - (uint64) lo < VEXEC_INSET_BITMAP_BITS)
+	{
+		Size		words = (((uint64) hi - (uint64) lo) >> 6) + 1;
+
+		s = MemoryContextAllocZero(mcxt, sizeof(*s));
+		s->kind = VEXEC_INSET_INTS;
+		s->min = lo;
+		s->max = hi;
+		s->bits = MemoryContextAllocZero(mcxt, words * sizeof(uint64));
+		for (int i = 0; i < n; i++)
 		{
-			uint64		k = (uint64) s->ints[i] - (uint64) s->min;
+			uint64		k = (uint64) values[i] - (uint64) lo;
+			uint64		mask = UINT64CONST(1) << (k & 63);
 
-			s->bits[k >> 6] |= UINT64CONST(1) << (k & 63);
+			s->nkeys += (s->bits[k >> 6] & mask) == 0;
+			s->bits[k >> 6] |= mask;
 		}
+		return s;
+	}
+	if (!allow_hash)
+		return NULL;
+	s = vexec_inset_create(mcxt, VEXEC_INSET_INTS, n);
+	for (int i = 0; i < n; i++)
+		inset_add_int(s, values[i]);
+	return s;
 }

@@ -455,12 +455,17 @@ saop_set(int key, const Datum *values, const bool *nulls, int nelems, int16 elml
 {
 	VexecSaopHash *h = palloc0(sizeof(VexecSaopHash));
 	VexecInSetKind kind;
+	int64	   *ints = NULL;
+	int			nints = 0;
 	int			i;
 
 	kind = key == VEXEC_SAOP_UUID || key == VEXEC_SAOP_TEXT || key == VEXEC_SAOP_BPCHAR ?
 		VEXEC_INSET_BYTES : key == VEXEC_SAOP_NUMERIC ? VEXEC_INSET_HASHED : VEXEC_INSET_INTS;
 	h->key = key;
-	h->set = vexec_inset_create(CurrentMemoryContext, kind, nelems);
+	if (kind == VEXEC_INSET_INTS)
+		ints = palloc_array(int64, nelems);
+	else
+		h->set = vexec_inset_create(CurrentMemoryContext, kind, nelems);
 	for (i = 0; i < nelems; i++)
 	{
 		Datum		d = values[i];
@@ -473,28 +478,27 @@ saop_set(int key, const Datum *values, const bool *nulls, int nelems, int16 elml
 		switch (key)
 		{
 			case VEXEC_SAOP_INT:
-				vexec_inset_add_int(h->set, elmlen == 2 ? (int64) DatumGetInt16(d) :
-									elmlen == 4 ? (int64) DatumGetInt32(d) : DatumGetInt64(d));
+				ints[nints++] = elmlen == 2 ? (int64) DatumGetInt16(d) :
+									elmlen == 4 ? (int64) DatumGetInt32(d) : DatumGetInt64(d);
 				break;
 			case VEXEC_SAOP_OID:
-				vexec_inset_add_int(h->set, (int64) DatumGetObjectId(d));
+				ints[nints++] = (int64) DatumGetObjectId(d);
 				break;
 			case VEXEC_SAOP_CHAR:
-				vexec_inset_add_int(h->set, (int64) (uint8) DatumGetChar(d));
+				ints[nints++] = (int64) (uint8) DatumGetChar(d);
 				break;
 			case VEXEC_SAOP_BOOL:
-				vexec_inset_add_int(h->set, DatumGetBool(d) ? 1 : 0);
+				ints[nints++] = DatumGetBool(d) ? 1 : 0;
 				break;
 			case VEXEC_SAOP_FLOAT:
-				vexec_inset_add_int(h->set,
-									vexec_inset_float_key(elmlen == 4 ? (float8) DatumGetFloat4(d) :
-														  DatumGetFloat8(d)));
+				ints[nints++] = vexec_inset_float_key(elmlen == 4 ? (float8) DatumGetFloat4(d) :
+														  DatumGetFloat8(d));
 				break;
 			case VEXEC_SAOP_DATE:
-				vexec_inset_add_int(h->set, (int64) DatumGetDateADT(d));
+				ints[nints++] = (int64) DatumGetDateADT(d);
 				break;
 			case VEXEC_SAOP_TIMESTAMP:
-				vexec_inset_add_int(h->set, (int64) DatumGetTimestamp(d));
+				ints[nints++] = (int64) DatumGetTimestamp(d);
 				break;
 			case VEXEC_SAOP_UUID:
 				vexec_inset_add_bytes(h->set, (const char *) DatumGetUUIDP(d)->data, UUID_LEN);
@@ -522,9 +526,16 @@ saop_set(int key, const Datum *values, const bool *nulls, int nelems, int16 elml
 				}
 		}
 	}
-	vexec_inset_finish(h->set);
-	if (kind == VEXEC_INSET_INTS && h->set->bits == NULL && nelems < VEXEC_INSET_MIN_HASHED_INTS)
-		return NULL;
+	if (ints != NULL)
+	{
+		h->set = vexec_inset_build_ints(CurrentMemoryContext, ints, nints, nelems >= VEXEC_INSET_MIN_HASHED_INTS);
+		pfree(ints);
+		if (h->set == NULL)
+		{
+			pfree(h);
+			return NULL;
+		}
+	}
 	return h;
 }
 

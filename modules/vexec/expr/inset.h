@@ -44,7 +44,7 @@
  * the keys' range ends before any, and a byte key of a length no key has
  * before it is hashed.  Ints whose range spans at most
  * VEXEC_INSET_BITMAP_BITS values -- ids, dates, "char" -- are a bitmap over
- * the range besides, a lookup one bit's test.  A set is built once and only
+ * the range, a lookup one bit's test.  A set is built once and only
  * read, so a parallel query's workers each build their own from the plan's
  * array.
  *
@@ -119,10 +119,9 @@ typedef struct VexecInSet
 } VexecInSet;
 
 extern VexecInSet *vexec_inset_create(MemoryContext mcxt, VexecInSetKind kind, int maxkeys);
-extern void vexec_inset_add_int(VexecInSet *s, int64 key);
+extern VexecInSet *vexec_inset_build_ints(MemoryContext mcxt, const int64 *values, int n, bool allow_hash);
 extern void vexec_inset_add_bytes(VexecInSet *s, const char *p, int len);
 extern void vexec_inset_add_hashed(VexecInSet *s, uint32 hash, Datum value);
-extern void vexec_inset_finish(VexecInSet *s);
 
 /*
  * A float's key: the double's bits, a float4 widened first, which keeps its
