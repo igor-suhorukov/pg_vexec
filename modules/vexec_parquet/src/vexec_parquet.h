@@ -703,6 +703,7 @@ extern VpqScanStats vpq_scan_stats;
 
 /* the scan's listing and claims, for vexec's source (vexec.c) */
 extern TableScanDesc vpq_scan_begin_all(Relation rel);
+extern void vpq_scan_index_columns(TableScanDesc scan, const Bitmapset *attrs);
 extern VpqListing *vpq_scan_listing(TableScanDesc scan);
 extern VpqTable *vpq_scan_table(TableScanDesc scan);
 extern bool vpq_scan_claim_unit(TableScanDesc scan, int *unit);

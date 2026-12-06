@@ -81,6 +81,7 @@ typedef struct VpqScanDescData
 {
 	TableScanDescData base;
 	VpqTable   *t;
+	bool	   *skip_column;		/* set only for an index build */
 	VpqTable   *slot_t;			/* the rows' reading where a slot's descriptor is not the relation's */
 	TupleDesc	slot_desc;
 	VpqListing *listing;
@@ -371,6 +372,16 @@ vpq_scan_dead_rows(TableScanDesc scan, VpqFileEntry *f, uint64 lo, uint64 hi, in
 	return vpq_tombstones_visible(&s->t->storage, snapshot, lo, hi, n);
 }
 
+void
+vpq_scan_index_columns(TableScanDesc scan, const Bitmapset *attrs)
+{
+	VpqScanDesc s = (VpqScanDesc) scan;
+
+	s->skip_column = MemoryContextAlloc(s->cxt, sizeof(bool) * Max(1, s->t->natts));
+	for (int i = 0; i < s->t->natts; i++)
+		s->skip_column[i] = !bms_is_member(i + 1 - FirstLowInvalidHeapAttributeNumber, attrs);
+}
+
 /* The handles of a file of the listing: its footer, reader and every column's read mode */
 static void
 open_unit_file(VpqScanDesc s, int file)
@@ -395,7 +406,7 @@ open_unit_file(VpqScanDesc s, int file)
 	for (int i = 0; i < t->natts; i++)
 	{
 		u->chunk_index[i] = -1;
-		if (t->cols[i].kind == VPQ_K_DROPPED)
+		if (t->cols[i].kind == VPQ_K_DROPPED || (s->skip_column && s->skip_column[i]))
 			continue;
 		vpq_read_col_setup(t, &t->cols[i], u->handle, &u->rcols[i], !t->external);
 		if (u->rcols[i].fcol >= 0)
@@ -482,7 +493,7 @@ store_row(VpqScanDesc s, TupleTableSlot *slot, int64 r)
 	old = MemoryContextSwitchTo(s->row_cxt);
 	for (int i = 0; i < slot->tts_tupleDescriptor->natts; i++)
 	{
-		if (i >= t->natts || t->cols[i].kind == VPQ_K_DROPPED)
+		if (i >= t->natts || t->cols[i].kind == VPQ_K_DROPPED || (s->skip_column && s->skip_column[i]))
 		{
 			slot->tts_values[i] = (Datum) 0;
 			slot->tts_isnull[i] = true;
@@ -1128,7 +1139,7 @@ fetch_from_scan(Relation rel, uint64 rowid, TupleTableSlot *slot)
 		VpqScanDesc s = lfirst(lc);
 		UnitData   *u = &s->u;
 
-		if (s->base.rs_rd != rel || u->unit < 0 || u->chunk == NULL || s->slot_t != NULL ||
+		if (s->base.rs_rd != rel || s->skip_column || u->unit < 0 || u->chunk == NULL || s->slot_t != NULL ||
 			rowid < u->first_rowid || rowid >= u->first_rowid + (uint64) u->rows)
 			continue;
 		store_values(rel, s->t, u->rcols, u->chunk_index, u->chunk, (int64) (rowid - u->first_rowid), slot,

@@ -35,6 +35,7 @@
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "pgstat.h"
+#include "optimizer/optimizer.h"
 #include "storage/procarray.h"
 #include "utils/builtins.h"
 #include "utils/memutils.h"
@@ -623,6 +624,7 @@ vpq_index_build_range_scan(Relation table_rel, Relation index_rel, IndexInfo *in
 	int			ndead;
 	int			k = 0;
 	bool		own_scan = true;
+	Bitmapset  *attrs = NULL;
 
 	if (t->external)
 		ereport(ERROR,
@@ -648,6 +650,19 @@ vpq_index_build_range_scan(Relation table_rel, Relation index_rel, IndexInfo *in
 		scan = vpq_scan_begin_all(table_rel);
 	else
 		own_scan = false;
+	/* Vars in index expressions and predicates refer to range table entry 1. */
+	for (int i = 0; i < index_info->ii_NumIndexAttrs; i++)
+	{
+		AttrNumber att = index_info->ii_IndexAttrNumbers[i];
+
+		if (att > 0)
+			attrs = bms_add_member(attrs, att - FirstLowInvalidHeapAttributeNumber);
+	}
+	pull_varattnos((Node *) index_info->ii_Expressions, 1, &attrs);
+	pull_varattnos((Node *) index_info->ii_Predicate, 1, &attrs);
+	if (!bms_is_member(0 - FirstLowInvalidHeapAttributeNumber, attrs))
+		vpq_scan_index_columns(scan, attrs);
+
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{
 		uint64		rowid = VPQ_TID_TO_ROWID(&slot->tts_tid);

@@ -128,3 +128,11 @@ RESET enable_indexonlyscan;
 RESET enable_bitmapscan;
 RESET vexec.mode;
 \pset format aligned
+\pset format unaligned
+-- Index keys, INCLUDE columns, partial predicates and defaults in older files.
+ALTER TABLE projected_gist ADD COLUMN region integer DEFAULT 17;
+CREATE UNIQUE INDEX projected_partial ON projected_gist ((id + region)) INCLUDE (label)
+  WHERE length(payload) > 100;
+SET enable_seqscan = off;
+SELECT label FROM projected_gist WHERE id + region = 19 AND length(payload) > 100;
+RESET enable_seqscan;
