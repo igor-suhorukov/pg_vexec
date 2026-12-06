@@ -106,6 +106,7 @@
  * Minor 1 permits a pack to evaluate checked distances against a constant
  * over a block of selected rows, with the same row-ordered error handling.
  * Minor 2 permits a prepared Boolean prefilter for a literal on either side.
+ * Minor 3 permits conservative box pruning for a strict binary join predicate.
  *
  * vexec installs this header with itself, into the server's include
  * directory under extension/vexec/, so that a pack built elsewhere can
@@ -122,7 +123,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			2
+#define VEXEC_KERNELS_MINOR			3
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -158,6 +159,15 @@ typedef struct VexecKernelDecl
  * literal on either side. Return false when the row needs ordered redo. */
 typedef bool (*VexecPreparedPredicate) (void *state, Datum value, bool *result);
 
+/* False from the reader means unknown: recheck with the predicate.
+ * An inverted box means the value cannot match any row of this join. */
+typedef struct VexecBox2D
+{
+	double xmin, xmax, ymin, ymax;
+} VexecBox2D;
+
+typedef bool (*VexecJoinBoxReader) (Datum value, VexecBox2D *box);
+
 /* A pack: the extension it serves, its versions, its declarations. */
 typedef struct VexecKernelPack
 {
@@ -185,6 +195,10 @@ typedef struct VexecKernelPack
 	/* Planner estimate for a literal paired with a column of this typmod. */
 	bool		(*estimate_prepared) (const VexecKernelDecl *decl, int literal_arg,
 									  Datum literal, int32 column_typmod);
+	/* Minor 3. For this strict predicate and column typmods, disjoint
+	 * boxes imply false without suppressing an error. NULL declines. */
+	VexecJoinBoxReader (*join_boxes) (const VexecKernelDecl *decl, int32 left_typmod,
+									 int32 right_typmod);
 } VexecKernelPack;
 
 /*

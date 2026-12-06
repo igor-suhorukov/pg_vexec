@@ -1064,6 +1064,7 @@ finish_walker(Plan *plan)
 
 				if ((cscan->methods == vexec_hashjoin_methods() ||
 					 cscan->methods == vexec_interval_methods() ||
+					 cscan->methods == vexec_spatial_methods() ||
 					 cscan->methods == vexec_aggjoin_methods()) &&
 					plan->lefttree != NULL && plan->righttree != NULL)
 				{

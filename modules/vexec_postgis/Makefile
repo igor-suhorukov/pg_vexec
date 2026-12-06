@@ -20,7 +20,7 @@ PGFILEDESC = "vexec_postgis - vexec's kernel pack for PostGIS"
 EXTENSION = vexec_postgis
 DATA = vexec_postgis--1.0.sql
 
-REGRESS = reader declarations answers plans versions
+REGRESS = reader declarations answers plans spatial_join versions
 REGRESS_OPTS = --inputdir=test --outputdir=test
 
 PG_CONFIG ?= pg_config

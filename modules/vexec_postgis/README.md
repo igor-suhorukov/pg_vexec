@@ -49,6 +49,31 @@ PostGIS 3.7.0's `ST_Equals` compares its two boxes through
 with itself, so only the maximums decide (`liblwgeom/gbox.c:195-203`).  The
 prefilter decides exactly where PostGIS does, and no more.
 
+## Spatial joins
+
+For an inner join on `ST_Intersects(a.geom, b.geom)`, `vexec.mode=auto`
+can choose a `SpatialBoxJoin` in place of repeated GiST probes. It packs
+one input into a temporary bounding-box tree and scans the other input.
+PostGIS evaluates the original predicate on every candidate pair, including
+pairs the geometry reader cannot prune. The tree is built in blocks sized
+from `work_mem`; each additional block requires another scan of the probe
+input. Wide rows can spill to a PostgreSQL temporary file while their boxes
+stay in memory. No persistent index or SQL change is needed.
+
+This path considers unfiltered base tables joined by a single geometry
+predicate, with both columns constrained to the same positive SRID. For
+example, `geometry(LineString,4326)` can join to `geometry(Geometry,4326)`.
+The planner costs both input orientations alongside its usual paths. Use
+`EXPLAIN (ANALYZE, BUFFERS)` to see the chosen plan. A spatial join reports
+its build blocks, spilled rows, and exact predicate tests.
+
+To compare the plan and every matching pair on an existing OSM import, run
+this command from the module directory. Both tables must be on the search path.
+
+```sh
+psql -X -d osmworld -v ways=ways_32767 -v cells=h3_3_bounds_complex -f test/way_join_bench.sql
+```
+
 ## Building and testing
 
 ```sh

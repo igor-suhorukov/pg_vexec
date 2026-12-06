@@ -47,6 +47,7 @@ OBJS = \
 	exec/vecscan.o \
 	exec/vecsort.o \
 	exec/streamwindow.o \
+	exec/spatial.o \
 	exec/interval.o \
 	exec/vecwindow.o \
 	expr/compile.o \

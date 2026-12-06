@@ -1047,6 +1047,7 @@ vexec_set_join_pathlist(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 
 	if (ps != NULL)
 	{
+		vexec_consider_spatial(root, joinrel, outerrel, innerrel, jointype, extra, ps);
 		vexec_consider_interval(root, joinrel, outerrel, innerrel, jointype, extra, ps);
 		vexec_consider_hashjoin(root, joinrel, outerrel, innerrel, jointype, extra, ps);
 	}

@@ -338,6 +338,36 @@ prepare_predicate(const VexecKernelDecl *decl, int literal_arg, Datum literal, v
 	return polygon_predicate;
 }
 
+static bool
+read_join_box(Datum value, VexecBox2D *box)
+{
+	GsInfo g;
+
+	gs_read(value, &g);
+	if (g.known && g.empty)
+	{
+		*box = (VexecBox2D) {INFINITY, -INFINITY, INFINITY, -INFINITY};
+		return true;
+	}
+	if (!g.known || !g.has_box ||
+		!isfinite(g.xmin) || !isfinite(g.xmax) || !isfinite(g.ymin) || !isfinite(g.ymax) ||
+		g.xmin > g.xmax || g.ymin > g.ymax)
+		return false;
+	*box = (VexecBox2D) {g.xmin, g.xmax, g.ymin, g.ymax};
+	return true;
+}
+
+static VexecJoinBoxReader
+join_boxes(const VexecKernelDecl *decl, int32 a, int32 b)
+{
+	/* The upper typmod bits enforce the SRID. With unconstrained SRIDs,
+	 * even disjoint boxes could raise a mixed-SRID error. */
+	if (decl->fn != pf_intersects || a < 0 || b < 0 || (a >> 8) == 0 || (a >> 8) > 0xfffff ||
+		(a >> 8) != (b >> 8))
+		return NULL;
+	return read_join_box;
+}
+
 static const VexecKernelPack pack = {
 	.size = sizeof(VexecKernelPack),
 	.minor = VEXEC_KERNELS_MINOR,
@@ -348,6 +378,7 @@ static const VexecKernelPack pack = {
 	.decls = decls,
 	.prepare_predicate = prepare_predicate,
 	.estimate_prepared = estimate_prepared,
+	.join_boxes = join_boxes,
 };
 
 /*
