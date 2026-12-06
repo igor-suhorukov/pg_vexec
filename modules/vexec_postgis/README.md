@@ -70,6 +70,14 @@ The planner costs both input orientations alongside its usual paths. Use
 `EXPLAIN (ANALYZE, BUFFERS)` to see the chosen plan. A spatial join reports
 its build blocks, spilled rows, and exact predicate tests.
 
+For an unfiltered inner join with an indexed point column, the planner can
+also choose a nested loop with a `SpatialExtentFilter`. It costs the number
+of polygon probes using PostGIS statistics. At execution it scans the points
+once to compute their actual extent, filters the other input against that
+extent, and passes each surviving geometry to the regular parameterized
+index scan and exact PostGIS recheck. Stale statistics affect the choice of
+plan only. EXPLAIN ANALYZE reports rows outside the point extent.
+
 To compare every pair and the loader’s grouped, ordered cell arrays on an existing OSM import, run
 this command from the module directory. Both tables must be on the search path. The benchmark keeps the session’s parallel and JIT settings and alternates native and automatic plans. Inputs without `h3_3_multi_regions` run the pair comparison alone.
 

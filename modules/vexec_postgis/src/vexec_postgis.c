@@ -67,6 +67,12 @@
 #include "access/detoast.h"
 #include "access/htup_details.h"
 #include "catalog/pg_type.h"
+#include "catalog/dependency.h"
+#include "catalog/pg_proc.h"
+#include "parser/parse_func.h"
+#include "utils/acl.h"
+#include "utils/lsyscache.h"
+#include "commands/extension.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
@@ -376,6 +382,46 @@ guarded_join_boxes(const VexecKernelDecl *predicate, const VexecKernelDecl *guar
 	return NULL;
 }
 
+/* Invoke only PostGIS's own functions with the caller's privileges.
+ * A missing histogram is ordinary: st_estimatedextent can return NULL. */
+static bool
+estimate_point_extent(Oid relid, AttrNumber attno, Oid type, int32 typmod, Datum *extent)
+{
+	Oid argtypes[] = {TEXTOID, TEXTOID, TEXTOID, BOOLOID};
+	Oid extension = getExtensionOfObject(TypeRelationId, type);
+	char *schema;
+	Oid estimate, cast, box;
+	LOCAL_FCINFO(fcinfo, 4);
+	FmgrInfo fn;
+	Datum value;
+
+	if (typmod < 0 || ((typmod >> 2) & 0x3f) != GS_POINT || !OidIsValid(extension))
+		return false;
+	schema = get_namespace_name(get_extension_schema(extension));
+	estimate = LookupFuncName(list_make2(makeString(schema), makeString("st_estimatedextent")),
+							  4, argtypes, true);
+	if (!OidIsValid(estimate) || getExtensionOfObject(ProcedureRelationId, estimate) != extension)
+		return false;
+	box = get_func_rettype(estimate);
+	cast = LookupFuncName(list_make2(makeString(schema), makeString("geometry")), 1, &box, true);
+	if (!OidIsValid(cast) || getExtensionOfObject(ProcedureRelationId, cast) != extension ||
+		get_func_rettype(cast) != type ||
+		object_aclcheck(ProcedureRelationId, estimate, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK ||
+		object_aclcheck(ProcedureRelationId, cast, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+		return false;
+	fmgr_info(estimate, &fn);
+	InitFunctionCallInfoData(*fcinfo, &fn, 4, InvalidOid, NULL, NULL);
+	fcinfo->args[0] = (NullableDatum){CStringGetTextDatum(get_namespace_name(get_rel_namespace(relid))), false};
+	fcinfo->args[1] = (NullableDatum){CStringGetTextDatum(get_rel_name(relid)), false};
+	fcinfo->args[2] = (NullableDatum){CStringGetTextDatum(get_attname(relid, attno, false)), false};
+	fcinfo->args[3] = (NullableDatum){BoolGetDatum(true), false};
+	value = FunctionCallInvoke(fcinfo);
+	if (fcinfo->isnull)
+		return false;
+	*extent = OidFunctionCall1(cast, value);
+	return true;
+}
+
 static const VexecKernelPack pack = {
 	.size = sizeof(VexecKernelPack),
 	.minor = VEXEC_KERNELS_MINOR,
@@ -388,6 +434,7 @@ static const VexecKernelPack pack = {
 	.estimate_prepared = estimate_prepared,
 	.join_boxes = join_boxes,
 	.guarded_join_boxes = guarded_join_boxes,
+	.estimate_point_extent = estimate_point_extent,
 };
 
 /*

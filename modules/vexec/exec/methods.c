@@ -106,6 +106,7 @@ vexec_exec_install(void)
 	RegisterCustomScanMethods(&aggjoin_methods);
 	RegisterCustomScanMethods(vexec_interval_methods());
 	RegisterCustomScanMethods(vexec_spatial_methods());
+	RegisterCustomScanMethods(vexec_extent_methods());
 	RegisterCustomScanMethods(vexec_stream_window_methods());
 }
 

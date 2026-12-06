@@ -140,3 +140,33 @@ SELECT pg_temp.spatial_plan('SELECT * FROM segments s JOIN untyped r ON s.g && r
 volatile_filter_uses_tree
 f
 (1 row)
+CREATE TEMP TABLE extent_point(id int, g geometry(Point,4326));
+CREATE TEMP TABLE extent_cell(id int, g geometry(Polygon,4326));
+INSERT INTO extent_point SELECT i, ST_SetSRID(ST_Point((i%101)*0.001,0.5),4326) FROM generate_series(1,18000) i;
+INSERT INTO extent_cell SELECT i, ST_MakeEnvelope(i-1,0,i,1,4326) FROM generate_series(-5000,5000) i;
+CREATE INDEX ON extent_point USING gist(g);
+CREATE INDEX ON extent_cell USING gist(g);
+ANALYZE extent_point;
+ANALYZE extent_cell;
+-- Insert after ANALYZE, including a shared edge and a duplicate pair.
+INSERT INTO extent_point VALUES (0,'SRID=4326;POINT(4000 0.5)'),(0,'SRID=4326;POINT(4000 0.5)'),(-1,NULL),(-1,'SRID=4326;POINT EMPTY');
+CREATE TEMP VIEW extent_pairs AS
+SELECT p.id AS pid,c.id AS cid FROM extent_point p JOIN extent_cell c ON ST_Intersects(p.g,c.g);
+CREATE FUNCTION pg_temp.extent_plan() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) TABLE extent_pairs' INTO p;
+  RETURN p::text LIKE '%SpatialExtentFilter%';
+END $$;
+SET vexec.mode = off;
+CREATE TEMP TABLE extent_reference AS TABLE extent_pairs;
+SET vexec.mode = auto;
+SELECT pg_temp.extent_plan() AS uses_extent;
+uses_extent
+t
+(1 row)
+SELECT NOT EXISTS ((TABLE extent_pairs EXCEPT ALL TABLE extent_reference)
+  UNION ALL (TABLE extent_reference EXCEPT ALL TABLE extent_pairs)) AS extent_agrees;
+extent_agrees
+t
+(1 row)

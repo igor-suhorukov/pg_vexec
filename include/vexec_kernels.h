@@ -117,13 +117,14 @@
 #ifndef VEXEC_KERNELS_H
 #define VEXEC_KERNELS_H
 
+#include "access/attnum.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "utils/memutils.h"
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			4
+#define VEXEC_KERNELS_MINOR			5
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -203,6 +204,10 @@ typedef struct VexecKernelPack
 	 * unconstrained columns. Disjoint boxes prove the guard false. */
 	VexecJoinBoxReader (*guarded_join_boxes) (const VexecKernelDecl *predicate,
 											   const VexecKernelDecl *guard);
+	/* Minor 5. Statistics-only estimate in the column's own type. Used
+	 * exclusively for costing, never to discard a row at execution. */
+	bool		(*estimate_point_extent) (Oid relation, AttrNumber attno, Oid type,
+										  int32 typmod, Datum *extent);
 } VexecKernelPack;
 
 /*

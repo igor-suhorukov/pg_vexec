@@ -23,6 +23,7 @@
 #include "storage/buffile.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/selfuncs.h"
 
 #include "vexec.h"
 #include "vexec_kernels.h"
@@ -200,6 +201,132 @@ index_candidates(RelOptInfo *indexed, RelOptInfo *other, RestrictInfo *qual)
 	return -1;
 }
 
+/* Filter the polygon input of a normal parameterized GiST nested loop. A
+ * statistics estimate chooses the path. Only the executor's point scan
+ * supplies the box used for pruning. */
+static Plan *
+extent_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *target,
+			List *clauses, List *children)
+{
+	CustomScan *scan = makeNode(CustomScan);
+	List *keys = path->custom_private;
+	List *positions = NIL;
+	ListCell *lc;
+
+	foreach(lc, children)
+	{
+		Plan *child = lfirst(lc);
+		TargetEntry *key = tlist_member(list_nth(keys, foreach_current_index(lc)), child->targetlist);
+
+		if (!key)
+			elog(ERROR, "extent key missing from spatial input");
+		positions = lappend_int(positions, key->resno);
+	}
+	/* Store binding metadata, not an executable expression over the point
+	 * scan. The point input contributes no output columns. */
+	scan->custom_private = list_make2(positions, lthird(keys));
+	scan->custom_scan_tlist = copyObject(((Plan *) linitial(children))->targetlist);
+	scan->scan.plan.targetlist = target;
+	scan->scan.plan.lefttree = linitial(children);
+	scan->scan.plan.righttree = lsecond(children);
+	scan->methods = vexec_extent_methods();
+	scan->flags = path->flags;
+	return &scan->scan.plan;
+}
+
+static const CustomPathMethods extent_path = {
+	.CustomName = "SpatialExtentFilter", .PlanCustomPath = extent_plan
+};
+
+static void
+consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
+				RelOptInfo *points, Var *polygon, Var *point, RestrictInfo *ri,
+				JoinPathExtraData *extra)
+{
+	FuncExpr *predicate = (FuncExpr *) ri->clause;
+	VexecDeclared bound;
+	VariableStatData stats;
+	Datum sample_box;
+	Path *poly_scan = polygons->cheapest_total_path;
+	Path *point_scan = points->cheapest_total_path;
+	ListCell *lc;
+	bool have_stats;
+
+	if (root->parse->commandType != CMD_SELECT || root->parse->rowMarks ||
+		root->parse->hasModifyingCTE || points->baserestrictinfo || polygons->baserestrictinfo ||
+		point_scan->rows < vexec_min_rows ||
+		points->indexlist == NIL || !vexec_declared_find(predicate->funcid, &bound) ||
+		bound.pack->minor < 5 || !VEXEC_KERNEL_PACK_HAS(bound.pack, estimate_point_extent) ||
+		!bound.pack->estimate_point_extent)
+		return;
+	examine_variable(root, (Node *) point, points->relid, &stats);
+	have_stats = HeapTupleIsValid(stats.statsTuple) && stats.acl_ok;
+	ReleaseVariableStats(stats);
+	if (!have_stats || !bound.pack->estimate_point_extent(
+			root->simple_rte_array[points->relid]->relid, point->varattno,
+			point->vartype, point->vartypmod, &sample_box))
+		return;
+
+	foreach(lc, points->pathlist)
+	{
+		IndexPath *ip = lfirst(lc);
+		IndexClause *ic;
+		RestrictInfo *index_qual;
+		OpExpr *op;
+		Const *constant;
+		Expr *restriction;
+		Selectivity fraction;
+		CustomPath *filtered;
+		JoinCostWorkspace workspace;
+		int16 typlen;
+		bool typbyval;
+
+		if (!IsA(ip, IndexPath) || ip->path.pathtype != T_IndexScan ||
+			!bms_equal(PATH_REQ_OUTER(&ip->path), polygons->relids) ||
+			list_length(ip->indexclauses) != 1)
+			continue;
+		ic = linitial_node(IndexClause, ip->indexclauses);
+		if (!ic->lossy || ic->rinfo != ri || list_length(ic->indexquals) != 1)
+			continue;
+		index_qual = linitial_node(RestrictInfo, ic->indexquals);
+		if (!IsA(index_qual->clause, OpExpr))
+			continue;
+		op = (OpExpr *) index_qual->clause;
+		if (!equal(linitial(op->args), point) || !equal(lsecond(op->args), polygon) ||
+			!box_reader(predicate, op))
+			continue;
+
+		get_typlenbyval(point->vartype, &typlen, &typbyval);
+		constant = makeConst(point->vartype, -1, point->varcollid, typlen,
+							 sample_box, false, typbyval);
+		restriction = make_opclause(op->opno, BOOLOID, false, (Expr *) polygon,
+									(Expr *) constant, InvalidOid, op->inputcollid);
+		fraction = clause_selectivity(root, (Node *) restriction, polygons->relid, JOIN_INNER, NULL);
+		filtered = makeNode(CustomPath);
+		filtered->path.pathtype = T_CustomScan;
+		filtered->path.parent = polygons;
+		filtered->path.pathtarget = poly_scan->pathtarget;
+		filtered->path.rows = clamp_row_est(poly_scan->rows * fraction);
+		filtered->path.disabled_nodes = poly_scan->disabled_nodes + point_scan->disabled_nodes;
+		filtered->path.pathkeys = poly_scan->pathkeys;
+		filtered->path.startup_cost = point_scan->total_cost + cpu_operator_cost * point_scan->rows +
+			poly_scan->startup_cost;
+		filtered->path.total_cost = filtered->path.startup_cost + poly_scan->total_cost -
+			poly_scan->startup_cost + cpu_operator_cost * poly_scan->rows;
+		filtered->methods = &extent_path;
+		filtered->flags = CUSTOMPATH_SUPPORT_PROJECTION;
+		filtered->custom_paths = list_make2(poly_scan, point_scan);
+		filtered->custom_private = list_make3(polygon, point, predicate);
+		initial_cost_nestloop(root, &workspace, JOIN_INNER,
+							  PGS_NESTLOOP_PLAIN | PGS_CONSIDER_NONPARTIAL,
+							  &filtered->path, &ip->path, extra);
+		add_path(join, (Path *) create_nestloop_path(root, join, JOIN_INNER,
+													 &workspace, extra, &filtered->path,
+													 &ip->path, extra->restrictlist,
+													 filtered->path.pathkeys, NULL));
+	}
+}
+
 void
 vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 					   RelOptInfo *inner, JoinType type, JoinPathExtraData *extra, VexecPlanState *ps)
@@ -274,6 +401,9 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 		(ps->mode == VEXEC_MODE_AUTO && Max(probe->rows, build->rows) < vexec_min_rows) ||
 		!box_reader(predicate, guard))
 		return;
+
+	if (!guard)
+		consider_extent(root, join, outer, inner, a, b, ri, extra);
 
 	blocks = Max(1, ceil(build->rows / block_capacity()));
 	levels = log2(Max(2.0, build->rows / blocks));
@@ -628,6 +758,148 @@ vexec_spatial_methods(void)
 {
 	static const CustomScanMethods methods = {
 		.CustomName = "SpatialBoxJoin",.CreateCustomScanState = spatial_create
+	};
+
+	return &methods;
+}
+
+typedef struct ExtentState
+{
+	CustomScanState css;
+	VexecJoinBoxReader reader;
+	AttrNumber polygon_key, point_key;
+	VexecBox2D bounds;
+	bool ready, have_points;
+	uint64 skipped;
+} ExtentState;
+
+static void
+extent_begin(CustomScanState *css, EState *estate, int flags)
+{
+	ExtentState *s = (ExtentState *) css;
+	CustomScan *plan = (CustomScan *) css->ss.ps.plan;
+
+	outerPlanState(css) = ExecInitNode(outerPlan(plan), estate, flags);
+	innerPlanState(css) = ExecInitNode(innerPlan(plan), estate, flags);
+	s->reader = box_reader(lsecond_node(FuncExpr, plan->custom_private), NULL);
+	s->polygon_key = linitial_int(linitial(plan->custom_private));
+	s->point_key = lsecond_int(linitial(plan->custom_private));
+}
+
+static bool
+extent_box(ExtentState *s, TupleTableSlot *slot, AttrNumber attno, VexecBox2D *box)
+{
+	bool isnull;
+	Datum value = slot_getattr(slot, attno, &isnull);
+
+	if (isnull)
+		return false;
+	if (!s->reader || !s->reader(value, box))
+		*box = (VexecBox2D){-INFINITY, INFINITY, -INFINITY, INFINITY};
+	return box->xmin <= box->xmax && box->ymin <= box->ymax;
+}
+
+static TupleTableSlot *
+extent_exec(CustomScanState *css)
+{
+	ExtentState *s = (ExtentState *) css;
+	ExprContext *ec = css->ss.ps.ps_ExprContext;
+	TupleTableSlot *slot;
+	VexecBox2D box;
+
+	if (!s->ready)
+	{
+		for (;;)
+		{
+			MemoryContext old;
+
+			slot = ExecProcNode(innerPlanState(css));
+			if (TupIsNull(slot))
+				break;
+			CHECK_FOR_INTERRUPTS();
+			ResetExprContext(ec);
+			old = MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
+			if (extent_box(s, slot, s->point_key, &box))
+			{
+				s->bounds = s->have_points ? box_union(s->bounds, box) : box;
+				s->have_points = true;
+			}
+			MemoryContextSwitchTo(old);
+		}
+		s->ready = true;
+	}
+	while (s->have_points)
+	{
+		MemoryContext old;
+		bool match;
+
+		slot = ExecProcNode(outerPlanState(css));
+		if (TupIsNull(slot))
+			break;
+		CHECK_FOR_INTERRUPTS();
+		ResetExprContext(ec);
+		old = MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
+		match = extent_box(s, slot, s->polygon_key, &box) && overlaps(&s->bounds, &box);
+		MemoryContextSwitchTo(old);
+		if (match)
+		{
+			ec->ecxt_scantuple = ExecCopySlot(css->ss.ss_ScanTupleSlot, slot);
+			return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo) :
+				css->ss.ss_ScanTupleSlot;
+		}
+		s->skipped++;
+	}
+	return NULL;
+}
+
+static void
+extent_rescan(CustomScanState *css)
+{
+	ExtentState *s = (ExtentState *) css;
+
+	s->have_points = s->ready = false;
+	if (!innerPlanState(css)->chgParam)
+		ExecReScan(innerPlanState(css));
+	if (!outerPlanState(css)->chgParam)
+		ExecReScan(outerPlanState(css));
+}
+
+static void
+extent_end(CustomScanState *css)
+{
+	ExecEndNode(outerPlanState(css));
+	ExecEndNode(innerPlanState(css));
+}
+
+static void
+extent_explain(CustomScanState *css, List *ancestors, ExplainState *es)
+{
+	if (es->analyze)
+		ExplainPropertyUInteger("Rows Outside Point Extent", NULL, ((ExtentState *) css)->skipped, es);
+}
+
+static const CustomExecMethods extent_exec_methods = {
+	.CustomName = "SpatialExtentFilter",
+	.BeginCustomScan = extent_begin, .ExecCustomScan = extent_exec,
+	.ReScanCustomScan = extent_rescan, .EndCustomScan = extent_end,
+	.ExplainCustomScan = extent_explain
+};
+
+static Node *
+extent_create(CustomScan *scan)
+{
+	ExtentState *s = palloc0(sizeof(ExtentState));
+
+	NodeSetTag(s, T_CustomScanState);
+	s->css.methods = &extent_exec_methods;
+	return (Node *) s;
+}
+
+const CustomScanMethods *
+vexec_extent_methods(void)
+{
+	static const CustomScanMethods methods = {
+		.CustomName = "SpatialExtentFilter", .CreateCustomScanState = extent_create
 	};
 
 	return &methods;
