@@ -222,6 +222,7 @@ for name, filters in [("bloom", {"i": {"ndv": 32}, "b": {"ndv": 32}}),
 rows = range(65536)
 indexed = pa.table({
     "k": pa.array([None if i % 4093 == 0 else i - 32768 for i in rows], pa.int32()),
+    "k64": pa.array(rows, pa.int64()),
     "v": pa.array([("payload-%d" % i) * (1 + i % 7) for i in rows]),
 })
 pq.write_table(indexed, os.path.join(out, "page_bounds.parquet"), row_group_size=len(rows),

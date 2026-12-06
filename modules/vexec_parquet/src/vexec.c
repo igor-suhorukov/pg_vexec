@@ -556,9 +556,58 @@ page_stat(void *arg, AttrNumber attnum)
 	return p->attnum == attnum ? &p->stat : NULL;
 }
 
+/* Each column independently rules out physical rows. Intersect the two
+ * sorted lists by row number, since their page boundaries can differ. */
+static void
+intersect_spans(SrcState *st, SrcPart *spans, int count)
+{
+	SrcPart    *prev = st->page_spans;
+	int			nprev = st->nspans;
+
+	if (prev && count && nprev)
+	{
+		Size		capacity = (Size) count + nprev - 1;
+		SrcPart    *result;
+		int			i = 0;
+		int			j = 0;
+		int			n = 0;
+
+		if (capacity > MaxAllocSize / sizeof(SrcPart))
+		{
+			/* Keep the existing conservative ranges. */
+			pfree(spans);
+			return;
+		}
+		result = MemoryContextAlloc(st->cxt, capacity * sizeof(SrcPart));
+		while (i < nprev && j < count)
+		{
+			int64		lo = Max(prev[i].lo, spans[j].lo);
+			int64		hi = Min(prev[i].hi, spans[j].hi);
+
+			if (lo < hi)
+				result[n++] = (SrcPart) {prev[i].unit, lo, hi};
+			if (prev[i].hi == hi)
+				i++;
+			if (spans[j].hi == hi)
+				j++;
+		}
+		pfree(spans);
+		spans = result;
+		count = n;
+	}
+	if (prev)
+	{
+		if (nprev == 0)
+			count = 0;
+		pfree(prev);
+	}
+	st->page_spans = spans;
+	st->nspans = count;
+}
+
 /* Limit work and fragmentation before scheduling payload reads. */
 static void
-cover_spans(SrcState *st, VpqReadCol *col, AttrNumber att, int unit, int64 lo, int64 end, int64 *best)
+cover_spans(SrcState *st, VpqReadCol *col, AttrNumber att, int unit, int64 lo, int64 end)
 {
 	VpqUnitRef *ref = &st->listing->units[unit];
 	VpqFileEntry *file = &st->listing->files[ref->file];
@@ -587,25 +636,23 @@ cover_spans(SrcState *st, VpqReadCol *col, AttrNumber att, int unit, int64 lo, i
 				spans[used++] = (SrcPart) {unit, row, row+1};
 			else
 			{
-				kept = *best;
+				kept = end - lo;
 				break;
 			}
 			kept++;
 		}
-		if (kept < *best)
+		if (kept < end - lo)
 		{
-			if (st->page_spans)
-				pfree(st->page_spans);
-			st->page_spans = MemoryContextAlloc(st->cxt, sizeof(SrcPart) * Max(1, used));
-			memcpy(st->page_spans, spans, sizeof(SrcPart) * used);
-			st->nspans = used;
-			*best = kept;
+			SrcPart    *copy = MemoryContextAlloc(st->cxt, sizeof(SrcPart) * Max(1, used));
+
+			memcpy(copy, spans, sizeof(SrcPart) * used);
+			intersect_spans(st, copy, used);
 		}
 	}
 	pfree(keep);
 }
 
-/* Pick the indexed predicate column retaining the fewest physical rows.
+/* Intersect the physical ranges retained by each indexed predicate column.
  * Unknown columns in a disjunction keep a page. Keep disjoint matching
  * runs separate, so interior pages can be skipped too. */
 static bool
@@ -614,11 +661,10 @@ plan_page_spans(SrcState *st, int unit, int64 lo, int64 hi)
 	VpqUnitRef *ref = &st->listing->units[unit];
 	VpqFileEntry *file = &st->listing->files[ref->file];
 	int64		end = hi < 0 ? file->unit_rows[ref->rg] : hi;
-	int64		best = end - lo;
 
 	if (!vpq_enable_row_ranges || !vpq_pruner_active(st->pruner))
 		return false;
-	for (int i = 0; i < st->ncols && best > 0; i++)
+	for (int i = 0; i < st->ncols && (!st->page_spans || st->nspans > 0); i++)
 	{
 		const vpq_int_page *pages;
 		AttrNumber	att = st->attnums[i];
@@ -635,7 +681,7 @@ plan_page_spans(SrcState *st, int unit, int64 lo, int64 hi)
 		open_file(st, ref->file);
 		rc = &st->rcols[i];
 		if (rc->cover[0][0])
-			cover_spans(st, rc, att, unit, lo, end, &best);
+			cover_spans(st, rc, att, unit, lo, end);
 		if (rc->mode != VPQ_RM_FIXED ||
 			(rc->ftype.id != VPQ_T_INT16 && rc->ftype.id != VPQ_T_INT32 && rc->ftype.id != VPQ_T_INT64) ||
 			(rc->col->basetype != INT2OID && rc->col->basetype != INT4OID && rc->col->basetype != INT8OID))
@@ -672,18 +718,12 @@ plan_page_spans(SrcState *st, int unit, int64 lo, int64 hi)
 				kept += last - first;
 			}
 		}
-		if (kept < best)
-		{
-			if (st->page_spans)
-				pfree(st->page_spans);
-			st->page_spans = spans;
-			st->nspans = used;
-			best = kept;
-		}
+		if (kept < end - lo)
+			intersect_spans(st, spans, used);
 		else
 			pfree(spans);
 	}
-	return best < end - lo;
+	return st->page_spans != NULL;
 }
 
 static void

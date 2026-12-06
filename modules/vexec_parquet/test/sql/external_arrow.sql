@@ -94,7 +94,7 @@ RESET vexec.batch_dictionary;
 RESET vexec.mode;
 -- Use page statistics within one row group and preserve payload positions and TIDs.
 SELECT :'data' || '/page_bounds.parquet' AS page_bounds_file \gset
-CREATE TABLE page_bounds (k int, v text) USING vexec_parquet WITH (location = :'page_bounds_file');
+CREATE TABLE page_bounds (k int, v text, k64 bigint) USING vexec_parquet WITH (location = :'page_bounds_file');
 SET vexec.mode = off;
 CREATE TEMP TABLE page_ref AS SELECT ctid AS tid,k,v FROM page_bounds WHERE k BETWEEN -130 AND 391;
 SET vexec.mode = force;
@@ -126,6 +126,22 @@ BEGIN
   SELECT pages_decoded INTO sparse_pages FROM vexec_parquet.scan_stats();
   IF sparse_pages = 0 OR sparse_pages >= dense_pages
   THEN RAISE EXCEPTION 'expected fewer decoded pages with sparse payloads (%, %)', sparse_pages, dense_pages; END IF;
+END $$;
+-- Independently indexed columns have different physical page boundaries.
+SET vexec.mode = off;
+CREATE TEMP TABLE both_ref AS SELECT ctid AS tid,k64,v FROM page_bounds
+  WHERE k BETWEEN -13000 AND 9000 AND k64 BETWEEN 28000 AND 40000;
+SET vexec.mode = force;
+DO $$
+BEGIN
+  PERFORM * FROM vexec_parquet.scan_stats(true);
+  PERFORM v FROM page_bounds WHERE k < -16000 AND k64 > 48000;
+  IF FOUND OR (SELECT units_cut FROM vexec_parquet.scan_stats()) <> 0
+  THEN RAISE EXCEPTION 'disjoint page ranges should read no span'; END IF;
+  IF EXISTS (WITH got AS (SELECT ctid AS tid,k64,v FROM page_bounds
+       WHERE k BETWEEN -13000 AND 9000 AND k64 BETWEEN 28000 AND 40000)
+       (TABLE got EXCEPT ALL TABLE both_ref) UNION ALL (TABLE both_ref EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'intersected page ranges differ'; END IF;
 END $$;
 DROP TABLE page_bounds;
 -- Native LIST bounds supply Hive keys and prune unrelated directories.
