@@ -24,7 +24,7 @@ Two kinds of tables:
 CREATE EXTENSION vexec_parquet;
 
 CREATE TABLE events (id int8, at timestamptz, kind text, amount numeric(12,2))
-	USING vexec_parquet WITH (codec = 'zstd', row_group_rows = 131072);
+	USING vexec_parquet;
 INSERT INTO events SELECT ...;
 
 -- a table over another writer's files: its columns, as CREATE TABLE names them
@@ -189,7 +189,7 @@ pg_vector_executor.md §3.37 (PQ8, PQ9, PQ12 to PQ14):
 |---|---|---|
 | `location` | a table that reads files | a path, a `file://` or an `s3://` URI: a file, a directory, or a glob (`*`, `?`, `[...]`, `**`); set again by ALTER TABLE, its files checked as CREATE TABLE checks them; never reset |
 | `storage` | a table of its own files | the root of its files: a directory or an `s3://` URI; changed only while the table has no file |
-| `codec` | " | `zstd` (default), `lz4`, `snappy`, `gzip`, `brotli`, `none` |
+| `codec` | " | `lz4` (default), `zstd`, `snappy`, `gzip`, `brotli`, `none` |
 | `compression_level` | " | the codec's level |
 | `row_group_rows` | " | the rows of a row group, 1024 to 67108864 (131072) |
 | `page_bytes` | " | a data page's uncompressed bytes, 1024 to 67108864 (1048576): a fetch by TID reads one page of each column it reads |

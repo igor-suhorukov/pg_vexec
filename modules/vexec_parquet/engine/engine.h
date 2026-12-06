@@ -509,9 +509,11 @@ typedef struct vpq_column_data
 	int64_t		data_size;
 } vpq_column_data;
 
+#define VPQ_DEFAULT_CODEC "lz4"
+
 typedef struct vpq_write_options
 {
-	const char *codec;			/* zstd, lz4, snappy, gzip, brotli, none */
+	const char *codec;			/* NULL uses VPQ_DEFAULT_CODEC */
 	int			level;			/* the codec's level; INT32_MIN its default */
 	int64_t		row_group_rows;
 	int64_t		page_bytes;

@@ -12,7 +12,7 @@ SET vexec.mode = force;
 CREATE TABLE fk (id int8 NOT NULL, i2 int2, i4 int4, f4 float4, f8 float8, b bool, ch "char",
   d date, ts timestamp, tz timestamptz, tm time, n numeric(12, 3), nn numeric(10, 2), nu numeric,
   t text, vc varchar(20), bp char(4), by bytea, u uuid, js json, jb jsonb, iv interval, arr int4[])
-  USING vexec_parquet WITH (row_group_rows = 1024);
+  USING vexec_parquet WITH (row_group_rows = 1024, codec = 'zstd');
 INSERT INTO fk
 SELECT i, (i % 30000)::int2, CASE WHEN i % 13 = 0 THEN NULL ELSE i * 7 END, i / 3.0, i / 7.0,
   i % 3 = 0, chr(65 + i % 26)::"char", DATE '2001-01-01' + i % 3000,

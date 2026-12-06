@@ -5297,7 +5297,7 @@ borrow(const uint8_t *data, int64_t size)
 arrow::Compression::type
 codec_of(const char *name, bool *ok)
 {
-	std::string n(name ? name : "zstd");
+	std::string n(name ? name : VPQ_DEFAULT_CODEC);
 
 	*ok = true;
 	if (n == "zstd")

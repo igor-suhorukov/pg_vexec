@@ -12,7 +12,7 @@ WHERE name LIKE 'vexec_parquet.%' ORDER BY name;
 ----------------------------------------+---------+------+------------+---------
  vexec_parquet.buffer_mb                | 256     | MB   | user       | integer
  vexec_parquet.buffer_rows              | 1048576 |      | user       | integer
- vexec_parquet.codec                    | zstd    |      | user       | string
+ vexec_parquet.codec                    | lz4     |      | user       | string
  vexec_parquet.enable_device_units      | on      |      | user       | bool
  vexec_parquet.enable_fetch_columns     | on      |      | user       | bool
  vexec_parquet.enable_footer_cache      | on      |      | user       | bool

@@ -206,7 +206,7 @@ _PG_init(void)
 							   &vpq_storage_root, "", PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("vexec_parquet.codec",
 							   "The codec of the files a table without a codec option writes.",
-							   NULL, &vpq_default_codec, "zstd", PGC_USERSET, 0, check_codec, NULL, NULL);
+							   NULL, &vpq_default_codec, VPQ_DEFAULT_CODEC, PGC_USERSET, 0, check_codec, NULL, NULL);
 	DefineCustomIntVariable("vexec_parquet.row_group_rows",
 							"The rows of a row group of a file a table without a row_group_rows option writes.",
 							NULL, &vpq_default_row_group_rows, 131072, 1024, 64 * 1024 * 1024,
