@@ -395,8 +395,7 @@ struct VexecAggState
 	 * dictionary of that identity (D6): a value's hash computed once for
 	 * every batch that comes with it
 	 */
-	uint64	   *dict_hash_ids;
-	uint32	  **dict_hashes;
+	VexecDictHashCache *dict_hashes;
 	uint64		dict_group_id;
 	char	  **dict_groups;	/* one per code, then the NULL group, in hashcxt */
 	int64		dict_group_hits;
@@ -1090,33 +1089,9 @@ probe_set(VexecAggKeyCol *k, VexecAggProbe *p, Datum d, bool isnull)
 static const uint32 *
 dict_key_hashes(VexecAggState *s, int key, const VexecVec *v, int nrows)
 {
-	const VexecVec *d = v->dictionary;
-	uint32	   *h;
-	int			i;
-
 	if (s->dict_hashes == NULL)
-	{
-		s->dict_hash_ids = MemoryContextAllocZero(s->node.mcxt, sizeof(uint64) * s->nkeys);
-		s->dict_hashes = MemoryContextAllocZero(s->node.mcxt, sizeof(uint32 *) * s->nkeys);
-	}
-	if (v->dict_id != 0 && s->dict_hash_ids[key] == v->dict_id)
-		return s->dict_hashes[key];
-	if (v->dict_id == 0 && d->nvalues > nrows)
-		return NULL;
-	if (s->dict_hashes[key])
-		pfree(s->dict_hashes[key]);
-	h = MemoryContextAlloc(s->node.mcxt, sizeof(uint32) * Max(d->nvalues, 1));
-	for (i = 0; i < d->nvalues; i++)
-	{
-		const char *bytes;
-		Size		len;
-
-		vexec_vec_value_bytes(d, i, &bytes, &len);
-		h[i] = vexec_hash_bytes(bytes, (int) len);
-	}
-	s->dict_hashes[key] = h;
-	s->dict_hash_ids[key] = v->dict_id;
-	return h;
+		s->dict_hashes = MemoryContextAllocZero(s->node.mcxt, sizeof(*s->dict_hashes) * s->nkeys);
+	return vexec_dict_key_hashes(&s->dict_hashes[key], s->node.mcxt, v, nrows);
 }
 
 /*

@@ -36,4 +36,15 @@ vexec_hash_bytes(const char *bytes, int len)
 	return (uint32) crc;
 }
 
+typedef struct VexecDictHashCache
+{
+	uint64		id;
+	uint32	   *hashes;
+	uint64		values_hashed;
+} VexecDictHashCache;
+
+struct VexecVec;
+extern const uint32 *vexec_dict_key_hashes(VexecDictHashCache *cache, MemoryContext mcxt,
+										  const struct VexecVec *v, int nrows);
+
 #endif							/* VEXEC_KEYHASH_H */

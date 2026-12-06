@@ -172,6 +172,7 @@ typedef enum HjKeyKind
 typedef struct HjKey
 {
 	HjKeyKind	kind;
+	VexecDictHashCache dictionaries[2];
 	Oid			hashop;
 	Oid			collation;
 	Oid			type[2];		/* the outer side's key type, the inner's */
@@ -1005,7 +1006,13 @@ batch_keys(HjState *s, HjSide *side, HjBatch *hb)
 		HjKey	   *key = &s->keys[k];
 		VexecVec   *v = cols[k];
 		bool		ints;
+		const VexecVec *dict = key->kind == HJ_KEY_BYTES && v->encoding == VEXEC_DICT ?
+			v->dictionary : NULL;
+		const uint32 *hashes = NULL;
 
+		if (dict && (dict->shape.layout == VEXEC_VIEW || dict->shape.layout == VEXEC_OFFSETS) &&
+			(Size) dict->nvalues <= s->memlimit / (2 * sizeof(uint32) * s->nkeys))
+			hashes = vexec_dict_key_hashes(&key->dictionaries[sidx], s->node.mcxt, v, n);
 		ints = (key->kind == HJ_KEY_INT || key->kind == HJ_KEY_BITS) &&
 			v->encoding == VEXEC_FLAT && v->shape.layout == VEXEC_FIXED &&
 			!v->shape.arrow_values && v->shape.width == v->shape.stride &&
@@ -1019,6 +1026,16 @@ batch_keys(HjState *s, HjSide *side, HjBatch *hb)
 			if (vexec_vec_isnull(v, r))
 			{
 				vexec_bit_set(hb->nullkey, r);
+				continue;
+			}
+			if (hashes)
+			{
+				int			code = v->codes[r];
+				Size		len;
+
+				vexec_vec_value_bytes(dict, code, &kv->u.p, &len);
+				kv->len = (int32) len;
+				hb->hashes[r] = pg_rotate_left32(hb->hashes[r], 1) ^ hashes[code];
 				continue;
 			}
 			if (ints)
@@ -5348,6 +5365,12 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	}
 	if (es->analyze && s->node.ran)
 	{
+		uint64		hashed = 0;
+
+		for (int k = 0; k < s->nkeys; k++)
+			hashed += s->keys[k].dictionaries[0].values_hashed + s->keys[k].dictionaries[1].values_hashed;
+		if (hashed)
+			ExplainPropertyUInteger("Dictionary Join Values Hashed", NULL, hashed, es);
 		if (s->nl1 > 0)
 			ExplainPropertyInteger("Rows Removed by Join Filter", NULL, s->join_filtered, es);
 		ExplainPropertyInteger("Inner Rows", NULL, s->inner_rows, es);

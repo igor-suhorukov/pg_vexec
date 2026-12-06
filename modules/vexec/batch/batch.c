@@ -23,6 +23,7 @@
 
 #include "vexec.h"
 #include "batch/batch.h"
+#include "exec/keyhash.h"
 
 #define ARENA_CHUNK		(64 * 1024)
 
@@ -619,6 +620,33 @@ values_equal(const VexecVec *a, int i, const VexecVec *b, int j)
 	vexec_vec_value_bytes(a, i, &pa, &la);
 	vexec_vec_value_bytes(b, j, &pb, &lb);
 	return la == lb && memcmp(pa, pb, la) == 0;
+}
+
+/* Cache hashes, never pointers to the source's retained batch. A zero ID
+ * allows reuse within this batch only. */
+const uint32 *
+vexec_dict_key_hashes(VexecDictHashCache *cache, MemoryContext mcxt, const VexecVec *v, int nrows)
+{
+	const VexecVec *d = v->dictionary;
+
+	if (v->dict_id && cache->id == v->dict_id)
+		return cache->hashes;
+	if (!v->dict_id && d->nvalues > nrows)
+		return NULL;
+	if (cache->hashes)
+		pfree(cache->hashes);
+	cache->hashes = MemoryContextAlloc(mcxt, sizeof(uint32) * Max(d->nvalues, 1));
+	for (int i = 0; i < d->nvalues; i++)
+	{
+		const char *bytes;
+		Size		len;
+
+		vexec_vec_value_bytes(d, i, &bytes, &len);
+		cache->hashes[i] = vexec_hash_bytes(bytes, (int) len);
+	}
+	cache->id = v->dict_id;
+	cache->values_hashed += d->nvalues;
+	return cache->hashes;
 }
 
 static uint32

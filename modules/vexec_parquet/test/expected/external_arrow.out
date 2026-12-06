@@ -369,5 +369,23 @@ BEGIN
   EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) SELECT id FROM categories WHERE url LIKE ''url/00005%''' INTO p;
   IF p::text LIKE '%Batches With Dictionaries%' THEN RAISE EXCEPTION 'plain pages became dictionary batches'; END IF;
 END $$;
+-- Reordered dictionaries in different row groups must join by value.
+SET enable_nestloop = off;
+SET enable_mergejoin = off;
+CREATE TEMP TABLE cat_dim AS SELECT category, n FROM category_ref;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) SELECT c.id,d.n FROM categories c JOIN cat_dim d USING(category)' INTO p;
+  IF NOT jsonb_path_exists(p, '$.**."Dictionary Join Values Hashed" ? (@ >= 5 && @ <= 20)')
+  THEN RAISE EXCEPTION 'expected dictionary join hashing'; END IF;
+  IF EXISTS (WITH got AS (SELECT c.category,count(*) AS n,sum(c.id) AS ids
+        FROM categories c JOIN cat_dim d USING(category) GROUP BY 1),
+      wanted AS (SELECT * FROM category_ref WHERE category IS NOT NULL)
+    (TABLE got EXCEPT ALL TABLE wanted) UNION ALL (TABLE wanted EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'dictionary join differs'; END IF;
+END $$;
+RESET enable_mergejoin;
+RESET enable_nestloop;
 RESET vexec.batch_varlena_layout;
 DROP TABLE categories;
