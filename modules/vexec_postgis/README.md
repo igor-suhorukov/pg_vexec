@@ -92,6 +92,20 @@ this command from the module directory. Both tables must be on the search path. 
 psql -X -d osmworld -v ways=ways_32767 -v cells=h3_3_bounds_complex -f test/way_join_bench.sql
 ```
 
+To time the cross-cell import itself, run the following on a disposable database
+containing the loader's way schema and populated cell boundaries. The TSV path
+is read by the server. The benchmark creates a scratch schema in a transaction
+and rolls it back. It compares heap and managed Parquet under both executor modes,
+times COPY, assignment, the destination write and each index, then checks every
+ID and ordered array against native heap execution. The GiST build is reported
+separately from the loader's ID index. For older exports or optional loader
+columns, pass their actual comma-separated COPY column list with `-v way_columns`.
+The ID index includes `version` and `geom_hash` when both columns exist.
+
+```sh
+psql -X -d osmworld -v input=/input/ways/32767.tsv -f test/way_load_bench.sql
+```
+
 ## Building and testing
 
 ```sh
