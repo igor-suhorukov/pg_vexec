@@ -3494,6 +3494,14 @@ batch_row_group(VexecAggState *s, const VexecVec *dict, int row, uint32 hash)
 	return group;
 }
 
+/* Re-evaluate once per batch, including after a table grows or spills. */
+static inline bool
+prefetch_buckets(VexecAggState *s)
+{
+	return s->table && !s->array_mode &&
+		s->table->size * sizeof(VexecAggEntry) > vexec_l2_cache_bytes;
+}
+
 /*
  * F32: the runs key_runs() cut, each run's group looked up once and taken by
  * its rows at once: where every transition is count(*), the run's length added
@@ -3509,6 +3517,7 @@ agg_runs(VexecAggState *s, int nlist, int n, uint64 *taken)
 {
 	const int  *rows = s->rows;
 	const VexecVec *dict = group_dictionary(s);
+	bool		prefetch = !dict && prefetch_buckets(s);
 	bool		dense = nlist == n;
 	bool		all_counts = true;
 	uint32		bound = s->topk_skip ? topk_bound(s) : PG_UINT32_MAX;
@@ -3527,7 +3536,7 @@ agg_runs(VexecAggState *s, int nlist, int n, uint64 *taken)
 		char	   *g;
 		int			j;
 
-		if (!dict && ri + 8 < s->nruns && s->table != NULL && !s->bypass)
+		if (prefetch && ri + 8 < s->nruns && !s->bypass)
 			__builtin_prefetch(&s->table->data[s->rowhash[rows[s->run_begin[ri + 8]]] & s->table->sizemask]);
 		if (hash > bound)
 		{
@@ -3622,6 +3631,7 @@ agg_batch(VexecAggState *s)
 	bool		any_redo = vexec_bits_any(node->redo, n) ||
 		(node->child_redo != NULL && vexec_bits_any(node->child_redo, n));
 	uint64	   *taken;
+	bool		prefetch = prefetch_buckets(s);
 	bool		any_batched = false;
 	bool		all_batched = true;
 	ExprContext *mainctx = s->aggstate->curaggcontext;
@@ -3769,7 +3779,7 @@ agg_batch(VexecAggState *s)
 			char	   *g;
 
 			row = s->rows[j];
-			if (!dict && j + 8 < nlist && s->table != NULL)
+			if (prefetch && !dict && j + 8 < nlist)
 				__builtin_prefetch(&s->table->data[s->rowhash[s->rows[j + 8]] & s->table->sizemask]);
 			if (s->keys_vectored ?
 				consecutive && prev_g != NULL && s->rowhash[row] == s->rowhash[prev] && vkeys_equal(s, row, prev) :
@@ -3818,7 +3828,7 @@ agg_batch(VexecAggState *s)
 		CHECK_FOR_INTERRUPTS();
 
 		/* the bucket of a row ahead, for the table's misses to overlap */
-		if (s->strategy == AGG_HASHED && j + 8 < nlist && s->table != NULL)
+		if (prefetch && j + 8 < nlist)
 			__builtin_prefetch(&s->table->data[s->rowhash[s->rows[j + 8]] & s->table->sizemask]);
 
 		if (node->child_redo != NULL && vexec_bit(node->child_redo, row))
@@ -6791,6 +6801,7 @@ take_packed(VexecAggState *s, int n)
 {
 	MemoryContext old = MemoryContextSwitchTo(s->tmpcontext->ecxt_per_tuple_memory);
 	uint32		bound = s->topk_skip ? topk_bound(s) : PG_UINT32_MAX;
+	bool		prefetch = prefetch_buckets(s);
 	int			i,
 				j;
 
@@ -6813,13 +6824,13 @@ take_packed(VexecAggState *s, int n)
 				__builtin_prefetch(s->pk_recs[j + 16]);
 				__builtin_prefetch(s->pk_recs[j + 16] + 64);
 			}
-			if (j + 8 < n && s->table != NULL)
+			if (prefetch && j + 8 < n)
 				__builtin_prefetch(&s->table->data[s->pk_hashes[j + 8] & s->table->sizemask]);
 		}
 		else
 		{
 			hash = *(const uint32 *) rec;
-			if (j + 8 < n && s->table != NULL)
+			if (prefetch && j + 8 < n)
 				__builtin_prefetch(&s->table->data[*(const uint32 *) s->pk_recs[j + 8] &
 												   s->table->sizemask]);
 		}

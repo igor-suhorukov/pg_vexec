@@ -392,6 +392,7 @@ typedef struct HjState
 	int64		dense_min;		/* first integer represented in heads */
 	uint64		dense_width;	/* nonzero for a direct-address table */
 	bool		dense_duplicates;
+	bool		prefetch_probes;
 	uint32	   *heads;			/* per bucket: its first row, rid + 1 */
 	uint32		mask;
 	bool		built;			/* the table is made: PostgreSQL's
@@ -1862,6 +1863,17 @@ table_link_dense(HjState *s)
 	return true;
 }
 
+/* The randomly probed working set includes the bucket heads, links,
+ * hashes and normalized keys. Payload columns are gathered separately. */
+static bool
+prefetch_join_probes(HjState *s)
+{
+	uint64		bytes = ((uint64) s->mask + 1) * sizeof(uint32) +
+		(uint64) s->nrows * (2 * sizeof(uint32) + s->nkeys * sizeof(HjKeyVal));
+
+	return bytes > vexec_l2_cache_bytes;
+}
+
 /* The buckets over the table's rows: each one's rows, the last first. */
 static void
 table_link(HjState *s)
@@ -1876,6 +1888,7 @@ table_link(HjState *s)
 	s->heads = MemoryContextAllocExtended(s->tablecxt, sizeof(uint32) * nb,
 										  MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
 	s->mask = (uint32) (nb - 1);
+	s->prefetch_probes = prefetch_join_probes(s);
 	for (int c = 0; c < s->nchunks; c++)
 	{
 		HjChunk    *ch = s->chunks[c];
@@ -1904,6 +1917,7 @@ table_reset(HjState *s)
 	s->heads = NULL;
 	s->dense_width = 0;
 	s->dense_duplicates = false;
+	s->prefetch_probes = false;
 	s->mask = 0;
 	for (int i = 0; i < s->side[1].ncols; i++)
 		s->store_uniform[i] = true;
@@ -2242,6 +2256,7 @@ shared_views(HjState *s)
 	s->heads = DsaPointerIsValid(sh->heads) ?
 		(uint32 *) dsa_get_address(s->area, sh->heads) : NULL;
 	s->mask = sh->mask;
+	s->prefetch_probes = prefetch_join_probes(s);
 	s->peak_memory = Max(s->peak_memory, (Size) pg_atomic_read_u64(&sh->memory));
 }
 
@@ -4276,7 +4291,8 @@ probe_round(HjState *s)
 			}
 			else
 			{
-				probe_ahead(s, ob, row);
+				if (s->prefetch_probes)
+					probe_ahead(s, ob, row);
 				s->inprog_next = s->heads[ob->hashes[row] & s->mask];
 				if (s->dev != NULL && s->dev->pairs && ob >= s->dev->win &&
 					ob < s->dev->win + s->dev->wn)

@@ -100,6 +100,8 @@ typedef enum VexecPrecision
 #define VEXEC_BATCH_ROWS_SETTING_MIN	1024
 #define VEXEC_BATCH_ROWS_SETTING_MAX	4096
 
+extern Size vexec_l2_cache_bytes;
+
 /* The settings of §3.12 (vexec.c defines them). */
 extern PGDLLIMPORT int vexec_mode;
 extern PGDLLIMPORT double vexec_cpu_tuple_factor;

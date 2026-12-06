@@ -21,6 +21,9 @@
 
 #include <float.h>
 #include <limits.h>
+#ifdef HAVE_UNISTD_H
+#include <unistd.h>
+#endif
 
 #include "cb_module.h"
 #include "fmgr.h"
@@ -37,6 +40,9 @@ PG_MODULE_MAGIC_EXT(
 					.name = "vexec",
 					.version = VEXEC_VERSION
 );
+
+/* Zero preserves look-ahead on platforms without an L2 size query. */
+Size vexec_l2_cache_bytes;
 
 /* vexec.mode */
 int			vexec_mode = VEXEC_MODE_OFF;
@@ -256,6 +262,15 @@ _PG_init(void)
 	 * running.  It does not need gp_core, so it never asks for it (§3.2).
 	 */
 	CB_REQUIRE_PRELOAD("vexec");
+
+#ifdef _SC_LEVEL2_CACHE_SIZE
+	{
+		long		bytes = sysconf(_SC_LEVEL2_CACHE_SIZE);
+
+		if (bytes > 0)
+			vexec_l2_cache_bytes = (Size) bytes;
+	}
+#endif
 
 	define_settings();
 	/* F3's pool of long-lived parallel workers: its settings among vexec's, its shared memory */
