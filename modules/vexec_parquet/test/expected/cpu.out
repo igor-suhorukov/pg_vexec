@@ -137,6 +137,18 @@ SELECT count(*), sum(length(w)), count(DISTINCT s) FROM cpu_ext WHERE k > 10;
  599990 | 24188629 |  1000
 (1 row)
 
+-- Sparse late columns may have different page boundaries. Check positions,
+-- values and multiplicity against a plain scan, including a dense control.
+SET vexec.mode = off;
+CREATE TEMP TABLE payload_reference AS
+  SELECT k, s, w FROM cpu_ext WHERE k % 4096 IN (1, 65, 2049);
+SET vexec.mode = force;
+DO $$
+BEGIN
+  IF EXISTS (WITH got AS (SELECT k, s, w FROM cpu_ext WHERE k % 4096 IN (1, 65, 2049))
+    (TABLE got EXCEPT ALL TABLE payload_reference) UNION ALL (TABLE payload_reference EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'sparse payload rows differ'; END IF;
+END $$;
 -- PQ12: a parallel scan whose quals keep two row groups of 150,000 rows
 -- reads them as ranges -- its leader alone here, no worker to be had
 SET max_parallel_workers_per_gather = 2;

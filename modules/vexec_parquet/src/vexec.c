@@ -84,6 +84,7 @@
 #include "pgstat.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
+#include "port/pg_bitutils.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/datum.h"
@@ -169,6 +170,7 @@ typedef struct SrcState
 	int		   *chunk_pos;		/* per spec column: its index in its step's chunk, -1 none */
 	int		   *step_fcols[MAX_STEPS];
 	int			step_nfcols[MAX_STEPS];
+	bool		step_strings[MAX_STEPS];	/* all physical columns can supply sparse strings */
 	/* the current unit */
 	int			unit;			/* -1 none */
 	int64		lo;				/* PQ12: its first row in its row group */
@@ -371,7 +373,10 @@ open_file(SrcState *st, int file)
 	st->rcols = palloc0(sizeof(VpqReadCol) * Max(st->ncols, 1));
 	st->chunk_pos = palloc(sizeof(int) * Max(st->ncols, 1));
 	for (int s = 0; s < st->nsteps; s++)
+	{
 		st->step_fcols[s] = palloc(sizeof(int) * Max(st->ncols, 1));
+		st->step_strings[s] = true;
+	}
 	for (int i = 0; i < st->ncols; i++)
 	{
 		VpqColumn  *col = &st->t->cols[st->attnums[i] - 1];
@@ -381,6 +386,9 @@ open_file(SrcState *st, int file)
 		st->chunk_pos[i] = -1;
 		if (st->rcols[i].fcol >= 0)
 		{
+			if (st->rcols[i].mode != VPQ_RM_STRING ||
+				(col->kind != VPQ_K_TEXT && col->kind != VPQ_K_BYTEA))
+				st->step_strings[s] = false;
 			st->step_fcols[s][n[s]] = st->rcols[i].fcol;
 			st->chunk_pos[i] = n[s]++;
 		}
@@ -1799,10 +1807,38 @@ src_next_rest(void *arg, VexecSourceBatch *batch, int step, const uint64 *select
 
 	if (step <= 0 || step >= st->nsteps)
 		elog(ERROR, "vexec_parquet: no step %d of a scan of %d", step, st->nsteps);
-	if (vpq_enable_step_pages && st->chunks[step] == NULL && out->rest[step] == NULL &&
-		!indexed_step(st, step))
+	if (vpq_enable_step_pages && st->chunks[step] == NULL && out->rest[step] == NULL)
 	{
-		out->rest[step] = read_range(st, step, st->lo + out->pos, out->n);
+		int			live = 0;
+
+		if (selected && st->step_strings[step] && st->step_nfcols[step] && !st->whole[step])
+		{
+			int			words = out->n / 64;
+			int			tail = out->n % 64;
+
+			live = pg_popcount((const char *) selected, words * sizeof(uint64));
+			if (tail)
+				live += pg_popcount64(selected[words] & (PG_UINT64_MAX >> (64 - tail)));
+		}
+		if (live > 0 && live <= out->n / 2)
+		{
+			int rc;
+
+			open_reader(st);
+			rc = vpq_reader_selected(st->reader, st->listing->units[st->unit].rg,
+									 st->step_fcols[step], st->step_nfcols[step], st->lo + out->pos,
+									 out->n, selected, live, &out->rest[step]);
+			if (rc != VPQ_NOT_FOUND)
+			{
+				VPQ_CHECK(rc, "reading selected Parquet payload pages");
+				/* A sparse batch cannot certify every string in the physical chunk. */
+				for (int i = 0; i < st->ncols; i++)
+					if (st->col_step[i] == step)
+						st->text_next[i] = -1;
+			}
+		}
+		if (out->rest[step] == NULL && !indexed_step(st, step))
+			out->rest[step] = read_range(st, step, st->lo + out->pos, out->n);
 		if (out->rest[step] != NULL)
 			vpq_scan_stats.step_batches++;
 	}

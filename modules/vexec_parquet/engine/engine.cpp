@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -4882,7 +4883,8 @@ class PageRanges
 	std::map<int64_t, std::shared_ptr<arrow::Buffer>> buffers;
 
   public:
-	arrow::Status prepare(vpq_reader *r, int rg, const int *cols, int ncols, int64_t lo, int64_t hi)
+	arrow::Status prepare(vpq_reader *r, int rg, const int *cols, int ncols, int64_t lo, int64_t hi,
+						  const std::vector<int64_t> *selected = nullptr)
 	{
 		if (!r->file->loc.s3 || !config.prefetch || !r->input || lo < 0 || hi <= lo ||
 			rg < 0 || rg >= r->md->num_row_groups())
@@ -4911,6 +4913,12 @@ class PageRanges
 				--it;
 			for (; it != pages.end() && it->first_row_index < hi; ++it)
 			{
+				if (selected)
+				{
+					auto row = std::lower_bound(selected->begin(), selected->end(), it->first_row_index);
+					if (row == selected->end() || (it + 1 != pages.end() && *row >= (it + 1)->first_row_index))
+						continue;
+				}
 				if (it->offset < 0 || it->compressed_page_size <= 0 ||
 					it->offset > r->file->size - it->compressed_page_size)
 					return arrow::Status::Invalid("invalid Parquet page location");
@@ -5000,11 +5008,12 @@ read_page(const PageRanges &ranges, vpq_reader *reader, int rg, int col, int64_t
 		if (oi != nullptr && !oi->page_locations().empty())
 		{
 			const auto &locs = oi->page_locations();
-			size_t		p = 0;
 			std::vector<std::shared_ptr<arrow::Buffer>> parts;
-
-			while (p + 1 < locs.size() && locs[p + 1].first_row_index <= row)
-				p++;
+			auto next = std::upper_bound(locs.begin(), locs.end(), row,
+				[](int64_t pos, const auto &page) { return pos < page.first_row_index; });
+			if (next == locs.begin())
+				return VPQ_NOT_FOUND;
+			size_t p = next - locs.begin() - 1;
 			page_first = locs[p].first_row_index;
 			page_rows = (p + 1 < locs.size() ? locs[p + 1].first_row_index : rg_rows) - page_first;
 			if (page_first > row || page_rows <= 0 || locs[p].compressed_page_size <= 0)
@@ -5139,6 +5148,115 @@ namespace
 std::shared_ptr<arrow::internal::ThreadPool> fetch_pool;
 
 }								// namespace
+
+/* Read sparse payloads only if their offset indexes predict a page saving.
+ * Empty strings in discarded positions keep both the offsets layout and
+ * NOT NULL columns valid. Each page is decoded once for this batch. */
+extern "C" int
+vpq_reader_selected(vpq_reader *r, int rg, const int *cols, int ncols,
+					int64_t lo, int n, const uint64_t *selected, int live, vpq_chunk **out)
+{
+	ENGINE_TRY
+	{
+		*out = nullptr;
+		if (!selected || !ncols || n < 2)
+			return VPQ_NOT_FOUND;
+		const int words = 1 + (n - 1) / 64;
+		const uint64_t tail_mask = ~uint64_t{0} >> ((64 - n % 64) % 64);
+		std::vector<int64_t> rows;
+		rows.reserve(live);
+		for (int w = 0; w < words; ++w)
+		{
+			uint64_t bits = selected[w] & (w == words - 1 ? tail_mask : ~uint64_t{0});
+			for (; bits; bits &= bits - 1)
+				rows.push_back(lo + 64 * w + std::countr_zero(bits));
+		}
+
+		auto index = r->reader->parquet_reader()->GetPageIndexReader();
+		auto group = index ? index->RowGroup(rg) : nullptr;
+		if (!group)
+			return VPQ_NOT_FOUND;
+		auto md = r->md->RowGroup(rg);
+		int64_t touched = 0, total = 0;
+		for (int i = 0; i < ncols; ++i)
+		{
+			int leaf = reader_column(r, cols[i]);
+			if (leaf < 0 || r->md->schema()->Column(leaf)->max_repetition_level() ||
+				!md->ColumnChunk(leaf)->GetOffsetIndexLocation() || md->ColumnChunk(leaf)->crypto_metadata())
+				return VPQ_NOT_FOUND;
+			auto type = r->schema->field(r->projected ? leaf : cols[i])->type()->id();
+			if (type != arrow::Type::STRING && type != arrow::Type::BINARY)
+				return VPQ_NOT_FOUND;
+			auto offsets = group->GetOffsetIndex(leaf);
+			if (!offsets || offsets->page_locations().empty())
+				return VPQ_NOT_FOUND;
+			const auto &pages = offsets->page_locations();
+			auto page_for = [&](int64_t row) {
+				return std::upper_bound(pages.begin(), pages.end(), row,
+					[](int64_t pos, const auto &page) { return pos < page.first_row_index; });
+			};
+			auto first = page_for(lo);
+			if (first == pages.begin())
+				return VPQ_NOT_FOUND;
+			total += page_for(lo + n - 1) - first + 1;
+			for (auto row = rows.begin(); row != rows.end();)
+			{
+				++touched;
+				auto next = page_for(*row);
+				if (next == pages.end())
+					break;
+				row = std::lower_bound(row + 1, rows.end(), next->first_row_index);
+			}
+		}
+		if (touched * 2 > total)
+			return VPQ_NOT_FOUND;
+
+		PageRanges ranges;
+		CHECK_OK(ranges.prepare(r, rg, cols, ncols, lo, lo + n, &rows));
+		auto result = std::make_unique<vpq_chunk>();
+		result->rows = n;
+		for (int i = 0; i < ncols; ++i)
+		{
+			arrow::BinaryBuilder builder(pool());
+			CHECK_OK(builder.Reserve(n));
+			auto row = rows.begin();
+			while (row != rows.end())
+			{
+				int64_t first, count;
+				bool indexed;
+				vpq_chunk *raw = nullptr;
+				int rc = read_page(ranges, r, rg, cols[i], *row, &raw, &first, &count, &indexed);
+				std::unique_ptr<vpq_chunk> page(raw);
+				if (rc != VPQ_OK)
+					return rc;
+				if (!indexed || *row < first || *row - first >= count)
+					return VPQ_NOT_FOUND;
+				const auto &values = static_cast<const arrow::BinaryArray &>(*page->arrays.front());
+				do
+				{
+					CHECK_OK(builder.AppendEmptyValues(*row - lo - builder.length()));
+					auto pos = *row - first;
+					CHECK_OK(values.IsNull(pos) ? builder.AppendNull() : builder.Append(values.GetView(pos)));
+					++row;
+				} while (row != rows.end() && *row - first < count);
+			}
+			CHECK_OK(builder.AppendEmptyValues(n - builder.length()));
+			ASSIGN_OR_FAIL(auto array, builder.Finish());
+			auto type = r->schema->field(r->projected ? reader_column(r, cols[i]) : cols[i])->type();
+			auto data = array->data()->Copy();
+			data->type = type;
+			result->arrays.push_back(arrow::MakeArray(data));
+			auto &desc = result->desc.emplace_back();
+			fill_array(result.get(), data, &desc);
+			result->columns.push_back(&desc);
+		}
+		counters.pages_decoded += touched;
+		counters.pages_passed += total - touched;
+		*out = result.release();
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
 
 /* Use each projected column's own offset index. Page boundaries of different
  * columns need not coincide. Gather exactly the requested physical rows. */

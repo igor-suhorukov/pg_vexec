@@ -115,6 +115,18 @@ BEGIN
   IF keys IS DISTINCT FROM ARRAY[-31001,31001] OR (SELECT units_cut FROM vexec_parquet.scan_stats()) < 2
   THEN RAISE EXCEPTION 'expected two disjoint page ranges'; END IF;
 END $$;
+-- A dense predicate and one hit per batch visit the same row group.
+DO $$
+DECLARE dense_pages bigint; sparse_pages bigint;
+BEGIN
+  PERFORM * FROM vexec_parquet.scan_stats(true);
+  PERFORM sum(length(v)) FROM page_bounds WHERE k % 4 <> 0;
+  SELECT pages_decoded INTO dense_pages FROM vexec_parquet.scan_stats(true);
+  PERFORM sum(length(v)) FROM page_bounds WHERE k % 4096 = 37;
+  SELECT pages_decoded INTO sparse_pages FROM vexec_parquet.scan_stats();
+  IF sparse_pages = 0 OR sparse_pages >= dense_pages
+  THEN RAISE EXCEPTION 'expected fewer decoded pages with sparse payloads (%, %)', sparse_pages, dense_pages; END IF;
+END $$;
 DROP TABLE page_bounds;
 -- Native LIST bounds supply Hive keys and prune unrelated directories.
 SELECT :'data' || '/hive' AS hive_dir \gset
