@@ -14,8 +14,11 @@
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
 #include "optimizer/cost.h"
+#include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
+#include "optimizer/restrictinfo.h"
+#include "nodes/nodeFuncs.h"
 #include "optimizer/tlist.h"
 #include "storage/buffile.h"
 #include "utils/lsyscache.h"
@@ -66,7 +69,7 @@ typedef struct SpatialState
 } SpatialState;
 
 static VexecJoinBoxReader
-box_reader(FuncExpr *predicate)
+box_reader(FuncExpr *predicate, OpExpr *guard)
 {
 	VexecDeclared bound;
 	Var		   *a = linitial_node(Var, predicate->args);
@@ -79,6 +82,16 @@ box_reader(FuncExpr *predicate)
 		bound.pack->size < offsetof(VexecKernelPack, join_boxes) + sizeof(bound.pack->join_boxes) ||
 		!bound.pack->join_boxes)
 		return NULL;
+	if (guard)
+	{
+		VexecDeclared op;
+
+		if (bound.pack->minor < 4 || !VEXEC_KERNEL_PACK_HAS(bound.pack, guarded_join_boxes) ||
+			!bound.pack->guarded_join_boxes ||
+			!vexec_declared_find(get_opcode(guard->opno), &op) || op.pack != bound.pack)
+			return NULL;
+		return bound.pack->guarded_join_boxes(bound.decl, op.decl);
+	}
 	return bound.pack->join_boxes(bound.decl, a->vartypmod, b->vartypmod);
 }
 
@@ -109,7 +122,10 @@ spatial_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *target,
 		}
 	}
 	scan->scan.plan.targetlist = target;
-	scan->scan.plan.qual = list_make1(lthird(keys));
+	/* Keep the inexpensive overlap guard first, as in the native plan.
+	 * Only pairs for which the guard is true reach the exact predicate. */
+	scan->scan.plan.qual = list_length(keys) == 4 ?
+		list_make2(lfourth(keys), lthird(keys)) : list_make1(lthird(keys));
 	scan->scan.plan.lefttree = linitial(children);
 	scan->scan.plan.righttree = lsecond(children);
 	scan->methods = vexec_spatial_methods();
@@ -136,14 +152,24 @@ plain_input(PlannerInfo *root, RelOptInfo *rel)
 	RangeTblEntry *rte;
 	ListCell   *lc;
 
-	if (rel->reloptkind != RELOPT_BASEREL || rel->baserestrictinfo ||
+	if (rel->reloptkind != RELOPT_BASEREL ||
 		!rel->cheapest_total_path || rel->cheapest_total_path->param_info)
 		return false;
 	rte = root->simple_rte_array[rel->relid];
 	if (!rte || rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION ||
 		rte->tablesample || rte->securityQuals)
 		return false;
-	/* A new build block may rescan the probe. Only fetch base columns. */
+	/* A new block can rescan the probe. Never repeat volatile quals or
+	 * subplans, or move a security-barrier restriction. The child path
+	 * evaluates its own filters, including index quals. */
+	foreach(lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
+
+		if (ri->security_level || contain_volatile_functions((Node *) ri->clause) ||
+			contain_subplans((Node *) ri->clause))
+			return false;
+	}
 	foreach(lc, rel->cheapest_total_path->pathtarget->exprs)
 		if (!IsA(lfirst(lc), Var))
 		return false;
@@ -180,6 +206,7 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 {
 	RestrictInfo *ri;
 	FuncExpr   *predicate;
+	OpExpr	   *guard = NULL;
 	Var		   *a,
 			   *b;
 	Path	   *probe,
@@ -193,9 +220,20 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 
 	if ((ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE) ||
 		type != JOIN_INNER || IS_GROUPED_REL(join) || join->lateral_relids ||
-		root->parse->hasRowSecurity || list_length(extra->restrictlist) != 1)
+		root->parse->hasRowSecurity || extra->restrictlist == NIL ||
+		list_length(extra->restrictlist) > 2)
 		return;
 	ri = linitial_node(RestrictInfo, extra->restrictlist);
+	if (list_length(extra->restrictlist) == 2)
+	{
+		RestrictInfo *other = lsecond_node(RestrictInfo, extra->restrictlist);
+		RestrictInfo *box = IsA(ri->clause, OpExpr) ? ri : other;
+
+		ri = box == ri ? other : ri;
+		if (box->pseudoconstant || box->security_level || !IsA(box->clause, OpExpr))
+			return;
+		guard = (OpExpr *) box->clause;
+	}
 	if (ri->pseudoconstant || ri->security_level || !IsA(ri->clause, FuncExpr))
 		return;
 	predicate = (FuncExpr *) ri->clause;
@@ -205,6 +243,22 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 		return;
 	a = linitial(predicate->args);
 	b = lsecond(predicate->args);
+	if (guard && (list_length(guard->args) != 2 ||
+		!((equal(linitial(guard->args), a) && equal(lsecond(guard->args), b)) ||
+		  (equal(linitial(guard->args), b) && equal(lsecond(guard->args), a)))))
+		return;
+	if (guard)
+	{
+		QualCost box_cost, exact_cost;
+
+		/* With unconstrained SRIDs a disjoint pair could still raise in
+		 * the exact predicate. Only prune when PostgreSQL's qual order
+		 * tests the certified box operator first. Decline ties. */
+		cost_qual_eval_node(&box_cost, (Node *) guard, root);
+		cost_qual_eval_node(&exact_cost, (Node *) predicate, root);
+		if (box_cost.per_tuple >= exact_cost.per_tuple)
+			return;
+	}
 	if (a->varno == inner->relid)
 	{
 		Var		   *tmp = a;
@@ -218,12 +272,12 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 		a->varattno <= 0 || b->varattno <= 0 ||
 		!list_member(probe->pathtarget->exprs, a) || !list_member(build->pathtarget->exprs, b) ||
 		(ps->mode == VEXEC_MODE_AUTO && Max(probe->rows, build->rows) < vexec_min_rows) ||
-		!box_reader(predicate))
+		!box_reader(predicate, guard))
 		return;
 
 	blocks = Max(1, ceil(build->rows / block_capacity()));
 	levels = log2(Max(2.0, build->rows / blocks));
-	cost_qual_eval_node(&test, (Node *) predicate, root);
+	cost_qual_eval(&test, extra->restrictlist, root);
 	candidates = index_candidates(inner, outer, ri);
 	if (candidates < 0)
 		candidates = index_candidates(outer, inner, ri);
@@ -251,6 +305,8 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	path->methods = &spatial_path;
 	path->custom_paths = list_make2(probe, build);
 	path->custom_private = list_make3(a, b, predicate);
+	if (guard)
+		path->custom_private = lappend(path->custom_private, guard);
 	add_path(join, &path->path);
 	ps->joins_built = true;
 }
@@ -418,12 +474,14 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 {
 	SpatialState *s = (SpatialState *) css;
 	CustomScan *scan = (CustomScan *) css->ss.ps.plan;
-	FuncExpr   *f = linitial_node(FuncExpr, scan->scan.plan.qual);
+	FuncExpr   *f = castNode(FuncExpr, llast(scan->scan.plan.qual));
+	OpExpr	   *guard = list_length(scan->scan.plan.qual) == 2 ?
+		linitial_node(OpExpr, scan->scan.plan.qual) : NULL;
 	int			max_leaves = 1;
 
 	outerPlanState(css) = ExecInitNode(outerPlan(scan), estate, flags | EXEC_FLAG_REWIND);
 	innerPlanState(css) = ExecInitNode(innerPlan(scan), estate, flags);
-	s->reader = box_reader(f);
+	s->reader = box_reader(f, guard);
 	s->strict = func_strict(f->funcid);
 	s->probe_key = linitial_int(scan->custom_private);
 	s->build_key = lsecond_int(scan->custom_private);

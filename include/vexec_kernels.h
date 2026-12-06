@@ -123,7 +123,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			3
+#define VEXEC_KERNELS_MINOR			4
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -199,6 +199,10 @@ typedef struct VexecKernelPack
 	 * boxes imply false without suppressing an error. NULL declines. */
 	VexecJoinBoxReader (*join_boxes) (const VexecKernelDecl *decl, int32 left_typmod,
 									 int32 right_typmod);
+	/* Minor 4. Explicit overlap guard for this predicate, including
+	 * unconstrained columns. Disjoint boxes prove the guard false. */
+	VexecJoinBoxReader (*guarded_join_boxes) (const VexecKernelDecl *predicate,
+											   const VexecKernelDecl *guard);
 } VexecKernelPack;
 
 /*

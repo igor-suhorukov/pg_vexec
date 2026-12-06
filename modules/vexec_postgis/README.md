@@ -60,8 +60,11 @@ from `work_mem`; each additional block requires another scan of the probe
 input. Wide rows can spill to a PostgreSQL temporary file while their boxes
 stay in memory. No persistent index or SQL change is needed.
 
-This path considers unfiltered base tables joined by a single geometry
-predicate, with both columns constrained to the same positive SRID. For
+This path accepts base tables with ordinary scan filters. A single
+intersection predicate requires both columns to declare the same positive
+SRID. With an explicit PostGIS `a.geom && b.geom` guard on the same
+columns, it also accepts unconstrained geometry from temporary tables when
+PostgreSQL evaluates the guard first. It retains both SQL predicates. For
 example, `geometry(LineString,4326)` can join to `geometry(Geometry,4326)`.
 The planner costs both input orientations alongside its usual paths. Use
 `EXPLAIN (ANALYZE, BUFFERS)` to see the chosen plan. A spatial join reports

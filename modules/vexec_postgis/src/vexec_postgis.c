@@ -368,6 +368,14 @@ join_boxes(const VexecKernelDecl *decl, int32 a, int32 b)
 	return read_join_box;
 }
 
+static VexecJoinBoxReader
+guarded_join_boxes(const VexecKernelDecl *predicate, const VexecKernelDecl *guard)
+{
+	if (predicate->fn == pf_intersects && strcmp(guard->symbol, "gserialized_overlaps_2d") == 0)
+		return read_join_box;
+	return NULL;
+}
+
 static const VexecKernelPack pack = {
 	.size = sizeof(VexecKernelPack),
 	.minor = VEXEC_KERNELS_MINOR,
@@ -379,6 +387,7 @@ static const VexecKernelPack pack = {
 	.prepare_predicate = prepare_predicate,
 	.estimate_prepared = estimate_prepared,
 	.join_boxes = join_boxes,
+	.guarded_join_boxes = guarded_join_boxes,
 };
 
 /*

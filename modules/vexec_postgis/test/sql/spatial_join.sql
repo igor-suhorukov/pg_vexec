@@ -71,3 +71,33 @@ SELECT pg_temp.spatial_plan('SELECT * FROM other_srid r JOIN segments s ON ST_In
 -- An outer join must retain its unmatched row.
 SELECT pg_temp.spatial_plan('SELECT * FROM segments s LEFT JOIN regions r ON ST_Intersects(s.g,r.g)')
   AS left_join_uses_tree;
+-- CTAS drops the shape typmod. The verified overlap operator guards
+-- the exact recheck, and each input still evaluates its own filters.
+CREATE TEMP VIEW filtered_pairs AS
+SELECT s.id AS sid, r.id AS rid FROM segments s JOIN untyped r
+  ON s.g && r.g AND ST_Intersects(r.g,s.g)
+WHERE s.id IN (1,2,3,4) AND r.id > 0;
+ANALYZE untyped;
+SET vexec.mode = off;
+CREATE TEMP TABLE filtered_reference AS TABLE filtered_pairs;
+SET vexec.mode = auto;
+SELECT pg_temp.spatial_plan('TABLE filtered_pairs') AS filtered_uses_tree;
+SELECT NOT EXISTS ((TABLE filtered_reference EXCEPT ALL TABLE filtered_pairs)
+  UNION ALL (TABLE filtered_pairs EXCEPT ALL TABLE filtered_reference)) AS filtered_agrees;
+-- A false overlap guard skips mixed SRIDs. An overlapping mixed-SRID
+-- pair must still raise the PostGIS error, even for an untyped CTAS column.
+CREATE FUNCTION pg_temp.filtered_status() RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM * FROM filtered_pairs;
+  RETURN 'ok';
+EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE;
+END $$;
+INSERT INTO untyped VALUES (3000,'SRID=3857;POINT(100000 100000)');
+SELECT pg_temp.filtered_status() AS disjoint_mixed;
+INSERT INTO untyped VALUES (3001,'SRID=3857;POINT(2 0)');
+SET vexec.mode = off;
+CREATE TEMP TABLE native_status AS SELECT pg_temp.filtered_status() AS state;
+SET vexec.mode = auto;
+SELECT state <> 'ok' AND state = pg_temp.filtered_status() AS same_mixed_error FROM native_status;
+SELECT pg_temp.spatial_plan('SELECT * FROM segments s JOIN untyped r ON s.g && r.g AND ST_Intersects(s.g,r.g) WHERE s.id > random()')
+  AS volatile_filter_uses_tree;
