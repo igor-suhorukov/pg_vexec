@@ -5388,8 +5388,7 @@ vpq_reader_read_page(vpq_reader *r, int rg, int col, int64_t row, vpq_chunk **ch
 
 
 /* Read sparse payloads only if their offset indexes predict a page saving.
- * Empty strings in discarded positions keep both the offsets layout and
- * NOT NULL columns valid. Each page is decoded once for this batch. */
+ * Empty values in discarded positions keep NOT NULL columns valid. Each page is decoded once for this batch. */
 extern "C" int
 vpq_reader_selected(vpq_reader *r, int rg, const int *cols, int ncols,
 					int64_t lo, int n, const uint64_t *selected, int live, vpq_chunk **out)
@@ -5416,7 +5415,9 @@ vpq_reader_selected(vpq_reader *r, int rg, const int *cols, int ncols,
 			return VPQ_NOT_FOUND;
 		auto md = r->md->RowGroup(rg);
 		std::vector<IndexedPageCursor> cursors(ncols);
-		int64_t touched = 0, total = 0;
+		std::vector<int> sparse_cols;
+		std::vector<bool> sparse(ncols);
+		int64_t decoded = 0, skipped = 0;
 		for (int i = 0; i < ncols; ++i)
 		{
 			int leaf = reader_column(r, cols[i]);
@@ -5424,7 +5425,8 @@ vpq_reader_selected(vpq_reader *r, int rg, const int *cols, int ncols,
 				!md->ColumnChunk(leaf)->GetOffsetIndexLocation() || md->ColumnChunk(leaf)->crypto_metadata())
 				return VPQ_NOT_FOUND;
 			auto type = r->schema->field(r->projected ? leaf : cols[i])->type()->id();
-			if (type != arrow::Type::STRING && type != arrow::Type::BINARY)
+			if (type != arrow::Type::STRING && type != arrow::Type::BINARY &&
+				type != arrow::Type::INT16 && type != arrow::Type::INT32 && type != arrow::Type::INT64)
 				return VPQ_NOT_FOUND;
 			auto &offsets = cursors[i].index;
 			offsets = group->GetOffsetIndex(leaf);
@@ -5438,7 +5440,8 @@ vpq_reader_selected(vpq_reader *r, int rg, const int *cols, int ncols,
 			auto first = page_for(lo);
 			if (first == pages.begin())
 				return VPQ_NOT_FOUND;
-			total += page_for(lo + n - 1) - first + 1;
+			int64_t total = page_for(lo + n - 1) - first + 1;
+			int64_t touched = 0;
 			for (auto row = rows.begin(); row != rows.end();)
 			{
 				++touched;
@@ -5447,18 +5450,35 @@ vpq_reader_selected(vpq_reader *r, int rg, const int *cols, int ncols,
 					break;
 				row = std::lower_bound(row + 1, rows.end(), next->first_row_index);
 			}
+			sparse[i] = touched * 2 <= total;
+			if (sparse[i])
+				sparse_cols.push_back(cols[i]);
+			decoded += sparse[i] ? touched : total;
+			skipped += sparse[i] ? total - touched : 0;
 		}
-		if (touched * 2 > total)
+		if (sparse_cols.empty())
 			return VPQ_NOT_FOUND;
 
 		PageRanges ranges;
-		CHECK_OK(ranges.prepare(r, rg, cols, ncols, lo, lo + n, &rows));
+		CHECK_OK(ranges.prepare(r, rg, sparse_cols.data(), sparse_cols.size(), lo, lo + n, &rows));
 		auto result = std::make_unique<vpq_chunk>();
 		result->rows = n;
 		for (int i = 0; i < ncols; ++i)
 		{
-			arrow::BinaryBuilder builder(pool());
-			CHECK_OK(builder.Reserve(n));
+			if (!sparse[i])
+			{
+				vpq_chunk *raw = nullptr;
+				int rc = vpq_reader_indexed_span(r, rg, &cols[i], 1, lo, lo + n, &raw);
+				std::unique_ptr<vpq_chunk> span(raw);
+				if (rc != VPQ_OK)
+					return rc;
+				result->arrays.push_back(span->arrays.front());
+				continue;
+			}
+
+			auto type = r->schema->field(r->projected ? reader_column(r, cols[i]) : cols[i])->type();
+			ASSIGN_OR_FAIL(auto builder, arrow::MakeBuilder(type, pool()));
+			CHECK_OK(builder->Reserve(n));
 			auto row = rows.begin();
 			while (row != rows.end())
 			{
@@ -5471,27 +5491,28 @@ vpq_reader_selected(vpq_reader *r, int rg, const int *cols, int ncols,
 					return rc;
 				if (!indexed || *row < first || *row - first >= count)
 					return VPQ_NOT_FOUND;
-				const auto &values = static_cast<const arrow::BinaryArray &>(*page->arrays.front());
+				arrow::ArraySpan values(*page->arrays.front()->data());
 				do
 				{
-					CHECK_OK(builder.AppendEmptyValues(*row - lo - builder.length()));
-					auto pos = *row - first;
-					CHECK_OK(values.IsNull(pos) ? builder.AppendNull() : builder.Append(values.GetView(pos)));
-					++row;
+					int64_t start = *row++;
+					while (row != rows.end() && *row == row[-1] + 1 && *row - first < count)
+						++row;
+					CHECK_OK(builder->AppendEmptyValues(start - lo - builder->length()));
+					CHECK_OK(builder->AppendArraySlice(values, start - first, row[-1] - start + 1));
 				} while (row != rows.end() && *row - first < count);
 			}
-			CHECK_OK(builder.AppendEmptyValues(n - builder.length()));
-			ASSIGN_OR_FAIL(auto array, builder.Finish());
-			auto type = r->schema->field(r->projected ? reader_column(r, cols[i]) : cols[i])->type();
-			auto data = array->data()->Copy();
-			data->type = type;
-			result->arrays.push_back(arrow::MakeArray(data));
+			CHECK_OK(builder->AppendEmptyValues(n - builder->length()));
+			ASSIGN_OR_FAIL(auto array, builder->Finish());
+			result->arrays.push_back(std::move(array));
+		}
+		for (const auto &array : result->arrays)
+		{
 			auto &desc = result->desc.emplace_back();
-			fill_array(result.get(), data, &desc);
+			fill_array(result.get(), array->data(), &desc);
 			result->columns.push_back(&desc);
 		}
-		counters.pages_decoded += touched;
-		counters.pages_passed += total - touched;
+		counters.pages_decoded += decoded;
+		counters.pages_passed += skipped;
 		*out = result.release();
 		return VPQ_OK;
 	}

@@ -170,7 +170,7 @@ typedef struct SrcState
 	int		   *chunk_pos;		/* per spec column: its index in its step's chunk, -1 none */
 	int		   *step_fcols[MAX_STEPS];
 	int			step_nfcols[MAX_STEPS];
-	bool		step_strings[MAX_STEPS];	/* all physical columns can supply sparse strings */
+	bool		step_sparse[MAX_STEPS];	/* all physical columns support selected-page reads */
 	/* the current unit */
 	int			unit;			/* -1 none */
 	int64		lo;				/* PQ12: its first row in its row group */
@@ -381,7 +381,7 @@ open_file(SrcState *st, int file)
 	for (int s = 0; s < st->nsteps; s++)
 	{
 		st->step_fcols[s] = palloc(sizeof(int) * Max(st->ncols, 1));
-		st->step_strings[s] = true;
+		st->step_sparse[s] = true;
 	}
 	for (int i = 0; i < st->ncols; i++)
 	{
@@ -392,9 +392,13 @@ open_file(SrcState *st, int file)
 		st->chunk_pos[i] = -1;
 		if (st->rcols[i].fcol >= 0)
 		{
-			if (st->rcols[i].mode != VPQ_RM_STRING ||
-				(col->kind != VPQ_K_TEXT && col->kind != VPQ_K_BYTEA))
-				st->step_strings[s] = false;
+			VpqReadCol *rc = &st->rcols[i];
+			bool		bytes = rc->mode == VPQ_RM_STRING && (col->kind == VPQ_K_TEXT || col->kind == VPQ_K_BYTEA);
+			bool		integer = rc->mode == VPQ_RM_FIXED && (rc->ftype.id == VPQ_T_INT16 ||
+				rc->ftype.id == VPQ_T_INT32 || rc->ftype.id == VPQ_T_INT64);
+
+			if (!bytes && !integer)
+				st->step_sparse[s] = false;
 			st->step_fcols[s][n[s]] = st->rcols[i].fcol;
 			st->chunk_pos[i] = n[s]++;
 		}
@@ -1920,7 +1924,7 @@ src_next_rest(void *arg, VexecSourceBatch *batch, int step, const uint64 *select
 	{
 		int			live = 0;
 
-		if (selected && st->step_strings[step] && st->step_nfcols[step] && !st->whole[step])
+		if (selected && st->step_sparse[step] && st->step_nfcols[step] && !st->whole[step])
 		{
 			int			words = out->n / 64;
 			int			tail = out->n % 64;

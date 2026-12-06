@@ -94,7 +94,7 @@ RESET vexec.batch_dictionary;
 RESET vexec.mode;
 -- Use page statistics within one row group and preserve payload positions and TIDs.
 SELECT :'data' || '/page_bounds.parquet' AS page_bounds_file \gset
-CREATE TABLE page_bounds (k int, v text, k64 bigint) USING vexec_parquet WITH (location = :'page_bounds_file');
+CREATE TABLE page_bounds (k int, v text, k64 bigint, payload_id bigint) USING vexec_parquet WITH (location = :'page_bounds_file');
 SET vexec.mode = off;
 CREATE TEMP TABLE page_ref AS SELECT ctid AS tid,k,v FROM page_bounds WHERE k BETWEEN -130 AND 391;
 SET vexec.mode = force;
@@ -126,6 +126,22 @@ BEGIN
   SELECT pages_decoded INTO sparse_pages FROM vexec_parquet.scan_stats();
   IF sparse_pages = 0 OR sparse_pages >= dense_pages
   THEN RAISE EXCEPTION 'expected fewer decoded pages with sparse payloads (%, %)', sparse_pages, dense_pages; END IF;
+END $$;
+-- A late step containing both bigint and text reads only the selected pages.
+SET vexec.mode = off;
+CREATE TEMP TABLE mixed_ref AS SELECT ctid AS tid,k,v,payload_id FROM page_bounds WHERE k % 4096 = 37;
+SET vexec.mode = force;
+DO $$
+DECLARE dense_pages bigint; sparse_pages bigint;
+BEGIN
+  PERFORM * FROM vexec_parquet.scan_stats(true);
+  PERFORM v,payload_id FROM page_bounds WHERE k % 4 <> 0;
+  SELECT pages_decoded INTO dense_pages FROM vexec_parquet.scan_stats(true);
+  CREATE TEMP TABLE mixed_got AS SELECT ctid AS tid,k,v,payload_id FROM page_bounds WHERE k % 4096 = 37;
+  SELECT pages_decoded INTO sparse_pages FROM vexec_parquet.scan_stats();
+  IF sparse_pages = 0 OR sparse_pages >= dense_pages OR sparse_pages > 2 * (SELECT count(*) FROM mixed_ref) OR
+     EXISTS ((TABLE mixed_ref EXCEPT ALL TABLE mixed_got) UNION ALL (TABLE mixed_got EXCEPT ALL TABLE mixed_ref))
+  THEN RAISE EXCEPTION 'mixed sparse payload differs (dense %, sparse %)', dense_pages, sparse_pages; END IF;
 END $$;
 -- Independently indexed columns have different physical page boundaries.
 SET vexec.mode = off;

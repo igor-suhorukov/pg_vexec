@@ -180,6 +180,11 @@ pg_vector_executor.md §3.37 (PQ8, PQ9, PQ12 to PQ14):
   undecompressed, a batch's rows read as its own arrays -- not the column
   chunk decoded whole as its first batch asks.  A local file's columns that
   are not repeated, nor read as dictionaries, nor INT96; else whole.
+  With offset indexes, sparse later steps containing text, bytea or matching
+  signed 16-, 32- and 64-bit integers can read individual pages on local files
+  or S3. Each column uses its own page boundaries. Columns whose selected
+  rows touch more than half their pages use the contiguous batch range when
+  another column in the step benefits from sparse reads.
 - **Row groups cut into ranges of rows where few are kept:** a parallel
   scan whose quals keep fewer row groups than twice the participants a
   gather may have reads them as ranges of 64K rows or more, each
