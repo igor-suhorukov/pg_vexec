@@ -78,6 +78,11 @@ extent, and passes each surviving geometry to the regular parameterized
 index scan and exact PostGIS recheck. Stale statistics affect the choice of
 plan only. EXPLAIN ANALYZE reports rows outside the point extent.
 
+For a point–polygon join, the same runtime extent can filter the polygon input
+before a `SpatialBoxJoin` builds its tree. Each build block streams the points
+and applies the original predicate. The planner also prices individual index
+fetches for table sources that report their cost.
+
 To compare every pair and the loader’s grouped, ordered cell arrays on an existing OSM import, run
 this command from the module directory. Both tables must be on the search path. The benchmark keeps the session’s parallel and JIT settings and alternates native and automatic plans. Inputs without `h3_3_multi_regions` run the pair comparison alone.
 

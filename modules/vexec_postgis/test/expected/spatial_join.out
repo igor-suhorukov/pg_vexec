@@ -170,6 +170,33 @@ SELECT NOT EXISTS ((TABLE extent_pairs EXCEPT ALL TABLE extent_reference)
 extent_agrees
 t
 (1 row)
+-- A regional build needs no point index. The point added after ANALYZE is
+-- on a shared edge outside the sample extent and must match both cells.
+CREATE TEMP TABLE regional_points (g geometry(Point,4326));
+INSERT INTO regional_points SELECT ST_SetSRID(ST_Point(0.5,0.5),4326)
+FROM generate_series(1,12000);
+ANALYZE regional_points;
+INSERT INTO regional_points VALUES ('SRID=4326;POINT(3 0.5)'), (NULL), ('SRID=4326;POINT EMPTY');
+CREATE TEMP VIEW regional_counts AS SELECT c.id,count(*) AS n
+FROM extent_cell c JOIN regional_points p ON ST_Intersects(p.g,c.g) GROUP BY c.id;
+SET vexec.mode = off;
+CREATE TEMP TABLE regional_reference AS TABLE regional_counts;
+SET vexec.mode = auto;
+CREATE FUNCTION pg_temp.regional_build() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE regional_counts' INTO p;
+  RETURN jsonb_path_exists(p, '$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin" && @."Build Blocks" == 1).Plans[*] ? (@."Custom Plan Provider" == "SpatialExtentFilter")');
+END $$;
+SELECT pg_temp.regional_build() AS regional_build;
+regional_build
+t
+(1 row)
+SELECT NOT EXISTS ((TABLE regional_counts EXCEPT ALL TABLE regional_reference)
+  UNION ALL (TABLE regional_reference EXCEPT ALL TABLE regional_counts)) AS regional_agrees;
+regional_agrees
+t
+(1 row)
 -- Repeated group keys, including NULL, combine counts from multiple cells.
 INSERT INTO extent_cell VALUES (NULL,ST_MakeEnvelope(-1,0,0,1,4326)),
   (NULL,ST_MakeEnvelope(0,0,1,1,4326)),(1,ST_MakeEnvelope(0,0,1,1,4326));

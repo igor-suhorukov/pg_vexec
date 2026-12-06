@@ -6,11 +6,13 @@
 #include <math.h>
 
 #include "access/genam.h"
+#include "access/stratnum.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_proc.h"
+#include "commands/defrem.h"
 #include "commands/explain_state.h"
 #include "commands/explain_format.h"
 #include "executor/executor.h"
@@ -212,6 +214,20 @@ index_candidates(RelOptInfo *indexed, RelOptInfo *other, RestrictInfo *qual)
 	return -1;
 }
 
+/* Both index orientations and both box trees recheck the same pairs.
+ * A different per-probe estimate must not make scanning extra blocks and
+ * spilling their polygons look cheaper than filtering the same build. */
+static double
+box_candidates(RelOptInfo *a, RelOptInfo *b, RelOptInfo *join, RestrictInfo *qual)
+{
+	double ab = index_candidates(a, b, qual);
+	double ba = index_candidates(b, a, qual);
+
+	if (ab < 0 && ba < 0)
+		return Max(join->rows, Min(a->rows, b->rows));
+	return Max(ab, ba);
+}
+
 /* Filter the polygon input of a normal parameterized GiST nested loop. A
  * statistics estimate chooses the path. Only the executor's point scan
  * supplies the box used for pruning. */
@@ -345,6 +361,76 @@ extent_probe_cost(PlannerInfo *root, RelOptInfo *join, IndexPath *ip,
 }
 
 static void
+add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Path *build,
+			 Var *a, Var *b, FuncExpr *predicate, OpExpr *guard, List *quals, double candidates)
+{
+	CustomPath *path;
+	QualCost test;
+	Cost packing, traversal;
+	double probes, hit_fraction, spill_pages, spill_reads, blocks, levels;
+
+	blocks = Max(1, ceil(build->rows / block_capacity()));
+	levels = log2(Max(2.0, build->rows / blocks));
+	cost_qual_eval(&test, quals, root);
+	/* Charge a sequential write and random reads for spilled payload.
+	 * Repeated reads beyond effective_cache_size may miss again. */
+	spill_pages = Max(0.0, build->rows * (build->pathtarget->width + SizeofMinimalTupleHeader + 16) -
+					  blocks * (double) work_mem * 512) / BLCKSZ;
+	path = makeNode(CustomPath);
+	path->path.pathtype = T_CustomScan;
+	path->path.parent = join;
+	path->path.pathtarget = join->reltarget;
+	path->path.rows = join->rows;
+	path->path.disabled_nodes = probe->disabled_nodes + build->disabled_nodes;
+	/* STR packing sorts each block in X, then its sqrt-sized slices
+	 * in Y. Probing checks both child boxes at each internal level. */
+	packing = cpu_operator_cost * build->rows * (1.5 * levels + 1);
+	/* A probe that reaches a leaf can test both children at each
+	 * level. Charge rejected probes half a descent: disjoint boxes can
+	 * stop anywhere, including at the root. */
+	probes = blocks * probe->rows;
+	hit_fraction = Min(1.0, candidates / Max(1.0, probes));
+	traversal = cpu_operator_cost * probes * (2 + (0.5 + 0.5 * hit_fraction) *
+		(4 * Max(0.0, levels - log2(LEAF_ROWS)) + LEAF_ROWS));
+	path->path.startup_cost = build->total_cost / blocks + probe->startup_cost +
+		packing / blocks + test.startup;
+	path->path.total_cost = build->total_cost + blocks * probe->total_cost + test.startup +
+		packing + traversal +
+		candidates * (cpu_tuple_cost + test.per_tuple);
+	if (type == JOIN_ANTI)
+		path->path.startup_cost += probe->total_cost - probe->startup_cost + traversal / blocks;
+	spill_reads = candidates + (type == JOIN_ANTI ? join->rows : 0);
+	path->path.total_cost += seq_page_cost * spill_pages + random_page_cost *
+		(Min(spill_pages, spill_reads) + Max(0.0, spill_reads - spill_pages) *
+		 Max(0.0, 1.0 - effective_cache_size / Max(1.0, spill_pages)));
+	path->flags = CUSTOMPATH_SUPPORT_PROJECTION;
+	path->methods = &spatial_path;
+	path->custom_paths = list_make2(probe, build);
+	path->custom_private = list_make5(a, b, predicate, guard, makeInteger(type));
+	/* For a fully consumed join, choose the cheapest complete traversal of
+	 * these equivalent trees. Their common exact-recheck cost can be large
+	 * enough to hide repeated scans and spills within add_path's 1% tie,
+	 * where startup would otherwise decide. Keep startup alternatives for
+	 * queries that can stop early, and leave all other path types alone. */
+	if (type == JOIN_INNER && root->tuple_fraction == 0 && !join->consider_startup)
+	{
+		ListCell *lc;
+
+		foreach(lc, join->pathlist)
+		{
+			CustomPath *old = lfirst(lc);
+
+			if (!IsA(old, CustomPath) || old->methods != &spatial_path)
+				continue;
+			if (compare_path_costs(&old->path, &path->path, TOTAL_COST) <= 0)
+				return;
+			join->pathlist = foreach_delete_current(join->pathlist, lc);
+		}
+	}
+	add_path(join, &path->path);
+}
+
+static void
 consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 				RelOptInfo *points, Var *polygon, Var *point, RestrictInfo *ri,
 				JoinPathExtraData *extra)
@@ -355,13 +441,22 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 	Datum sample_box;
 	Path *poly_scan = polygons->cheapest_total_path;
 	Path *point_scan = points->cheapest_total_path;
+	CustomPath *filtered;
+	Oid opclass, overlap;
+	OpExpr *guard;
+	Expr *restriction;
+	Const *constant;
+	Selectivity fraction;
+	double candidates;
+	int16 typlen;
+	bool typbyval;
 	ListCell *lc;
 	bool have_stats;
 
 	if (root->parse->commandType != CMD_SELECT || root->parse->rowMarks ||
 		root->parse->hasModifyingCTE || points->baserestrictinfo || polygons->baserestrictinfo ||
 		point_scan->rows < vexec_min_rows ||
-		points->indexlist == NIL || !vexec_declared_find(predicate->funcid, &bound) ||
+		!vexec_declared_find(predicate->funcid, &bound) ||
 		bound.pack->minor < 5 || !VEXEC_KERNEL_PACK_HAS(bound.pack, estimate_point_extent) ||
 		!bound.pack->estimate_point_extent)
 		return;
@@ -373,19 +468,60 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 			point->vartype, point->vartypmod, &sample_box))
 		return;
 
+	/* The build can also be filtered when the points have no index. Accept
+	 * only an overlap operator certified for this predicate by its pack. */
+	opclass = GetDefaultOpClass(polygon->vartype, GIST_AM_OID);
+	if (!OidIsValid(opclass))
+		return;
+	overlap = get_opfamily_member(get_opclass_family(opclass), polygon->vartype,
+								  point->vartype, RTOverlapStrategyNumber);
+	if (!OidIsValid(overlap))
+		return;
+	guard = (OpExpr *) make_opclause(overlap, BOOLOID, false, (Expr *) polygon,
+									 (Expr *) point, InvalidOid, predicate->inputcollid);
+	if (!box_reader(predicate, guard))
+		return;
+
+	get_typlenbyval(point->vartype, &typlen, &typbyval);
+	constant = makeConst(point->vartype, -1, point->varcollid, typlen,
+						 sample_box, false, typbyval);
+	restriction = make_opclause(overlap, BOOLOID, false, (Expr *) polygon,
+								(Expr *) constant, InvalidOid, guard->inputcollid);
+	fraction = clause_selectivity(root, (Node *) restriction, polygons->relid, JOIN_INNER, NULL);
+	filtered = makeNode(CustomPath);
+	filtered->path.pathtype = T_CustomScan;
+	filtered->path.parent = polygons;
+	filtered->path.pathtarget = poly_scan->pathtarget;
+	filtered->path.rows = clamp_row_est(poly_scan->rows * fraction);
+	filtered->path.disabled_nodes = poly_scan->disabled_nodes + point_scan->disabled_nodes;
+	filtered->path.pathkeys = poly_scan->pathkeys;
+	filtered->path.startup_cost = point_scan->total_cost + cpu_operator_cost * point_scan->rows +
+		poly_scan->startup_cost;
+	filtered->path.total_cost = filtered->path.startup_cost + poly_scan->total_cost -
+		poly_scan->startup_cost + cpu_operator_cost * poly_scan->rows;
+	filtered->methods = &extent_path;
+	filtered->flags = CUSTOMPATH_SUPPORT_PROJECTION;
+	filtered->custom_paths = list_make2(poly_scan, point_scan);
+	filtered->custom_private = list_make3(polygon, point, predicate);
+	extent_index_path(root, filtered, polygons, polygon, restriction, bound.pack);
+
+	/* Only the statistics box affects the cost. The build child gathers
+	 * the actual visible point extent before returning any polygons. */
+	if (filtered->path.rows < poly_scan->rows)
+	{
+		candidates = box_candidates(points, polygons, join, ri);
+		candidates = Min(candidates, point_scan->rows * filtered->path.rows);
+		add_box_join(root, join, JOIN_INNER, point_scan, &filtered->path, point, polygon,
+					 predicate, NULL, extra->restrictlist, candidates);
+	}
+
 	foreach(lc, points->pathlist)
 	{
 		IndexPath *ip = lfirst(lc);
 		IndexClause *ic;
 		RestrictInfo *index_qual;
 		OpExpr *op;
-		Const *constant;
-		Expr *restriction;
-		Selectivity fraction;
-		CustomPath *filtered;
 		JoinCostWorkspace workspace;
-		int16 typlen;
-		bool typbyval;
 
 		if (!IsA(ip, IndexPath) || ip->path.pathtype != T_IndexScan ||
 			!bms_equal(PATH_REQ_OUTER(&ip->path), polygons->relids) ||
@@ -399,31 +535,9 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 			continue;
 		op = (OpExpr *) index_qual->clause;
 		if (!equal(linitial(op->args), point) || !equal(lsecond(op->args), polygon) ||
-			!box_reader(predicate, op))
+			op->opno != overlap || op->inputcollid != guard->inputcollid)
 			continue;
 
-		get_typlenbyval(point->vartype, &typlen, &typbyval);
-		constant = makeConst(point->vartype, -1, point->varcollid, typlen,
-							 sample_box, false, typbyval);
-		restriction = make_opclause(op->opno, BOOLOID, false, (Expr *) polygon,
-									(Expr *) constant, InvalidOid, op->inputcollid);
-		fraction = clause_selectivity(root, (Node *) restriction, polygons->relid, JOIN_INNER, NULL);
-		filtered = makeNode(CustomPath);
-		filtered->path.pathtype = T_CustomScan;
-		filtered->path.parent = polygons;
-		filtered->path.pathtarget = poly_scan->pathtarget;
-		filtered->path.rows = clamp_row_est(poly_scan->rows * fraction);
-		filtered->path.disabled_nodes = poly_scan->disabled_nodes + point_scan->disabled_nodes;
-		filtered->path.pathkeys = poly_scan->pathkeys;
-		filtered->path.startup_cost = point_scan->total_cost + cpu_operator_cost * point_scan->rows +
-			poly_scan->startup_cost;
-		filtered->path.total_cost = filtered->path.startup_cost + poly_scan->total_cost -
-			poly_scan->startup_cost + cpu_operator_cost * poly_scan->rows;
-		filtered->methods = &extent_path;
-		filtered->flags = CUSTOMPATH_SUPPORT_PROJECTION;
-		filtered->custom_paths = list_make2(poly_scan, point_scan);
-		filtered->custom_private = list_make3(polygon, point, predicate);
-		extent_index_path(root, filtered, polygons, polygon, restriction, bound.pack);
 		ip = extent_probe_cost(root, join, ip, points, polygons, filtered->path.rows, ri);
 		initial_cost_nestloop(root, &workspace, JOIN_INNER,
 							  PGS_NESTLOOP_PLAIN | PGS_CONSIDER_NONPARTIAL,
@@ -446,14 +560,7 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 			   *b;
 	Path	   *probe,
 			   *build;
-	CustomPath *path;
-	QualCost	test;
-	Cost		packing, traversal;
-	double		probes, hit_fraction;
-	double		spill_pages, spill_reads;
-	double		blocks,
-				levels,
-				candidates;
+	double candidates;
 
 	if ((ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE) ||
 		(type != JOIN_INNER && type != JOIN_ANTI) || IS_GROUPED_REL(join) || join->lateral_relids ||
@@ -537,50 +644,9 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 		probe = inner->cheapest_total_path;
 		build = outer->cheapest_total_path;
 	}
-	blocks = Max(1, ceil(build->rows / block_capacity()));
-	levels = log2(Max(2.0, build->rows / blocks));
-	cost_qual_eval(&test, extra->restrictlist, root);
-	candidates = index_candidates(inner, outer, ri);
-	if (candidates < 0)
-		candidates = index_candidates(outer, inner, ri);
-	if (candidates < 0)
-		candidates = Max(join->rows, Min(probe->rows, build->rows));
-	/* Charge a sequential write and random reads for spilled payload.
-	 * Repeated reads beyond effective_cache_size may miss again. */
-	spill_pages = Max(0.0, build->rows * (build->pathtarget->width + SizeofMinimalTupleHeader + 16) -
-					  blocks * (double) work_mem * 512) / BLCKSZ;
-	path = makeNode(CustomPath);
-	path->path.pathtype = T_CustomScan;
-	path->path.parent = join;
-	path->path.pathtarget = join->reltarget;
-	path->path.rows = join->rows;
-	path->path.disabled_nodes = probe->disabled_nodes + build->disabled_nodes;
-	/* STR packing sorts each block in X, then its sqrt-sized slices
-	 * in Y. Probing checks both child boxes at each internal level. */
-	packing = cpu_operator_cost * build->rows * (1.5 * levels + 1);
-	/* A probe that reaches a leaf can test both children at each
-	 * level. Charge rejected probes half a descent: disjoint boxes can
-	 * stop anywhere, including at the root. */
-	probes = blocks * probe->rows;
-	hit_fraction = Min(1.0, candidates / Max(1.0, probes));
-	traversal = cpu_operator_cost * probes * (2 + (0.5 + 0.5 * hit_fraction) *
-		(4 * Max(0.0, levels - log2(LEAF_ROWS)) + LEAF_ROWS));
-	path->path.startup_cost = build->total_cost / blocks + probe->startup_cost +
-		packing / blocks + test.startup;
-	path->path.total_cost = build->total_cost + blocks * probe->total_cost + test.startup +
-		packing + traversal +
-		candidates * (cpu_tuple_cost + test.per_tuple);
-	if (type == JOIN_ANTI)
-		path->path.startup_cost += probe->total_cost - probe->startup_cost + traversal / blocks;
-	spill_reads = candidates + (type == JOIN_ANTI ? join->rows : 0);
-	path->path.total_cost += seq_page_cost * spill_pages + random_page_cost *
-		(Min(spill_pages, spill_reads) + Max(0.0, spill_reads - spill_pages) *
-		 Max(0.0, 1.0 - effective_cache_size / Max(1.0, spill_pages)));
-	path->flags = CUSTOMPATH_SUPPORT_PROJECTION;
-	path->methods = &spatial_path;
-	path->custom_paths = list_make2(probe, build);
-	path->custom_private = list_make5(a, b, predicate, guard, makeInteger(type));
-	add_path(join, &path->path);
+	candidates = box_candidates(inner, outer, join, ri);
+	add_box_join(root, join, type, probe, build, a, b, predicate, guard,
+				 extra->restrictlist, candidates);
 	ps->joins_built = true;
 }
 
