@@ -422,6 +422,26 @@ estimate_point_extent(Oid relid, AttrNumber attno, Oid type, int32 typmod, Datum
 	return true;
 }
 
+static Oid
+extent_envelope(Oid type)
+{
+	Oid args[] = {FLOAT8OID, FLOAT8OID, FLOAT8OID, FLOAT8OID, INT4OID};
+	Oid ext = getExtensionOfObject(TypeRelationId, type);
+	Oid fn;
+	char *schema;
+
+	if (!OidIsValid(ext))
+		return InvalidOid;
+	schema = get_namespace_name(get_extension_schema(ext));
+	fn = LookupFuncName(list_make2(makeString(schema), makeString("st_makeenvelope")),
+						lengthof(args), args, true);
+	if (!OidIsValid(fn) || getExtensionOfObject(ProcedureRelationId, fn) != ext ||
+		get_func_rettype(fn) != type ||
+		object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+		return InvalidOid;
+	return fn;
+}
+
 static const VexecKernelPack pack = {
 	.size = sizeof(VexecKernelPack),
 	.minor = VEXEC_KERNELS_MINOR,
@@ -435,6 +455,7 @@ static const VexecKernelPack pack = {
 	.join_boxes = join_boxes,
 	.guarded_join_boxes = guarded_join_boxes,
 	.estimate_point_extent = estimate_point_extent,
+	.extent_envelope = extent_envelope,
 };
 
 /*

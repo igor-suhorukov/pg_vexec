@@ -1106,8 +1106,11 @@ vexec_create_upper_paths(PlannerInfo *root, UpperRelationKind stage,
 	VexecPlanState *ps = vexec_plan_state(root);
 
 	if (ps != NULL && stage == UPPERREL_GROUP_AGG)
+	{
 		vexec_consider_agg(root, input_rel, output_rel, (GroupPathExtraData *) extra, ps,
 						   upper_target(root, root->processed_groupClause ? "GROUP BY" : "aggregates"));
+		vexec_consider_spatial_count(root, input_rel, output_rel, (GroupPathExtraData *) extra);
+	}
 	else if (ps != NULL && stage == UPPERREL_WINDOW)
 		vexec_consider_stream_window(output_rel, ps);
 	else if (ps != NULL && stage == UPPERREL_ORDERED)

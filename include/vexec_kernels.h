@@ -124,7 +124,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			5
+#define VEXEC_KERNELS_MINOR			6
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -208,6 +208,9 @@ typedef struct VexecKernelPack
 	 * exclusively for costing, never to discard a row at execution. */
 	bool		(*estimate_point_extent) (Oid relation, AttrNumber attno, Oid type,
 										  int32 typmod, Datum *extent);
+	/* Minor 6. Resolve the pack's geometry constructor for runtime GiST
+	 * extent keys, or return InvalidOid when the caller cannot use it. */
+	Oid         (*extent_envelope) (Oid type);
 } VexecKernelPack;
 
 /*

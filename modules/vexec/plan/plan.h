@@ -230,6 +230,8 @@ extern Path *vexec_agg_kept_device(VexecPlanState *ps, RelOptInfo *rel);
 extern bool vexec_is_vector_path(Path *path);
 extern void vexec_stream_window_finish(CustomScan *scan);
 extern void vexec_consider_stream_window(RelOptInfo *rel, VexecPlanState *ps);
+extern void vexec_consider_spatial_count(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output,
+										 GroupPathExtraData *extra);
 extern void vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 								   RelOptInfo *inner, JoinType type, JoinPathExtraData *extra,
 								   VexecPlanState *ps);

@@ -142,7 +142,7 @@ f
 (1 row)
 CREATE TEMP TABLE extent_point(id int, g geometry(Point,4326));
 CREATE TEMP TABLE extent_cell(id int, g geometry(Polygon,4326));
-INSERT INTO extent_point SELECT i, ST_SetSRID(ST_Point((i%101)*0.001,0.5),4326) FROM generate_series(1,18000) i;
+INSERT INTO extent_point SELECT i, ST_SetSRID(ST_Point((i%101)*0.001,0.5+(i%7)*0.001),4326) FROM generate_series(1,18000) i;
 INSERT INTO extent_cell SELECT i, ST_MakeEnvelope(i-1,0,i,1,4326) FROM generate_series(-5000,5000) i;
 CREATE INDEX ON extent_point USING gist(g);
 CREATE INDEX ON extent_cell USING gist(g);
@@ -168,5 +168,31 @@ t
 SELECT NOT EXISTS ((TABLE extent_pairs EXCEPT ALL TABLE extent_reference)
   UNION ALL (TABLE extent_reference EXCEPT ALL TABLE extent_pairs)) AS extent_agrees;
 extent_agrees
+t
+(1 row)
+-- Repeated group keys, including NULL, combine counts from multiple cells.
+INSERT INTO extent_cell VALUES (NULL,ST_MakeEnvelope(-1,0,0,1,4326)),
+  (NULL,ST_MakeEnvelope(0,0,1,1,4326)),(1,ST_MakeEnvelope(0,0,1,1,4326));
+INSERT INTO extent_cell SELECT i,ST_MakeEnvelope(-0.1,-0.1,1,1,4326) FROM generate_series(1,150) i;
+ANALYZE extent_cell;
+CREATE TEMP VIEW per_cell AS SELECT cid,count(*) AS n FROM extent_pairs GROUP BY cid;
+SET vexec.mode = off;
+CREATE TEMP TABLE reference_counts AS TABLE per_cell;
+SET vexec.mode = auto;
+CREATE FUNCTION pg_temp.count_strategy(OUT indexed boolean, OUT partial_count boolean)
+LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE per_cell' INTO p;
+  indexed := jsonb_path_exists(p, '$.**."Extent Index Searches" ? (@ > 0)');
+  partial_count := p::text LIKE '%SpatialCellCount%';
+END $$;
+SELECT * FROM pg_temp.count_strategy();
+indexed|partial_count
+t|t
+(1 row)
+SELECT NOT EXISTS ((TABLE per_cell EXCEPT ALL TABLE reference_counts)
+  UNION ALL (TABLE reference_counts EXCEPT ALL TABLE per_cell)) AS counts_agree;
+counts_agree
 t
 (1 row)

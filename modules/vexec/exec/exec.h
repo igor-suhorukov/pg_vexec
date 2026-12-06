@@ -545,6 +545,7 @@ extern const CustomScanMethods *vexec_stream_window_methods(void);
 extern const CustomScanMethods *vexec_interval_methods(void);
 extern const CustomScanMethods *vexec_spatial_methods(void);
 extern const CustomScanMethods *vexec_extent_methods(void);
+extern const CustomScanMethods *vexec_spatial_count_methods(void);
 extern double vexec_hash_build_bytes(double rows, int width, int ncols, int nkeys);
 extern const CustomScanMethods *vexec_aggjoin_methods(void);
 
