@@ -379,7 +379,7 @@ vpq_relation_nontransactional_truncate(Relation rel)
 	if (t->external)
 		return;
 	vpq_buffer_discard_rel(RelationGetRelid(rel));
-	files = vpq_files_all(&t->storage);
+	files = vpq_files_all(&t->storage, true);
 	foreach(lc, files)
 	{
 		VpqFileRow *row = lfirst(lc);
@@ -592,6 +592,8 @@ vpq_relation_vacuum(Relation rel, const VacuumParams *params, BufferAccessStrate
 	live = Max(rows - dead.n - recently_dead, 0);
 	vacuum_indexes(rel, bstrategy, (double) live, &dead,
 				   params->index_cleanup != VACOPTVALUE_DISABLED);
+	if (dead.n && params->index_cleanup != VACOPTVALUE_DISABLED)
+		vpq_retire_dead_files(&t->storage, dead.ids, dead.n);
 	vac_update_relstats(rel, (BlockNumber) Min((bytes + BLCKSZ - 1) / BLCKSZ, (int64) MaxBlockNumber),
 						(double) live, 0, 0, RelationGetForm(rel)->relhasindex,
 						InvalidTransactionId, InvalidMultiXactId, NULL, NULL, false);
@@ -892,7 +894,11 @@ vpq_storage_has_files(Relation rel)
 	if (t->external)
 		return false;
 	vpq_buffer_flush_rel(RelationGetRelid(rel));
-	return vpq_files_all(&t->storage) != NIL;
+	if (vpq_files_all(&t->storage, true) != NIL)
+		return true;
+	/* The old storage location will no longer be reachable after ALTER. */
+	vpq_sweep(rel, t);
+	return false;
 }
 
 /*
@@ -956,7 +962,7 @@ vpq_sweep(Relation rel, VpqTable *t)
 	rc = vpq_list_dir(t->dir, &entries, &n);
 	if (rc != VPQ_OK)
 		return;
-	files = vpq_files_all(&t->storage);
+	files = vpq_files_all(&t->storage, true);
 	PG_TRY();
 	{
 		for (int64 i = 0; i < n; i++)
@@ -986,7 +992,7 @@ vpq_sweep(Relation rel, VpqTable *t)
 						(errmsg("vexec_parquet: could not delete \"%s\": %s", entries[i].path, vpq_error())));
 			else
 				ereport(DEBUG1,
-						(errmsg("vexec_parquet: removed \"%s\", a file no transaction wrote to the end",
+						(errmsg("vexec_parquet: removed \"%s\", an unreferenced file",
 								entries[i].path)));
 		}
 	}

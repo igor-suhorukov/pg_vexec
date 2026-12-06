@@ -218,7 +218,8 @@ list_own(VpqTable *t, Snapshot snapshot)
 {
 	VpqListing *l = new_listing();
 	MemoryContext old = MemoryContextSwitchTo(l->cxt);
-	List	   *files = snapshot ? vpq_files_visible(&t->storage, snapshot) : vpq_files_all(&t->storage);
+	List	   *files = snapshot && snapshot != SnapshotAny ? vpq_files_visible(&t->storage, snapshot) :
+		vpq_files_all(&t->storage, false);
 	ListCell   *lc;
 	int			i = 0;
 

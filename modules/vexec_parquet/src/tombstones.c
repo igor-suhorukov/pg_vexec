@@ -25,6 +25,8 @@
  */
 #include "postgres.h"
 
+#include "catalog/indexing.h"
+
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
@@ -579,6 +581,15 @@ vpq_tombstones_all(const VpqStorage *st, int *n)
 	return all;
 }
 
+static int
+compare_dead_rowids(const void *a, const void *b)
+{
+	uint64 first = *(const uint64 *) a;
+	uint64 second = *(const uint64 *) b;
+
+	return (first > second) - (first < second);
+}
+
 /*
  * Row ids whose deletion or update every snapshot sees: its writer
  * committed before horizon, ascending -- VACUUM removes their index entries
@@ -631,5 +642,63 @@ vpq_tombstones_dead_to_all(const VpqStorage *st, TransactionId horizon, int *n,
 	}
 	systable_endscan(scan);
 	table_close(catalog, AccessShareLock);
+	for (int i = 1; i < *n; i++)
+		if (ids[i] <= ids[i - 1])
+		{
+			int distinct = 1;
+
+			qsort(ids, *n, sizeof(uint64), compare_dead_rowids);
+			for (int j = 1; j < *n; j++)
+				if (ids[j] != ids[distinct - 1])
+					ids[distinct++] = ids[j];
+			*n = distinct;
+			break;
+		}
 	return ids;
+}
+
+/* Every row of a retired file is dead and its index entries are gone. Old
+ * snapshots retain the matching versions of both catalog relations. */
+void
+vpq_forget_dead_range(const VpqStorage *st, uint64 first, uint64 last)
+{
+	Relation catalog = vpq_catalog_open("tombstones", st->persistence, RowExclusiveLock);
+	ScanKeyData keys[5];
+	int nkeys = row_keys(st, keys, BTGreaterEqualStrategyNumber, first);
+	SysScanDesc scan;
+	HeapTuple tuple;
+
+	ScanKeyInit(&keys[nkeys++], Anum_tombstones_rowid, BTLessEqualStrategyNumber,
+				F_INT8LE, Int64GetDatum((int64) last));
+	scan = systable_beginscan(catalog, vpq_catalog_index(catalog), true, SnapshotSelf, nkeys, keys);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		CatalogTupleDelete(catalog, &tuple->t_self);
+	systable_endscan(scan);
+	table_close(catalog, RowExclusiveLock);
+}
+
+/* A successful update or delete creates one visible non-lock tombstone per
+ * physical row. Count these directly without materializing their row ids. */
+int64
+vpq_count_deleted(const VpqStorage *st, Snapshot snapshot)
+{
+	Relation catalog = vpq_catalog_open("tombstones", st->persistence, AccessShareLock);
+	ScanKeyData keys[3];
+	SysScanDesc scan;
+	HeapTuple tuple;
+	int64 n = 0;
+
+	vpq_catalog_storage_keys(st, keys);
+	scan = systable_beginscan(catalog, vpq_catalog_index(catalog), true, snapshot, 3, keys);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool isnull;
+		Datum kind = heap_getattr(tuple, Anum_tombstones_kind, RelationGetDescr(catalog), &isnull);
+
+		if (DatumGetChar(kind) != VPQ_TOMB_LOCKED)
+			n++;
+	}
+	systable_endscan(scan);
+	table_close(catalog, AccessShareLock);
+	return n;
 }

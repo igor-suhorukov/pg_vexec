@@ -415,10 +415,18 @@ alone.
   see no row of them.  Move such tables with dump and restore.  A database
   with them is no template for CREATE DATABASE, and moves to no other
   tablespace.
-- **No compaction.**  A deleted row stays in its file; VACUUM takes the
-  index entries of rows dead to every snapshot and reports the others, and
-  VACUUM FULL or CLUSTER rewrites the table -- not MVCC-safe for a snapshot
-  older than it, as heap's.
+- **Compaction.** VACUUM with index cleanup retires a file when every row is
+  dead to every snapshot. A subsequent VACUUM can unlink it after readers
+  of the old file catalog entry have finished. For mixed live and dead files,
+  `SELECT * FROM vexec_parquet.compaction_stats('ways_000')` reports the file
+  count, compressed file bytes, live rows and dead rows. For example,
+  `SELECT * FROM vexec_parquet.compact('ways', 0.2, 1)` rewrites at most one
+  managed leaf with at least 20% dead rows, preferring the largest estimated
+  reclaimable byte count. It skips busy or external leaves and returns the
+  relations it rewrote. This requires MAINTAIN on the selected leaves and
+  uses PostgreSQL REPACK, including its index rebuild, transaction-scoped
+  exclusive lock, and visibility rules for snapshots older than the rewrite.
+  Install this SQL API with `ALTER EXTENSION vexec_parquet UPDATE`.
 - **Refused:** CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY (a
   concurrent build reads no consistent set of files); writes, indexes and
   partitions of tables that read files (COPY TO of one returns no rows and

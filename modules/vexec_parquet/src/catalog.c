@@ -550,27 +550,75 @@ vpq_files_visible(const VpqStorage *st, Snapshot snapshot)
 	return files;
 }
 
-/* Every file of the storage that a transaction may still see: its writer did not abort */
+/* Ignore aborted writers. For physical cleanup, also retain files whose
+ * retirement an older catalog snapshot may not yet see. */
 List *
-vpq_files_all(const VpqStorage *st)
+vpq_files_all(const VpqStorage *st, bool retain_for_readers)
 {
 	Relation	catalog = vpq_catalog_open("files", st->persistence, AccessShareLock);
 	ScanKeyData keys[3];
 	SysScanDesc scan;
 	HeapTuple	tuple;
 	List	   *files = NIL;
+	TransactionId horizon = retain_for_readers ? GetOldestNonRemovableTransactionId(catalog) : InvalidTransactionId;
 
 	vpq_catalog_storage_keys(st, keys);
 	scan = systable_beginscan(catalog, vpq_catalog_index(catalog), true, SnapshotAny, 3, keys);
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
 	{
-		if (vpq_writer_state(tuple->t_data) == VPQ_WRITER_ABORTED)
+		HeapTupleHeader h = tuple->t_data;
+
+		if (vpq_writer_state(h) == VPQ_WRITER_ABORTED)
+			continue;
+		if (vpq_row_deleted(h) &&
+			(!retain_for_readers || TransactionIdPrecedes(HeapTupleHeaderGetRawXmax(h), horizon)))
 			continue;
 		files = lappend(files, deform_file(catalog, tuple));
 	}
 	systable_endscan(scan);
 	table_close(catalog, AccessShareLock);
 	return files;
+}
+
+/* Retire a file only when the vacuum horizon and index cleanup cover
+ * every physical row. The lookup works in either heap or index scan order. */
+void
+vpq_retire_dead_files(const VpqStorage *st, const uint64 *dead, int ndead)
+{
+	Relation catalog = vpq_catalog_open("files", st->persistence, RowExclusiveLock);
+	ScanKeyData keys[3];
+	SysScanDesc scan;
+	HeapTuple tuple;
+
+	vpq_catalog_storage_keys(st, keys);
+	scan = systable_beginscan(catalog, vpq_catalog_index(catalog), true, SnapshotSelf, 3, keys);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool isnull;
+		uint64 first = DatumGetInt64(heap_getattr(tuple, Anum_files_first_rowid, RelationGetDescr(catalog), &isnull));
+		int64 rows = DatumGetInt64(heap_getattr(tuple, Anum_files_rows, RelationGetDescr(catalog), &isnull));
+		int pos = 0;
+		int end = ndead;
+
+		while (pos < end)
+		{
+			int mid = pos + (end - pos) / 2;
+
+			if (dead[mid] < first)
+				pos = mid + 1;
+			else
+				end = mid;
+		}
+		if (rows > 0 && rows <= ndead - pos && dead[pos] == first &&
+			dead[pos + rows - 1] == first + rows - 1)
+		{
+			CatalogTupleDelete(catalog, &tuple->t_self);
+			vpq_catalog_writes++;
+			vpq_forget_dead_range(st, first, first + rows - 1);
+		}
+	}
+	systable_endscan(scan);
+	table_close(catalog, RowExclusiveLock);
 }
 
 /*

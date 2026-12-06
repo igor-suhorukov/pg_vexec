@@ -90,7 +90,7 @@ for part in ${PARQUET_PARTS:-suite parquet differential}; do
 				--temp-instance="$W/iso-instance" --temp-config="$MOD/test/regress.conf" --bindir="$BINDIR" \
 				--inputdir="$MOD/test" --expecteddir="$MOD/test" --outputdir="$W/isolation" \
 				--encoding=UTF8 --no-locale --load-extension=vexec_parquet \
-				vpq_update vpq_locks vpq_upsert vpq_serializable ) > "$W/isolation.out" 2>&1
+				vpq_update vpq_locks vpq_upsert vpq_serializable vpq_compaction ) > "$W/isolation.out" 2>&1
 			r=$?
 			grep -E "^(ok|not ok)|^# (All|[0-9]+ of)" "$W/isolation.out" | grep -E "not ok|^#"
 			[ $r -eq 0 ] || { rc=1; head -200 "$W/isolation/regression.diffs"; }

@@ -236,3 +236,34 @@ SELECT n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_dead_tup, seq_scan FROM pg
 VACUUM counted;
 SELECT pg_stat_force_next_flush();
 SELECT n_live_tup, n_dead_tup, last_vacuum IS NOT NULL AS vacuumed FROM pg_stat_user_tables WHERE relname = 'counted';
+
+\pset format unaligned
+CREATE TABLE gc_parent (part int, id int, payload text) PARTITION BY LIST(part);
+CREATE TABLE gc_a PARTITION OF gc_parent FOR VALUES IN (1) USING vexec_parquet;
+CREATE TABLE gc_b PARTITION OF gc_parent FOR VALUES IN (2) USING vexec_parquet;
+CREATE UNIQUE INDEX ON gc_parent(part,id);
+INSERT INTO gc_a SELECT 1,i,md5(i::text) FROM generate_series(1,100) i;
+INSERT INTO gc_b SELECT 2,i,md5(i::text) FROM generate_series(1,100) i;
+DELETE FROM gc_a WHERE id <= 60;
+SELECT files, live_rows, dead_rows, file_bytes > 0 FROM vexec_parquet.compaction_stats('gc_a');
+BEGIN;
+SELECT * FROM vexec_parquet.compact('gc_parent');
+SELECT files, live_rows, dead_rows FROM vexec_parquet.compaction_stats('gc_a');
+ROLLBACK;
+SELECT dead_rows FROM vexec_parquet.compaction_stats('gc_a');
+SELECT * FROM vexec_parquet.compact('gc_parent');
+SELECT count(*) FROM vexec_parquet.compact('gc_parent');
+SELECT count(*), min(id), max(id) FROM gc_a;
+INSERT INTO gc_a VALUES (1,1,'reused');
+CREATE TEMP TABLE gc_files AS SELECT path FROM vexec_parquet.files('gc_b');
+DELETE FROM gc_b;
+VACUUM (INDEX_CLEANUP OFF) gc_b;
+SELECT files, live_rows, dead_rows FROM vexec_parquet.compaction_stats('gc_b');
+VACUUM gc_b;
+SELECT files, live_rows, dead_rows FROM vexec_parquet.compaction_stats('gc_b');
+VACUUM gc_b;
+SELECT count(*) FROM gc_files WHERE (pg_stat_file(path,true)).size IS NOT NULL;
+INSERT INTO gc_b VALUES (2,1,'new');
+REINDEX TABLE gc_b;
+SELECT * FROM gc_parent WHERE id=1 ORDER BY part;
+DROP TABLE gc_parent;

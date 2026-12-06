@@ -47,11 +47,11 @@ OBJS = \
 PGFILEDESC = "vexec_parquet - Parquet tables through Apache Arrow C++"
 
 EXTENSION = vexec_parquet
-DATA = vexec_parquet--1.0.sql vexec_parquet--1.0--1.1.sql
+DATA = vexec_parquet--1.0.sql vexec_parquet--1.0--1.1.sql vexec_parquet--1.1--1.2.sql
 
 REGRESS = setup types dml mvcc options external vexec fetch footers cpu
 REGRESS_OPTS = --inputdir=test --outputdir=test
-ISOLATION = vpq_update vpq_locks vpq_upsert vpq_serializable
+ISOLATION = vpq_update vpq_locks vpq_upsert vpq_serializable vpq_compaction
 ISOLATION_OPTS = --inputdir=test --outputdir=test/isolation --load-extension=vexec_parquet
 EXTRA_CLEAN = test/results test/regression.diffs test/regression.out test/isolation
 

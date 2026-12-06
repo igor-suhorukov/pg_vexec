@@ -532,7 +532,10 @@ extern bool vpq_counters_pending(void);
 extern bool vpq_tombstones_pending(void);
 extern bool vpq_write_pending(void);
 extern List *vpq_files_visible(const VpqStorage *st, Snapshot snapshot);
-extern List *vpq_files_all(const VpqStorage *st);
+extern List *vpq_files_all(const VpqStorage *st, bool retain_for_readers);
+extern void vpq_retire_dead_files(const VpqStorage *st, const uint64 *dead, int ndead);
+extern int64 vpq_count_deleted(const VpqStorage *st, Snapshot snapshot);
+extern void vpq_forget_dead_range(const VpqStorage *st, uint64 first, uint64 last);
 extern bool vpq_file_of_row(const VpqStorage *st, uint64 rowid, Snapshot snapshot, VpqFileRow *out);
 extern void vpq_file_insert(const VpqStorage *st, const VpqFileRow *row, CommandId cid);
 extern void vpq_files_copy(const VpqStorage *from, const VpqStorage *to, const char *from_dir,

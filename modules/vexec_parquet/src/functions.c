@@ -16,6 +16,10 @@
 #include "access/table.h"
 #include "catalog/pg_authid.h"
 #include "fmgr.h"
+#include "commands/repack.h"
+#include "access/xact.h"
+#include "storage/lmgr.h"
+#include "utils/lsyscache.h"
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "utils/acl.h"
@@ -492,4 +496,85 @@ vexec_parquet_verify_facts(PG_FUNCTION_ARGS)
 	PG_END_TRY();
 	relation_close(rel, AccessShareLock);
 	PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(vexec_parquet_compaction_stats);
+PG_FUNCTION_INFO_V1(vexec_parquet_compact_leaf);
+
+Datum
+vexec_parquet_compaction_stats(PG_FUNCTION_ARGS)
+{
+	Oid oid = PG_GETARG_OID(0);
+	Relation rel = relation_open(oid, AccessShareLock);
+	ReturnSetInfo *rs = (ReturnSetInfo *) fcinfo->resultinfo;
+
+	InitMaterializedSRF(fcinfo, 0);
+	if (vpq_is_vpq_rel(rel) && !vpq_table(rel)->external)
+	{
+		VpqTable *t = vpq_table(rel);
+		Snapshot snap = GetActiveSnapshot();
+		int64 rows, bytes, files, dead;
+		Datum values[4];
+		bool nulls[4] = {false};
+
+		if (pg_class_aclcheck(oid, GetUserId(), ACL_SELECT | ACL_MAINTAIN) != ACLCHECK_OK)
+			aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_TABLE, RelationGetRelationName(rel));
+		vpq_buffer_flush_visible(rel, snap);
+		vpq_totals(&t->storage, snap, &rows, &bytes, &files);
+		dead = vpq_count_deleted(&t->storage, snap);
+		values[0] = Int64GetDatum(files);
+		values[1] = Int64GetDatum(bytes);
+		values[2] = Int64GetDatum(rows - dead);
+		values[3] = Int64GetDatum(dead);
+		tuplestore_putvalues(rs->setResult, rs->setDesc, values, nulls);
+	}
+	relation_close(rel, AccessShareLock);
+	PG_RETURN_VOID();
+}
+
+/* Select a leaf by OID and recheck its density under the rewrite lock. A
+ * busy partition can be retried on the next call. PostgreSQL rebuilds its
+ * indexes and executes index functions with the table owner's privileges. */
+Datum
+vexec_parquet_compact_leaf(PG_FUNCTION_ARGS)
+{
+	Oid oid = PG_GETARG_OID(0);
+	double fraction = PG_GETARG_FLOAT8(1);
+	Relation rel;
+	VpqTable *t;
+	int64 rows, bytes, files, dead;
+	ClusterParams params = {0};
+
+	if (!(fraction > 0 && fraction <= 1))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("dead fraction must be greater than zero and at most one")));
+	PreventCommandIfReadOnly("Parquet compaction");
+	if (!ConditionalLockRelationOid(oid, AccessExclusiveLock))
+		PG_RETURN_BOOL(false);
+	rel = try_relation_open(oid, NoLock);
+	if (!rel)
+	{
+		UnlockRelationOid(oid, AccessExclusiveLock);
+		PG_RETURN_BOOL(false);
+	}
+	if (RELATION_IS_OTHER_TEMP(rel) || !vpq_is_vpq_rel(rel) || vpq_table(rel)->external)
+	{
+		relation_close(rel, AccessExclusiveLock);
+		PG_RETURN_BOOL(false);
+	}
+	if (pg_class_aclcheck(oid, GetUserId(), ACL_MAINTAIN) != ACLCHECK_OK)
+		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_TABLE, RelationGetRelationName(rel));
+	t = vpq_table(rel);
+	vpq_buffer_flush_rel(oid);
+	PushActiveSnapshot(GetLatestSnapshot());
+	vpq_totals(&t->storage, GetActiveSnapshot(), &rows, &bytes, &files);
+	dead = vpq_count_deleted(&t->storage, GetActiveSnapshot());
+	if (!rows || !dead || (double) dead / rows < fraction)
+	{
+		PopActiveSnapshot();
+		relation_close(rel, AccessExclusiveLock);
+		PG_RETURN_BOOL(false);
+	}
+	cluster_rel(REPACK_COMMAND_REPACK, rel, InvalidOid, &params, false);
+	PopActiveSnapshot();
+	PG_RETURN_BOOL(true);
 }
