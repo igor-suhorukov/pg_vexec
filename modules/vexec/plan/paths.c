@@ -732,6 +732,36 @@ vexec_scan_device_variant(PlannerInfo *root, Path *scan, Bitmapset *attrs, doubl
 	return vexec_scan_device_path(scan, &cost, rows);
 }
 
+/* Wide varlena values that cannot reference heap pages are copied into
+ * the batch. Charge the transferred cache lines as well as the Datum
+ * transposition already included by vexec_cost_scan(). */
+static Cost
+heap_copy_cost(Relation relation, Bitmapset *attrs)
+{
+	Cost cost = 0;
+	int member = -1;
+
+	while ((member = bms_next_member(attrs, member)) >= 0)
+	{
+		AttrNumber attno = member + FirstLowInvalidHeapAttributeNumber;
+		Form_pg_attribute att;
+		VexecType *type;
+		int width;
+
+		if (attno <= 0)
+			continue;
+		att = TupleDescAttr(RelationGetDescr(relation), attno - 1);
+		if (att->attlen != -1)
+			continue;
+		type = vexec_type_make(att->atttypid, att->atttypmod, att->attcollation);
+		if (type->tclass != VEXEC_TC_VARLENA || type->short_ok)
+			continue;
+		width = get_attavgwidth(RelationGetRelid(relation), attno);
+		cost += vexec_convert_cost * Max(0, width - (int) sizeof(Datum)) / PG_CACHE_LINE_SIZE;
+	}
+	return cost;
+}
+
 /*
  * A table's sequential scan, and its vector alternative (§3.3.3, Scans):
  * for a base relation or an appendrel child that is a table, whose access
@@ -752,6 +782,7 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 	VexecSteps	target;
 	Path	   *rowpath;
 	VexecCost	cost;
+	Cost		copy_cost = 0;
 	VexecSourceEstimate est = {.rows = -1, .bytes = -1};
 	Bitmapset  *attrs;
 	Relids		required_outer;
@@ -808,7 +839,10 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 		return;
 	}
 	if (src == NULL && vexec_heap_page_reader && vexec_heap_reader_possible(relation))
+	{
 		how = "heap's pages";
+		copy_cost = heap_copy_cost(relation, attrs);
+	}
 	if (src != NULL && VEXEC_SOURCE_HAS(src, estimate))
 	{
 		source_estimate(rel, relation, src, attrs, &est);
@@ -874,6 +908,7 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 	vexec_cost_scan(root, rel, rowpath, &quals, &target,
 					bms_num_members(attrs), list_length(rel->reltarget->exprs),
 					est.rows, est.bytes, &cost);
+	cost.total += copy_cost * rel->tuples;
 	vexec_alt_costed(ps, alt, &cost,
 					 psprintf("source: %s; quals: %s, %s%s; target: %s, %s%s",
 							  how,
@@ -1014,6 +1049,7 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 				vexec_cost_scan(root, rel, prowpath, &quals, &target,
 								bms_num_members(attrs), list_length(rel->reltarget->exprs),
 								est.rows, est.bytes, &pcost);
+				pcost.total += copy_cost * rel->tuples / vexec_parallel_divisor(prowpath);
 				if (ps->mode == VEXEC_MODE_FORCE)
 					rel->partial_pathlist = NIL;
 				ppath = vexec_scan_path(root, rel, prowpath, &pcost);

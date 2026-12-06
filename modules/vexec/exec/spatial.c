@@ -340,6 +340,8 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 			   *build;
 	CustomPath *path;
 	QualCost	test;
+	Cost		packing, traversal;
+	double		probes, hit_fraction;
 	double		spill_pages;
 	double		blocks,
 				levels,
@@ -423,10 +425,20 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	path->path.pathtarget = join->reltarget;
 	path->path.rows = join->rows;
 	path->path.disabled_nodes = probe->disabled_nodes + build->disabled_nodes;
+	/* STR packing sorts each block in X, then its sqrt-sized slices
+	 * in Y. Probing checks both child boxes at each internal level. */
+	packing = cpu_operator_cost * build->rows * (1.5 * levels + 1);
+	/* A probe that reaches a leaf can test both children at each
+	 * level. Charge rejected probes half a descent: disjoint boxes can
+	 * stop anywhere, including at the root. */
+	probes = blocks * probe->rows;
+	hit_fraction = Min(1.0, candidates / Max(1.0, probes));
+	traversal = cpu_operator_cost * probes * (2 + (0.5 + 0.5 * hit_fraction) *
+		(4 * Max(0.0, levels - log2(LEAF_ROWS)) + LEAF_ROWS));
 	path->path.startup_cost = build->total_cost / blocks + probe->startup_cost +
-		cpu_operator_cost * (build->rows / blocks) * levels + test.startup;
+		packing / blocks + test.startup;
 	path->path.total_cost = build->total_cost + blocks * probe->total_cost + test.startup +
-		cpu_operator_cost * levels * (build->rows + blocks * probe->rows) +
+		packing + traversal +
 		candidates * (cpu_tuple_cost + test.per_tuple);
 	path->path.total_cost += seq_page_cost * spill_pages + random_page_cost *
 		(Min(spill_pages, candidates) + Max(0.0, candidates - spill_pages) *
