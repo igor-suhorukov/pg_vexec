@@ -470,6 +470,7 @@ struct VexecAggState
 	int64		nslots;
 	int64		array_tables;	/* EXPLAIN ANALYZE: tables made arrays, */
 	int64		array_left;		/* and those hashed after all */
+	int64		array_hits;
 	int64		array_slots;	/* the most slots one had */
 
 	/* spill */
@@ -2289,6 +2290,18 @@ key_int(Datum bits, int16 typlen)
 	}
 }
 
+/* NULL occupies the first position in each dimension. */
+static inline int64
+array_key_index(const VexecAggState *s, int k, bool isnull, Datum bits)
+{
+	int64		v;
+
+	if (isnull)
+		return 0;
+	v = key_int(bits, s->keys[k].typlen);
+	return (v < s->alo[k] || v > s->ahi[k]) ? -1 : v - s->alo[k] + 1;
+}
+
 /* The probe's slot in the array; false where a key is out of its range. */
 static inline bool
 array_slot(VexecAggState *s, const VexecAggProbe *p, int64 *slot)
@@ -2297,16 +2310,10 @@ array_slot(VexecAggState *s, const VexecAggProbe *p, int64 *slot)
 
 	for (int k = 0; k < s->nkeys; k++)
 	{
-		int64		i = 0;
+		int64		i = array_key_index(s, k, p[k].isnull, p[k].isnull ? 0 : p[k].value);
 
-		if (!p[k].isnull)
-		{
-			int64		v = key_int(p[k].value, s->keys[k].typlen);
-
-			if (v < s->alo[k] || v > s->ahi[k])
-				return false;
-			i = v - s->alo[k] + 1;
-		}
+		if (i < 0)
+			return false;
 		r = r * s->awidth[k] + i;
 	}
 	*slot = r;
@@ -3228,6 +3235,64 @@ run_key_kind(const VexecAggKeyCol *k, const VexecVec *v)
 	return RUN_KEY_NONE;
 }
 
+/* Existing array entries already contain the canonical hash needed by
+ * spill and repartition. Only a miss needs a hashed probe. A miss may
+ * resize the array, start spilling or freeze the table within this batch. */
+static bool
+array_batch_groups(VexecAggState *s, int nlist, uint64 *taken)
+{
+	VexecBatch *in = s->node.in;
+
+	for (int k = 0; k < s->nkeys; k++)
+		if (run_key_kind(&s->keys[k], &in->cols[s->keys[k].col]) != RUN_KEY_INT)
+			return false;
+
+	for (int j = 0; j < nlist; j++)
+	{
+		int			row = s->rows[j];
+		char	   *g = NULL;
+
+		if (s->array_mode && !s->frozen)
+		{
+			int64		slot = 0;
+
+			for (int k = 0; k < s->nkeys; k++)
+			{
+				const VexecVec *v = &in->cols[s->keys[k].col];
+				bool		isnull = vexec_vec_isnull(v, row);
+				int64		index = array_key_index(s, k, isnull, isnull ? 0 : vkey_value(v, row));
+
+				if (index < 0)
+				{
+					slot = -1;
+					break;
+				}
+				slot = slot * s->awidth[k] + index;
+			}
+			if (slot >= 0)
+				g = s->slots[slot];
+		}
+		if (g)
+			s->array_hits++;
+		else
+		{
+			batch_keys(s, &row, 1);
+			s->probe = &s->rowkeys[row * s->nkeys];
+			g = row_group(s, NULL, row, s->rowhash[row]);
+			if (g == NULL)
+			{
+				spill_row(s, s->rowhash[row], NULL, row);
+				continue;
+			}
+		}
+		s->groups[row] = g;
+		vexec_bit_set(taken, row);
+	}
+	s->vector_key_batches++;
+	CHECK_FOR_INTERRUPTS();
+	return true;
+}
+
 /* Each place of rows whose values, at their rows, differ from the place before's, marked in diff. */
 #define RUN_MARK(type, values) \
 	do { \
@@ -3363,6 +3428,11 @@ key_runs(VexecAggState *s, const int *rows, int nlist)
 		s->run_begin[nruns] = j;
 		nruns += diff[j] != 0;
 	}
+	/* Short runs would still hash nearly every row. Populated integer
+	 * slots can serve those rows directly in array_batch_groups(). */
+	if (s->array_mode && !s->frozen && !s->topk_skip && vexec_enable_vector_keys &&
+		nruns > nlist / 2)
+		return false;
 	s->run_begin[nruns] = nlist;
 	s->nruns = nruns;
 
@@ -3714,6 +3784,9 @@ agg_batch(VexecAggState *s)
 			return;
 		goto batched;
 	}
+	if (s->array_mode && !s->frozen && !s->topk_skip && all_batched && !any_redo &&
+		!s->any_lazy && vexec_enable_vector_keys && array_batch_groups(s, nlist, taken))
+		goto batched;
 	if (s->strategy == AGG_HASHED)
 	{
 		/*
@@ -9391,6 +9464,8 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			/* F26 */
 			if (s->consecutive_rows > 0)
 				ExplainPropertyInteger("Rows Taking the Row Before's Group", NULL, s->consecutive_rows, es);
+			if (s->array_hits > 0)
+				ExplainPropertyInteger("Direct Group Hits", NULL, s->array_hits, es);
 			if (s->dict_group_probes > 0)
 			{
 				ExplainPropertyInteger("Dictionary Group Probes", NULL, s->dict_group_probes, es);

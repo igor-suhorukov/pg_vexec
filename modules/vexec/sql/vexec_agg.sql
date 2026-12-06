@@ -643,9 +643,9 @@ RESET vexec.enable_one_key_batches;
 -- F30 (§3.38): a batch's integer keys with no NULL read from their columns --
 -- their hashes made over them, a row's keys compared with the row before's
 -- by their values, a probe made only for a row looked up; off, a probe a row.
--- F32's runs off, which take these batches where they are on
+-- Shuffled dense integer keys take their occupied slots with run detection on.
+SELECT agg_figure('SELECT x % 1000, count(*), sum(y) FROM aok GROUP BY 1', 'Direct Group Hits') > 0 AS keyed;
 SET vexec.enable_key_runs = off;
-SELECT agg_figure('SELECT x % 1000, count(*), sum(y) FROM aok GROUP BY 1', 'Batches Keyed by Columns') > 0 AS keyed;
 SELECT agg_figure('SELECT x % 100, y, count(*), max(x) FROM aok GROUP BY 1, 2', 'Batches Keyed by Columns') > 0 AS keyed;
 SET vexec.enable_vector_keys = off;
 SELECT agg_figure('SELECT x % 1000, count(*), sum(y) FROM aok GROUP BY 1', 'Batches Keyed by Columns') AS keyed;
