@@ -391,6 +391,7 @@ typedef struct HjState
 	int64		nrows;			/* rows in the table */
 	int64		dense_min;		/* first integer represented in heads */
 	uint64		dense_width;	/* nonzero for a direct-address table */
+	bool		dense_duplicates;
 	uint32	   *heads;			/* per bucket: its first row, rid + 1 */
 	uint32		mask;
 	bool		built;			/* the table is made: PostgreSQL's
@@ -1810,7 +1811,7 @@ table_add(HjState *s, HjBatch *hb, const int *rows, int n)
 }
 
 /* Private, in-memory inner joins only. Inspect the complete build before
- * exposing the table; a sparse range or duplicate uses the ordinary chains. */
+ * exposing the table. Each slot heads the rows of exactly one integer key. */
 static bool
 table_link_dense(HjState *s)
 {
@@ -1834,7 +1835,7 @@ table_link_dense(HjState *s)
 		}
 	}
 	span = (uint64) hi - (uint64) lo;
-	if (span >= (uint64) s->nrows * 2 || span < (uint64) s->nrows - 1)
+	if (span >= (uint64) s->nrows * 2)
 		return false;
 	width = span + 1;
 	if (width > MaxAllocSize / sizeof(uint32) ||
@@ -1849,11 +1850,9 @@ table_link_dense(HjState *s)
 		{
 			uint64 index = (uint64) ch->keys[r].u.i - (uint64) lo;
 
+			ch->next[r] = slots[index];
 			if (slots[index])
-			{
-				pfree(slots);
-				return false;
-			}
+				s->dense_duplicates = true;
 			slots[index] = (((uint32) c << HJ_CHUNK_SHIFT) | (uint32) r) + 1;
 		}
 	}
@@ -1904,6 +1903,7 @@ table_reset(HjState *s)
 	s->nrows = 0;
 	s->heads = NULL;
 	s->dense_width = 0;
+	s->dense_duplicates = false;
 	s->mask = 0;
 	for (int i = 0; i < s->side[1].ncols; i++)
 		s->store_uniform[i] = true;
@@ -4327,7 +4327,8 @@ probe_round(HjState *s)
 			else if (s->dense_width)
 			{
 				rid = s->inprog_next - 1;
-				s->inprog_next = 0;
+				s->inprog_next = s->dense_duplicates ?
+					s->chunks[rid >> HJ_CHUNK_SHIFT]->next[rid & (HJ_CHUNK_ROWS - 1)] : 0;
 				st = s->nl1 == 0 ? HJ_C_MATCH : HJ_C_EVAL;
 			}
 			else

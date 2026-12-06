@@ -1219,7 +1219,7 @@ BEGIN
 END $$;
 ROLLBACK;
 -- Direct addressing is selected using the complete build-side keys. Preserve
--- join filters and NULLs, and fall back on duplicates and int64 range overflow.
+-- join filters, duplicate chains across batches, NULLs and int64 range overflow.
 BEGIN;
 SET LOCAL vexec.mode=off;
 SET LOCAL max_parallel_workers_per_gather=0;
@@ -1241,15 +1241,16 @@ BEGIN
     CREATE TEMP TABLE direct_ref AS TABLE direct_pairs;
     SET LOCAL vexec.mode=force;
     EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) TABLE direct_pairs' INTO p;
-    IF (p::text LIKE '%Direct Integer Slots%') <> (trial=1)
+    IF (p::text LIKE '%Direct Integer Slots%') <> (trial<=2)
     THEN RAISE EXCEPTION 'unexpected direct lookup strategy in trial %',trial; END IF;
     IF EXISTS ((TABLE direct_pairs EXCEPT ALL TABLE direct_ref)
       UNION ALL (TABLE direct_ref EXCEPT ALL TABLE direct_pairs))
     THEN RAISE EXCEPTION 'integer join rows differ in trial %',trial; END IF;
     DROP TABLE direct_ref;
-    IF trial=1 THEN INSERT INTO direct_dim VALUES (-1,12345);
+    IF trial=1 THEN
+      INSERT INTO direct_dim SELECT -1,i FROM generate_series(10000,14500) i;
     ELSIF trial=2 THEN
-      DELETE FROM direct_dim WHERE v=12345;
+      DELETE FROM direct_dim WHERE v>=10000;
       INSERT INTO direct_dim VALUES ('-9223372036854775808',1),('9223372036854775807',2);
     END IF;
   END LOOP;
