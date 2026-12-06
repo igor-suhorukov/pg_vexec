@@ -99,6 +99,7 @@ typedef struct VexecAggPlan
 	List	   *collations;
 	List	   *outkind;		/* per scan tuple column, VEXEC_AGGCOL_* */
 	List	   *outsrc;
+	List	   *bitmap_range;	/* bounded distinct: lower bound and number of values */
 	List	   *aggrefs;		/* each aggno once, in aggno order */
 	int			ntrans;			/* transition states: aggtransno's range */
 	int64		topk;			/* C5: the groups a LIMIT without ORDER BY

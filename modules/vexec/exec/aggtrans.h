@@ -75,7 +75,8 @@ typedef enum VexecAggKind
 	VEXEC_AGG_COMBINE_AVG_INT,	/* int4_avg_combine over int8[2] states */
 	VEXEC_AGG_COMBINE_INT128,	/* int8_avg_combine over Int128AggStates,
 								 * serialized */
-	VEXEC_AGG_DISTINCT_INT2		/* exact set of smallint values */
+	VEXEC_AGG_DISTINCT_INT2,		/* exact set of smallint values */
+	VEXEC_AGG_DISTINCT_INT4_RANGE	/* bitmap over proven int4 bounds */
 } VexecAggKind;
 
 /* MINMAX: how the values compare. */
@@ -127,6 +128,8 @@ typedef struct VexecAggTrans
 	struct VexecAggState *bitmap_owner;
 	struct Int2BitmapFile *bitmap_file;
 	int64		bitmap_disk_groups;
+	int32		bitmap_min;
+	int			bitmap_nvalues;
 
 	/* its state in a group */
 	Size		stateoff;
@@ -154,14 +157,14 @@ extern AggState *vexec_agg_context_create(PlanState *parent, EState *estate,
  * *ntrans of them, in transno order, their kinds chosen for argtypes (the
  * input targets' types, from the arguments' first).
  */
-extern VexecAggTrans *vexec_aggtrans_setup(AggState *aggstate, List *aggs,
+extern VexecAggTrans *vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range,
 										   EState *estate, int *ntrans);
 
 #define VEXEC_INT2_BITMAP_BYTES (65536 / 8)
 #define VEXEC_INT2_INLINE_VALUES 16
 extern bool vexec_agg_bitmap_room(struct VexecAggState *s);
 extern void vexec_agg_bitmap_close(VexecAggTrans *t);
-extern bool vexec_int2_distinct(const Aggref *agg);
+extern bool vexec_integer_distinct(const Aggref *agg, Oid type);
 
 /* A kind for the transition, from its function and its argument's type. */
 extern void vexec_aggtrans_choose(VexecAggTrans *t, AggSplit split, Oid argtype,

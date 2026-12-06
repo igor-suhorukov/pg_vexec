@@ -1265,3 +1265,47 @@ BEGIN
   THEN RAISE EXCEPTION 'packed groups differ'; END IF;
 END $$;
 ROLLBACK;
+-- Literal base restrictions bound the int4 distinct bitmap in every worker.
+BEGIN;
+CREATE TABLE bounded_ids AS SELECT i % 7 AS g,
+  CASE WHEN i % 11 <> 0 THEN i % 503 - 251 END AS x FROM generate_series(1,180000) i;
+INSERT INTO bounded_ids VALUES (0,2147483647),(0,-2147483648);
+ANALYZE bounded_ids;
+SET LOCAL vexec.mode=off;
+CREATE TEMP TABLE bounded_ref AS SELECT g,count(DISTINCT x) FROM bounded_ids
+  WHERE -129 < x AND x <= 127 GROUP BY g;
+SET LOCAL vexec.mode=force;
+SET LOCAL max_parallel_workers_per_gather=0;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT count(DISTINCT x) FROM bounded_ids
+           WHERE -129 < x AND x <= 127' INTO p;
+  IF p::text NOT LIKE '%bounded integer distinct bitmap (32 bytes)%'
+  THEN RAISE EXCEPTION 'expected 256-bit distinct state'; END IF;
+  IF (SELECT count(DISTINCT x) FROM bounded_ids WHERE x BETWEEN -128 AND 127) <> 256 OR
+     (SELECT count(DISTINCT x) FROM bounded_ids WHERE x >= 2147483646) <> 1 OR
+     (SELECT count(DISTINCT x) FROM bounded_ids WHERE x < -2147483646) <> 1 OR
+     (SELECT count(DISTINCT x) FROM bounded_ids WHERE x BETWEEN 500 AND 501) <> 0
+  THEN RAISE EXCEPTION 'bounded integer counts differ'; END IF;
+  EXECUTE 'EXPLAIN (VERBOSE,FORMAT JSON) SELECT count(DISTINCT x) FROM bounded_ids
+           WHERE x BETWEEN -10 AND 10 OR g=3' INTO p;
+  IF p::text LIKE '%bounded integer distinct bitmap%' THEN RAISE EXCEPTION 'unproven bounds'; END IF;
+END $$;
+SET LOCAL parallel_setup_cost=0;
+SET LOCAL parallel_tuple_cost=0;
+SET LOCAL min_parallel_table_scan_size=0;
+SET LOCAL max_parallel_workers_per_gather=2;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT g,count(DISTINCT x) FROM bounded_ids
+           WHERE -129 < x AND x <= 127 GROUP BY g' INTO p;
+  IF p::text NOT LIKE '%Gather%' OR regexp_count(p::text, 'bounded integer distinct bitmap') <> 2
+  THEN RAISE EXCEPTION 'expected partial and final bounded distinct bitmaps'; END IF;
+  IF EXISTS (WITH got AS (SELECT g,count(DISTINCT x) FROM bounded_ids
+                          WHERE -129 < x AND x <= 127 GROUP BY g)
+    (TABLE got EXCEPT ALL TABLE bounded_ref) UNION ALL (TABLE bounded_ref EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'parallel bounded counts differ'; END IF;
+END $$;
+ROLLBACK;

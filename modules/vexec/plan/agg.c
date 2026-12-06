@@ -53,6 +53,7 @@
 #include <math.h>
 
 #include "access/table.h"
+#include "access/transam.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_type.h"
@@ -112,6 +113,7 @@ typedef struct AggPathInfo
 								 * device task of the statement reads first,
 								 * which the device then keeps (W5) */
 	bool		bitmap_distinct;
+	List	   *bitmap_range;	/* int4 lower bound and number of values */
 	bool		distinct_whole;	/* W19: priced as the device's whole grouping
 								 * of the keys, the other aggregates and one
 								 * count(DISTINCT x), a count of x's pairs */
@@ -1206,6 +1208,8 @@ agg_path(PlannerInfo *root, RelOptInfo *rel, Path *input, PathTarget *target,
 	cp->custom_private = lappend(cp->custom_private, makeFloat(psprintf("%.1f", info->group_bytes)));
 	if (info->bitmap_distinct)
 		cp->custom_private = lappend(cp->custom_private, makeBoolean(true));
+	if (info->bitmap_range)
+		cp->custom_private = lappend(cp->custom_private, info->bitmap_range);
 	cp->methods = &vecagg_path_methods;
 	return &cp->path;
 }
@@ -2538,7 +2542,7 @@ device_split_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_r
  * workers, so the final stage unions the sets before counting. */
 static Path *
 bitmap_stage(PlannerInfo *root, RelOptInfo *rel, Path *input, PathTarget *target,
-			 AggSplit split, List *keys, List *having, double groups, int bytes)
+			 AggSplit split, List *keys, List *having, double groups, int bytes, List *range)
 {
 	AggPathInfo info = {0};
 	AggClauseCosts costs = {0};
@@ -2551,12 +2555,78 @@ bitmap_stage(PlannerInfo *root, RelOptInfo *rel, Path *input, PathTarget *target
 	info.groupclause = keys;
 	info.having = having;
 	info.bitmap_distinct = true;
+	info.bitmap_range = range;
 	get_agg_clause_costs(root, split, &costs);
 	row = create_agg_path(root, rel, input, target, info.strategy, split, keys, having, &costs, groups);
 	vexec_cost_agg(root, &row->path, input, vexec_is_vector_path(input),
 				   list_length(keys), 0, 1, groups, &cost);
 	cost.total += groups * Max(1, bytes / 64) * cpu_operator_cost;
 	return agg_path(root, rel, input, target, &info, &cost);
+}
+
+/* Bounds enforced by the input relation, shared by all partial and final
+ * states. Statistics and individual arms of a disjunction cannot prove them. */
+static List *
+int4_distinct_range(RelOptInfo *rel, const Aggref *agg)
+{
+	Expr	   *key = linitial_node(TargetEntry, agg->args)->expr;
+	int64		lo = PG_INT32_MIN;
+	int64		hi = PG_INT32_MAX;
+	ListCell   *lc;
+
+	if (rel->reloptkind != RELOPT_BASEREL || !IsA(key, Var) ||
+		((Var *) key)->varno != rel->relid)
+		return NIL;
+	foreach(lc, rel->baserestrictinfo)
+	{
+		Expr	   *clause = lfirst_node(RestrictInfo, lc)->clause;
+		OpExpr	   *op;
+		Node	   *left;
+		Node	   *right;
+		Oid			opno;
+		int64		v;
+
+		if (!IsA(clause, OpExpr))
+			continue;
+		op = (OpExpr *) clause;
+		if (op->opno >= FirstNormalObjectId || list_length(op->args) != 2)
+			continue;
+		left = linitial(op->args);
+		right = lsecond(op->args);
+		opno = op->opno;
+		if (IsA(left, Const))
+		{
+			right = left;
+			left = lsecond(op->args);
+			opno = get_commutator(opno);
+		}
+		if (!OidIsValid(opno) || !equal(left, key) || !IsA(right, Const) ||
+			((Const *) right)->constisnull || ((Const *) right)->consttype != INT4OID)
+			continue;
+		v = DatumGetInt32(((Const *) right)->constvalue);
+		switch (get_opcode(opno))
+		{
+			case F_INT4EQ:
+				lo = Max(lo, v);
+				hi = Min(hi, v);
+				break;
+			case F_INT4GE:
+				lo = Max(lo, v);
+				break;
+			case F_INT4GT:
+				lo = Max(lo, v + 1);
+				break;
+			case F_INT4LE:
+				hi = Min(hi, v);
+				break;
+			case F_INT4LT:
+				hi = Min(hi, v - 1);
+				break;
+		}
+	}
+	if (lo > hi || hi - lo >= VEXEC_INT2_BITMAP_BYTES * 8)
+		return NIL;
+	return list_make2_int((int32) lo, (int) (hi - lo + 1));
 }
 
 static List *
@@ -2570,23 +2640,29 @@ bitmap_distinct_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 	Path *partial, *gather;
 	ListCell *lc;
 	double gathered;
-	double distinct;
+	List *range = NIL;
 	int bytes;
 
-	if (!vexec_int2_distinct(d) || list_length(as->aggrefs) != 1 || as->extras)
+	if (list_length(as->aggrefs) != 1 || as->extras)
 		return NIL;
 	/* HAVING can reduce output rows without reducing the number of states. */
 	if (keys && having)
 		groups = estimate_num_groups(root, as->groupexprs, input->rows, NULL, NULL);
-	/* Both the argument's domain and the rows per group bound the estimate.
-	 * Unexpected promotions are checked against the runtime budget. */
-	distinct = estimate_num_groups(root, list_make1(linitial_node(TargetEntry, d->args)->expr),
-								   input->rows, NULL, NULL);
-	distinct = Min(distinct, input->rows / Max(groups, 1.0));
-	bytes = distinct <= VEXEC_INT2_INLINE_VALUES ? sizeof(uint16) * VEXEC_INT2_INLINE_VALUES : VEXEC_INT2_BITMAP_BYTES;
+	if (vexec_integer_distinct(d, INT2OID))
+	{
+		double distinct = estimate_num_groups(root, list_make1(linitial_node(TargetEntry, d->args)->expr),
+											  input->rows, NULL, NULL);
+
+		distinct = Min(distinct, input->rows / Max(groups, 1.0));
+		bytes = distinct <= VEXEC_INT2_INLINE_VALUES ? sizeof(uint16) * VEXEC_INT2_INLINE_VALUES : VEXEC_INT2_BITMAP_BYTES;
+	}
+	else if (vexec_integer_distinct(d, INT4OID) && (range = int4_distinct_range(input_rel, d)) != NIL)
+		bytes = (lsecond_int(range) + 7) / 8;
+	else
+		return NIL;
 	if (groups * (bytes + 128) > get_hash_memory_limit())
 		return NIL;
-	paths = list_make1(bitmap_stage(root, rel, input, target, AGGSPLIT_SIMPLE, keys, having, groups, bytes));
+	paths = list_make1(bitmap_stage(root, rel, input, target, AGGSPLIT_SIMPLE, keys, having, groups, bytes, range));
 	if (!rel->consider_parallel || !input_rel->partial_pathlist)
 		return paths;
 	input = linitial(input_rel->partial_pathlist);
@@ -2604,10 +2680,10 @@ bitmap_distinct_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 	set_pathtarget_cost_width(root, partial_target);
 	partial_target->width += bytes;
 	partial = bitmap_stage(root, rel, input, partial_target, AGGSPLIT_INITIAL_SERIAL, keys, NIL,
-						   Min(groups, input->rows), bytes);
+						   Min(groups, input->rows), bytes, range);
 	gathered = partial->rows * vexec_parallel_divisor(input);
 	gather = (Path *) create_gather_path(root, rel, partial, partial_target, NULL, &gathered);
-	return lappend(paths, bitmap_stage(root, rel, gather, target, AGGSPLIT_FINAL_DESERIAL, keys, having, groups, bytes));
+	return lappend(paths, bitmap_stage(root, rel, gather, target, AGGSPLIT_FINAL_DESERIAL, keys, having, groups, bytes, range));
 }
 
 /*
@@ -3841,6 +3917,7 @@ plan_vecagg(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 	plan.split = intVal(lsecond(priv));
 	plan.numgroups = floatVal(lthird(priv));
 	plan.sorted_input = sorted_input;
+	plan.bitmap_range = list_length(priv) > 12 ? list_nth(priv, 12) : NIL;
 	plan.device = device;
 	plan.group_bytes = list_length(priv) > 10 ? floatVal(list_nth(priv, 10)) : 0;
 

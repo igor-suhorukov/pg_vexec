@@ -765,14 +765,16 @@ vexec_create_agg_state(CustomScan *cscan)
 List *
 vexec_agg_plan_encode(const VexecAggPlan *plan)
 {
-	return list_make5(lappend(lappend(lappend(list_make5(makeInteger(plan->strategy), makeInteger(plan->split),
-														 makeFloat(psprintf("%.1f", plan->numgroups)),
-														 makeInteger((int) plan->topk),
-														 makeInteger(plan->sorted_input ? 1 : 0)),
-											  makeInteger(plan->device ? 1 : 0)),
-									  plan->whole_cols),
-							  makeFloat(psprintf("%.1f", plan->group_bytes))),
-					  list_make3(plan->keycols, plan->eqops, plan->collations),
+	List *head = list_make5(makeInteger(plan->strategy), makeInteger(plan->split),
+						   makeFloat(psprintf("%.1f", plan->numgroups)), makeInteger((int) plan->topk),
+						   makeInteger(plan->sorted_input ? 1 : 0));
+
+	head = lappend(head, makeInteger(plan->device ? 1 : 0));
+	head = lappend(head, plan->whole_cols);
+	head = lappend(head, makeFloat(psprintf("%.1f", plan->group_bytes)));
+	if (plan->bitmap_range)
+		head = lappend(head, plan->bitmap_range);
+	return list_make5(head, list_make3(plan->keycols, plan->eqops, plan->collations),
 					  list_make2(plan->outkind, plan->outsrc),
 					  plan->aggrefs,
 					  makeInteger(plan->ntrans));
@@ -799,6 +801,7 @@ vexec_agg_plan_decode(CustomScan *cscan, VexecAggPlan *plan)
 	plan->device = list_length(head) > 5 && intVal(list_nth(head, 5)) != 0;
 	plan->whole_cols = list_length(head) > 6 ? (List *) list_nth(head, 6) : NIL;
 	plan->group_bytes = list_length(head) > 7 ? floatVal(list_nth(head, 7)) : 0;
+	plan->bitmap_range = list_length(head) > 8 ? list_nth(head, 8) : NIL;
 	plan->keycols = linitial(keys);
 	plan->eqops = lsecond(keys);
 	plan->collations = lthird(keys);
@@ -8820,7 +8823,7 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 	s->naggs = list_length(plan.aggrefs);
 	s->aggstate = vexec_agg_context_create(&css->ss.ps, estate, s->split, s->naggs,
 										   plan.ntrans, s->aggcontext, s->tmpcontext);
-	s->trans = vexec_aggtrans_setup(s->aggstate, plan.aggrefs, estate, &s->ntrans);
+	s->trans = vexec_aggtrans_setup(s->aggstate, plan.aggrefs, plan.bitmap_range, estate, &s->ntrans);
 
 	/* each transition's arguments, then its FILTER, as the input's targets */
 	offset_x = palloc0_array(Expr *, Max(s->ntrans, 1));

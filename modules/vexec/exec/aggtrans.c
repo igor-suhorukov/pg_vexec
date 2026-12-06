@@ -214,6 +214,16 @@ distinct_add(VexecAggTrans *t, AggState *aggstate, Int2Distinct *s, uint16 value
 	vexec_bit_set(distinct_promote(t, aggstate, s), value);
 }
 
+static inline void
+range_distinct_add(const VexecAggTrans *t, uint8 *bits, int32 value)
+{
+	uint32		bit = (uint32) value - (uint32) t->bitmap_min;
+
+	if (unlikely(bit >= (uint32) t->bitmap_nvalues))
+		elog(ERROR, "vexec: distinct value outside planned integer bounds");
+	bits[bit >> 3] |= 1U << (bit & 7);
+}
+
 static void
 distinct_union(VexecAggTrans *t, AggState *aggstate, Int2Distinct *s, bytea *partial)
 {
@@ -437,12 +447,12 @@ setup_pertrans(AggStatePerTrans pertrans, AggState *aggstate, Aggref *aggref,
 
 /* Only PostgreSQL's built-in equality and count use this physical state. */
 bool
-vexec_int2_distinct(const Aggref *agg)
+vexec_integer_distinct(const Aggref *agg, Oid type)
 {
 	return agg->aggfnoid == F_COUNT_ANY && agg->aggkind == AGGKIND_NORMAL &&
 		agg->aggorder == NIL && !agg->aggfilter && list_length(agg->aggargtypes) == 1 &&
-		linitial_oid(agg->aggargtypes) == INT2OID && list_length(agg->aggdistinct) == 1 &&
-		get_opcode(linitial_node(SortGroupClause, agg->aggdistinct)->eqop) == F_INT2EQ;
+		linitial_oid(agg->aggargtypes) == type && list_length(agg->aggdistinct) == 1 &&
+		get_opcode(linitial_node(SortGroupClause, agg->aggdistinct)->eqop) == (type == INT2OID ? F_INT2EQ : F_INT4EQ);
 }
 
 /*
@@ -451,7 +461,7 @@ vexec_int2_distinct(const Aggref *agg)
  * strictness, each transition once however many aggregates share it.
  */
 VexecAggTrans *
-vexec_aggtrans_setup(AggState *aggstate, List *aggs, EState *estate, int *ntrans)
+vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState *estate, int *ntrans)
 {
 	VexecAggTrans *trans = palloc0_array(VexecAggTrans, Max(aggstate->numtrans, 1));
 	ListCell   *l;
@@ -485,7 +495,7 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, EState *estate, int *ntrans
 			elog(ERROR, "vexec: aggregate %d of transition %d out of range",
 				 aggref->aggno, aggref->aggtransno);
 		/* never an answer without the DISTINCT or the ORDER BY asked for */
-		if ((aggref->aggdistinct != NIL && !vexec_int2_distinct(aggref)) || aggref->aggorder != NIL ||
+		if ((aggref->aggdistinct != NIL && !vexec_integer_distinct(aggref, bitmap_range ? INT4OID : INT2OID)) || aggref->aggorder != NIL ||
 			aggref->aggkind != AGGKIND_NORMAL)
 			elog(ERROR, "vexec: VecAgg was given an aggregate with DISTINCT, ORDER BY or WITHIN GROUP");
 		peragg = &aggstate->peragg[aggref->aggno];
@@ -606,6 +616,11 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, EState *estate, int *ntrans
 				}
 			}
 
+			if (bitmap_range)
+			{
+				t->bitmap_min = linitial_int(bitmap_range);
+				t->bitmap_nvalues = lsecond_int(bitmap_range);
+			}
 			t->transno = aggref->aggtransno;
 			t->pertrans = pertrans;
 			t->aggref = aggref;
@@ -855,7 +870,14 @@ void
 vexec_aggtrans_choose(VexecAggTrans *t, AggSplit split, Oid argtype, int32 argtypmod)
 {
 	(void) argtypmod;
-	if (vexec_int2_distinct(t->aggref))
+	if (t->bitmap_nvalues > 0)
+	{
+		if (argtype != (DO_AGGSPLIT_COMBINE(split) ? BYTEAOID : INT4OID))
+			elog(ERROR, "vexec: unexpected bounded distinct input type %u", argtype);
+		set_kind(t, VEXEC_AGG_DISTINCT_INT4_RANGE, "bounded integer distinct bitmap", (t->bitmap_nvalues + 7) / 8);
+		return;
+	}
+	if (vexec_integer_distinct(t->aggref, INT2OID))
 	{
 		if (argtype != (DO_AGGSPLIT_COMBINE(split) ? BYTEAOID : INT2OID))
 			elog(ERROR, "vexec: unexpected bitmap distinct input type %u", argtype);
@@ -1018,6 +1040,8 @@ void
 vexec_aggtrans_name(VexecAggTrans *t, StringInfo buf)
 {
 	appendStringInfoString(buf, t->kindname);
+	if (t->kind == VEXEC_AGG_DISTINCT_INT4_RANGE)
+		appendStringInfo(buf, " (%zu bytes)", t->statesize);
 }
 
 /* ---------------------------------------------------------------------
@@ -1518,6 +1542,23 @@ vexec_aggtrans_advance(VexecAggTrans *t, AggState *aggstate, void *state,
 	{
 		case VEXEC_AGG_FMGR:
 			fmgr_advance(t, aggstate, (AggStatePerGroup) state, args, nulls);
+			break;
+		case VEXEC_AGG_DISTINCT_INT4_RANGE:
+			if (!nulls[0])
+			{
+				if (DO_AGGSPLIT_COMBINE(t->aggref->aggsplit))
+				{
+					bytea	   *partial = DatumGetByteaPP(args[0]);
+					const uint8 *src = (const uint8 *) VARDATA_ANY(partial);
+
+					if (VARSIZE_ANY_EXHDR(partial) != t->statesize)
+						elog(ERROR, "vexec: wrong size for partial integer distinct bitmap");
+					for (Size i = 0; i < t->statesize; i++)
+						((uint8 *) state)[i] |= src[i];
+				}
+				else
+					range_distinct_add(t, state, DatumGetInt32(args[0]));
+			}
 			break;
 		case VEXEC_AGG_DISTINCT_INT2:
 			if (!nulls[0])
@@ -2227,6 +2268,20 @@ vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 		take = vexec_bits_copy(work, called, nrows);
 	drop_nulls(take, nrows, arg);
 
+	if (t->kind == VEXEC_AGG_DISTINCT_INT4_RANGE)
+	{
+		if (!DO_AGGSPLIT_COMBINE(t->aggref->aggsplit) && arg->encoding == VEXEC_FLAT &&
+			arg->shape.layout == VEXEC_FIXED && arg->shape.stride == sizeof(int32) &&
+			arg->shape.width == sizeof(int32))
+		{
+			VEXEC_FOREACH_ROW(take, nrows, i)
+				range_distinct_add(t, STATE(uint8), ((const int32 *) arg->values)[i]);
+		}
+		else
+			batch_by_datum(t, aggstate, work, groups, off, plain, take, nrows, arg);
+		return;
+	}
+
 	if (t->kind == VEXEC_AGG_DISTINCT_INT2)
 	{
 		if (!DO_AGGSPLIT_COMBINE(t->aggref->aggsplit) && arg->encoding == VEXEC_FLAT &&
@@ -2560,6 +2615,19 @@ pg_state(VexecAggTrans *t, AggState *aggstate, void *state, bool internal,
 				*value = pergroup->transValue;
 				*isnull = pergroup->transValueIsNull;
 			}
+			break;
+		case VEXEC_AGG_DISTINCT_INT4_RANGE:
+			*isnull = false;
+			if (DO_AGGSPLIT_SKIPFINAL(t->aggref->aggsplit))
+			{
+				bytea	   *result = palloc(VARHDRSZ + t->statesize);
+
+				SET_VARSIZE(result, VARHDRSZ + t->statesize);
+				memcpy(VARDATA(result), state, t->statesize);
+				*value = PointerGetDatum(result);
+			}
+			else
+				*value = Int64GetDatum(pg_popcount((const char *) state, t->statesize));
 			break;
 		case VEXEC_AGG_DISTINCT_INT2:
 			{
