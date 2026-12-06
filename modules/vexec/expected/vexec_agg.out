@@ -3338,6 +3338,22 @@ DO $$
 DECLARE p json;
 BEGIN
   EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT x,count(DISTINCT g) FROM bitmap_input GROUP BY x' INTO p;
-  IF p::text LIKE '%smallint distinct bitmap%' THEN RAISE EXCEPTION 'bitmap exceeds group budget'; END IF;
+  IF p::text NOT LIKE '%smallint distinct bitmap%' THEN RAISE EXCEPTION 'expected sparse states'; END IF;
+END $$;
+-- Understated NDV admits sparse groups. Most then promote after the table
+-- is full. Interleaving them exercises disk bitmap eviction and readback.
+CREATE TEMP TABLE promote AS SELECT i % 80 AS g,
+  CASE WHEN i % 80 < 10 THEN (i % 80)::smallint ELSE (i / 80 % 100)::smallint END AS x
+  FROM generate_series(0,15999) i;
+ALTER TABLE promote ALTER COLUMN x SET (n_distinct=2);
+ANALYZE promote;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT g,count(DISTINCT x) FROM promote GROUP BY g' INTO p;
+  IF p::text NOT LIKE '%Distinct Bitmaps Spilled%' THEN RAISE EXCEPTION 'expected dense promotions on disk'; END IF;
+  IF (SELECT count(*) FROM (SELECT g,count(DISTINCT x) AS n FROM promote GROUP BY g) q
+      WHERE n = CASE WHEN g < 10 THEN 1 ELSE 100 END) <> 80
+  THEN RAISE EXCEPTION 'spilled distinct counts differ'; END IF;
 END $$;
 ROLLBACK;

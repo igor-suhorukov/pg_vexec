@@ -1246,6 +1246,15 @@ table_memory(VexecAggState *s)
 	return m;
 }
 
+/* Check live allocations on promotion, including the other groups' bitmaps.
+ * Reserve space for one shared disk buffer and BufFile's own buffer. */
+bool
+vexec_agg_bitmap_room(VexecAggState *s)
+{
+	return s->strategy == AGG_PLAIN ||
+		table_memory(s) + 2 * VEXEC_INT2_BITMAP_BYTES + BLCKSZ < s->memlimit;
+}
+
 /*
  * A new group's extra i: the input row's, where PostgreSQL's evaluator has
  * it in slot, else the input batch's `row`; a packed group's that the
@@ -1763,6 +1772,8 @@ vexec_agg_allow_freeze(VexecNode *node)
 static void
 table_reset(VexecAggState *s)
 {
+	for (int i = 0; i < s->ntrans; i++)
+		vexec_agg_bitmap_close(&s->trans[i]);
 	ReScanExprContext(s->aggcontext);	/* AggRegisterCallback()'s run */
 	MemoryContextReset(s->groupcxt);
 	MemoryContextReset(s->hashcxt);
@@ -8817,6 +8828,8 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 	off = 0;
 	for (i = 0; i < s->ntrans; i++)
 	{
+		if (s->trans[i].kind == VEXEC_AGG_DISTINCT_INT2)
+			s->trans[i].bitmap_owner = s;
 		s->trans[i].stateoff = off;
 		off += MAXALIGN(s->trans[i].statesize);
 	}
@@ -8959,6 +8972,8 @@ agg_end(CustomScanState *css)
 
 	device_reset(s);
 	spill_close_all(s);
+	for (int i = 0; i < s->ntrans; i++)
+		vexec_agg_bitmap_close(&s->trans[i]);
 	if (s->aggcontext)
 		ReScanExprContext(s->aggcontext);
 	for (int g = 0; g < 2; g++)
@@ -9192,6 +9207,10 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyList("Group Key", keys, es);
 	}
 	/* VC4: the input in the keys' order, its source's, where the scan says so as it begins */
+	if (es->analyze)
+		for (i = 0; i < s->ntrans; i++)
+			if (s->trans[i].bitmap_disk_groups)
+				ExplainPropertyInteger("Distinct Bitmaps Spilled", NULL, s->trans[i].bitmap_disk_groups, es);
 	if (s->sorted_planned)
 		ExplainPropertyText("Group Order", "the scan's", es);
 	if (s->sorted_planned && es->analyze && node->ran && s->sorted_decided)

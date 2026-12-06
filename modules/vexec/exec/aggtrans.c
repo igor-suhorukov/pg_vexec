@@ -67,6 +67,7 @@
 #include "fmgr.h"
 #include "libpq/pqformat.h"
 #include "miscadmin.h"
+#include "storage/buffile.h"
 #include "parser/parse_agg.h"
 #include "parser/parse_coerce.h"
 #include "utils/acl.h"
@@ -94,6 +95,150 @@
  * The vectorized kinds' states
  * ---------------------------------------------------------------------
  */
+
+/* Sparse partials are arrays of uint16. A dense partial has exactly 8192
+ * bytes, including when read from a worker running the dense-only format. */
+typedef struct Int2Distinct
+{
+	uint64	   *bits;
+	int64		disk_slot;		/* one-based; zero when resident */
+	uint16		nsmall;
+	uint16		small[VEXEC_INT2_INLINE_VALUES];
+} Int2Distinct;
+
+/* A single write-back buffer for groups that promote after the hash memory
+ * budget is exhausted. The file lives as long as this hash partition. */
+typedef struct Int2BitmapFile
+{
+	BufFile	   *file;
+	int64		slots;
+	int64		current;
+	bool		dirty;
+	uint64		words[VEXEC_INT2_BITMAP_BYTES / sizeof(uint64)];
+} Int2BitmapFile;
+
+static void
+bitmap_seek(Int2BitmapFile *f, int64 slot)
+{
+	if (BufFileSeek(f->file, 0, (slot - 1) * (int64) VEXEC_INT2_BITMAP_BYTES, SEEK_SET) != 0)
+		elog(ERROR, "vexec: could not seek to a spilled distinct bitmap");
+}
+
+static uint64 *
+disk_bitmap(VexecAggTrans *t, AggState *aggstate, Int2Distinct *s, bool writing)
+{
+	Int2BitmapFile *f = t->bitmap_file;
+
+	if (!f)
+	{
+		MemoryContext old = MemoryContextSwitchTo(aggstate->hashcontext->ecxt_per_tuple_memory);
+
+		f = t->bitmap_file = palloc0(sizeof(*f));
+		f->file = BufFileCreateTemp(false);
+		MemoryContextSwitchTo(old);
+	}
+	if (!s->disk_slot || s->disk_slot != f->current)
+	{
+		if (f->dirty)
+		{
+			bitmap_seek(f, f->current);
+			BufFileWrite(f->file, f->words, sizeof(f->words));
+		}
+		if (!s->disk_slot)
+		{
+			s->disk_slot = ++f->slots;
+			t->bitmap_disk_groups++;
+			memset(f->words, 0, sizeof(f->words));
+		}
+		else
+		{
+			bitmap_seek(f, s->disk_slot);
+			BufFileReadExact(f->file, f->words, sizeof(f->words));
+		}
+		f->current = s->disk_slot;
+		f->dirty = false;
+	}
+	f->dirty |= writing;
+	return f->words;
+}
+
+void
+vexec_agg_bitmap_close(VexecAggTrans *t)
+{
+	if (t->bitmap_file)
+	{
+		BufFileClose(t->bitmap_file->file);
+		pfree(t->bitmap_file);
+		t->bitmap_file = NULL;
+	}
+}
+
+static uint64 *
+distinct_promote(VexecAggTrans *t, AggState *aggstate, Int2Distinct *s)
+{
+	uint64	   *bits;
+
+	if (s->bits)
+		return s->bits;
+	if (s->disk_slot)
+		return disk_bitmap(t, aggstate, s, true);
+	if (vexec_agg_bitmap_room(t->bitmap_owner))
+		bits = s->bits = MemoryContextAllocZero(aggstate->curaggcontext->ecxt_per_tuple_memory,
+												VEXEC_INT2_BITMAP_BYTES);
+	else
+		bits = disk_bitmap(t, aggstate, s, true);
+	for (int i = 0; i < s->nsmall; i++)
+		vexec_bit_set(bits, s->small[i]);
+	return bits;
+}
+
+static inline void
+distinct_add(VexecAggTrans *t, AggState *aggstate, Int2Distinct *s, uint16 value)
+{
+	if (s->bits)
+	{
+		vexec_bit_set(s->bits, value);
+		return;
+	}
+	if (!s->disk_slot)
+	{
+		for (int i = 0; i < s->nsmall; i++)
+			if (s->small[i] == value)
+				return;
+		if (s->nsmall < VEXEC_INT2_INLINE_VALUES)
+		{
+			s->small[s->nsmall++] = value;
+			return;
+		}
+	}
+	vexec_bit_set(distinct_promote(t, aggstate, s), value);
+}
+
+static void
+distinct_union(VexecAggTrans *t, AggState *aggstate, Int2Distinct *s, bytea *partial)
+{
+	const char *src = VARDATA_ANY(partial);
+	Size		len = VARSIZE_ANY_EXHDR(partial);
+
+	if (len == VEXEC_INT2_BITMAP_BYTES)
+	{
+		unsigned char *dst = (unsigned char *) distinct_promote(t, aggstate, s);
+		for (Size i = 0; i < len; i++)
+			dst[i] |= (unsigned char) src[i];
+	}
+	else
+	{
+		if (len > sizeof(s->small) || len % sizeof(uint16))
+			elog(ERROR, "vexec: invalid partial distinct bitmap size");
+		for (Size i = 0; i < len; i += sizeof(uint16))
+		{
+			uint16		value;
+
+			memcpy(&value, src + i, sizeof(value));
+			distinct_add(t, aggstate, s, value);
+		}
+	}
+}
 
 typedef struct CountState
 {
@@ -714,7 +859,7 @@ vexec_aggtrans_choose(VexecAggTrans *t, AggSplit split, Oid argtype, int32 argty
 	{
 		if (argtype != (DO_AGGSPLIT_COMBINE(split) ? BYTEAOID : INT2OID))
 			elog(ERROR, "vexec: unexpected bitmap distinct input type %u", argtype);
-		set_kind(t, VEXEC_AGG_DISTINCT_INT2, "smallint distinct bitmap", VEXEC_INT2_BITMAP_BYTES);
+		set_kind(t, VEXEC_AGG_DISTINCT_INT2, "smallint distinct bitmap", sizeof(Int2Distinct));
 		return;
 	}
 	if (DO_AGGSPLIT_COMBINE(split))
@@ -1379,17 +1524,10 @@ vexec_aggtrans_advance(VexecAggTrans *t, AggState *aggstate, void *state,
 			{
 				if (DO_AGGSPLIT_COMBINE(t->aggref->aggsplit))
 				{
-					bytea *bits = DatumGetByteaPP(args[0]);
-					const unsigned char *src = (const unsigned char *) VARDATA_ANY(bits);
-					unsigned char *dest = state;
-
-					if (VARSIZE_ANY_EXHDR(bits) != VEXEC_INT2_BITMAP_BYTES)
-						elog(ERROR, "vexec: invalid partial distinct bitmap size");
-					for (int j = 0; j < VEXEC_INT2_BITMAP_BYTES; j++)
-						dest[j] |= src[j];
+					distinct_union(t, aggstate, state, DatumGetByteaPP(args[0]));
 				}
 				else
-					vexec_bit_set((uint64 *) state, (uint16) DatumGetInt16(args[0]));
+					distinct_add(t, aggstate, state, (uint16) DatumGetInt16(args[0]));
 			}
 			break;
 		case VEXEC_AGG_COUNT_STAR:
@@ -2096,7 +2234,7 @@ vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 			arg->shape.width == sizeof(int16))
 		{
 			VEXEC_FOREACH_ROW(take, nrows, i)
-				vexec_bit_set(STATE(uint64), ((const uint16 *) arg->values)[i]);
+				distinct_add(t, aggstate, STATE(Int2Distinct), ((const uint16 *) arg->values)[i]);
 		}
 		else
 			batch_by_datum(t, aggstate, work, groups, off, plain, take, nrows, arg);
@@ -2424,18 +2562,24 @@ pg_state(VexecAggTrans *t, AggState *aggstate, void *state, bool internal,
 			}
 			break;
 		case VEXEC_AGG_DISTINCT_INT2:
-			*isnull = false;
-			if (DO_AGGSPLIT_SKIPFINAL(t->aggref->aggsplit))
 			{
-				bytea *result = palloc(VARHDRSZ + VEXEC_INT2_BITMAP_BYTES);
+				Int2Distinct *set = state;
+				uint64	   *bits = set->disk_slot ? disk_bitmap(t, aggstate, set, false) : set->bits;
 
-				SET_VARSIZE(result, VARHDRSZ + VEXEC_INT2_BITMAP_BYTES);
-				memcpy(VARDATA(result), state, VEXEC_INT2_BITMAP_BYTES);
-				*value = PointerGetDatum(result);
+				*isnull = false;
+				if (DO_AGGSPLIT_SKIPFINAL(t->aggref->aggsplit))
+				{
+					Size		len = bits ? VEXEC_INT2_BITMAP_BYTES : set->nsmall * sizeof(uint16);
+					bytea	   *result = palloc(VARHDRSZ + len);
+
+					SET_VARSIZE(result, VARHDRSZ + len);
+					memcpy(VARDATA(result), bits ? (void *) bits : (void *) set->small, len);
+					*value = PointerGetDatum(result);
+				}
+				else
+					*value = Int64GetDatum(bits ? pg_popcount((const char *) bits, VEXEC_INT2_BITMAP_BYTES) : set->nsmall);
+				break;
 			}
-			else
-				*value = Int64GetDatum(pg_popcount(state, VEXEC_INT2_BITMAP_BYTES));
-			break;
 		case VEXEC_AGG_COUNT_STAR:
 		case VEXEC_AGG_COUNT:
 		case VEXEC_AGG_COMBINE_COUNT:

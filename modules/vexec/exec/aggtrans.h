@@ -123,6 +123,11 @@ typedef struct VexecAggTrans
 								 * combine function's place it takes, is not
 								 * its (vexec_aggtrans_device_aggs()) */
 
+	/* The owner's memory limit also applies to distinct states that grow. */
+	struct VexecAggState *bitmap_owner;
+	struct Int2BitmapFile *bitmap_file;
+	int64		bitmap_disk_groups;
+
 	/* its state in a group */
 	Size		stateoff;
 	Size		statesize;
@@ -153,6 +158,9 @@ extern VexecAggTrans *vexec_aggtrans_setup(AggState *aggstate, List *aggs,
 										   EState *estate, int *ntrans);
 
 #define VEXEC_INT2_BITMAP_BYTES (65536 / 8)
+#define VEXEC_INT2_INLINE_VALUES 16
+extern bool vexec_agg_bitmap_room(struct VexecAggState *s);
+extern void vexec_agg_bitmap_close(VexecAggTrans *t);
 extern bool vexec_int2_distinct(const Aggref *agg);
 
 /* A kind for the transition, from its function and its argument's type. */

@@ -2538,7 +2538,7 @@ device_split_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_r
  * workers, so the final stage unions the sets before counting. */
 static Path *
 bitmap_stage(PlannerInfo *root, RelOptInfo *rel, Path *input, PathTarget *target,
-			 AggSplit split, List *keys, List *having, double groups)
+			 AggSplit split, List *keys, List *having, double groups, int bytes)
 {
 	AggPathInfo info = {0};
 	AggClauseCosts costs = {0};
@@ -2555,8 +2555,7 @@ bitmap_stage(PlannerInfo *root, RelOptInfo *rel, Path *input, PathTarget *target
 	row = create_agg_path(root, rel, input, target, info.strategy, split, keys, having, &costs, groups);
 	vexec_cost_agg(root, &row->path, input, vexec_is_vector_path(input),
 				   list_length(keys), 0, 1, groups, &cost);
-	/* Touch the group's bitmap at initialization and at finalization. */
-	cost.total += groups * (VEXEC_INT2_BITMAP_BYTES / 64) * cpu_operator_cost;
+	cost.total += groups * Max(1, bytes / 64) * cpu_operator_cost;
 	return agg_path(root, rel, input, target, &info, &cost);
 }
 
@@ -2571,15 +2570,23 @@ bitmap_distinct_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 	Path *partial, *gather;
 	ListCell *lc;
 	double gathered;
+	double distinct;
+	int bytes;
 
 	if (!vexec_int2_distinct(d) || list_length(as->aggrefs) != 1 || as->extras)
 		return NIL;
 	/* HAVING can reduce output rows without reducing the number of states. */
 	if (keys && having)
 		groups = estimate_num_groups(root, as->groupexprs, input->rows, NULL, NULL);
-	if (groups * (VEXEC_INT2_BITMAP_BYTES + 128) > get_hash_memory_limit())
+	/* Both the argument's domain and the rows per group bound the estimate.
+	 * Unexpected promotions are checked against the runtime budget. */
+	distinct = estimate_num_groups(root, list_make1(linitial_node(TargetEntry, d->args)->expr),
+								   input->rows, NULL, NULL);
+	distinct = Min(distinct, input->rows / Max(groups, 1.0));
+	bytes = distinct <= VEXEC_INT2_INLINE_VALUES ? sizeof(uint16) * VEXEC_INT2_INLINE_VALUES : VEXEC_INT2_BITMAP_BYTES;
+	if (groups * (bytes + 128) > get_hash_memory_limit())
 		return NIL;
-	paths = list_make1(bitmap_stage(root, rel, input, target, AGGSPLIT_SIMPLE, keys, having, groups));
+	paths = list_make1(bitmap_stage(root, rel, input, target, AGGSPLIT_SIMPLE, keys, having, groups, bytes));
 	if (!rel->consider_parallel || !input_rel->partial_pathlist)
 		return paths;
 	input = linitial(input_rel->partial_pathlist);
@@ -2595,12 +2602,12 @@ bitmap_distinct_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 	pa->aggtype = BYTEAOID;
 	add_column_to_pathtarget(partial_target, (Expr *) pa, 0);
 	set_pathtarget_cost_width(root, partial_target);
-	partial_target->width += VEXEC_INT2_BITMAP_BYTES;
+	partial_target->width += bytes;
 	partial = bitmap_stage(root, rel, input, partial_target, AGGSPLIT_INITIAL_SERIAL, keys, NIL,
-						   Min(groups, input->rows));
+						   Min(groups, input->rows), bytes);
 	gathered = partial->rows * vexec_parallel_divisor(input);
 	gather = (Path *) create_gather_path(root, rel, partial, partial_target, NULL, &gathered);
-	return lappend(paths, bitmap_stage(root, rel, gather, target, AGGSPLIT_FINAL_DESERIAL, keys, having, groups));
+	return lappend(paths, bitmap_stage(root, rel, gather, target, AGGSPLIT_FINAL_DESERIAL, keys, having, groups, bytes));
 }
 
 /*
