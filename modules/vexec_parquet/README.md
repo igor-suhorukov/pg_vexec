@@ -53,7 +53,7 @@ Arrow's:
 | begin/next/retain/release/rescan/end | ClickHouse's columns cut into batches | Arrow's arrays cut into batches of `max_rows`, each column pointing into Arrow's buffers where vexec's layout is Arrow's (FIXED, SCALED, OFFSETS, VIEW), the rest converted |
 | units | ClickHouse's parts and granules | row groups, from the listing a scan takes as it begins; a parallel scan's shared by an atomic counter |
 | `estimate`, `estimate_ex` | parts' rows and bytes | row groups' rows and the spec's columns' compressed bytes, in the units its quals keep |
-| `aggregate` | part statistics | count(*), count, min and max from a row group's statistics, where exact and no row of it is deleted |
+| `aggregate` | part statistics | count(*) from the row-group count less snapshot-visible deletions. Column counts and extrema use exact statistics from intact row groups |
 | `set_keys`, `set_join_keys` | granule pruning | row groups whose min/max no key meets passed over |
 | steps (`next_rest`) | columns in steps | a later step's columns read for a batch only where a row is left |
 | `fetch_columns`, `estimate_ex`'s `fetch` | a fetch's columns decoded alone (VC16), a row read where it lies (VC34) | a fetch's named columns alone, each from the data page holding its row -- found by the offset index, or by the pages' headers -- that page kept for the next fetch in it; priced as a page of each column |

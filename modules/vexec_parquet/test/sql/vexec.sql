@@ -20,6 +20,16 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT grp, count(*), sum(amount) FROM facts GROUP 
 -- count, min and max asked of the source, which answers from its files'
 -- statistics for the units no row of which is deleted
 EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*), min(id), max(day) FROM facts;
+-- The row count includes the replacement row and excludes the deleted originals.
+DO $$
+DECLARE p jsonb;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather = 0;
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT count(*) FROM facts' INTO p;
+  IF (SELECT count(*) FROM facts) <> 99989 OR
+     NOT jsonb_path_exists(p, '$.**."Rows From Statistics" ? (@ == 99989)')
+  THEN RAISE EXCEPTION 'expected snapshot-visible rows from statistics'; END IF;
+END $$;
 -- a text's minimum and maximum too, under C's collation, which orders it as
 -- its statistics do (pg_vector_executor.md §3.36, "Universal?"): the planner
 -- priced them answered, and VecAgg asked the source none, reading every unit

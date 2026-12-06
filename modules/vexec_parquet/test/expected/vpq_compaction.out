@@ -65,3 +65,26 @@ files|live_rows|dead_rows
     0|        0|        0
 (1 row)
 
+
+starting permutation: snapshot erase newcount oldcount release
+step snapshot: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT * FROM compact_iso ORDER BY id;
+id
+--
+ 1
+ 2
+(2 rows)
+
+step erase: DELETE FROM compact_iso;
+step newcount: SET vexec.mode=force; SELECT count(*) FROM compact_iso;
+count
+-----
+    0
+(1 row)
+
+step oldcount: SET LOCAL vexec.mode=force; SELECT count(*) FROM compact_iso;
+count
+-----
+    2
+(1 row)
+
+step release: COMMIT;

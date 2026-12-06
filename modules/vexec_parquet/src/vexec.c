@@ -47,8 +47,8 @@
  *	  written over by the next batch; a retained one keeps them and the
  *	  unit's columns until released.
  *
- *	  aggregate() answers a unit from its statistics -- count(*), count, min
- *	  and max where they are exact and no row of it is deleted; estimate()
+ *	  aggregate() subtracts snapshot-visible deletions for count(*). It
+ *	  answers column counts and extrema from exact stats of intact units. estimate()
  *	  and estimate_ex() price the spec's columns' bytes in the units its
  *	  quals keep, and a fetch by TID as a data page of each column (scan.c's
  *	  point reads); fetch_columns() names the columns such a fetch reads.
@@ -2049,7 +2049,7 @@ estimate_units(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, dou
 	VpqTable   *t = vpq_table(rel);
 	VpqListing *l = vpq_listing(rel, t, snapshot);
 	VpqPruner  *pruner = vpq_pruner_make(t, spec->quals, spec->nkeys, spec->keys);
-	bool		all_exact = !l->any_dead;
+	bool		all_exact = !l->any_dead || spec->ncolumns == 0;
 
 	*rows = *bytes = *units = 0;
 	PG_TRY();
@@ -2194,7 +2194,7 @@ src_fetch_columns(Relation rel, TupleTableSlot *slot, int n, const AttrNumber *a
  * passed over as read; false leaves the unit to next()
  */
 static bool
-answer_from_stats(SrcState *st, VpqFileEntry *f, int rg, const VexecSourceAgg *req,
+answer_from_stats(SrcState *st, VpqFileEntry *f, int rg, int ndead, const VexecSourceAgg *req,
 				  VexecSourceAggAnswer *answer)
 {
 	VpqTable   *t = st->t;
@@ -2204,11 +2204,11 @@ answer_from_stats(SrcState *st, VpqFileEntry *f, int rg, const VexecSourceAgg *r
 
 	if (req->kind == VEXEC_SRC_AGG_ROWS)
 	{
-		answer->value = Int64GetDatum(rows);
+		answer->value = Int64GetDatum(rows - ndead);
 		answer->isnull = false;
 		return true;
 	}
-	if (req->attnum < 1 || req->attnum > t->natts)
+	if (ndead || req->attnum < 1 || req->attnum > t->natts)
 		return false;
 	col = &t->cols[req->attnum - 1];
 	if (col->kind == VPQ_K_DROPPED)
@@ -2273,6 +2273,7 @@ src_aggregate(void *arg, int nreqs, const VexecSourceAgg *reqs, VexecSourceAggAn
 	VpqUnitRef *ref;
 	VpqFileEntry *f;
 	bool		ok = true;
+	int			ndead = 0;
 	int64		lo;
 	int64		hi;
 
@@ -2290,18 +2291,16 @@ src_aggregate(void *arg, int nreqs, const VexecSourceAgg *reqs, VexecSourceAggAn
 		begin_unit_rows(st, unit, lo, hi, false);
 		return false;
 	}
-	if (st->listing->any_dead)
-	{
-		int			n;
-		uint64		first = f->first_rowid + (uint64) f->unit_first[ref->rg];
-
-		(void) vpq_scan_dead_rows(st->scan, f, first, first + (uint64) f->unit_rows[ref->rg] - 1, &n);
-		ok = n == 0;
-	}
 	MemoryContextReset(st->answer_cxt);
 	old = MemoryContextSwitchTo(st->answer_cxt);
+	if (st->listing->any_dead)
+	{
+		uint64		first = f->first_rowid + (uint64) f->unit_first[ref->rg];
+
+		(void) vpq_scan_dead_rows(st->scan, f, first, first + (uint64) f->unit_rows[ref->rg] - 1, &ndead);
+	}
 	for (int i = 0; i < nreqs && ok; i++)
-		ok = answer_from_stats(st, f, ref->rg, &reqs[i], &answers[i]);
+		ok = answer_from_stats(st, f, ref->rg, ndead, &reqs[i], &answers[i]);
 	MemoryContextSwitchTo(old);
 	if (!ok)
 	{
@@ -2309,7 +2308,7 @@ src_aggregate(void *arg, int nreqs, const VexecSourceAgg *reqs, VexecSourceAggAn
 		begin_unit(st, unit);
 		return false;
 	}
-	*nrows = f->unit_rows[ref->rg];
+	*nrows = f->unit_rows[ref->rg] - ndead;
 	if (pgstat_should_count_relation(st->rel))
 		st->rel->pgstat_info->counts.tuples_returned += *nrows;
 	return true;
