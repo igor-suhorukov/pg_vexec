@@ -1218,3 +1218,40 @@ BEGIN
   END IF;
 END $$;
 ROLLBACK;
+-- Direct addressing is selected using the complete build-side keys. Preserve
+-- join filters and NULLs, and fall back on duplicates and int64 range overflow.
+BEGIN;
+SET LOCAL vexec.mode=off;
+SET LOCAL max_parallel_workers_per_gather=0;
+SET LOCAL enable_mergejoin=off;
+SET LOCAL enable_nestloop=off;
+CREATE TEMP TABLE direct_dim(k bigint, v int);
+INSERT INTO direct_dim SELECT i, i::int FROM generate_series(-512,512) i WHERE i % 11 <> 0;
+INSERT INTO direct_dim VALUES (NULL, 0);
+CREATE TEMP TABLE direct_fact AS SELECT i, NULLIF(i % 1200 - 600,0)::int AS k FROM generate_series(1,40000) i;
+ANALYZE direct_dim;
+ANALYZE direct_fact;
+CREATE TEMP VIEW direct_pairs AS SELECT f.i,d.v FROM direct_fact f JOIN direct_dim d
+  ON f.k=d.k AND (d.v+f.i)%7<>0;
+DO $$
+DECLARE p json;
+BEGIN
+  FOR trial IN 1..3 LOOP
+    SET LOCAL vexec.mode=off;
+    CREATE TEMP TABLE direct_ref AS TABLE direct_pairs;
+    SET LOCAL vexec.mode=force;
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) TABLE direct_pairs' INTO p;
+    IF (p::text LIKE '%Direct Integer Slots%') <> (trial=1)
+    THEN RAISE EXCEPTION 'unexpected direct lookup strategy in trial %',trial; END IF;
+    IF EXISTS ((TABLE direct_pairs EXCEPT ALL TABLE direct_ref)
+      UNION ALL (TABLE direct_ref EXCEPT ALL TABLE direct_pairs))
+    THEN RAISE EXCEPTION 'integer join rows differ in trial %',trial; END IF;
+    DROP TABLE direct_ref;
+    IF trial=1 THEN INSERT INTO direct_dim VALUES (-1,12345);
+    ELSIF trial=2 THEN
+      DELETE FROM direct_dim WHERE v=12345;
+      INSERT INTO direct_dim VALUES ('-9223372036854775808',1),('9223372036854775807',2);
+    END IF;
+  END LOOP;
+END $$;
+ROLLBACK;

@@ -388,6 +388,8 @@ typedef struct HjState
 	int			nchunks;
 	int			maxchunks;
 	int64		nrows;			/* rows in the table */
+	int64		dense_min;		/* first integer represented in heads */
+	uint64		dense_width;	/* nonzero for a direct-address table */
 	uint32	   *heads;			/* per bucket: its first row, rid + 1 */
 	uint32		mask;
 	bool		built;			/* the table is made: PostgreSQL's
@@ -1056,12 +1058,14 @@ batch_keys(HjState *s, HjSide *side, HjBatch *hb)
 
 				key_from_datum(key, sidx, d, kv, hb->keycxt, false);
 			}
-			hb->hashes[r] = pg_rotate_left32(hb->hashes[r], 1) ^ key_hash(key, sidx, kv);
+			if (!s->dense_width)
+				hb->hashes[r] = pg_rotate_left32(hb->hashes[r], 1) ^ key_hash(key, sidx, kv);
 		}
 	}
-	for (int r = vexec_bits_next(clean, n, 0); r >= 0; r = vexec_bits_next(clean, n, r + 1))
-		if (!vexec_bit(hb->nullkey, r))
-			hb->hashes[r] = murmurhash32(hb->hashes[r]);
+	if (!s->dense_width)
+		for (int r = vexec_bits_next(clean, n, 0); r >= 0; r = vexec_bits_next(clean, n, r + 1))
+			if (!vexec_bit(hb->nullkey, r))
+				hb->hashes[r] = murmurhash32(hb->hashes[r]);
 	pfree(cols);
 }
 
@@ -1096,7 +1100,8 @@ row_keys(HjState *s, HjSide *side, HjKeyVal *kv, uint32 *hash, MemoryContext cxt
 			return false;
 		}
 		key_from_datum(&s->keys[k], side->sidx, d, &kv[k], cxt, true);
-		h = pg_rotate_left32(h, 1) ^ key_hash(&s->keys[k], side->sidx, &kv[k]);
+		if (!s->dense_width)
+			h = pg_rotate_left32(h, 1) ^ key_hash(&s->keys[k], side->sidx, &kv[k]);
 	}
 	ResetExprContext(econtext);
 	*hash = murmurhash32(h);
@@ -1787,12 +1792,71 @@ table_add(HjState *s, HjBatch *hb, const int *rows, int n)
 	}
 }
 
+/* Private, in-memory inner joins only. Inspect the complete build before
+ * exposing the table; a sparse range or duplicate uses the ordinary chains. */
+static bool
+table_link_dense(HjState *s)
+{
+	int64 lo = PG_INT64_MAX, hi = PG_INT64_MIN;
+	uint64 span, width;
+	uint32 *slots;
+
+	if (s->jointype != JOIN_INNER || !s->simple || s->nkeys != 1 ||
+		s->keys[0].kind != HJ_KEY_INT || s->dev || s->shared || s->spilled || !s->nrows)
+		return false;
+	for (int c = 0; c < s->nchunks; c++)
+	{
+		HjChunk *ch = s->chunks[c];
+
+		for (int r = 0; r < ch->nrows; r++)
+		{
+			int64 v = ch->keys[r].u.i;
+
+			lo = Min(lo, v);
+			hi = Max(hi, v);
+		}
+	}
+	span = (uint64) hi - (uint64) lo;
+	if (span >= (uint64) s->nrows * 2 || span < (uint64) s->nrows - 1)
+		return false;
+	width = span + 1;
+	if (width > MaxAllocSize / sizeof(uint32) ||
+		table_memory(s) + width * sizeof(uint32) > s->memlimit)
+		return false;
+	slots = MemoryContextAllocZero(s->tablecxt, width * sizeof(uint32));
+	for (int c = 0; c < s->nchunks; c++)
+	{
+		HjChunk *ch = s->chunks[c];
+
+		for (int r = 0; r < ch->nrows; r++)
+		{
+			uint64 index = (uint64) ch->keys[r].u.i - (uint64) lo;
+
+			if (slots[index])
+			{
+				pfree(slots);
+				return false;
+			}
+			slots[index] = (((uint32) c << HJ_CHUNK_SHIFT) | (uint32) r) + 1;
+		}
+	}
+	s->heads = slots;
+	s->dense_min = lo;
+	s->dense_width = width;
+	return true;
+}
+
 /* The buckets over the table's rows: each one's rows, the last first. */
 static void
 table_link(HjState *s)
 {
 	uint64		nb = table_buckets(s->nrows);
 
+	if (table_link_dense(s))
+	{
+		(void) table_memory(s);
+		return;
+	}
 	s->heads = MemoryContextAllocExtended(s->tablecxt, sizeof(uint32) * nb,
 										  MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
 	s->mask = (uint32) (nb - 1);
@@ -1822,6 +1886,7 @@ table_reset(HjState *s)
 	s->maxchunks = 0;
 	s->nrows = 0;
 	s->heads = NULL;
+	s->dense_width = 0;
 	s->mask = 0;
 	for (int i = 0; i < s->side[1].ncols; i++)
 		s->store_uniform[i] = true;
@@ -4186,6 +4251,12 @@ probe_round(HjState *s)
 				s->dev->skip = 0;
 				s->inprog_next = 1;
 			}
+			else if (s->dense_width)
+			{
+				uint64 index = (uint64) ob->keys[row].u.i - (uint64) s->dense_min;
+
+				s->inprog_next = index < s->dense_width ? s->heads[index] : 0;
+			}
 			else
 			{
 				probe_ahead(s, ob, row);
@@ -4234,6 +4305,12 @@ probe_round(HjState *s)
 				}
 				s->dev->pi++;
 				s->dev->taken++;
+				st = s->nl1 == 0 ? HJ_C_MATCH : HJ_C_EVAL;
+			}
+			else if (s->dense_width)
+			{
+				rid = s->inprog_next - 1;
+				s->inprog_next = 0;
 				st = s->nl1 == 0 ? HJ_C_MATCH : HJ_C_EVAL;
 			}
 			else
@@ -5274,6 +5351,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		if (s->nl1 > 0)
 			ExplainPropertyInteger("Rows Removed by Join Filter", NULL, s->join_filtered, es);
 		ExplainPropertyInteger("Inner Rows", NULL, s->inner_rows, es);
+		if (s->dense_width)
+			ExplainPropertyUInteger("Direct Integer Slots", NULL, s->dense_width, es);
 		if (s->shared_rows > 0)
 			ExplainPropertyInteger("Shared Table Rows", NULL, s->shared_rows, es);
 		ExplainPropertyInteger("Memory Usage", "kB", (int64) ((s->peak_memory + 1023) / 1024), es);
