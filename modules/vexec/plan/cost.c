@@ -234,7 +234,6 @@ vexec_cost_hashjoin(PlannerInfo *root, Path *rowpath, Path *outer, Path *inner,
 	Cost		save_run;
 
 	(void) root;
-	(void) nclauses;
 	memset(cost, 0, sizeof(VexecCost));
 	cost->row_startup = rowpath->startup_cost;
 	cost->row_total = rowpath->total_cost;
@@ -252,6 +251,22 @@ vexec_cost_hashjoin(PlannerInfo *root, Path *rowpath, Path *outer, Path *inner,
 	cost->startup = rowpath->startup_cost - save_startup + vexec_batch_setup_cost + conv_inner;
 	cost->total = rowpath->total_cost - save_startup - save_run + vexec_batch_setup_cost +
 		cost->convert_in + cost->rowout;
+	/* PostgreSQL priced its own hash table. When that fits but the vector
+	 * table does not, grace partitioning writes and reads both inputs.
+	 * A private parallel build takes the full inner in every worker. */
+	if (IsA(rowpath, HashPath) && ((HashPath *) rowpath)->num_batches == 1 &&
+		vexec_hash_build_bytes(inner->rows, inner->pathtarget->width,
+							   list_length(inner->pathtarget->exprs), nclauses) > get_hash_memory_limit())
+	{
+		double build_pages = ceil(inner->rows * (inner->pathtarget->width +
+												SizeofMinimalTupleHeader + sizeof(uint32)) / BLCKSZ);
+		double probe_pages = ceil(outer->rows * (outer->pathtarget->width +
+													SizeofMinimalTupleHeader + sizeof(uint32)) / BLCKSZ);
+
+		cost->startup += seq_page_cost * (build_pages + probe_pages);
+		cost->total += 2 * seq_page_cost * (build_pages + probe_pages);
+	}
+
 }
 
 /*

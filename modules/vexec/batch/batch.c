@@ -31,18 +31,34 @@
  * header and the types live in parent; everything else in the batch's own
  * context, which a reset empties.
  */
-VexecBatch *
-vexec_batch_create(MemoryContext parent, int ncols, VexecType *const *types)
+static VexecBatch *
+batch_create(MemoryContext parent, int ncols, VexecType *const *types, bool compact)
 {
 	VexecBatch *batch;
 
 	batch = MemoryContextAllocZero(parent, sizeof(VexecBatch));
-	batch->mcxt = AllocSetContextCreate(parent, "vexec batch", ALLOCSET_DEFAULT_SIZES);
+	batch->mcxt = compact ?
+		AllocSetContextCreate(parent, "vexec stored batch", ALLOCSET_SMALL_SIZES) :
+		AllocSetContextCreate(parent, "vexec batch", ALLOCSET_DEFAULT_SIZES);
 	batch->ncols = ncols;
 	batch->types = MemoryContextAlloc(parent, sizeof(VexecType *) * Max(ncols, 1));
 	memcpy(batch->types, types, sizeof(VexecType *) * ncols);
 	vexec_batch_reset(batch);
 	return batch;
+}
+
+VexecBatch *
+vexec_batch_create(MemoryContext parent, int ncols, VexecType *const *types)
+{
+	return batch_create(parent, ncols, types, false);
+}
+
+/* Hundreds of fixed-size hash chunks live at once. A small AllocSet gives
+ * their aligned column buffers dedicated, close-fitting allocations. */
+VexecBatch *
+vexec_batch_create_compact(MemoryContext parent, int ncols, VexecType *const *types)
+{
+	return batch_create(parent, ncols, types, true);
 }
 
 static void *

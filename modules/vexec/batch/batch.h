@@ -322,6 +322,7 @@ extern VEXEC_API const char *vexec_type_class_name(int tclass);
 /* batch.c */
 extern VEXEC_API VexecBatch *vexec_batch_create(MemoryContext parent, int ncols,
 													 VexecType *const *types);
+extern VexecBatch *vexec_batch_create_compact(MemoryContext parent, int ncols, VexecType *const *types);
 extern VEXEC_API void vexec_batch_reset(VexecBatch *batch);
 extern VEXEC_API VexecBatch *vexec_batch_clone(MemoryContext mcxt, const VexecBatch *src,
 												  const uint64 *defined);

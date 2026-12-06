@@ -1198,3 +1198,23 @@ BEGIN
   IF n IS DISTINCT FROM 0 THEN RAISE EXCEPTION 'empty frequency count differs'; END IF;
 END $$;
 ROLLBACK;
+-- Narrow routing IDs and payloads should fit a private 8 MB hash table.
+BEGIN;
+SET LOCAL work_mem = '4MB';
+SET LOCAL hash_mem_multiplier = 2;
+SET LOCAL max_parallel_workers_per_gather = 0;
+SET LOCAL vexec.mode = force;
+CREATE TEMP TABLE route_build AS SELECT i AS id, i::real AS units FROM generate_series(1,145000) i;
+CREATE TEMP TABLE route_probe AS SELECT i AS id FROM generate_series(1,160000) i;
+ANALYZE route_build;
+ANALYZE route_probe;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT p.id,b.units FROM route_probe p JOIN route_build b USING (id)' INTO p;
+  IF NOT jsonb_path_exists(p, '$.**."Custom Plan Provider" ? (@ == "VecHashJoin")')
+     OR jsonb_path_exists(p, '$.**."Spilled Partitions" ? (@ > 0)') THEN
+    RAISE EXCEPTION 'expected an in-memory routing hash join';
+  END IF;
+END $$;
+ROLLBACK;

@@ -1035,7 +1035,7 @@ EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
    Inner Input: batches
    Keys Lent to Outer Scan: range and bitmap
    Inner Rows: 25
-   Memory Usage: 129 kB
+   Memory Usage: 110 kB
    Rounds: 1
    ->  Vec Seq Scan on public.src s (actual rows=25.00 loops=1)
          Output: s.a, s.c
@@ -1164,7 +1164,7 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
            ->  Vec Hash Join (actual rows=16.00 loops=3)
                  Hash Cond: (s.a = d.k)
                  Inner Rows: 48
-                 Memory Usage: 57 kB
+                 Memory Usage: 38 kB
                  ->  Vec Seq Scan on src s (actual rows=24.00 loops=2)
                        Rows Removed by Join Keys: 1952
                        Join Keys Given to Source: 2

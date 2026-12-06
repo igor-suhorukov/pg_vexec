@@ -101,6 +101,8 @@
  */
 #include "postgres.h"
 
+#include <math.h>
+
 #include "access/detoast.h"
 #include "access/htup_details.h"
 #include "access/parallel.h"
@@ -1546,6 +1548,24 @@ table_buckets(int64 n)
 	return b;
 }
 
+/* Estimate the private table in the executor's units: fixed-size chunks,
+ * normalized keys, column buffers, match bits, links and power-of-two
+ * buckets. A width estimate can miss toasted values or skew. The executor
+ * still measures allocated bytes before deciding to spill. */
+double
+vexec_hash_build_bytes(double rows, int width, int ncols, int nkeys)
+{
+	double chunks = ceil(rows / HJ_CHUNK_ROWS);
+	double per_chunk = HJ_CHUNK_ROWS * ((double) width + 2 * sizeof(uint32) +
+										Max(nkeys, 1) * sizeof(HjKeyVal)) +
+		VEXEC_WORDS(HJ_CHUNK_ROWS) * sizeof(uint64) + sizeof(HjChunk) +
+		sizeof(VexecBatch) + ALLOCSET_SMALL_INITSIZE +
+		ncols * (sizeof(VexecVec) + VEXEC_ALIGN);
+
+	return chunks * per_chunk +
+		table_buckets((int64) Min(rows, (double) PG_INT32_MAX)) * sizeof(uint32);
+}
+
 /* Past the memory the table may hold, the buckets it will need counted. */
 static bool
 table_full(HjState *s)
@@ -1561,7 +1581,7 @@ chunk_new(HjState *s)
 	MemoryContext old = MemoryContextSwitchTo(s->tablecxt);
 	HjChunk    *ch = palloc0(sizeof(HjChunk));
 
-	ch->batch = vexec_batch_create(s->tablecxt, in->ncols, in->types);
+	ch->batch = vexec_batch_create_compact(s->tablecxt, in->ncols, in->types);
 	for (int i = 0; i < in->ncols; i++)
 	{
 		VexecVec   *v = &ch->batch->cols[i];
