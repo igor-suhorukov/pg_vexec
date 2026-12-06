@@ -147,3 +147,25 @@ BEGIN
   THEN RAISE EXCEPTION 'Hive row identity changed'; END IF;
 END $$;
 DROP TABLE hive_root;
+-- Dictionary pages can back an ordinary string field. Group codes restart
+-- in each row group; an unencoded high-cardinality column stays flat.
+SELECT :'data' || '/categories.parquet' AS categories_file \gset
+CREATE TABLE categories(id bigint, category text, url text) USING vexec_parquet WITH (location = :'categories_file');
+SET vexec.mode = off;
+CREATE TEMP TABLE category_ref AS SELECT category, count(*) AS n, sum(id) AS ids FROM categories GROUP BY 1;
+SET vexec.mode = force;
+SET vexec.batch_varlena_layout = offsets;
+SET max_parallel_workers_per_gather = 0;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) SELECT id FROM categories WHERE category LIKE ''cat1%''' INTO p;
+  IF p::text NOT LIKE '%Batches With Dictionaries%' THEN RAISE EXCEPTION 'expected physical dictionary'; END IF;
+  IF EXISTS (WITH got AS (SELECT category,count(*),sum(id) FROM categories GROUP BY 1)
+    (TABLE got EXCEPT ALL TABLE category_ref) UNION ALL (TABLE category_ref EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'dictionary groups differ'; END IF;
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) SELECT id FROM categories WHERE url LIKE ''url/00005%''' INTO p;
+  IF p::text LIKE '%Batches With Dictionaries%' THEN RAISE EXCEPTION 'plain pages became dictionary batches'; END IF;
+END $$;
+RESET vexec.batch_varlena_layout;
+DROP TABLE categories;

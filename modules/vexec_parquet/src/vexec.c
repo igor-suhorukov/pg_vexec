@@ -411,9 +411,30 @@ open_reader(SrcState *st)
 	VpqFileEntry *f = &st->listing->files[st->file];
 	const char *index = NULL;
 	Size		len = 0;
+	bool	   *dictionaries = NULL;
 
 	if (st->reader != NULL)
 		return;
+
+	if (st->allow_dict)
+	{
+		for (int i = 0; i < st->ncols; i++)
+		{
+			VpqReadCol *rc = &st->rcols[i];
+			VpqColumn *col = rc->col;
+
+			/* Late payloads retain their page-index and selection-aware reads. */
+			if (st->col_step[i] == 0 && st->want[i] == VEXEC_OFFSETS &&
+				rc->mode == VPQ_RM_STRING && rc->ftype.id == VPQ_T_STRING &&
+				col->kind == VPQ_K_TEXT && GetDatabaseEncoding() == PG_UTF8 &&
+				(col->basetype != VARCHAROID || col->typmod < 0))
+			{
+				if (!dictionaries)
+					dictionaries = palloc0(sizeof(bool) * vpq_file_columns(st->handle));
+				dictionaries[rc->fcol] = true;
+			}
+		}
+	}
 	if (vpq_enable_projected_footers && f->mtime >= 0 && !vpq_file_has_footer(st->handle))
 		index = vpq_file_index_get(f, &len);
 	if (index != NULL)
@@ -424,13 +445,17 @@ open_reader(SrcState *st)
 		for (int s = 0; s < st->nsteps; s++)
 			for (int c = 0; c < st->step_nfcols[s]; c++)
 				cols[n++] = st->step_fcols[s][c];
-		VPQ_CHECK(vpq_reader_open_cols(st->handle, NULL, cols, n, index, len, &st->reader),
+		VPQ_CHECK(vpq_reader_open_cols(st->handle, dictionaries, cols, n, index, len, &st->reader),
 				  psprintf("opening \"%s\"", f->path));
 		pfree(cols);
 		pfree((char *) index);
+		if (dictionaries)
+			pfree(dictionaries);
 		return;
 	}
-	VPQ_CHECK(vpq_reader_open(st->handle, NULL, &st->reader), psprintf("opening \"%s\"", f->path));
+	VPQ_CHECK(vpq_reader_open(st->handle, dictionaries, &st->reader), psprintf("opening \"%s\"", f->path));
+	if (dictionaries)
+		pfree(dictionaries);
 	if (vpq_enable_projected_footers && f->mtime >= 0)
 		vpq_file_index_keep(f, st->handle);
 }
@@ -1271,9 +1296,8 @@ mark_text(SrcState *st)
  * array, upos their place in the unit
  */
 static bool
-strings_as_they_lie(SrcState *st, int i, const vpq_array *a, int64 pos, int64 upos, int n)
+strings_as_they_lie(SrcState *st, int i, VpqReadCol *rc, const vpq_array *a, int64 pos, int64 upos, int n)
 {
-	VpqReadCol *rc = &st->rcols[i];
 	VpqColumn  *col = rc->col;
 
 	if (rc->own)
@@ -1383,6 +1407,7 @@ src_dictionary_id(void *state, int column)
 static void
 fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 {
+	VpqReadCol decoded;
 	VpqReadCol *rc = &st->rcols[i];
 	VpqColumn  *col = rc->col;
 	VexecColumn *vc = &out->columns[i];
@@ -1406,6 +1431,15 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 		a = vpq_chunk_array(st->chunks[st->col_step[i]], st->chunk_pos[i]);
 		pos += st->base[st->col_step[i]];
 	}
+	/* Whole chunks can arrive as dictionaries while page reads of the
+	 * same file column retain its logical type. */
+	if (rc->mode == VPQ_RM_STRING && a->type.id == VPQ_T_DICTIONARY)
+	{
+		decoded = *rc;
+		decoded.mode = VPQ_RM_DICT;
+		decoded.ftype = a->type;
+		rc = &decoded;
+	}
 	if (rc->mode == VPQ_RM_NULL)
 	{
 		check_not_null(rc, a, pos, n);
@@ -1415,7 +1449,9 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 	check_not_null(rc, a, pos, n);
 	memset(vc, 0, sizeof(*vc));
 	start = a->offset + pos;
-	if (rc->mode == VPQ_RM_DICT && dictionary_column(st, out, i, a, pos, n))
+	if (rc->mode == VPQ_RM_DICT &&
+		(rc != &decoded || a->dictionary->length <= a->length / 2) &&
+		dictionary_column(st, out, i, a, pos, n))
 		return;
 	/* PQ21 (§3.40): a list or a map vexec asked for nested, as Arrow holds it */
 	if ((st->want[i] == VEXEC_LIST || st->want[i] == VEXEC_MAP) && nested_as_it_lies(st, i, rc, a))
@@ -1558,7 +1594,7 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 				generic_column(st, out, vc, rc, a, pos, n);
 			break;
 		case VPQ_RM_STRING:
-			if (strings_as_they_lie(st, i, a, pos, upos, n))
+			if (strings_as_they_lie(st, i, rc, a, pos, upos, n))
 			{
 				set_shape(vc, VEXEC_OFFSETS, 0, 0);
 				vc->values = a->values + start * sizeof(int32);
@@ -1573,7 +1609,7 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 				generic_column(st, out, vc, rc, a, pos, n);
 			break;
 		case VPQ_RM_VIEW:
-			if (strings_as_they_lie(st, i, a, pos, upos, n))
+			if (strings_as_they_lie(st, i, rc, a, pos, upos, n))
 			{
 				set_shape(vc, VEXEC_VIEW, 16, 0);
 				vc->values = a->values + start * 16;
@@ -1589,7 +1625,7 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 		case VPQ_RM_DICT:
 		case VPQ_RM_FIXED_BINARY:
 			if ((col->kind == VPQ_K_BYTEA || (rc->own && text_kind(col->kind)) ||
-				 strings_as_they_lie(st, i, a, pos, upos, n)) && col->kind != VPQ_K_BPCHAR)
+				 strings_as_they_lie(st, i, rc, a, pos, upos, n)) && col->kind != VPQ_K_BPCHAR)
 			{
 				/* the values gathered into Arrow's string layout: int32 offsets and their bytes */
 				int32	   *off = MemoryContextAlloc(out->cxt, sizeof(int32) * (n + 1));

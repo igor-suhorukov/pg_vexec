@@ -4026,6 +4026,39 @@ vpq_bloom_may_match(vpq_file *file, int rg, int col, const int64_t *values, int 
 	ENGINE_CATCH
 }
 
+/* Arrow selects dictionary output per file column. Avoid building dictionaries
+ * over plain pages or high-cardinality payloads. The dictionary page's size
+ * is a cheap proxy for cardinality when the writer supplies no distinct count. */
+static bool
+small_dictionaries(const parquet::FileMetaData &md, int leaf)
+{
+	for (int g = 0; g < md.num_row_groups(); ++g)
+	{
+		auto group = md.RowGroup(g);
+		if (!group->num_rows())
+			continue;
+		auto col = group->ColumnChunk(leaf);
+		if (!col->has_dictionary_page())
+			return false;
+		int64_t start = col->dictionary_page_offset();
+		int64_t end = col->data_page_offset();
+		if (start < 0 || end <= start || end - start > group->num_rows())
+			return false;
+		bool has_data = false;
+		for (const auto &enc : col->encoding_stats())
+		{
+			if (enc.page_type != parquet::PageType::DATA_PAGE && enc.page_type != parquet::PageType::DATA_PAGE_V2)
+				continue;
+			if (enc.encoding != parquet::Encoding::RLE_DICTIONARY && enc.encoding != parquet::Encoding::PLAIN_DICTIONARY)
+				return false;
+			has_data = true;
+		}
+		if (!has_data)
+			return false;
+	}
+	return md.num_row_groups() > 0;
+}
+
 extern "C" int
 vpq_reader_open(vpq_file *file, const bool *dictionaries, vpq_reader **reader)
 {
@@ -4048,7 +4081,8 @@ vpq_reader_open(vpq_file *file, const bool *dictionaries, vpq_reader **reader)
 		ap.set_io_context(arrow::io::IOContext(pool()));
 		if (dictionaries != nullptr)
 			for (size_t c = 0; c < file->footer->leaf_of.size(); c++)
-				if (dictionaries[c] && file->footer->leaf_of[c] >= 0)
+				if (dictionaries[c] && file->footer->leaf_of[c] >= 0 &&
+					small_dictionaries(*file->footer->md, file->footer->leaf_of[c]))
 					ap.set_read_dictionary(file->footer->leaf_of[c], true);
 
 		auto		pq = parquet::ParquetFileReader::Open(input, props, file->footer->md);
@@ -4131,7 +4165,7 @@ open_projected(vpq_file *file, const bool *dictionaries, const std::vector<int> 
 		int			j = (int) (std::lower_bound(leaves.begin(), leaves.end(), leaf_of_column(file, c)) - leaves.begin());
 
 		r->col_of[c] = j;
-		if (dictionaries != nullptr && dictionaries[c])
+		if (dictionaries != nullptr && dictionaries[c] && small_dictionaries(*md, j))
 			ap.set_read_dictionary(j, true);
 	}
 
@@ -4154,6 +4188,15 @@ open_projected(vpq_file *file, const bool *dictionaries, const std::vector<int> 
 		const auto *node = md->schema()->Column(j)->schema_node().get();
 
 		(void) vpq_file_column(file, c, &name, &field_id, &want, &nullable);
+		auto field = r->schema->field(j);
+		if (dictionaries && dictionaries[c] && want.id == VPQ_T_STRING &&
+			field->type()->id() == arrow::Type::DICTIONARY)
+		{
+			/* Page readers use the logical schema; Arrow's whole-chunk reader
+			 * retains its requested dictionary output. */
+			auto type = static_cast<const arrow::DictionaryType &>(*field->type()).value_type();
+			ASSIGN_OR_FAIL(r->schema, r->schema->SetField(j, field->WithType(type)));
+		}
 		describe(r->schema->field(j)->type(), &got);
 		if (node->logical_type() && node->logical_type()->is_UUID())
 			got.uuid = true;
