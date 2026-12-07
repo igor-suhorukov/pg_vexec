@@ -52,6 +52,7 @@ typedef struct SpatialRow
 {
 	VexecBox2D	box;
 	MinimalTuple tuple;
+	struct varlena *spill_key;
 	pgoff_t		offset;
 	int			fileno;
 	uint32		len;
@@ -87,6 +88,7 @@ typedef struct SpatialState
 	MemoryContext tuples;
 	BufFile	   *spill;
 	uint64		spilled_rows;
+	uint64		spill_key_tests, spill_reads;
 	bool		can_partition;
 	SpatialPartition *parts;
 	int			nparts, part;
@@ -1142,6 +1144,9 @@ static bool
 load_block(SpatialState *s)
 {
 	ExprContext *ec = s->css.ss.ps.ps_ExprContext;
+	TupleDesc	desc = s->build->tts_tupleDescriptor;
+	bool		varlen_key = desc->natts > 1 && TupleDescAttr(desc, s->build_key - 1)->attlen == -1;
+	int			expected = (int) Min(s->capacity, innerPlanState(&s->css)->plan->plan_rows);
 	/* STR leaves contain several rows. Charge the allocated index, leaving
 	 * any space it saved for payloads in the current partition. */
 	int64		index_bytes = (int64) s->capacity * sizeof(SpatialRow) +
@@ -1169,6 +1174,10 @@ next_partition:
 		SpatialRow *row = &s->rows[s->nrows];
 		MemoryContext old;
 		bool		matchable;
+		struct varlena *key = NULL;
+		Size		key_bytes = 0;
+		int64		reserve = 0;
+		int			left = Max(1, expected - s->nrows);
 
 		CHECK_FOR_INTERRUPTS();
 		if (s->nparts)
@@ -1195,7 +1204,26 @@ next_partition:
 		old = MemoryContextSwitchTo(s->tuples);
 		row->tuple = ExecCopySlotMinimalTuple(slot);
 		row->len = row->tuple->t_len;
-		if (bytes + MAXALIGN(row->len) + 16 <= budget)
+		row->spill_key = NULL;
+		/* When the projected rows would exhaust this block, leave room
+		 * for small geometry keys from subsequent spilled rows. Use the
+		 * stored size, including an on-disk TOAST pointer where present. */
+		if (varlen_key && matchable && MAXALIGN(row->len) + 16 > (budget - bytes) / left)
+		{
+			bool isnull;
+			Datum value = slot_getattr(slot, s->build_key, &isnull);
+
+			if (!isnull)
+			{
+				key = (struct varlena *) DatumGetPointer(value);
+				if (!VARATT_IS_EXTERNAL(key) || VARATT_IS_EXTERNAL_ONDISK(key))
+					key_bytes = MAXALIGN(VARSIZE_ANY(key)) + 16;
+				if (key_bytes > row->len / 2)
+					key_bytes = 0;
+				reserve = Min(budget / 2, (int64) key_bytes * (left - 1));
+			}
+		}
+		if (bytes + MAXALIGN(row->len) + 16 <= budget - reserve)
 			bytes += MAXALIGN(row->len) + 16;
 		else
 		{
@@ -1206,9 +1234,15 @@ next_partition:
 			pfree(row->tuple);
 			row->tuple = NULL;
 			s->spilled_rows++;
+			if (key_bytes && bytes + key_bytes <= budget)
+			{
+				row->spill_key = palloc(VARSIZE_ANY(key));
+				memcpy(row->spill_key, key, VARSIZE_ANY(key));
+				bytes += key_bytes;
+			}
 		}
 		MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
-		bytes += prepare_build_row(s, row, slot, Max(budget - bytes, 0));
+		bytes += prepare_build_row(s, row, slot, Max(budget - bytes - reserve, 0));
 		MemoryContextSwitchTo(old);
 		s->nrows++;
 	}
@@ -1308,6 +1342,7 @@ load_build_tuple(SpatialState *s, SpatialRow *row)
 							errmsg("could not seek in spatial join temporary file")));
 		tuple = MemoryContextAlloc(s->build->tts_mcxt, row->len);
 		BufFileReadExact(s->spill, tuple, row->len);
+		s->spill_reads++;
 		ExecStoreMinimalTuple(tuple, s->build, true);
 	}
 }
@@ -1377,14 +1412,22 @@ spatial_exec(CustomScanState *css)
 						continue;
 				}
 			}
-			if (!decided || !s->anti)
-				load_build_tuple(s, row);
 			if (!decided)
 			{
 				TupleTableSlot *keys = s->keys;
 				int k = s->build_key_index;
 
-				keys->tts_values[k] = slot_getattr(s->build, s->build_key, &keys->tts_isnull[k]);
+				if (row->spill_key)
+				{
+					keys->tts_values[k] = PointerGetDatum(row->spill_key);
+					keys->tts_isnull[k] = false;
+					s->spill_key_tests++;
+				}
+				else
+				{
+					load_build_tuple(s, row);
+					keys->tts_values[k] = slot_getattr(s->build, s->build_key, &keys->tts_isnull[k]);
+				}
 				ec->ecxt_scantuple = keys;
 				s->exact_tests++;
 				match = ExecQual(css->ss.ps.qual, ec);
@@ -1398,6 +1441,8 @@ spatial_exec(CustomScanState *css)
 				}
 				else
 				{
+					if (decided || row->spill_key)
+						load_build_tuple(s, row);
 					scan = spatial_tuple(s, s->probe);
 					return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo) : scan;
 				}
@@ -1499,6 +1544,11 @@ spatial_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyUInteger("Candidate Batches", NULL, s->candidate_batches, es);
 		ExplainPropertyUInteger("Joined Tuples Formed", NULL, s->tuples_formed, es);
 		ExplainPropertyUInteger("Spilled Rows", NULL, s->spilled_rows, es);
+		if (s->spilled_rows)
+		{
+			ExplainPropertyUInteger("Spilled Key Rechecks", NULL, s->spill_key_tests, es);
+			ExplainPropertyUInteger("Spill Payload Reads", NULL, s->spill_reads, es);
+		}
 		if (s->prepared_tests)
 			ExplainPropertyUInteger("Prepared Predicate Tests", NULL, s->prepared_tests, es);
 		ExplainPropertyUInteger("Exact Predicate Tests", NULL, s->exact_tests, es);

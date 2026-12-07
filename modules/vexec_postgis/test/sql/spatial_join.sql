@@ -325,3 +325,22 @@ BEGIN
     ->'Plans'->0->>'Relation Name' = 'probe_cells';
 END $$;
 SELECT pg_temp.reuses_polygon() AS polygon_probe;
+-- Spilled projected rows can fail the exact test using just a retained key.
+ALTER TABLE lines ADD COLUMN payload text;
+ALTER TABLE rings ADD COLUMN payload text;
+UPDATE lines SET payload = repeat('l',1200);
+UPDATE rings SET payload = repeat('r',1200);
+ANALYZE lines;
+ANALYZE rings;
+SET work_mem = '64kB';
+CREATE TEMP VIEW spill_pairs AS SELECT md5(l.payload || r.payload) AS payload
+  FROM lines l JOIN rings r ON ST_Intersects(l.g,r.g);
+CREATE FUNCTION pg_temp.spill_reads() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE spill_pairs' INTO p;
+  p := jsonb_path_query_first(p,'$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin")');
+  RETURN (p->>'Spilled Key Rechecks')::int > 0 AND (p->>'Spill Payload Reads')::int > 0
+    AND (p->>'Spill Payload Reads')::int < (p->>'Exact Predicate Tests')::int / 2;
+END $$;
+SELECT pg_temp.spill_reads() AS deferred_reads, agrees FROM pg_temp.check_pairs('TABLE spill_pairs');

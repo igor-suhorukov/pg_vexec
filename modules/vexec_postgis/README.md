@@ -64,7 +64,9 @@ A probe is routed to every overlapping partition extent, including when
 its distance radius crosses a partition boundary. Skewed partitions replay
 their own probe file for additional blocks. EXPLAIN ANALYZE reports
 `Spatial Partitions` and `Routed Probe Tuples` when routing runs.
-Wide build rows can spill while their boxes stay in memory. No persistent index or SQL change is needed.
+For wide spilled rows the executor can retain the geometry key within the
+block budget. A rejected candidate then avoids fetching the projected row.
+EXPLAIN ANALYZE reports `Spilled Key Rechecks` and `Spill Payload Reads`.
 
 This path accepts base tables with ordinary scan filters. A single
 intersection predicate requires both columns to declare the same positive
