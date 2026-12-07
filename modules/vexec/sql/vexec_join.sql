@@ -365,6 +365,25 @@ SELECT join_explain('SELECT count(*) FROM jx JOIN (SELECT DISTINCT s FROM jx) d 
 SET vexec.enable_join_filter = off;
 SELECT join_explain('SELECT jx.id, jy.id FROM jx JOIN jy ON jx.s = jy.s', 'Keys Lent|Join Keys');
 RESET vexec.enable_join_filter;
+-- The build's range also filters nullable tuples before payload deformation.
+CREATE TEMP TABLE nullable_probe(padding text, k int, payload int);
+INSERT INTO nullable_probe SELECT NULL, g, g FROM generate_series(1,16000) g;
+ALTER TABLE nullable_probe ADD COLUMN date_key int DEFAULT 7;
+INSERT INTO nullable_probe VALUES (NULL,1,9,NULL),(NULL,1,13,8);
+CREATE TEMP TABLE requested_date(k int);
+INSERT INTO requested_date VALUES (8);
+ANALYZE nullable_probe, requested_date;
+DO $$
+DECLARE
+  q text := 'SELECT p.payload FROM nullable_probe p, requested_date d WHERE p.date_key=d.k';
+  n int;
+BEGIN
+  EXECUTE q INTO STRICT n;
+  IF n <> 13 OR NOT EXISTS (SELECT FROM join_explain(q,'Rows Removed by Join Keys')) THEN
+    RAISE EXCEPTION 'nullable or missing heap join key handled incorrectly';
+  END IF;
+END $$;
+DROP TABLE nullable_probe, requested_date;
 \pset format unaligned
 -- C filters the build input of (A JOIN B); the reduced B keys reach A.
 SET join_collapse_limit = 1;

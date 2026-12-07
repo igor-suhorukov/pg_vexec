@@ -950,6 +950,16 @@ check_passes(const VexecHeapCheck *k, const char *p)
 #define HEAP_CHECKED	1		/* dropped by a check */
 #define HEAP_JOINED		2		/* dropped by a join's inner keys (X6) */
 
+static inline bool
+join_key_passes(VexecHeapReader *hr, int64 key, bool isnull)
+{
+	hr->jf_checked++;
+	if (isnull || !vexec_join_filter_has(hr->jf, key))
+		return false;
+	hr->jf_passed++;
+	return true;
+}
+
 /*
  * deform() with the checks (above): the tuple kept, or dropped by a check
  * or by a join's inner keys, which then has nothing written into row `row`.
@@ -1019,10 +1029,8 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 			}
 			key = hr->jf_typlen == 8 ? *(const int64 *) p :
 				hr->jf_typlen == 4 ? *(const int32 *) p : *(const int16 *) p;
-			hr->jf_checked++;
-			if (!vexec_join_filter_has(hr->jf, key))
+			if (!join_key_passes(hr, key, false))
 				return HEAP_JOINED;
-			hr->jf_passed++;
 		}
 		for (int i = 0; i < hr->nchecks; i++)
 		{
@@ -1072,6 +1080,37 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 			}
 		}
 		return HEAP_KEPT;
+	}
+
+	/* A nullable or pre-ALTER tuple can still use the dimension's complete
+	 * key range before materializing its payload. The date surrogate is
+	 * often in the fixed prefix even when several later columns are NULL. */
+	if (hr->jf_now)
+	{
+		int a = hr->jf_att;
+		int64 key = 0;
+		bool isnull = false;
+
+		if (a < cached)
+		{
+			const char *p = tp + TupleDescCompactAttr(desc, a)->attcacheoff;
+
+			key = hr->jf_typlen == 8 ? *(const int64 *) p :
+				hr->jf_typlen == 4 ? *(const int32 *) p : *(const int16 *) p;
+		}
+		else
+		{
+			HeapTupleData tuple = {0};
+			Datum d;
+
+			tuple.t_data = tup;
+			d = heap_getattr(&tuple, a + 1, desc, &isnull);
+			if (!isnull)
+				key = hr->jf_typlen == 8 ? DatumGetInt64(d) :
+					hr->jf_typlen == 4 ? DatumGetInt32(d) : DatumGetInt16(d);
+		}
+		if (!join_key_passes(hr, key, isnull))
+			return HEAP_JOINED;
 	}
 
 	/* the checks, the walk going only as deep as the next one asks */
