@@ -3993,13 +3993,17 @@ plan_vecagg(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 		plan.outsrc = lappend_int(plan.outsrc, foreach_current_index(lc));
 	}
 
-	if (plan.strategy == AGG_HASHED && list_length(as.groupexprs) > 1)
-		plan.group_ranges = group_key_ranges(((Path *) linitial(best_path->custom_paths))->parent,
-											 as.groupexprs);
-
 	/* the aggregates and the first row's columns the output reads */
 	scan_upper((Node *) target->exprs, &as);
 	scan_upper((Node *) having, &as);
+	if (plan.strategy == AGG_HASHED &&
+		(list_length(as.groupexprs) > 1 ||
+		 (plan.split == AGGSPLIT_SIMPLE && list_length(as.aggrefs) == 1 &&
+		  linitial_node(Aggref, as.aggrefs)->aggfnoid == F_COUNT_ &&
+		  !linitial_node(Aggref, as.aggrefs)->aggfilter)))
+		plan.group_ranges = group_key_ranges(((Path *) linitial(best_path->custom_paths))->parent,
+											 as.groupexprs);
+
 	foreach(lc, as.extras)
 	{
 		TargetEntry *tle = tlist_member(lfirst(lc), child->targetlist);

@@ -463,6 +463,9 @@ struct VexecAggState
 	bool		array_decided;	/* for the current table */
 	bool		array_mode;
 	char	  **slots;
+	int64	   *counts;			/* unfiltered count(*) indexed by its single integer key */
+	char	   *count_group;	/* reusable output record for counts */
+	int64		count_slots_used;	/* peak counter array length, for EXPLAIN */
 	int64	   *alo;			/* per key: its range */
 	int64	   *ahi;
 	int64	   *awidth;			/* per key: its slots, NULL's and the range's */
@@ -1814,6 +1817,8 @@ table_reset(VexecAggState *s)
 	s->nmade = 0;
 	s->made_size = 0;
 	s->next_made = 0;
+	s->counts = NULL;
+	s->count_group = NULL;
 	s->array_decided = false;
 	s->array_mode = false;
 	s->slots = NULL;
@@ -2424,7 +2429,7 @@ array_decide(VexecAggState *s, int nlist)
 	if (!nlist)
 		return;
 	s->array_decided = true;
-	s->nslots = bounded_array_slots(s);
+	s->nslots = s->nkeys > 1 ? bounded_array_slots(s) : 0;
 	if (!s->nslots)
 		s->nslots = sample_array_slots(s, nlist);
 	if (!s->nslots)
@@ -3732,6 +3737,78 @@ agg_runs(VexecAggState *s, int nlist, int n, uint64 *taken)
 	return false;
 }
 
+/* The enforced base restrictions (or the key type itself) bound every
+ * selected row. Slot zero is the NULL key. An unfiltered count is positive
+ * for every group, so zero also serves as the empty-slot marker. */
+static void
+count_array_begin(VexecAggState *s)
+{
+	int64		slots;
+
+	if (!s->array_ok || !s->group_ranges || s->nkeys != 1 || s->nextra ||
+		s->split != AGGSPLIT_SIMPLE || s->ntrans != 1 || s->topk || s->dev ||
+		s->trans[0].kind != VEXEC_AGG_COUNT_STAR || s->trans[0].filter >= 0)
+		return;
+	slots = bounded_array_slots(s);
+	if (!slots || table_memory(s) + slots * sizeof(int64) + s->groupsize > s->memlimit)
+		return;
+	s->counts = MemoryContextAllocZero(s->hashcxt, slots * sizeof(int64));
+	s->count_group = MemoryContextAllocZero(s->groupcxt, s->groupsize);
+	s->count_slots_used = Max(s->count_slots_used, slots);
+	s->nslots = slots;
+	s->array_decided = true;
+	(void) table_memory(s);
+}
+
+static void
+count_array_batch(VexecAggState *s, int nlist, bool any_redo)
+{
+	VexecNode  *node = &s->node;
+	VexecAggKeyCol *k = &s->keys[0];
+	const VexecVec *v = &node->in->cols[k->col];
+	bool		flat = run_key_kind(k, v) == RUN_KEY_INT;
+	int			batched = nlist;
+
+	for (int j = 0; j < nlist; j++)
+	{
+		int			row = s->rows[j];
+		bool		isnull;
+		Datum		d;
+		int64		index;
+
+		if (any_redo && node->child_redo && vexec_bit(node->child_redo, row))
+		{
+			TupleTableSlot *slot = vexec_resolve_row(node->vec_child, row);
+
+			batched--;
+			if (!slot)
+				continue;
+			d = slot_getattr(slot, k->col + 1, &isnull);
+			node->loaded_row = -1;
+			s->rows_by_postgres++;
+		}
+		else if (flat)
+		{
+			isnull = vexec_vec_isnull(v, row);
+			d = isnull ? 0 : vkey_value(v, row);
+		}
+		else
+			d = vexec_vec_datum(node->work, v, row, &isnull);
+		index = array_key_index(s, 0, isnull, d);
+		if (unlikely(index < 0))
+			elog(ERROR, "group key outside its enforced integer bounds");
+		if (!s->counts[index])
+		{
+			s->ngroups++;
+			s->total_groups++;
+		}
+		vexec_aggtrans_count_run(&s->counts[index], 1);
+	}
+	s->rows_batched += batched;
+	CHECK_FOR_INTERRUPTS();
+	ResetExprContext(s->tmpcontext);
+}
+
 static void
 agg_batch(VexecAggState *s)
 {
@@ -3805,6 +3882,13 @@ agg_batch(VexecAggState *s)
 		nlist = kept;
 		if (nlist == 0)
 			return;
+	}
+	if (!s->array_decided && !s->ngroups && nlist && !s->reading && !s->sorted)
+		count_array_begin(s);
+	if (s->counts)
+	{
+		count_array_batch(s, nlist, any_redo);
+		return;
 	}
 	/*
 	 * F31: a batch of one key, as a plain aggregation's into its group --
@@ -8062,6 +8146,30 @@ next_group(VexecAggState *s)
 	/* W1: the device's last answer, from its pages, the table holding no group */
 	if (s->dev != NULL && s->dev->stream)
 		return dev_stream_next(s);
+	if (s->counts)
+	{
+		while (s->next_made < s->nslots)
+		{
+			int64		i = s->next_made++;
+			VexecAggProbe p = {0};
+
+			if (!s->counts[i])
+				continue;
+			g = s->count_group;
+			p.isnull = group_keynulls(s, g)[0] = (i == 0);
+			if (i)
+			{
+				Datum		d = key_datum(&s->keys[0], (Datum) (s->alo[0] + (i - 1)));
+
+				group_keys(s, g)[0] = d;
+				p.value = key_bits(d, s->keys[0].typlen);
+			}
+			*(uint32 *) g = probes_hash(s->keys, &p, 1);
+			*(int64 *) group_state(s, g, &s->trans[0]) = s->counts[i];
+			return g;
+		}
+		return NULL;
+	}
 	if (s->next_made >= s->nmade)
 		return NULL;
 	if (s->next_made + 8 < s->nmade)
@@ -9558,6 +9666,8 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyText("Group Table",
 								psprintf("array of " INT64_FORMAT " slots%s", s->array_slots,
 										 s->array_left > 0 ? ", then hashed" : ""), es);
+		if (es->verbose && s->count_slots_used)
+			ExplainPropertyInteger("Group Count Array", "slots", s->count_slots_used, es);
 		if (s->frozen_groups > 0)
 		{
 			ExplainPropertyInteger("Table Frozen At", "groups", s->frozen_groups, es);

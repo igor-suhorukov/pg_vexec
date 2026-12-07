@@ -3474,3 +3474,37 @@ BEGIN
   THEN RAISE EXCEPTION 'parallel bounded counts differ'; END IF;
 END $$;
 ROLLBACK;
+-- Count slots cover the proven bigint range, including its upper boundary.
+BEGIN;
+SET LOCAL max_parallel_workers_per_gather=0;
+CREATE TEMP TABLE count_slot_input(k bigint, s smallint) USING vexec_test_am;
+INSERT INTO count_slot_input SELECT 9223372036854775807 - (i%1024),
+  CASE WHEN i%9=0 THEN NULL ELSE ((i%32768)*2-32768)::smallint END
+  FROM generate_series(1,98304) i;
+ANALYZE count_slot_input;
+DO $$
+DECLARE
+  q text;
+  p jsonb;
+BEGIN
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT k,count(*) AS n FROM count_slot_input WHERE k>=9223372036854774784 GROUP BY k',
+    'SELECT s,count(*) AS n FROM count_slot_input GROUP BY s HAVING count(*)>2'
+  ] LOOP
+    SET LOCAL vexec.mode=off;
+    EXECUTE 'CREATE TEMP TABLE slot_ref AS '||q;
+    SET LOCAL vexec.mode=force;
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) '||q INTO p;
+    IF NOT jsonb_path_exists(p, '$.**."Group Count Array"') THEN
+      RAISE EXCEPTION 'missing compact count array'; END IF;
+    EXECUTE 'CREATE TEMP TABLE slot_got AS '||q;
+    IF EXISTS ((TABLE slot_got EXCEPT ALL TABLE slot_ref) UNION ALL
+               (TABLE slot_ref EXCEPT ALL TABLE slot_got)) THEN RAISE EXCEPTION 'compact count differs'; END IF;
+    DROP TABLE slot_ref,slot_got;
+  END LOOP;
+  SET LOCAL work_mem='64kB';
+  SET LOCAL hash_mem_multiplier=1;
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT s,count(*) FROM count_slot_input GROUP BY s' INTO p;
+  IF jsonb_path_exists(p, '$.**."Group Count Array"') THEN RAISE EXCEPTION 'count array exceeds budget'; END IF;
+END $$;
+ROLLBACK;
