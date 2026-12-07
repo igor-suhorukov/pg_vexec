@@ -402,6 +402,10 @@ join_boxes(const VexecKernelDecl *decl, int32 a, int32 b)
 		return NULL;
 	if (decl->fn == pf_intersects)
 		return read_join_box;
+	/* Each predicate checks SRID, emptiness and XY box overlap before GEOS. */
+	if ((decl->fn == pf_touches || decl->fn == pf_crosses || decl->fn == pf_overlaps) &&
+		((left | right) & 3) == 0)
+		return read_join_box;
 	if (decl->fn == pf_contains || decl->fn == pf_covers ||
 		decl->fn == pf_within || decl->fn == pf_coveredby)
 	{

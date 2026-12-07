@@ -518,3 +518,36 @@ SELECT pg_temp.hot_polygon() AS prepares_reused_polygon;
 prepares_reused_polygon
 t
 (1 row)
+-- Repeat endpoint, crossing line, shared edge and overlapping polygon cases
+-- at separated sites so that each topology predicate rejects most box pairs.
+CREATE TEMP TABLE topo_left(id int,g geometry(Geometry,4326));
+CREATE TEMP TABLE topo_right(id int,g geometry(Geometry,4326));
+INSERT INTO topo_left SELECT id,ST_Translate(g,20*i,0) FROM generate_series(1,32)i,
+  (VALUES (1,'SRID=4326;LINESTRING(0 0,4 0)'::geometry),
+          (2,ST_MakeEnvelope(0,10,4,14,4326))) v(id,g);
+INSERT INTO topo_right SELECT id,ST_Translate(g,20*i,0) FROM generate_series(1,32)i,
+  (VALUES (1,'SRID=4326;LINESTRING(4 0,5 1)'::geometry),
+          (2,'SRID=4326;LINESTRING(2 -1,2 1)'::geometry),
+          (3,ST_MakeEnvelope(4,10,6,14,4326)),(4,ST_MakeEnvelope(2,10,6,14,4326))) v(id,g);
+INSERT INTO topo_right VALUES (5,NULL),(6,'SRID=4326;LINESTRING EMPTY');
+ANALYZE topo_left;
+ANALYZE topo_right;
+SELECT pred,tree,checks BETWEEN 1 AND 500 AS rechecked,agrees
+FROM (VALUES ('ST_Touches'),('ST_Crosses'),('ST_Overlaps')) v(pred),
+LATERAL pg_temp.check_pairs(format('SELECT a.id AS aid,b.id AS bid FROM topo_left a
+  JOIN topo_right b ON %s(a.g,b.g)',pred)) ORDER BY pred;
+pred|tree|rechecked|agrees
+ST_Crosses|t|t|t
+ST_Overlaps|t|t|t
+ST_Touches|t|t|t
+(3 rows)
+SELECT pg_temp.spatial_plan('SELECT FROM topo_left a JOIN untyped b ON ST_Touches(a.g,b.g)') AS untyped,
+       pg_temp.spatial_plan('SELECT FROM topo_left a JOIN other_srid b ON ST_Crosses(a.g,b.g)') AS mixed;
+untyped|mixed
+f|f
+(1 row)
+CREATE TEMP TABLE topo_z(g geometry(LineStringZ,4326));
+SELECT pg_temp.spatial_plan('SELECT FROM topo_z a JOIN topo_right b ON ST_Overlaps(a.g,b.g)') AS uses_z;
+uses_z
+f
+(1 row)

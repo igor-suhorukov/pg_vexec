@@ -87,6 +87,9 @@ see how many candidate pairs avoided copying the projected attributes.
 `SpatialBoxJoin` also supports inner joins and `NOT EXISTS` with these
 PostGIS predicates on columns declaring the same positive SRID.
 
+- `ST_Touches`, `ST_Crosses`, and `ST_Overlaps` use overlapping boxes to
+  find candidates on 2-D geometry columns. PostGIS decides each candidate,
+  including shared endpoints, shared edges, and overlapping interiors.
 - `ST_Contains(area.geom, point.geom)`, `ST_Covers(area.geom, point.geom)`,
   `ST_Within(point.geom, area.geom)` and `ST_CoveredBy(point.geom, area.geom)`
   accept 2-D `Point` and `Polygon` or `MultiPolygon` columns. The executor
