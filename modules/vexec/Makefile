@@ -70,6 +70,7 @@ OBJS = \
 	motion/cdbhash.o \
 	motion/frame.o \
 	motion/gpcore.o \
+	plan/rollup.o \
 	plan/countmerge.o \
 	plan/factjoin.o \
 	plan/correlated.o \

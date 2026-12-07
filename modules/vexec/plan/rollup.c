@@ -1,0 +1,342 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Compute nested subtotal levels from the states of the previous level.
+ * The generated query contains only catalog types and generated column names.
+ * Bind the original input tree after analysis to retain its Vars and ACLs. */
+#include "postgres.h"
+
+#include "access/table.h"
+#include "catalog/pg_proc_d.h"
+#include "catalog/pg_statistic.h"
+#include "miscadmin.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
+#include "parser/analyze.h"
+#include "parser/parser.h"
+#include "parser/parse_relation.h"
+#include "parser/parsetree.h"
+#include "utils/acl.h"
+#include "utils/builtins.h"
+#include "utils/fmgroids.h"
+#include "utils/lsyscache.h"
+#include "utils/rel.h"
+#include "utils/ruleutils.h"
+#include "utils/syscache.h"
+
+#include "plan/plan.h"
+
+#define MAX_CASCADE_KEYS 8
+
+static bool
+outer_reference(Node *n, void *context)
+{
+	if (!n)
+		return false;
+	if (IsA(n, Var))
+		return ((Var *) n)->varlevelsup != 0;
+	return expression_tree_walker(n, outer_reference, context);
+}
+
+static bool
+cascade_input(Query *q, double *largest)
+{
+	ListCell *lc;
+
+	if (q->commandType != CMD_SELECT || !q->hasAggs || !q->hasGroupRTE ||
+		q->hasRowSecurity || q->hasTargetSRFs || q->hasSubLinks || q->windowClause ||
+		q->cteList || q->havingQual || q->rowMarks || q->setOperations || q->constraintDeps ||
+		list_length(q->groupingSets) != 1 ||
+		llast_node(RangeTblEntry, q->rtable)->rtekind != RTE_GROUP)
+		return false;
+	foreach(lc, q->rtable)
+	{
+		RangeTblEntry *r = lfirst_node(RangeTblEntry, lc);
+		Relation rel;
+
+		if (r->rtekind == RTE_JOIN || r->rtekind == RTE_GROUP)
+			continue;
+		if (r->rtekind != RTE_RELATION || r->relkind != RELKIND_RELATION ||
+			r->lateral || r->tablesample || r->securityQuals || !r->perminfoindex ||
+			OidIsValid(getRTEPermissionInfo(q->rteperminfos, r)->checkAsUser))
+			return false;
+		rel = table_open(r->relid, NoLock);
+		*largest = Max(*largest, rel->rd_rel->reltuples);
+		table_close(rel, NoLock);
+	}
+	return *largest >= 4096 && !contain_volatile_functions((Node *) q) &&
+		!query_tree_walker(q, outer_reference, NULL, QTW_IGNORE_RC_SUBQUERIES);
+}
+
+/* Only keys with an unambiguous representative under grouping equality. */
+static int
+cascade_keys(Query *q, RangeTblEntry *group, Expr **keys, int *positions)
+{
+	GroupingSet *roll = linitial_node(GroupingSet, q->groupingSets);
+	int count = list_length(roll->content);
+	ListCell *lc;
+
+	if (roll->kind != GROUPING_SET_ROLLUP || count < 2 || count > MAX_CASCADE_KEYS ||
+		count != list_length(group->groupexprs))
+		return 0;
+	foreach(lc, roll->content)
+	{
+		GroupingSet *set = lfirst_node(GroupingSet, lc);
+		TargetEntry *t;
+		Var *v;
+		Oid type;
+		int i = foreach_current_index(lc);
+
+		if (set->kind != GROUPING_SET_SIMPLE || list_length(set->content) != 1)
+			return 0;
+		t = get_sortgroupref_tle(linitial_int(set->content), q->targetList);
+		v = (Var *) t->expr;
+		if (!IsA(v, Var) || v->varno != list_length(q->rtable) || v->varattno < 1 ||
+			v->varattno > count || positions[v->varattno - 1])
+			return 0;
+		keys[i] = list_nth(group->groupexprs, v->varattno - 1);
+		type = exprType((Node *) keys[i]);
+		if (!IsA(keys[i], Var) || (type != INT2OID && type != INT4OID && type != INT8OID &&
+			type != DATEOID && type != TEXTOID && type != VARCHAROID) ||
+			(OidIsValid(v->varcollid) && (v->varcollid >= FirstNormalObjectId ||
+			 !get_collation_isdeterministic(v->varcollid))))
+			return 0;
+		positions[v->varattno - 1] = i + 1;
+	}
+	return count;
+}
+
+/* A nearly unique fact key makes even the finest materialized level as
+ * large as the input. Let the original grouping plan compete in that case. */
+static bool
+little_reduction(Query *q, Var *v, double largest)
+{
+	RangeTblEntry *r = rt_fetch(v->varno, q->rtable);
+	HeapTuple stats;
+	double distinct;
+
+	if (r->rtekind != RTE_RELATION || v->varattno < 1)
+		return false;
+	stats = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(r->relid),
+							Int16GetDatum(v->varattno), BoolGetDatum(false));
+	if (!HeapTupleIsValid(stats))
+		return false;
+	distinct = ((Form_pg_statistic) GETSTRUCT(stats))->stadistinct;
+	ReleaseSysCache(stats);
+	if (distinct < 0)
+	{
+		Relation rel = table_open(r->relid, NoLock);
+
+		distinct *= -rel->rd_rel->reltuples;
+		table_close(rel, NoLock);
+	}
+	return distinct >= largest / 2;
+}
+
+/* The parser resolves additional aggregates, casts and the division. Only
+ * offer the alternative when this user can execute the added functions. */
+static bool
+unavailable(Oid func, void *context)
+{
+	return object_aclcheck(ProcedureRelationId, func, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK;
+}
+
+static bool
+missing_execute(Node *n, void *context)
+{
+	if (!n)
+		return false;
+	if (IsA(n, Query))
+		return query_tree_walker((Query *) n, missing_execute, context, 0);
+	if (check_functions_in_node(n, unavailable, NULL))
+		return true;
+	return expression_tree_walker(n, missing_execute, context);
+}
+
+static void
+key_list(StringInfo sql, int count)
+{
+	for (int i = 1; i <= count; i++)
+		appendStringInfo(sql, "%sk%d", i == 1 ? "" : ",", i);
+}
+
+static char *
+typed_null(Expr *expr)
+{
+	Node *n = (Node *) expr;
+	char *type = format_type_extended(exprType(n), exprTypmod(n),
+									  FORMAT_TYPE_FORCE_QUALIFY | FORMAT_TYPE_TYPEMOD_GIVEN);
+	Oid coll = exprCollation(n);
+
+	return OidIsValid(coll) ? psprintf("null::%s collate %s", type, generate_collation_name(coll)) :
+		psprintf("null::%s", type);
+}
+
+static void
+cascade_rollup(Query *q)
+{
+	RangeTblEntry *group, *result;
+	RangeTblRef *ref;
+	Expr *keys[MAX_CASCADE_KEYS];
+	int positions[MAX_CASCADE_KEYS] = {0};
+	int count;
+	Aggref *agg = NULL;
+	Expr *arg;
+	bool average;
+	double largest = 0;
+	Bitmapset *key_relations = NULL;
+	StringInfoData sql;
+	List *names = NIL;
+	ListCell *lc;
+	ParseState *state;
+	Query *rolled, *finest, *input;
+
+	if (!cascade_input(q, &largest))
+		return;
+	group = llast_node(RangeTblEntry, q->rtable);
+	count = cascade_keys(q, group, keys, positions);
+	if (!count)
+		return;
+	for (int i = 0; i < count; i++)
+	{
+		Var *v = (Var *) keys[i];
+
+		if (little_reduction(q, v, largest))
+			return;
+		key_relations = bms_add_member(key_relations, v->varno);
+	}
+	/* Keys from several dimensions can keep the finest level nearly as
+	 * large as the joined input. On small facts the extra materialization
+	 * and redistribution outweigh reuse. Use two 64-bit state words per
+	 * fact row as a conservative size estimate before paying those costs. */
+	if (bms_membership(key_relations) == BMS_MULTIPLE &&
+		largest * (2 * sizeof(int64)) <= work_mem * 1024.0)
+		return;
+	foreach(lc, q->targetList)
+	{
+		TargetEntry *t = lfirst_node(TargetEntry, lc);
+		Var *v = (Var *) t->expr;
+
+		if (IsA(v, Var) && v->varno == list_length(q->rtable) && v->varattno > 0 && v->varattno <= count)
+			continue;
+		if (!IsA(t->expr, Aggref) || agg)
+			return;
+		agg = (Aggref *) t->expr;
+	}
+	if (!agg || agg->aggfilter || agg->aggdistinct || agg->aggorder || agg->agglevelsup ||
+		list_length(agg->args) != 1 ||
+		(agg->aggfnoid != F_AVG_INT2 && agg->aggfnoid != F_AVG_INT4 && agg->aggfnoid != F_SUM_NUMERIC))
+		return;
+	arg = linitial_node(TargetEntry, agg->args)->expr;
+	average = agg->aggfnoid != F_SUM_NUMERIC;
+
+	initStringInfo(&sql);
+	appendStringInfoString(&sql, "WITH ");
+	for (int level = count; level >= 0; level--)
+	{
+		appendStringInfo(&sql, "l%d AS MATERIALIZED (SELECT ", level);
+		if (level > 0)
+		{
+			key_list(&sql, level);
+			appendStringInfoChar(&sql, ',');
+		}
+		if (level == count)
+		{
+			appendStringInfoString(&sql, "pg_catalog.sum(x) s");
+			if (average)
+				appendStringInfoString(&sql, ",pg_catalog.count(x) n,pg_catalog.avg(x) v");
+			appendStringInfoString(&sql, " FROM (SELECT ");
+			for (int i = 0; i < count; i++)
+				appendStringInfo(&sql, "%s AS k%d,", typed_null(keys[i]), i + 1);
+			appendStringInfo(&sql, "%s AS x) src", typed_null(arg));
+		}
+		else
+		{
+			appendStringInfoString(&sql, "pg_catalog.sum(s) s");
+			if (average)
+				appendStringInfoString(&sql, ",pg_catalog.sum(n) n");
+			appendStringInfo(&sql, " FROM l%d", level + 1);
+		}
+		if (level > 0)
+		{
+			appendStringInfoString(&sql, " GROUP BY ");
+			key_list(&sql, level);
+		}
+		appendStringInfoString(&sql, level == 0 ? ") " : "), ");
+	}
+	for (int level = count; level >= 0; level--)
+	{
+		appendStringInfoString(&sql, level == count ? "SELECT " : " UNION ALL SELECT ");
+		for (int k = 0; k < count; k++)
+		{
+			if (k < level)
+				appendStringInfo(&sql, "k%d,", k + 1);
+			else
+				appendStringInfo(&sql, "%s,", typed_null(keys[k]));
+		}
+		if (!average)
+			appendStringInfoString(&sql, "s");
+		else if (level == count)
+			appendStringInfoString(&sql, "v");
+		else
+			appendStringInfoString(&sql, "CASE WHEN n OPERATOR(pg_catalog.>) 0::pg_catalog.numeric "
+								   "THEN s OPERATOR(pg_catalog./) n END");
+		appendStringInfo(&sql, " FROM l%d", level);
+	}
+	state = make_parsestate(NULL);
+	state->p_sourcetext = sql.data;
+	rolled = transformStmt(state, linitial_node(RawStmt, raw_parser(sql.data, RAW_PARSE_DEFAULT))->stmt);
+	free_parsestate(state);
+	if (missing_execute((Node *) rolled, NULL))
+		return;
+
+	finest = castNode(Query, linitial_node(CommonTableExpr, rolled->cteList)->ctequery);
+	input = rt_fetch(1, finest->rtable)->subquery;
+	input->rtable = list_copy_head(q->rtable, list_length(q->rtable) - 1);
+	input->rteperminfos = q->rteperminfos;
+	input->jointree = q->jointree;
+	for (int k = 0; k < count; k++)
+		list_nth_node(TargetEntry, input->targetList, k)->expr = keys[k];
+	llast_node(TargetEntry, input->targetList)->expr = arg;
+
+	result = makeNode(RangeTblEntry);
+	result->rtekind = RTE_SUBQUERY;
+	result->subquery = rolled;
+	result->inFromCl = true;
+	foreach(lc, rolled->targetList)
+		names = lappend(names, makeString(lfirst_node(TargetEntry, lc)->resname));
+	result->eref = makeAlias("__vexec_rollup", names);
+	foreach(lc, q->targetList)
+	{
+		TargetEntry *t = lfirst_node(TargetEntry, lc);
+		Node *old = (Node *) t->expr;
+		int att = IsA(old, Aggref) ? count + 1 : positions[((Var *) old)->varattno - 1];
+
+		t->expr = (Expr *) makeVar(1, att, exprType(old), exprTypmod(old), exprCollation(old), 0);
+	}
+	ref = makeNode(RangeTblRef);
+	ref->rtindex = 1;
+	q->jointree = makeFromExpr(list_make1(ref), NULL);
+	q->rtable = list_make1(result);
+	q->rteperminfos = NIL;
+	q->hasAggs = q->hasGroupRTE = false;
+	q->groupClause = q->groupingSets = NIL;
+}
+
+void
+vexec_cascade_rollups(Query *q)
+{
+	ListCell *lc;
+
+	if (q->commandType != CMD_SELECT || q->hasModifyingCTE || q->hasRowSecurity)
+		return;
+	check_stack_depth();
+	foreach(lc, q->rtable)
+	{
+		RangeTblEntry *r = lfirst_node(RangeTblEntry, lc);
+
+		if (r->rtekind == RTE_SUBQUERY && !r->security_barrier && !r->lateral)
+			vexec_cascade_rollups(r->subquery);
+	}
+	if (q->groupingSets)
+		cascade_rollup(q);
+}

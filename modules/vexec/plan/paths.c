@@ -206,6 +206,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 		ps->gate_open = ps->gate_reason == NULL;
 		if (ps->gate_open && (vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE))
 		{
+			vexec_cascade_rollups(parse);
 			vexec_merge_counts(parse, true);
 			vexec_split_fact_join(parse);
 			vexec_rewrite_correlated(parse);
