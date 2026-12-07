@@ -56,9 +56,15 @@ can choose a `SpatialBoxJoin` in place of repeated GiST probes. It packs
 one input into a temporary bounding-box tree and scans the other input.
 PostGIS evaluates the original predicate on every candidate pair, including
 pairs the geometry reader cannot prune. The tree is built in blocks sized
-from `work_mem`; each additional block requires another scan of the probe
-input. Wide rows can spill to a PostgreSQL temporary file while their boxes
-stay in memory. No persistent index or SQL change is needed.
+from `work_mem`. For a fully consumed join that exceeds one block, the
+planner compares rescanning the probe input with partitioning both inputs
+in temporary files. It costs temporary I/O and the estimated number of
+partitions each probe will visit. Each build row belongs to one partition.
+A probe is routed to every overlapping partition extent, including when
+its distance radius crosses a partition boundary. Skewed partitions replay
+their own probe file for additional blocks. EXPLAIN ANALYZE reports
+`Spatial Partitions` and `Routed Probe Tuples` when routing runs.
+Wide build rows can spill while their boxes stay in memory. No persistent index or SQL change is needed.
 
 This path accepts base tables with ordinary scan filters. A single
 intersection predicate requires both columns to declare the same positive

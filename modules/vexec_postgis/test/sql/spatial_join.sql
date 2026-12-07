@@ -43,19 +43,25 @@ SELECT pg_temp.spatial_plan('TABLE spatial_pairs') AS off_uses_tree;
 SET vexec.mode = auto;
 -- The build takes multiple blocks at PostgreSQL's minimum work_mem.
 SET work_mem = '64kB';
+-- Favor temporary I/O so this fixture exercises routing of crossing boxes.
+SET seq_page_cost = 0.01;
 SELECT pg_temp.spatial_plan('TABLE spatial_pairs') AS auto_uses_tree;
 CREATE TEMP TABLE got_pairs AS TABLE spatial_pairs;
 SELECT NOT EXISTS ((TABLE expected_pairs EXCEPT ALL TABLE got_pairs)
   UNION ALL (TABLE got_pairs EXCEPT ALL TABLE expected_pairs)) AS same_multiset;
-CREATE FUNCTION pg_temp.spatial_storage(OUT multiple_blocks boolean, OUT spilled boolean)
+CREATE FUNCTION pg_temp.spatial_storage(OUT multiple_blocks boolean, OUT spilled boolean, OUT routed_once boolean)
 LANGUAGE plpgsql AS $$
 DECLARE p jsonb;
 BEGIN
   EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE spatial_pairs' INTO p;
   multiple_blocks := (jsonb_path_query_first(p, '$.**."Build Blocks"'))::integer > 1;
   spilled := (jsonb_path_query_first(p, '$.**."Spilled Rows"'))::integer > 0;
+  p := jsonb_path_query_first(p, '$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin")');
+  routed_once := (p->>'Spatial Partitions')::int >= 2 AND (p->>'Routed Probe Tuples')::int > 0
+                 AND (p->'Plans'->0->>'Actual Loops')::int = 1;
 END $$;
 SELECT * FROM pg_temp.spatial_storage();
+RESET seq_page_cost;
 CREATE INDEX ON regions USING gist(g);
 CREATE TEMP TABLE one_segment AS SELECT * FROM segments LIMIT 1;
 ANALYZE one_segment;
@@ -191,6 +197,17 @@ SELECT NOT EXISTS ((TABLE uncovered EXCEPT ALL TABLE anti_reference)
 TRUNCATE anti_inner;
 SELECT (SELECT count(*) FROM uncovered) = (SELECT count(*) FROM segments) AS empty_inner_agrees;
 
+-- The first probe matches the entire preserved block. Eager routing must
+-- not evaluate the division in a later probe that the anti join never reads.
+CREATE TEMP TABLE anti_keys(g geometry(Point,4326));
+CREATE TEMP TABLE anti_probes(id int,g geometry(Point,4326));
+INSERT INTO anti_keys SELECT ST_SetSRID(ST_Point(1,1),4326) FROM generate_series(1,2000);
+INSERT INTO anti_probes SELECT (i=1)::int,ST_SetSRID(ST_Point(1,1),4326) FROM generate_series(1,2000) i;
+ANALYZE anti_keys;
+ANALYZE anti_probes;
+CREATE TEMP VIEW early_anti AS SELECT FROM anti_keys a WHERE NOT EXISTS (
+  SELECT FROM anti_probes p WHERE 10 / p.id > 0 AND ST_Intersects(a.g,p.g));
+SELECT pg_temp.spatial_plan('TABLE early_anti') AS uses_tree, count(*) AS unmatched FROM early_anti;
 -- Typed containment and constant-radius joins. Keep polygons small in
 -- number so that the point-in-polygon join can prepare the polygon side.
 SET work_mem = '4MB';
@@ -245,8 +262,12 @@ SELECT tree, agrees FROM pg_temp.check_pairs(
   'SELECT p.id FROM samples p WHERE NOT EXISTS (SELECT FROM areas a WHERE ST_DWithin(a.g,p.g,5))');
 -- Rounding of a distance can include a point just beyond x - radius.
 INSERT INTO samples VALUES (-3,'SRID=4326;POINT(-1e-20 0)'),(-4,'SRID=4326;POINT(1 0)');
+SET work_mem = '64kB';
+SET seq_page_cost = 0.01;
 SELECT tree, agrees FROM pg_temp.check_pairs(
   'SELECT p.id AS pid,q.id AS qid FROM samples p JOIN samples q ON ST_DWithin(p.g,q.g,1)');
+RESET seq_page_cost;
+SET work_mem = '4MB';
 -- Only typed equal SRIDs, and only a finite nonnegative float8 constant.
 SELECT expr, pg_temp.spatial_plan('SELECT FROM samples p JOIN areas a ON ' || expr) AS uses_tree
 FROM (VALUES ('ST_DWithin(p.g,a.g,p.id)'),('ST_DWithin(p.g,a.g,-1)'),

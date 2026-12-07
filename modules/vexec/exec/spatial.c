@@ -13,6 +13,8 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
+#include "common/pg_prng.h"
+#include "port/pg_bitutils.h"
 #include "commands/defrem.h"
 #include "commands/explain_state.h"
 #include "commands/explain_format.h"
@@ -58,6 +60,13 @@ typedef struct SpatialRow
 	void	   *prepared;
 } SpatialRow;
 
+typedef struct SpatialPartition
+{
+	VexecBox2D bounds;
+	BufFile *build;
+	BufFile *probe;
+} SpatialPartition;
+
 typedef struct SpatialState
 {
 	CustomScanState css;
@@ -78,6 +87,11 @@ typedef struct SpatialState
 	MemoryContext tuples;
 	BufFile	   *spill;
 	uint64		spilled_rows;
+	bool		can_partition;
+	SpatialPartition *parts;
+	int			nparts, part;
+	TupleTableSlot *disk_probe;
+	uint64		partition_count, routed_probes;
 	SpatialRow *rows;
 	VexecBox2D *tree;
 	int			hits[HIT_BATCH];
@@ -179,6 +193,7 @@ spatial_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *target,
 	scan->scan.plan.targetlist = target;
 	/* Keep the inexpensive overlap guard first, as in the native plan.
 	 * Only pairs for which the guard is true reach the exact predicate. */
+	scan->custom_private = lappend_int(scan->custom_private, intVal(list_nth(keys, 4)));
 	scan->custom_private = lappend_int(scan->custom_private, intVal(llast(keys)));
 	scan->scan.plan.qual = lfourth(keys) ?
 		list_make2(lfourth(keys), lthird(keys)) : list_make1(lthird(keys));
@@ -200,6 +215,14 @@ block_capacity(void)
 {
 	return Min(65536, (int64) work_mem * 512 /
 			   (sizeof(SpatialRow) + sizeof(VexecBox2D)));
+}
+
+/* Each partition can own two buffered temporary files. Leave most of
+ * work_mem available for the block index, tuples and recheck state. */
+static int
+partition_limit(void)
+{
+	return Min(32, Max(2, (int64) work_mem * 1024 / (8 * BLCKSZ)));
 }
 
 static bool
@@ -411,8 +434,13 @@ add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Pa
 {
 	CustomPath *path;
 	QualCost test;
-	Cost packing, traversal;
-	double probes, hit_fraction, spill_pages, spill_reads, blocks, levels;
+	Cost packing, traversal, descent, routing = 0;
+	/* Partitioning consumes both children before the first exact check.
+	 * In particular, a completed anti block need never visit later probes. */
+	bool partition = root->tuple_fraction == 0 &&
+		!vexec_expr_may_raise((Node *) extract_actual_clauses(probe->parent->baserestrictinfo, false)) &&
+		!vexec_expr_may_raise((Node *) extract_actual_clauses(build->parent->baserestrictinfo, false));
+	double probes, spill_pages, spill_reads, blocks, levels;
 
 	blocks = Max(1, ceil(build->rows / block_capacity()));
 	levels = log2(Max(2.0, build->rows / blocks));
@@ -434,16 +462,43 @@ add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Pa
 	 * level. Charge rejected probes half a descent: disjoint boxes can
 	 * stop anywhere, including at the root. */
 	probes = blocks * probe->rows;
-	hit_fraction = Min(1.0, candidates / Max(1.0, probes));
-	traversal = cpu_operator_cost * probes * (2 + (0.5 + 0.5 * hit_fraction) *
-		(4 * Max(0.0, levels - log2(LEAF_ROWS)) + LEAF_ROWS));
+	descent = 4 * Max(0.0, levels - log2(LEAF_ROWS)) + LEAF_ROWS;
+	traversal = cpu_operator_cost * (2 * probes + 0.5 * (probes + Min(candidates, probes)) * descent);
+	if (partition && blocks > 1)
+	{
+		double parts = Min(blocks, partition_limit());
+		double fanout = Min(parts, Max(1.0, candidates / Max(1.0, probe->rows)));
+		double build_pages = build->rows * (build->pathtarget->width + sizeof(VexecBox2D) +
+											 SizeofMinimalTupleHeader) / BLCKSZ;
+		double probe_pages = probe->rows * (probe->pathtarget->width + sizeof(VexecBox2D) +
+											 SizeofMinimalTupleHeader) / BLCKSZ;
+		double routed = probe->rows * fanout * ceil(blocks / parts);
+		Cost routed_traversal = cpu_operator_cost *
+			(2 * routed + 0.5 * (routed + Min(candidates, routed)) * descent);
+
+		/* Stage the build, distribute it, then route each probe to the
+		 * actual extents. A skewed or oversized partition replays its file. */
+		routing = seq_page_cost * (4 * build_pages + probe_pages * fanout *
+								  (1 + ceil(blocks / parts))) +
+			cpu_operator_cost * parts * (build->rows + probe->rows);
+		if (routing + routed_traversal < (blocks - 1) * probe->total_cost + traversal)
+			traversal = routed_traversal;
+		else
+		{
+			partition = false;
+			routing = 0;
+		}
+	}
 	path->path.startup_cost = build->total_cost / blocks + probe->startup_cost +
 		packing / blocks + test.startup;
-	path->path.total_cost = build->total_cost + blocks * probe->total_cost + test.startup +
+	if (partition && blocks > 1)
+		path->path.startup_cost = build->total_cost + probe->total_cost + routing + packing / blocks + test.startup;
+	path->path.total_cost = build->total_cost + (partition ? 1 : blocks) * probe->total_cost + routing + test.startup +
 		packing + traversal +
 		candidates * (cpu_tuple_cost + test.per_tuple);
 	if (type == JOIN_ANTI)
-		path->path.startup_cost += probe->total_cost - probe->startup_cost + traversal / blocks;
+		path->path.startup_cost += traversal / blocks +
+			(partition && blocks > 1 ? 0 : probe->total_cost - probe->startup_cost);
 	spill_reads = candidates + (type == JOIN_ANTI ? join->rows : 0);
 	path->path.total_cost += seq_page_cost * spill_pages + random_page_cost *
 		(Min(spill_pages, spill_reads) + Max(0.0, spill_reads - spill_pages) *
@@ -451,7 +506,7 @@ add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Pa
 	path->flags = CUSTOMPATH_SUPPORT_PROJECTION;
 	path->methods = &spatial_path;
 	path->custom_paths = list_make2(probe, build);
-	path->custom_private = list_make5(a, b, predicate, guard, makeInteger(type));
+	path->custom_private = lappend(list_make5(a, b, predicate, guard, makeInteger(type)), makeInteger(partition));
 	/* For a fully consumed join, choose the cheapest complete traversal of
 	 * these equivalent trees. Their common exact-recheck cost can be large
 	 * enough to hide repeated scans and spills within add_path's 1% tie,
@@ -727,6 +782,23 @@ slot_box(SpatialState *s, TupleTableSlot *slot, AttrNumber key, VexecBox2D *box)
 	return box->xmin <= box->xmax && box->ymin <= box->ymax;
 }
 
+static bool
+probe_bounds(SpatialState *s, TupleTableSlot *slot, VexecBox2D *box)
+{
+	if (!slot_box(s, slot, s->probe_key, box))
+		return false;
+	if (s->probe_radius > 0)
+	{
+		/* Round outward even when subtracting nearly equal values.
+		 * PostGIS measures distance in floating point too. */
+		box->xmin = nextafter(box->xmin - s->probe_radius, -INFINITY);
+		box->ymin = nextafter(box->ymin - s->probe_radius, -INFINITY);
+		box->xmax = nextafter(box->xmax + s->probe_radius, INFINITY);
+		box->ymax = nextafter(box->ymax + s->probe_radius, INFINITY);
+	}
+	return true;
+}
+
 static int
 order_x(const void *a, const void *b)
 {
@@ -845,13 +917,219 @@ prepare_build_row(SpatialState *s, SpatialRow *row, TupleTableSlot *slot, Size b
 	return 0;
 }
 
+static void load_build_tuple(SpatialState *s, SpatialRow *row);
+
+static int
+compare_centers(const void *left, const void *right)
+{
+	double a = *(const double *) left, b = *(const double *) right;
+
+	return (a > b) - (a < b);
+}
+
+static void
+rewind_file(BufFile *file)
+{
+	if (BufFileSeek(file, 0, 0, SEEK_SET) != 0)
+		ereport(ERROR, (errcode_for_file_access(), errmsg("could not rewind spatial join partition")));
+}
+
+/* Store the full child projection along with its conservative box. The
+ * tuple's own length delimits the next record, even across BufFile segments. */
+static void
+write_record(BufFile *file, const VexecBox2D *box, MinimalTuple tuple)
+{
+	BufFileWrite(file, box, sizeof(*box));
+	BufFileWrite(file, tuple, tuple->t_len);
+}
+
+static TupleTableSlot *
+read_record(BufFile *file, VexecBox2D *box, TupleTableSlot *slot)
+{
+	uint32 len;
+	MinimalTuple tuple;
+
+	ExecClearTuple(slot);
+	if (!BufFileReadMaybeEOF(file, box, sizeof(*box), true))
+		return NULL;
+	BufFileReadExact(file, &len, sizeof(len));
+	if (len < SizeofMinimalTupleHeader || !AllocSizeIsValid(len))
+		elog(ERROR, "invalid spatial join partition tuple length");
+	tuple = MemoryContextAlloc(slot->tts_mcxt, len);
+	tuple->t_len = len;
+	BufFileReadExact(file, (char *) tuple + sizeof(len), len - sizeof(len));
+	return ExecStoreMinimalTuple(tuple, slot, true);
+}
+
+static void
+close_partitions(SpatialState *s)
+{
+	for (int i = 0; i < s->nparts; i++)
+	{
+		if (s->parts[i].build)
+			BufFileClose(s->parts[i].build);
+		if (s->parts[i].probe)
+			BufFileClose(s->parts[i].probe);
+	}
+	if (s->parts)
+		pfree(s->parts);
+	s->parts = NULL;
+	s->part = s->nparts = 0;
+}
+
+/* Sample centers over the entire build, including physically sorted input.
+ * Only the choice of splitters depends on the sample. Each build tuple has
+ * exactly one owner, and routing uses the actual union of its owner's boxes. */
+static void
+partition_inputs(SpatialState *s, TupleTableSlot *extra)
+{
+	ExprContext *ec = s->css.ss.ps.ps_ExprContext;
+	MemoryContext query = s->css.ss.ps.state->es_query_cxt;
+	MemoryContext caller = MemoryContextSwitchTo(query);
+	BufFile *staged = BufFileCreateTemp(false);
+	double sample[2][128];
+	uint64 finite = 0, total = 0;
+	bool have_matchable = false;
+	pg_prng_state rng;
+	int n, axis = 0;
+	VexecBox2D box;
+	TupleTableSlot *slot;
+
+	pg_prng_seed(&rng, 1);
+	for (int i = 0;;)
+	{
+		MinimalTuple tuple;
+		bool owned;
+
+		CHECK_FOR_INTERRUPTS();
+		ResetExprContext(ec);
+		if (i < s->nrows)
+		{
+			load_build_tuple(s, &s->rows[i]);
+			slot = s->build;
+			box = s->rows[i++].box;
+		}
+		else
+		{
+			bool matchable;
+
+			/* The lookahead slot belongs to the build child. */
+			slot = extra ? extra : ExecProcNode(innerPlanState(&s->css));
+			extra = NULL;
+			if (TupIsNull(slot))
+				break;
+			MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
+			matchable = slot_box(s, slot, s->build_key, &box);
+			MemoryContextSwitchTo(query);
+			if (!matchable)
+			{
+				if (!s->anti)
+					continue;
+				box = (VexecBox2D){INFINITY, -INFINITY, INFINITY, -INFINITY};
+			}
+		}
+		tuple = ExecFetchSlotMinimalTuple(slot, &owned);
+		write_record(staged, &box, tuple);
+		have_matchable |= box.xmin <= box.xmax;
+		if (owned)
+			pfree(tuple);
+		total++;
+		if (isfinite(box.xmin) && isfinite(box.xmax) && isfinite(box.ymin) && isfinite(box.ymax))
+		{
+			uint64 k = finite < lengthof(sample[0]) ? finite : pg_prng_uint64_range(&rng, 0, finite);
+
+			finite++;
+			if (k < lengthof(sample[0]))
+			{
+				sample[0][k] = box.xmin * 0.5 + box.xmax * 0.5;
+				sample[1][k] = box.ymin * 0.5 + box.ymax * 0.5;
+			}
+		}
+	}
+	MemoryContextSwitchTo(query);
+	ExecClearTuple(s->build);
+	if (s->spill)
+		BufFileClose(s->spill);
+	s->spill = NULL;
+	MemoryContextReset(s->tuples);
+	n = Min(finite, lengthof(sample[0]));
+	s->nparts = Min(partition_limit(), (total - 1) / s->capacity + 1);
+	if (n)
+	{
+		qsort(sample[0], n, sizeof(double), compare_centers);
+		qsort(sample[1], n, sizeof(double), compare_centers);
+		axis = sample[1][n - 1] - sample[1][0] > sample[0][n - 1] - sample[0][0];
+		s->nparts = Min(s->nparts, n);
+	}
+	else
+		s->nparts = 1;
+	s->parts = palloc0(s->nparts * sizeof(SpatialPartition));
+	for (int i = 0; i < s->nparts; i++)
+	{
+		s->parts[i].bounds = (VexecBox2D){INFINITY, -INFINITY, INFINITY, -INFINITY};
+		s->parts[i].build = BufFileCreateTemp(false);
+		s->parts[i].probe = BufFileCreateTemp(false);
+	}
+	rewind_file(staged);
+	while (read_record(staged, &box, s->build))
+	{
+		double center = axis ? box.ymin * 0.5 + box.ymax * 0.5 : box.xmin * 0.5 + box.xmax * 0.5;
+		int i = 0;
+
+		CHECK_FOR_INTERRUPTS();
+		while (i + 1 < s->nparts && center > sample[axis][n * (i + 1) / s->nparts])
+			i++;
+		s->parts[i].bounds = box_union(s->parts[i].bounds, box);
+		write_record(s->parts[i].build, &box, ((MinimalTupleTableSlot *) s->build)->mintuple);
+	}
+	BufFileClose(staged);
+	while (have_matchable)
+	{
+		MinimalTuple tuple = NULL;
+		bool owned = false;
+
+		slot = ExecProcNode(outerPlanState(&s->css));
+		if (TupIsNull(slot))
+			break;
+		CHECK_FOR_INTERRUPTS();
+		ResetExprContext(ec);
+		MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
+		if (probe_bounds(s, slot, &box))
+			for (int i = 0; i < s->nparts; i++)
+				if (s->parts[i].bounds.xmin <= s->parts[i].bounds.xmax &&
+					overlaps(&box, &s->parts[i].bounds))
+				{
+					if (!tuple)
+						tuple = ExecFetchSlotMinimalTuple(slot, &owned);
+					write_record(s->parts[i].probe, &box, tuple);
+					s->routed_probes++;
+				}
+		if (owned)
+			pfree(tuple);
+		MemoryContextSwitchTo(query);
+	}
+	for (int i = 0; i < s->nparts; i++)
+		rewind_file(s->parts[i].build);
+	s->partition_count += s->nparts;
+	MemoryContextSwitchTo(caller);
+}
+
 static bool
 load_block(SpatialState *s)
 {
 	ExprContext *ec = s->css.ss.ps.ps_ExprContext;
-	int64		budget = (int64) work_mem * 1024 -
-		s->capacity * (sizeof(SpatialRow) + sizeof(VexecBox2D));
-	int64		bytes = 0;
+	/* STR leaves contain several rows. Charge the allocated index, leaving
+	 * any space it saved for payloads in the current partition. */
+	int64		index_bytes = (int64) s->capacity * sizeof(SpatialRow) +
+		2 * pg_nextpower2_32((s->capacity + LEAF_ROWS - 1) / LEAF_ROWS) * sizeof(VexecBox2D);
+	int64		budget;
+	int64		bytes;
+
+
+next_partition:
+	budget = Max((int64) 0, (int64) work_mem * 1024 -
+				 index_bytes - (int64) 2 * (s->nparts - s->part) * (BLCKSZ + 256));
+	bytes = 0;
 
 	ExecClearTuple(s->build);
 	if (s->spill)
@@ -861,14 +1139,18 @@ load_block(SpatialState *s)
 	}
 	MemoryContextReset(s->tuples);
 	s->nrows = s->remaining = 0;
-	while (!s->build_done && s->nrows < s->capacity)
+	while (s->nrows < s->capacity && !s->build_done)
 	{
-		TupleTableSlot *slot = ExecProcNode(innerPlanState(&s->css));
+		TupleTableSlot *slot;
 		SpatialRow *row = &s->rows[s->nrows];
 		MemoryContext old;
 		bool		matchable;
 
 		CHECK_FOR_INTERRUPTS();
+		if (s->nparts)
+			slot = read_record(s->parts[s->part].build, &row->box, s->build);
+		else
+			slot = ExecProcNode(innerPlanState(&s->css));
 		if (TupIsNull(slot))
 		{
 			s->build_done = true;
@@ -876,7 +1158,7 @@ load_block(SpatialState *s)
 		}
 		ResetExprContext(ec);
 		old = MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
-		matchable = slot_box(s, slot, s->build_key, &row->box);
+		matchable = s->nparts ? row->box.xmin <= row->box.xmax : slot_box(s, slot, s->build_key, &row->box);
 		MemoryContextSwitchTo(old);
 		if (!matchable)
 		{
@@ -907,10 +1189,34 @@ load_block(SpatialState *s)
 		s->nrows++;
 	}
 	if (!s->nrows)
+	{
+		if (s->nparts && s->part + 1 < s->nparts)
+		{
+			BufFileClose(s->parts[s->part].build);
+			BufFileClose(s->parts[s->part].probe);
+			s->parts[s->part].build = s->parts[s->part].probe = NULL;
+			s->part++;
+			s->build_done = false;
+			goto next_partition;
+		}
 		return false;
+	}
+	if (s->can_partition && !s->nparts && !s->probed && !s->build_done)
+	{
+		TupleTableSlot *extra = ExecProcNode(innerPlanState(&s->css));
+
+		if (!TupIsNull(extra))
+		{
+			partition_inputs(s, extra);
+			goto next_partition;
+		}
+		s->build_done = true;
+	}
 	pack_tree(s);
 	s->blocks_built++;
-	if (s->probed)
+	if (s->nparts)
+		rewind_file(s->parts[s->part].probe);
+	else if (s->probed)
 		ExecReScan(outerPlanState(&s->css));
 	s->probed = true;
 	s->block_ready = true;
@@ -934,6 +1240,8 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 	s->probe_key = linitial_int(scan->custom_private);
 	s->build_key = lsecond_int(scan->custom_private);
 	s->anti = lthird_int(scan->custom_private) == JOIN_ANTI;
+	s->can_partition = list_nth_int(scan->custom_private, 3);
+	s->disk_probe = ExecInitExtraTupleSlot(estate, ExecGetResultType(outerPlanState(css)), &TTSOpsMinimalTuple);
 	if (!guard && s->reader && list_length(f->args) == 2)
 	{
 		VexecDeclared binding;
@@ -1093,7 +1401,12 @@ spatial_exec(CustomScanState *css)
 		}
 		if (!s->block_ready && !load_block(s))
 			return NULL;
-		s->probe = s->anti && !s->remaining ? NULL : ExecProcNode(outerPlanState(css));
+		if (s->anti && !s->remaining)
+			s->probe = NULL;
+		else if (s->nparts)
+			s->probe = read_record(s->parts[s->part].probe, &box, s->disk_probe);
+		else
+			s->probe = ExecProcNode(outerPlanState(css));
 		if (TupIsNull(s->probe))
 		{
 			s->block_ready = false;
@@ -1103,19 +1416,10 @@ spatial_exec(CustomScanState *css)
 		}
 		s->next_hit = s->nhits = 0;
 		old = MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
-		matchable = slot_box(s, s->probe, s->probe_key, &box);
+		matchable = s->nparts || probe_bounds(s, s->probe, &box);
 		MemoryContextSwitchTo(old);
 		if (matchable)
 		{
-			if (s->probe_radius > 0)
-			{
-				/* Round outward even when subtracting nearly equal values.
-				 * PostGIS measures distance in floating point too. */
-				box.xmin = nextafter(box.xmin - s->probe_radius, -INFINITY);
-				box.ymin = nextafter(box.ymin - s->probe_radius, -INFINITY);
-				box.xmax = nextafter(box.xmax + s->probe_radius, INFINITY);
-				box.ymax = nextafter(box.ymax + s->probe_radius, INFINITY);
-			}
 			s->probe_box = box;
 			s->walk_node = 1;
 			s->keys->tts_values[s->probe_key - 1] = slot_getattr(s->probe, s->probe_key,
@@ -1129,6 +1433,7 @@ spatial_rescan(CustomScanState *css)
 {
 	SpatialState *s = (SpatialState *) css;
 
+	close_partitions(s);
 	s->emitting = s->block_ready = s->probed = s->build_done = false;
 	s->next_hit = s->nhits = s->walk_node = s->leaf_offset = 0;
 	if (!outerPlanState(css)->chgParam)
@@ -1143,6 +1448,7 @@ spatial_end(CustomScanState *css)
 	SpatialState *s = (SpatialState *) css;
 
 	ExecClearTuple(s->build);
+	close_partitions(s);
 	if (s->spill)
 		BufFileClose(s->spill);
 	MemoryContextDelete(s->tuples);
@@ -1160,6 +1466,11 @@ spatial_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	if (es->analyze)
 	{
 		ExplainPropertyUInteger("Build Blocks", NULL, s->blocks_built, es);
+		if (s->partition_count)
+		{
+			ExplainPropertyUInteger("Spatial Partitions", NULL, s->partition_count, es);
+			ExplainPropertyUInteger("Routed Probe Tuples", NULL, s->routed_probes, es);
+		}
 		ExplainPropertyUInteger("Box Candidates", NULL, s->candidates, es);
 		ExplainPropertyUInteger("Candidate Batches", NULL, s->candidate_batches, es);
 		ExplainPropertyUInteger("Joined Tuples Formed", NULL, s->tuples_formed, es);
