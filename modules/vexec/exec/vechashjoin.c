@@ -395,6 +395,8 @@ typedef struct HjState
 	int64		dense_min;		/* first integer represented in heads */
 	uint64		dense_width;	/* nonzero for a direct-address table */
 	bool		dense_duplicates;
+	uint32	   *dense_rids;	/* high fanout: row IDs between consecutive head offsets */
+	uint32		range_at;	/* next row ID position for a partly consumed probe */
 	AttrNumber	unequal_col[2]; /* outer and inner residual columns, from 1 */
 	uint64	   *member_bits;	/* exact key-only build, one bit per integer */
 	int64		member_first;	/* signed word number of bit zero */
@@ -474,7 +476,7 @@ typedef struct HjState
 	int			cur_resume;
 	int			inprog;			/* the row whose bucket a round left part
 								 * way, or -1 */
-	uint32		inprog_next;	/* its bucket's next row, rid + 1 */
+	uint32		inprog_next;	/* next link (rid + 1), or remaining range length */
 	int64		fill_rid;		/* right: the next table row to look at */
 
 	/* a round: its candidates, its outer rows, its join rows */
@@ -2040,6 +2042,41 @@ table_add(HjState *s, HjBatch *hb, const int *rows, int n)
 	}
 }
 
+/* Count into each slot, prefix-sum to its end, then fill backwards.
+ * The resulting slots are start offsets, with a sentinel after the last.
+ * Filling backwards preserves the order of the original bucket chains. */
+static void
+dense_row_ranges(HjState *s, int64 lo, uint64 width)
+{
+	uint32	   *offsets = MemoryContextAllocZero(s->tablecxt, (width + 1) * sizeof(uint32));
+	uint32	   *rids = MemoryContextAlloc(s->tablecxt, s->nrows * sizeof(uint32));
+
+	for (int c = 0; c < s->nchunks; c++)
+	{
+		HjChunk    *ch = s->chunks[c];
+
+		for (int r = 0; r < ch->nrows; r++)
+			offsets[(uint64) ch->keys[r].u.i - (uint64) lo]++;
+		CHECK_FOR_INTERRUPTS();
+	}
+	for (uint64 i = 1; i <= width; i++)
+		offsets[i] += offsets[i - 1];
+	for (int c = 0; c < s->nchunks; c++)
+	{
+		HjChunk    *ch = s->chunks[c];
+
+		for (int r = 0; r < ch->nrows; r++)
+		{
+			uint64		slot = (uint64) ch->keys[r].u.i - (uint64) lo;
+
+			rids[--offsets[slot]] = ((uint32) c << HJ_CHUNK_SHIFT) | (uint32) r;
+		}
+		CHECK_FOR_INTERRUPTS();
+	}
+	s->heads = offsets;
+	s->dense_rids = rids;
+}
+
 /* Private, in-memory inner joins only. Inspect the complete build before
  * exposing the table. Each slot heads the rows of exactly one integer key. */
 static bool
@@ -2071,6 +2108,17 @@ table_link_dense(HjState *s)
 	if (width > MaxAllocSize / sizeof(uint32) ||
 		table_memory(s) + width * sizeof(uint32) > s->memlimit)
 		return false;
+	s->dense_min = lo;
+	s->dense_width = width;
+	/* The span bounds the distinct count. At least four rows per slot
+	 * amortize the second build pass; both arrays must fit together. */
+	if (s->nrows >= HJ_CHUNK_ROWS && width <= (uint64) s->nrows / 4 &&
+		(uint64) s->nrows <= MaxAllocSize / sizeof(uint32) &&
+		table_memory(s) + (width + 1 + s->nrows) * sizeof(uint32) <= s->memlimit)
+	{
+		dense_row_ranges(s, lo, width);
+		return true;
+	}
 	slots = MemoryContextAllocZero(s->tablecxt, width * sizeof(uint32));
 	for (int c = 0; c < s->nchunks; c++)
 	{
@@ -2087,8 +2135,6 @@ table_link_dense(HjState *s)
 		}
 	}
 	s->heads = slots;
-	s->dense_min = lo;
-	s->dense_width = width;
 	return true;
 }
 
@@ -2129,6 +2175,7 @@ table_reset(HjState *s)
 	s->probe_dict_id = 0;
 	s->dict_capacity = 0;
 	s->dense_width = 0;
+	s->dense_rids = NULL;
 	s->dense_duplicates = false;
 	s->prefetch_probes = false;
 	s->mask = 0;
@@ -4722,7 +4769,17 @@ probe_round(HjState *s)
 			{
 				uint64 index = (uint64) ob->keys[row].u.i - (uint64) s->dense_min;
 
-				s->inprog_next = index < s->dense_width ? s->heads[index] : 0;
+				s->inprog_next = 0;
+				if (index < s->dense_width)
+				{
+					if (s->dense_rids)
+					{
+						s->range_at = s->heads[index];
+						s->inprog_next = s->heads[index + 1] - s->range_at;
+					}
+					else
+						s->inprog_next = s->heads[index];
+				}
 			}
 			else
 			{
@@ -4740,6 +4797,27 @@ probe_round(HjState *s)
 			s->r_count[s->r_n] = 0;
 			s->r_complete[s->r_n] = false;
 			s->r_n++;
+		}
+
+		if (s->dense_rids && s->inprog_next)
+		{
+			/* inprog_next counts remaining candidates across output batches. */
+			int			take;
+			uint8		status = s->nl1 == 0 ? HJ_C_MATCH : HJ_C_EVAL;
+
+			if (stop_at_match && status == HJ_C_MATCH)
+				s->inprog_next = 1;
+			take = Min(s->inprog_next, (uint32) (limit - s->c_n));
+			memcpy(&s->c_rid[s->c_n], &s->dense_rids[s->range_at], take * sizeof(uint32));
+			memset(&s->c_status[s->c_n], status, take);
+			for (int j = 0; j < take; j++)
+				s->c_outer[s->c_n + j] = row;
+			s->c_n += take;
+			s->r_count[s->r_n - 1] += take;
+			s->range_at += take;
+			s->inprog_next -= take;
+			if (s->inprog_next)
+				break;
 		}
 
 		/* the row's bucket: the rows of its hash, compared as far as can be */
@@ -5909,6 +5987,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyInteger("Distinct Build Keys", NULL, s->nrows, es);
 		if (s->dense_width)
 			ExplainPropertyUInteger("Direct Integer Slots", NULL, s->dense_width, es);
+		if (s->dense_rids)
+			ExplainPropertyInteger("Contiguous Build Row IDs", NULL, s->nrows, es);
 		if (s->shared_rows > 0)
 			ExplainPropertyInteger("Shared Table Rows", NULL, s->shared_rows, es);
 		ExplainPropertyInteger("Memory Usage", "kB", (int64) ((s->peak_memory + 1023) / 1024), es);

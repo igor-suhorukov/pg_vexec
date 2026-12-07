@@ -1499,3 +1499,33 @@ BEGIN
   END LOOP;
 END $$;
 ROLLBACK;
+-- A duplicate range longer than an output batch resumes at the next row ID.
+BEGIN;
+SET LOCAL max_parallel_workers_per_gather=0;
+SET LOCAL vexec.batch_rows=1024;
+SET LOCAL enable_mergejoin=off;
+SET LOCAL enable_nestloop=off;
+SET LOCAL work_mem='16MB';
+SET LOCAL vexec.mode=off;
+CREATE TEMP TABLE range_build(k bigint, v int);
+INSERT INTO range_build SELECT CASE WHEN i%17=0 THEN NULL WHEN i%3=0 THEN -1 ELSE 1 END,i
+  FROM generate_series(1,6500)i;
+CREATE TEMP TABLE range_probe(k int, f int);
+INSERT INTO range_probe SELECT CASE WHEN i=1 THEN NULL WHEN i=2 THEN -1 WHEN i=3 THEN 1 ELSE 0 END,i
+  FROM generate_series(1,30000)i;
+ANALYZE range_build,range_probe;
+CREATE TEMP VIEW range_matches AS SELECT p.f,b.v FROM range_probe p JOIN range_build b
+  ON p.k=b.k AND (p.f+b.v)%5<>0;
+CREATE TEMP TABLE range_ref AS TABLE range_matches;
+SET LOCAL vexec.mode=force;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) TABLE range_matches' INTO p;
+  IF NOT jsonb_path_exists(p,'$.**."Contiguous Build Row IDs"') THEN
+    RAISE EXCEPTION 'duplicate build did not use row-ID ranges'; END IF;
+  IF EXISTS ((TABLE range_ref EXCEPT ALL TABLE range_matches) UNION ALL
+             (TABLE range_matches EXCEPT ALL TABLE range_ref)) THEN
+    RAISE EXCEPTION 'duplicate range lost or repeated a payload'; END IF;
+END $$;
+ROLLBACK;
