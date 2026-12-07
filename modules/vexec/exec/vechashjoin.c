@@ -196,6 +196,14 @@ typedef struct HjKeyVal
 	int32		len;			/* BYTES */
 } HjKeyVal;
 
+/* One directory slot per distinct hash. Full equality is checked against
+ * its chain, including different keys with the same 32-bit fingerprint. */
+typedef struct HjFingerprint
+{
+	uint32 hash;
+	uint32 head;
+} HjFingerprint;
+
 /*
  * A batch of one side's rows, with their keys: a vector child's own batch, a
  * row child's rows, a row resolved alone, or rows read back from a file.
@@ -211,6 +219,7 @@ typedef struct HjBatch
 								 * computes, as they are reached */
 	uint64	   *nullkey;		/* rows with a NULL key: they meet no row */
 	uint32	   *hashes;			/* per row */
+	uint32	   *probe_heads;	/* clean rows looked up together, in keycxt */
 	const VexecVec *probe_dict;	/* outer dictionary for a unique, private build */
 	HjKeyVal   *keys;			/* nkeys a row */
 	uint8	   *matched;		/* an outer batch's: per row, it met a row */
@@ -402,6 +411,8 @@ typedef struct HjState
 	int64		member_first;	/* signed word number of bit zero */
 	int			member_words;
 	bool		key_only;		/* one entry per distinct key; no inner payload */
+	HjFingerprint *fingerprints; /* private sparse build */
+	uint64		fingerprint_batches;
 	bool		prefetch_probes;
 	bool		cache_dict_probes;
 	uint64		probe_dict_id;
@@ -965,6 +976,7 @@ hjbatch_begin(HjSide *side, HjBatch *hb, VexecBatch *batch, int nrows, bool rese
 	MemoryContextReset(hb->keycxt);
 	hb->batch = batch;
 	hb->probe_dict = NULL;
+	hb->probe_heads = NULL;
 	hb->nrows = nrows;
 	hb->rows = vexec_bitmap_alloc(w, Max(nrows, 1), true);
 	if (nrows % 64 != 0)
@@ -973,6 +985,66 @@ hjbatch_begin(HjSide *side, HjBatch *hb, VexecBatch *batch, int nrows, bool rese
 	hb->key_dirty = vexec_bitmap_alloc(w, Max(nrows, 1), false);
 	hb->nullkey = vexec_bitmap_alloc(w, Max(nrows, 1), false);
 	memset(hb->matched, 0, Max(nrows, 1));
+}
+
+static inline uint32
+fingerprint_slot(const HjState *s, uint32 hash)
+{
+	uint32 slot = hash & s->mask;
+
+	while (s->fingerprints[slot].head && s->fingerprints[slot].hash != hash)
+		slot = (slot + 1) & s->mask;
+	return slot;
+}
+
+static inline uint32
+hash_head(const HjState *s, uint32 hash)
+{
+	if (s->fingerprints)
+		return s->fingerprints[fingerprint_slot(s, hash)].head;
+	return s->heads[hash & s->mask];
+}
+
+/* Load the first slot for independent probes together. Only collisions
+ * participate in subsequent rounds. No build key or payload is touched. */
+static void
+probe_fingerprints(HjState *s, HjBatch *hb, const uint64 *clean)
+{
+	hb->probe_heads = MemoryContextAlloc(hb->keycxt, hb->nrows * sizeof(uint32));
+	for (int w = 0; w < VEXEC_WORDS(hb->nrows); w++)
+	{
+		uint64 pending = clean[w] & ~hb->nullkey[w];
+		uint32 slots[64];
+		int base = w * 64;
+
+		for (uint64 bits = pending; bits; bits &= bits - 1)
+		{
+			int i = pg_rightmost_one_pos64(bits);
+
+			slots[i] = hb->hashes[base + i] & s->mask;
+			__builtin_prefetch(&s->fingerprints[slots[i]]);
+		}
+		while (pending)
+		{
+			uint64 retry = 0;
+
+			for (uint64 bits = pending; bits; bits &= bits - 1)
+			{
+				int i = pg_rightmost_one_pos64(bits);
+				HjFingerprint entry = s->fingerprints[slots[i]];
+
+				if (!entry.head || entry.hash == hb->hashes[base + i])
+					hb->probe_heads[base + i] = entry.head;
+				else
+				{
+					slots[i] = (slots[i] + 1) & s->mask;
+					retry |= UINT64CONST(1) << i;
+				}
+			}
+			pending = retry;
+		}
+	}
+	s->fingerprint_batches++;
 }
 
 /*
@@ -1120,6 +1192,9 @@ batch_keys(HjState *s, HjSide *side, HjBatch *hb)
 		for (int r = vexec_bits_next(clean, n, 0); r >= 0; r = vexec_bits_next(clean, n, r + 1))
 			if (!vexec_bit(hb->nullkey, r))
 				hb->hashes[r] = murmurhash32(hb->hashes[r]);
+	if (s->fingerprints && !side->inner && n >= 32 &&
+		!vexec_bits_any(hb->key_dirty, n) && !hb->child_dirty)
+		probe_fingerprints(s, hb, clean);
 	pfree(cols);
 }
 
@@ -2149,13 +2224,47 @@ prefetch_join_probes(HjState *s)
 	return bytes > vexec_l2_cache_bytes;
 }
 
+/* Leave an empty slot even when every hash is distinct. Insertion in
+ * build order preserves the old newest-first order of all equal keys. */
+static bool
+link_fingerprints(HjState *s)
+{
+	uint64 slots;
+
+	if (s->nrows < HJ_CHUNK_ROWS || !s->simple || s->key_only || s->shared ||
+		s->dev || s->spilled)
+		return false;
+	slots = table_buckets(s->nrows + (s->nrows + 1) / 2);
+	if (slots <= (uint64) s->nrows || slots > MaxAllocSize / sizeof(HjFingerprint) ||
+		table_memory(s) + slots * sizeof(HjFingerprint) > s->memlimit)
+		return false;
+	s->fingerprints = MemoryContextAllocZero(s->tablecxt, slots * sizeof(HjFingerprint));
+	s->mask = slots - 1;
+	for (int c = 0; c < s->nchunks; c++)
+	{
+		HjChunk *ch = s->chunks[c];
+
+		CHECK_FOR_INTERRUPTS();
+		for (int r = 0; r < ch->nrows; r++)
+		{
+			uint32 hash = ch->hashes[r];
+			HjFingerprint *entry = &s->fingerprints[fingerprint_slot(s, hash)];
+
+			ch->next[r] = entry->head;
+			entry->hash = hash;
+			entry->head = (((uint32) c << HJ_CHUNK_SHIFT) | (uint32) r) + 1;
+		}
+	}
+	return true;
+}
+
 /* The general build links once. The key set links as keys arrive. */
 static void
 table_link(HjState *s)
 {
-	if (s->member_bits == NULL && s->heads == NULL && !table_link_dense(s))
+	if (s->member_bits == NULL && s->heads == NULL && !table_link_dense(s) && !link_fingerprints(s))
 		table_rebucket(s, table_buckets(s->nrows));
-	s->prefetch_probes = !s->member_bits && !s->dense_width && prefetch_join_probes(s);
+	s->prefetch_probes = !s->member_bits && !s->dense_width && !s->fingerprints && prefetch_join_probes(s);
 	(void) table_memory(s);
 }
 
@@ -2169,6 +2278,7 @@ table_reset(HjState *s)
 	s->maxchunks = 0;
 	s->nrows = 0;
 	s->heads = NULL;
+	s->fingerprints = NULL;
 	s->member_bits = NULL;
 	s->member_words = 0;
 	s->dict_matches = NULL;
@@ -3381,7 +3491,7 @@ filter_group_rows(void *owner, VexecBatch *in, const int cols[2], int *rows, int
 	HjState *s = owner;
 	int kept = 0;
 
-	if (!s->built || s->spilled || !s->heads || s->shared)
+	if (!s->built || s->spilled || (!s->heads && !s->fingerprints) || s->shared)
 		return n;
 	for (int j = 0; j < n; j++)
 	{
@@ -3406,7 +3516,7 @@ filter_group_rows(void *owner, VexecBatch *in, const int cols[2], int *rows, int
 			uint32 head;
 
 			hash = murmurhash32(hash);
-			head = s->heads[hash & s->mask];
+			head = hash_head(s, hash);
 			while (head)
 			{
 				uint32 rid = head - 1;
@@ -4620,7 +4730,7 @@ probe_dict_code(HjState *s, const VexecVec *v, int row)
 	{
 		HjKey	   *key = &s->keys[0];
 		uint32		hash = murmurhash32(key->dictionaries[0].hashes[code]);
-		uint32		head = s->heads[hash & s->mask];
+		uint32		head = hash_head(s, hash);
 		HjKeyVal	value;
 		Size		len;
 
@@ -4785,7 +4895,7 @@ probe_round(HjState *s)
 			{
 				if (s->prefetch_probes)
 					probe_ahead(s, ob, row);
-				s->inprog_next = s->heads[ob->hashes[row] & s->mask];
+				s->inprog_next = ob->probe_heads ? ob->probe_heads[row] : hash_head(s, ob->hashes[row]);
 				if (s->dev != NULL && s->dev->pairs && ob >= s->dev->win &&
 					ob < s->dev->win + s->dev->wn)
 					s->dev->bucket_rows++;
@@ -5985,6 +6095,10 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyInteger("Membership Bitmap Bytes", NULL, (int64) s->member_words * sizeof(uint64), es);
 		if (s->key_only && !s->spilled)
 			ExplainPropertyInteger("Distinct Build Keys", NULL, s->nrows, es);
+		if (s->fingerprints)
+			ExplainPropertyUInteger("Hash Fingerprint Slots", NULL, (uint64) s->mask + 1, es);
+		if (s->fingerprint_batches)
+			ExplainPropertyUInteger("Fingerprint Probe Batches", NULL, s->fingerprint_batches, es);
 		if (s->dense_width)
 			ExplainPropertyUInteger("Direct Integer Slots", NULL, s->dense_width, es);
 		if (s->dense_rids)

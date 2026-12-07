@@ -798,3 +798,32 @@ BEGIN
     RAISE EXCEPTION 'duplicate range lost or repeated a payload'; END IF;
 END $$;
 ROLLBACK;
+-- 16091 and 94704 have the same low 32 bits after murmurhash64.
+-- Real collisions, duplicate payloads and sparse probe rows all need full equality.
+BEGIN;
+SET LOCAL max_parallel_workers_per_gather=0;
+SET LOCAL work_mem='64MB';
+SET LOCAL enable_mergejoin=off;
+SET LOCAL enable_nestloop=off;
+CREATE TEMP TABLE fp_build AS SELECT i, (i*101)::bigint k, i%9 b, md5(i::text) t
+  FROM generate_series(1,5000)i;
+INSERT INTO fp_build VALUES (5001,16091,3,'both'),(5002,94704,3,'both'),(5003,16091,3,'both');
+CREATE TEMP TABLE fp_probe AS SELECT k,b,t FROM fp_build UNION ALL
+  SELECT CASE WHEN i%2=0 THEN 16091 END,3,'both' FROM generate_series(1,9000)i;
+ANALYZE fp_build,fp_probe;
+DO $$
+DECLARE keys text; q text; p jsonb; r record; expected record;
+BEGIN
+  FOREACH keys IN ARRAY ARRAY['k','k,b','t'] LOOP
+    q := 'SELECT count(*) n,sum(i) s FROM fp_probe LEFT JOIN fp_build USING ('||keys||')';
+    SET LOCAL vexec.mode=off;
+    EXECUTE q INTO expected;
+    SET LOCAL vexec.mode=force;
+    EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) '||q INTO p;
+    IF NOT jsonb_path_exists(p,'$.**."Fingerprint Probe Batches" ? (@ > 0)') THEN
+      RAISE EXCEPTION 'missing fingerprint probes for %',keys; END IF;
+    EXECUTE q INTO r;
+    IF r IS DISTINCT FROM expected THEN RAISE EXCEPTION 'collision or unmatched row lost'; END IF;
+  END LOOP;
+END $$;
+ROLLBACK;
