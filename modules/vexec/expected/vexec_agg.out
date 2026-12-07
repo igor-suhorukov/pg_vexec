@@ -3598,7 +3598,7 @@ ROLLBACK;
 BEGIN;
 CREATE TEMP TABLE routed_price(k bigint, dense numeric(3,1), sparse numeric(8,2));
 INSERT INTO routed_price
-SELECT i%6, ((i%1999)-999)::numeric/10, ((i%2039)-1019)::numeric/100
+SELECT i%6, ((i%1999)-999)::numeric/10, ((i%509)-254)::numeric/100
 FROM generate_series(1,24000) g(i);
 INSERT INTO routed_price VALUES (1,'NaN','NaN'),(1,'NaN','NaN'),(5,NULL,NULL),(6,NULL,NULL);
 ANALYZE routed_price;
