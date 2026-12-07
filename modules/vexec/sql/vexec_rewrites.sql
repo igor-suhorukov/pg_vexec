@@ -98,3 +98,38 @@ BEGIN
     THEN RAISE EXCEPTION 'empty membership sum differs'; END IF;
 END $$;
 ROLLBACK;
+-- Share repeated fact/date joins while keeping the global average independent
+-- of item membership and retaining duplicate dimension rows in monthly totals.
+BEGIN;
+CREATE TEMP TABLE fm_one(i bigint, d int, q int, price numeric(8,2));
+CREATE TEMP TABLE fm_two(LIKE fm_one);
+CREATE TEMP TABLE fm_item(i bigint, k int);
+CREATE TEMP TABLE fm_date(d int, yr int, mon int);
+INSERT INTO fm_one VALUES (1,1,1,9),(1,1,2,9),(2,1,1,NULL),(NULL,1,1,12),(99,1,1,99),(1,2,1,1);
+INSERT INTO fm_two SELECT * FROM fm_one;
+INSERT INTO fm_item VALUES (1,1),(1,1),(2,NULL);
+INSERT INTO fm_date VALUES (1,2001,11),(1,2001,11),(2,2000,4);
+DO $$
+DECLARE
+  member text := 'SELECT k FROM FACT f,fm_item i,fm_date d WHERE f.i=i.i AND f.d=d.d AND yr BETWEEN 2000 AND 2001';
+  sample text := 'SELECT q,price FROM FACT f,fm_date d WHERE f.d=d.d AND yr BETWEEN 2000 AND 2001';
+  monthly text := 'SELECT k,sum(q*price) s,count(*) n FROM FACT f,fm_item i,fm_date d WHERE f.i=i.i AND f.d=d.d
+    AND yr=2001 AND mon=11 AND f.i IN (SELECT i FROM present) GROUP BY k HAVING sum(q*price)>(SELECT v FROM threshold)';
+  q text := 'WITH present AS (SELECT i FROM fm_item i,('||replace(member,'FACT','fm_one')||' INTERSECT '||
+    replace(member,'FACT','fm_two')||') a WHERE i.k=a.k), threshold AS (SELECT avg(q*price) v FROM ('||
+    replace(sample,'FACT','fm_one')||' UNION ALL '||replace(sample,'FACT','fm_two')||') u)
+    SELECT k,sum(s) s,sum(n) n FROM ('||replace(monthly,'FACT','fm_one')||' UNION ALL '||
+    replace(monthly,'FACT','fm_two')||') u GROUP BY ROLLUP(k)';
+  p jsonb;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE 'CREATE TEMP TABLE fm_ref AS '||q;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF jsonb_array_length(jsonb_path_query_array(p,'strict $.**."Relation Name" ? (@ == "fm_one")','{}',true))<>1
+    THEN RAISE EXCEPTION 'fact input was not shared'; END IF;
+  EXECUTE 'CREATE TEMP TABLE fm_got AS '||q;
+  IF EXISTS (TABLE fm_got EXCEPT ALL TABLE fm_ref) OR EXISTS (TABLE fm_ref EXCEPT ALL TABLE fm_got)
+    THEN RAISE EXCEPTION 'shared fact measures differ'; END IF;
+END $$;
+ROLLBACK;
