@@ -470,6 +470,31 @@ BEGIN
   END IF;
 END $$;
 DROP TABLE avg_fact, avg_dim;
+CREATE TEMP TABLE witness_lines(k int, s int, arrival date, promised date);
+CREATE TEMP TABLE witness_names(s int, name text);
+INSERT INTO witness_names VALUES (1,'a'),(1,'a'),(2,'b');
+INSERT INTO witness_lines VALUES
+  (1,1,'2020-02-01','2020-01-01'),(1,1,'2020-02-01','2020-01-01'),
+  (1,2,'2020-01-01','2020-01-01'),(1,NULL,'2020-02-01','2020-01-01'),
+  (2,1,'2020-02-01','2020-01-01'),(2,2,'2020-02-01','2020-01-01'),
+  (3,1,'2020-02-01','2020-01-01'),(NULL,1,'2020-02-01','2020-01-01');
+DO $$
+DECLARE
+  q text := 'SELECT count(*) FROM witness_lines a, witness_names d
+     WHERE d.s=a.s AND a.arrival>a.promised
+       AND EXISTS (SELECT 1 FROM witness_lines b WHERE b.k=a.k AND b.s<>a.s)
+       AND NOT EXISTS (SELECT 1 FROM witness_lines c WHERE c.k=a.k AND c.s<>a.s
+                       AND c.arrival>c.promised) GROUP BY d.name';
+  n bigint;
+  p json;
+BEGIN
+  EXECUTE q INTO STRICT n;
+  EXECUTE 'EXPLAIN (FORMAT JSON, VERBOSE) ' || q INTO p;
+  IF n <> 4 OR p::text NOT LIKE '%sum(%' THEN
+    RAISE EXCEPTION 'incorrect weighted witness count';
+  END IF;
+END $$;
+DROP TABLE witness_lines, witness_names;
 CREATE TEMP TABLE filter_pairs(a int, b int);
 INSERT INTO filter_pairs VALUES (1,1),(2,2),(2,2),(3,NULL),(0,0);
 ANALYZE filter_pairs;

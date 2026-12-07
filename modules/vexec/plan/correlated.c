@@ -6,7 +6,12 @@
 #include "access/transam.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_type_d.h"
+#include "catalog/pg_proc_d.h"
+#include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "parser/analyze.h"
+#include "parser/parser.h"
+#include "utils/acl.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_oper.h"
@@ -320,6 +325,193 @@ partition_average(Query *root, List *quals, OpExpr *predicate, SubLink *link)
 	root->hasSubLinks = checkExprHasSubLink((Node *) root);
 }
 
+/* COUNT(*) over two complementary witnesses can count the qualifying rows
+ * per key once. All surviving uses of the fact must depend only on k or x. */
+static bool
+weighted_qual(Node *n, int fact, AttrNumber key, AttrNumber value)
+{
+	OpExpr *op = (OpExpr *) n;
+	ListCell *lc;
+
+	if (!IsA(op, OpExpr) || op->opno >= FirstNormalObjectId || list_length(op->args) != 2 ||
+		op->opresulttype != BOOLOID || !func_strict(get_opcode(op->opno)))
+		return false;
+	foreach(lc, op->args)
+	{
+		Node *arg = lfirst(lc);
+
+		if (IsA(arg, RelabelType))
+			arg = (Node *) ((RelabelType *) arg)->arg;
+		if (IsA(arg, Const))
+			continue;
+		if (!column(arg, 0) ||
+			(((Var *) arg)->varno == fact && ((Var *) arg)->varattno != key &&
+			 ((Var *) arg)->varattno != value))
+			return false;
+	}
+	return true;
+}
+
+static Query *
+analyze_builtin(const char *sql)
+{
+	ParseState *state = make_parsestate(NULL);
+	Query *query;
+
+	state->p_sourcetext = sql;
+	query = transformStmt(state, linitial_node(RawStmt, raw_parser(sql, RAW_PARSE_DEFAULT))->stmt);
+	free_parsestate(state);
+	return query;
+}
+
+static void
+count_witnesses(Query *root, List *quals)
+{
+	VexecWitness yes = {0}, no = {0};
+	Node *pos = NULL, *neg = NULL, *late;
+	TargetEntry *count = NULL, *key, *supplier, *weight;
+	List *keep = NIL, *targets;
+	ListCell *lc;
+	Query *input, *grouped, *total;
+	RangeTblEntry *fact;
+	Relation rel;
+	Oid user = GetUserId();
+	Oid extra[] = {F_COUNT_ANY, F_SUM_INT8, F_INT8_NUMERIC};
+	int factno;
+	bool matched = false;
+	const char *ktype, *vtype;
+
+	if (!root->groupClause || root->groupingSets || root->havingQual || root->windowClause ||
+		root->hasTargetSRFs || root->distinctClause || root->constraintDeps ||
+		checkExprHasSubLink(root->limitCount) || checkExprHasSubLink(root->limitOffset))
+		return;
+	foreach(lc, quals)
+	{
+		Node *n = lfirst(lc);
+
+		if (IsA(n, SubLink))
+		{
+			if (pos || !vexec_match_witness(root, n, false, &yes))
+				return;
+			pos = n;
+		}
+		else if (is_notclause(n))
+		{
+			if (neg || !vexec_match_witness(root, (Node *) get_notclausearg((Expr *) n), true, &no))
+				return;
+			neg = n;
+		}
+	}
+	if (!pos || !neg || yes.outerkey->varno != no.outerkey->varno ||
+		yes.key->varattno != no.key->varattno || yes.value->varattno != no.value->varattno)
+		return;
+	factno = yes.outerkey->varno;
+	fact = rt_fetch(factno, root->rtable);
+	foreach(lc, root->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_GROUP)
+		{
+			ListCell *gc;
+
+			foreach(gc, rte->groupexprs)
+				if (!column(lfirst(gc), 0) || ((Var *) lfirst(gc))->varno == factno)
+					return;
+		}
+		else if (!plain_table(rte))
+			return;
+	}
+	foreach(lc, root->targetList)
+	{
+		TargetEntry *t = lfirst_node(TargetEntry, lc);
+		Aggref *agg = (Aggref *) t->expr;
+
+		if (column((Node *) t->expr, 0) && ((Var *) t->expr)->varno != factno)
+			continue;
+		if (!IsA(agg, Aggref) || count || agg->aggfnoid != F_COUNT_ || !agg->aggstar ||
+			agg->aggdistinct || agg->aggorder || agg->aggfilter || agg->agglevelsup)
+			return;
+		count = t;
+	}
+	if (!count)
+		return;
+	late = (Node *) copyObject(no.condition);
+	ChangeVarNodes(late, 1, factno, 0);
+	foreach(lc, quals)
+	{
+		Node *n = lfirst(lc);
+
+		if (n == pos || n == neg)
+			continue;
+		if (equal(late, n))
+			matched = true;
+		else if (weighted_qual(n, factno, yes.key->varattno, yes.value->varattno))
+			keep = lappend(keep, n);
+		else
+			return;
+	}
+	if (!matched)
+		return;
+	for (unsigned i = 0; i < lengthof(extra); i++)
+		if (object_aclcheck(ProcedureRelationId, extra[i], user, ACL_EXECUTE) != ACLCHECK_OK)
+			return;
+	if (object_aclcheck(ProcedureRelationId, lookup_type_cache(yes.value->vartype,
+			TYPECACHE_EQ_OPR_FINFO)->eq_opr_finfo.fn_oid, user, ACL_EXECUTE) != ACLCHECK_OK ||
+		object_aclcheck(ProcedureRelationId, F_COUNT_, user, ACL_EXECUTE) != ACLCHECK_OK)
+		return;
+
+	ktype = yes.key->vartype == INT8OID ? "int8" : yes.key->vartype == INT4OID ? "int4" : "int2";
+	vtype = yes.value->vartype == INT8OID ? "int8" : yes.value->vartype == INT4OID ? "int4" : "int2";
+	grouped = analyze_builtin(psprintf(
+		"SELECT k,pg_catalog.min(CASE WHEN late THEN x END),"
+		"pg_catalog.count(CASE WHEN late THEN x END) FROM "
+		"(SELECT 0::pg_catalog.%s k,0::pg_catalog.%s x,false late) src "
+		"WHERE k IS NOT NULL GROUP BY k HAVING pg_catalog.min(x) OPERATOR(pg_catalog.<>) pg_catalog.max(x) "
+		"AND pg_catalog.min(CASE WHEN late THEN x END) OPERATOR(pg_catalog.=) "
+		"pg_catalog.max(CASE WHEN late THEN x END)", ktype, vtype));
+	input = scan_query(root, factno);
+	/* Each replaced scan can have a different set of column privileges. */
+	for (int i = 0; i < 2; i++)
+	{
+		SubLink *link = (SubLink *) (i ? (Node *) get_notclausearg((Expr *) neg) : pos);
+		Query *q = castNode(Query, link->subselect);
+		RTEPermissionInfo *p = linitial_node(RTEPermissionInfo, input->rteperminfos);
+
+		p->selectedCols = bms_union(p->selectedCols,
+			getRTEPermissionInfo(q->rteperminfos, rt_fetch(1, q->rtable))->selectedCols);
+	}
+	input->targetList = list_make3(makeTargetEntry((Expr *) yes.key, 1, pstrdup("k"), false),
+		makeTargetEntry((Expr *) yes.value, 2, pstrdup("x"), false),
+		makeTargetEntry((Expr *) no.condition, 3, pstrdup("late"), false));
+	rt_fetch(1, grouped->rtable)->subquery = input;
+	key = linitial_node(TargetEntry, grouped->targetList);
+	supplier = lsecond_node(TargetEntry, grouped->targetList);
+	weight = lthird_node(TargetEntry, grouped->targetList);
+	rel = table_open(fact->relid, NoLock);
+	targets = scan_targets(rel, NULL);
+	table_close(rel, NoLock);
+	key->resno = yes.key->varattno;
+	supplier->resno = yes.value->varattno;
+	lfirst(list_nth_cell(targets, key->resno - 1)) = key;
+	lfirst(list_nth_cell(targets, supplier->resno - 1)) = supplier;
+	weight->resno = list_length(targets) + 1;
+	weight->resname = pstrdup("witness_count");
+	grouped->targetList = lappend(targets, weight);
+	replace_scan(root, factno, grouped, weight->resname);
+	total = analyze_builtin("SELECT pg_catalog.sum(n)::pg_catalog.int8 "
+							"FROM (SELECT 0::pg_catalog.int8 AS n) src");
+	count->expr = linitial_node(TargetEntry, total->targetList)->expr;
+	{
+		FuncExpr *cast = castNode(FuncExpr, count->expr);
+		Aggref *sum = linitial_node(Aggref, cast->args);
+
+		linitial_node(TargetEntry, sum->args)->expr = (Expr *) makeVarFromTargetEntry(factno, weight);
+	}
+	root->jointree->quals = (Node *) make_ands_explicit(keep);
+	root->hasSubLinks = checkExprHasSubLink((Node *) root);
+}
+
 void
 vexec_rewrite_correlated(Query *root)
 {
@@ -327,13 +519,16 @@ vexec_rewrite_correlated(Query *root)
 	ListCell *lc;
 
 	if (root->commandType != CMD_SELECT || !root->hasSubLinks || root->hasRowSecurity ||
-		root->cteList || root->setOperations || root->rowMarks || !root->jointree ||
-		list_length(root->rtable) != 2 || list_length(root->jointree->fromlist) != 2)
+		root->cteList || root->setOperations || root->rowMarks || !root->jointree)
 		return;
 	foreach(lc, root->jointree->fromlist)
 		if (!IsA(lfirst(lc), RangeTblRef))
 			return;
 	quals = make_ands_implicit((Expr *) root->jointree->quals);
+	if (root->groupClause)
+		count_witnesses(root, quals);
+	if (list_length(root->rtable) != 2 || list_length(root->jointree->fromlist) != 2)
+		return;
 	foreach(lc, quals)
 	{
 		OpExpr *op = lfirst(lc);

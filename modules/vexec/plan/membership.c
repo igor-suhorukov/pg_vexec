@@ -231,47 +231,49 @@ group_self_join(CommonTableExpr *cte)
 	cte->ctequery = (Node *) grouped;
 }
 
-/* A positive WHERE EXISTS can use the same group test when the outer row
- * belongs to the very table being grouped. Its own NULL value cannot be
- * an inequality witness, even if its group has two other distinct values. */
-static Node *
-group_correlated_exists(Query *root, Node *qual)
+bool
+vexec_match_witness(Query *root, Node *qual, bool conditional, VexecWitness *w)
 {
 	SubLink *link;
-	Query *q, *grouped;
+	Query *q;
 	RangeTblEntry *inner, *outer;
 	Var *key = NULL, *value = NULL, *outerkey = NULL, *outervalue = NULL;
 	OpExpr *eqop = NULL;
 	List *tests;
 	ListCell *lc;
-	NullTest *nonnull;
-	Param *param;
 
 	if (!IsA(qual, SubLink) || ((SubLink *) qual)->subLinkType != EXISTS_SUBLINK)
-		return qual;
+		return false;
 	link = (SubLink *) qual;
 	q = castNode(Query, link->subselect);
 	if (!plain_select(q) || list_length(q->rtable) != 1 ||
 		!IsA(linitial(q->jointree->fromlist), RangeTblRef))
-		return qual;
+		return false;
 	inner = rt_fetch(1, q->rtable);
 	if (!base_table(inner) || !inner->perminfoindex)
-		return qual;
+		return false;
 	tests = make_ands_implicit((Expr *) q->jointree->quals);
-	if (list_length(tests) != 2)
-		return qual;
+	if (list_length(tests) != (conditional ? 3 : 2))
+		return false;
 	foreach(lc, tests)
 	{
 		OpExpr *op = lfirst(lc);
 		Var *a, *b;
 		bool eq = comparison((Node *) op, true);
 
+		if (conditional && IsA(op, OpExpr) && op->opno < FirstNormalObjectId &&
+			list_length(op->args) == 2 && get_opcode(op->opno) == F_DATE_GT &&
+			local_column(linitial(op->args)) && local_column(lsecond(op->args)))
+		{
+			w->condition = op;
+			continue;
+		}
 		if (!eq && !comparison((Node *) op, false))
-			return qual;
+			return false;
 		a = linitial(op->args);
 		b = lsecond(op->args);
 		if (!IsA(a, Var) || !IsA(b, Var))
-			return qual;
+			return false;
 		if (a->varlevelsup == 1)
 		{
 			Var *tmp = a;
@@ -280,7 +282,7 @@ group_correlated_exists(Query *root, Node *qual)
 		}
 		if (!local_column((Node *) a) || a->varno != 1 || b->varlevelsup != 1 ||
 			b->varnullingrels || a->varattno != b->varattno || a->vartype != b->vartype)
-			return qual;
+			return false;
 		if (eq)
 		{
 			key = a;
@@ -295,29 +297,56 @@ group_correlated_exists(Query *root, Node *qual)
 	}
 	if (!key || !value || key->varattno == value->varattno ||
 		outerkey->varno != outervalue->varno || !group_permitted(key, value))
-		return qual;
+		return false;
 	outer = rt_fetch(outerkey->varno, root->rtable);
 	if (!base_table(outer) || !outer->perminfoindex || outer->relid != inner->relid ||
 		outer->inh != inner->inh ||
 		getRTEPermissionInfo(root->rteperminfos, outer)->checkAsUser !=
 		getRTEPermissionInfo(q->rteperminfos, inner)->checkAsUser)
-		return qual;
+		return false;
 	foreach(lc, q->targetList)
 	{
 		Expr *e = lfirst_node(TargetEntry, lc)->expr;
 
 		if (!local_column((Node *) e) && !IsA(e, Const))
-			return qual;
+			return false;
 	}
 
-	grouped = warehouse_groups(key, value);
+	if (conditional && !w->condition)
+		return false;
+	w->key = key;
+	w->value = value;
+	w->outerkey = outerkey;
+	w->outervalue = outervalue;
+	w->eqop = eqop->opno;
+	return true;
+}
+
+/* A positive WHERE EXISTS can use the same group test when the outer row
+ * belongs to the very table being grouped. Its own NULL value cannot be
+ * an inequality witness, even if its group has two other distinct values. */
+static Node *
+group_correlated_exists(Query *root, Node *qual)
+{
+	VexecWitness w = {0};
+	SubLink *link;
+	Query *q, *grouped;
+	Var *outerkey, *outervalue;
+	NullTest *nonnull;
+	Param *param;
+
+	if (!vexec_match_witness(root, qual, false, &w))
+		return qual;
+	link = (SubLink *) qual;
+	q = castNode(Query, link->subselect);
+	grouped = warehouse_groups(w.key, w.value);
 	q->jointree->quals = NULL;
-	q->targetList = list_make2(makeTargetEntry((Expr *) key, 1, pstrdup("k"), false),
-							   makeTargetEntry((Expr *) value, 2, pstrdup("x"), false));
+	q->targetList = list_make2(makeTargetEntry((Expr *) w.key, 1, pstrdup("k"), false),
+							   makeTargetEntry((Expr *) w.value, 2, pstrdup("x"), false));
 	rt_fetch(1, grouped->rtable)->subquery = q;
-	outerkey = copyObject(outerkey);
+	outerkey = copyObject(w.outerkey);
 	outerkey->varlevelsup = 0;
-	outervalue = copyObject(outervalue);
+	outervalue = copyObject(w.outervalue);
 	outervalue->varlevelsup = 0;
 	nonnull = makeNode(NullTest);
 	nonnull->arg = (Expr *) outervalue;
@@ -326,11 +355,11 @@ group_correlated_exists(Query *root, Node *qual)
 	param = makeNode(Param);
 	param->paramkind = PARAM_SUBLINK;
 	param->paramid = 1;
-	param->paramtype = key->vartype;
+	param->paramtype = w.key->vartype;
 	param->paramtypmod = -1;
 	param->location = -1;
 	link->subLinkType = ANY_SUBLINK;
-	link->testexpr = (Node *) make_opclause(eqop->opno, BOOLOID, false,
+	link->testexpr = (Node *) make_opclause(w.eqop, BOOLOID, false,
 										   (Expr *) outerkey, (Expr *) param, InvalidOid, InvalidOid);
 	link->subselect = (Node *) grouped;
 	return make_and_qual((Node *) nonnull, (Node *) link);

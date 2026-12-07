@@ -31,6 +31,17 @@
 #include "vexec.h"
 #include "batch/batch.h"
 
+typedef struct VexecWitness
+{
+	Var *key;
+	Var *value;
+	Var *outerkey;
+	Var *outervalue;
+	Oid eqop;
+	OpExpr *condition;
+} VexecWitness;
+
+extern bool vexec_match_witness(Query *root, Node *qual, bool conditional, VexecWitness *w);
 extern void vexec_rewrite_correlated(Query *root);
 extern void vexec_rewrite_membership(Query *root);
 extern void vexec_transfer_predicates(Query *query);
