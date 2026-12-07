@@ -52,6 +52,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "utils/memutils.h"
+#include "utils/builtins.h"
 #include "utils/ruleutils.h"
 #include "varatt.h"
 
@@ -80,6 +81,10 @@ typedef struct SentSchema
 	bool	   *to;				/* by target, nsegs + 1 of them */
 } SentSchema;
 
+/* Bound both retained rows and the number of input batches read ahead. */
+#define MOTION_BUFFER_ROWS 128
+#define MOTION_BUFFER_BATCHES 8
+
 typedef struct VexecMotionSendState
 {
 	VexecNode	node;			/* first */
@@ -91,6 +96,10 @@ typedef struct VexecMotionSendState
 	VexecBatch *rowbatch;		/* the child's rows, a batch of them */
 	VexecBatch *resolved;		/* a batch's rows the child resolved */
 	int		   *resolved_targets;
+	bool		buffer_sparse;
+	bool		sent_first;
+	int			pending_targets[MOTION_BUFFER_ROWS];
+	int			pending_batches;
 
 	int			nsegs;
 	int			nkeys;
@@ -200,6 +209,18 @@ vexec_create_motion_send_state(CustomScan *cscan)
 	return (Node *) s;
 }
 
+/* Never withhold a frame while waiting on another slice or a shared CTE. */
+static bool
+remote_input(PlanState *ps, void *context)
+{
+	if (ps->initPlan || ps->plan->allParam || IsA(ps, CteScanState) ||
+		(IsA(ps, CustomScanState) &&
+		 (((CustomScanState *) ps)->methods == vexec_motion_recv_exec_methods() ||
+		  !vexec_is_vector_state(ps))))
+		return true;
+	return planstate_tree_walker(ps, remote_input, context);
+}
+
 static void
 send_begin(CustomScanState *css, EState *estate, int eflags)
 {
@@ -275,6 +296,34 @@ send_begin(CustomScanState *css, EState *estate, int eflags)
 		s->row_hash = api->hash_make(s->nsegs, s->nkeys, funcs);
 	}
 	s->next_segment = (int) (pg_prng_uint32(&pg_global_prng_state) % (uint32) Max(s->nsegs, 1));
+	if (s->child_batches && !s->plan.legacy &&
+		(s->plan.motion == VEXEC_GP_MOTION_HASH || s->plan.motion == VEXEC_GP_MOTION_BROADCAST) &&
+		vexec_expr_impurity((Node *) cscan->custom_exprs, false) == NULL &&
+		vexec_state_read_ahead_safe(s->child) && !remote_input(s->child, NULL))
+	{
+		int64 width = 0;
+
+		/* The pending batch owns its values. Admit at most 64 KiB of
+		 * payload, including when the input arrives dictionary encoded. */
+		s->buffer_sparse = true;
+		for (i = 0; i < s->nkeys; i++)
+			if (s->keys[i].kernel < 0)
+				s->buffer_sparse = false;
+		for (i = 0; s->buffer_sparse && i < s->desc->natts; i++)
+		{
+			int size = types[i]->typlen;
+
+			if (size < 0)
+				size = type_maximum_size(types[i]->basetype, types[i]->basetypmod);
+			if (size > 0)
+				width += MAXALIGN(size);
+			if (size < 0 || width > (64 * 1024 / MOTION_BUFFER_ROWS))
+			{
+				s->buffer_sparse = false;
+				break;
+			}
+		}
+	}
 	s->writer = vexec_frame_writer_create(node->mcxt, s->desc->natts, types);
 	s->batchcxt = AllocSetContextCreate(node->mcxt, "vexec frames", ALLOCSET_DEFAULT_SIZES);
 }
@@ -412,7 +461,7 @@ send_rows(VexecMotionSendState *s, int target, const int *rows, int n, uint64 sc
  * to "target".
  */
 static void
-send_batch(VexecMotionSendState *s, VexecBatch *batch, const int *rows, const int *targets,
+partition_frames(VexecMotionSendState *s, VexecBatch *batch, const int *rows, const int *targets,
 		   int n, int target)
 {
 	uint64		schema;
@@ -449,6 +498,62 @@ send_batch(VexecMotionSendState *s, VexecBatch *batch, const int *rows, const in
 
 		send_rows(s, t, sorted + first, counts[t], schema, schema_frame);
 	}
+}
+
+static void
+flush_sparse(VexecMotionSendState *s)
+{
+	int rows[MOTION_BUFFER_ROWS];
+	int n = s->rowbatch->nrows;
+
+	for (int j = 0; j < n; j++)
+		rows[j] = j;
+	partition_frames(s, s->rowbatch, rows,
+					 s->plan.motion == VEXEC_GP_MOTION_HASH ? s->pending_targets : NULL, n, -1);
+	vexec_batch_reset(s->rowbatch);
+	s->pending_batches = 0;
+}
+
+/* Combine sparse selections before partitioning. The first frame starts
+ * the receiver immediately. Dense selections retain their native layout. */
+static void
+send_batch(VexecMotionSendState *s, VexecBatch *batch, const int *rows, const int *targets,
+		   int n, int target)
+{
+	int limit = Min(MOTION_BUFFER_ROWS, vexec_batch_rows);
+	VexecBatch *pending = s->rowbatch;
+	bool sparse;
+
+	if (!n)
+		return;
+	if (!s->buffer_sparse || !s->sent_first)
+	{
+		partition_frames(s, batch, rows, targets, n, target);
+		s->sent_first = true;
+		return;
+	}
+	sparse = n <= Min(limit / 2, targets ? (int64) 8 * s->nsegs : 8);
+	if (pending->nrows && (!sparse || pending->nrows + n > limit))
+		flush_sparse(s);
+	if (!sparse)
+	{
+		partition_frames(s, batch, rows, targets, n, target);
+		return;
+	}
+	if (!pending->nrows)
+		vexec_batch_begin_rows_limit(pending, limit);
+	for (int j = 0; j < n; j++)
+	{
+		TupleTableSlot *slot = s->node.input_slot;
+
+		if (targets)
+			s->pending_targets[pending->nrows] = targets[j];
+		vexec_batch_store_row(batch, rows[j], slot);
+		vexec_batch_add_values(pending, slot->tts_values, slot->tts_isnull);
+	}
+	s->node.loaded_row = -1;
+	if (pending->nrows == limit)
+		flush_sparse(s);
 }
 
 /* A row's segment by gp_core's own cdbhash, its keys PostgreSQL's evaluator's. */
@@ -491,8 +596,23 @@ send_next_batch(VexecMotionSendState *s)
 	ResetExprContext(node->css.ss.ps.ps_ExprContext);
 	s->nqueued = 0;
 	s->next = 0;
+	if (s->buffer_sparse && s->rowbatch->nrows && ++s->pending_batches >= MOTION_BUFFER_BATCHES)
+	{
+		old = MemoryContextSwitchTo(s->batchcxt);
+		flush_sparse(s);
+		MemoryContextSwitchTo(old);
+		return true;
+	}
 	if (!vexec_node_next_input(node))
-		return false;
+	{
+		if (!s->buffer_sparse || !s->rowbatch->nrows)
+			return false;
+		old = MemoryContextSwitchTo(s->batchcxt);
+		flush_sparse(s);
+		MemoryContextSwitchTo(old);
+		s->done = true;
+		return true;
+	}
 	old = MemoryContextSwitchTo(s->batchcxt);
 	in = node->in;
 	n = in->nrows;
@@ -653,6 +773,10 @@ send_rescan(CustomScanState *css)
 	s->next = 0;
 	s->done = false;
 	s->child_done = false;
+	s->sent_first = false;
+	s->pending_batches = 0;
+	if (s->buffer_sparse)
+		vexec_batch_reset(s->rowbatch);
 	vexec_node_rescan(&s->node);
 }
 

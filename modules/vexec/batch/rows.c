@@ -49,11 +49,18 @@
 void
 vexec_batch_begin_rows(VexecBatch *batch)
 {
+	vexec_batch_begin_rows_limit(batch, vexec_batch_rows);
+}
+
+void
+vexec_batch_begin_rows_limit(VexecBatch *batch, int room)
+{
 	int			i;
 
 	if (batch->nrows != 0)
 		elog(ERROR, "vexec batch begins its rows with %d rows in it", batch->nrows);
-	batch->room = vexec_batch_rows;
+	Assert(room > 0 && room <= VEXEC_BATCH_ROWS);
+	batch->room = room;
 	for (i = 0; i < batch->ncols; i++)
 	{
 		VexecVec   *v = &batch->cols[i];

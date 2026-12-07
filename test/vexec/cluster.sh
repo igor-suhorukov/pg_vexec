@@ -803,6 +803,20 @@ done
 check "V7: a join filter's rows left to PostgreSQL's evaluator, through a Gather's, a Broadcast's and a Redistribute's frames, as across rows, both formats" \
 	"${bad:- all alike}" " all alike"
 
+# A selective local join produces short batches. Redistribute its rows for
+# the window and check the final partially filled frame in both layouts.
+q="SELECT a.id, row_number() OVER (PARTITION BY a.k ORDER BY a.id)
+   FROM t_heap a JOIN t_aoco b ON a.id=b.id WHERE b.d=date '2020-01-07' ORDER BY a.id"
+sets="SET vexec.mode=force; SET vexec.batch_rows=1024; SET vexec.enable_join_filter=off;"
+want=$(cq 0 "$DB" "$sets SET vexec.enable_motion_frames=off; $q")
+for f in postgres arrow; do
+	got=$(cq 0 "$DB" "$sets SET vexec.batch_format=$f; $q")
+	if [[ ! "$want" =~ ^[0-9]+\| ]] || [ "$want" != "$got" ]; then
+		echo "  FAILED sparse redistributed join rows in $f"
+		fail=1
+	fi
+done
+
 # V7: a numeric a kernel computes is scaled at its arithmetic's scale,
 # whatever the column's typmod -- extract()'s here -- and crosses a
 # Redistribute in that shape, which the receiver takes as one of numeric's
@@ -842,9 +856,10 @@ out=$(cq 0 $DB "SET gp.optimizer = on; SET vexec.mode = force; SELECT count(*) F
 check "V7: and the cluster answers after it" "$out" "$(cq 0 $DB "SET vexec.mode = off; SELECT count(*) FROM t_heap a JOIN t_heap b ON a.id = b.v")"
 
 # the batch layer over rows gathered from the segments
+batch_rows=$(cq 0 "$DB" "SHOW vexec.batch_rows")
 for t in t_heap t_porc_vec; do
 	out=$(cq 0 $DB "SELECT count(*), min(rows), max(batches) FROM vexec_test.roundtrip('SELECT * FROM $t')")
-	check "round trips over $t's rows" "$out" "7|$ROWS|$(( (ROWS + 1023) / 1024 ))"
+	check "round trips over $t's rows" "$out" "7|$ROWS|$(( (ROWS + batch_rows - 1) / batch_rows ))"
 	for f in postgres arrow; do
 		out=$(cq 0 $DB "SELECT count(*), min(rows) FROM vexec_test.export('SELECT * FROM $t', '$f')")
 		check "the export check over $t's rows, $f format" "$out" "7|$ROWS"
