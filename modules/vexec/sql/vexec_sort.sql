@@ -316,6 +316,13 @@ SELECT sort_check('SELECT id, d, n FROM so ORDER BY d, n LIMIT 60');
 SELECT sort_check($$SELECT id, n FROM so WHERE t LIKE '%v1%' ORDER BY n, id LIMIT 20$$);
 SELECT sort_explain($$SELECT id, n FROM so WHERE t LIKE '%v1%' ORDER BY n, id LIMIT 20$$,
                     'Running Bound');
+-- The best rows tie on both cutoff keys, including NULL. Later input can
+-- still win on the third key and must reach tuplesort.
+DO $$
+BEGIN
+  IF sort_check('SELECT id FROM so ORDER BY bo, f DESC NULLS FIRST, id DESC LIMIT 20')
+     <> 'same, bounded VecSort' THEN RAISE EXCEPTION 'two-key cutoff lost ties'; END IF;
+END $$;
 -- after a qual that may raise: the row PostgreSQL raises on, past the
 -- bound, raises
 EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM so WHERE 1000 / (id - 29990) > -1000 ORDER BY k LIMIT 5;

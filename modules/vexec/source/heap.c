@@ -1193,7 +1193,7 @@ past_bound(VexecHeapReader *hr, HeapTupleHeader tup, uint32 len)
 	MemoryContext old;
 	bool		isnull;
 	Datum		d;
-	bool		past;
+	int			cmp;
 
 	htup.t_data = tup;
 	htup.t_len = len;
@@ -1201,16 +1201,21 @@ past_bound(VexecHeapReader *hr, HeapTupleHeader tup, uint32 len)
 	htup.t_tableOid = RelationGetRelid(hr->rel);
 	old = MemoryContextSwitchTo(b->tmpcxt);
 	d = heap_getattr(&htup, b->attno, hr->desc, &isnull);
-	past = ApplySortComparator(d, isnull, b->value, b->isnull, &b->ssup) > 0;
+	cmp = ApplySortComparator(d, isnull, b->value, b->isnull, &b->ssup);
+	if (cmp == 0 && b->pair_active)
+	{
+		d = heap_getattr(&htup, b->second_attno, hr->desc, &isnull);
+		cmp = ApplySortComparator(d, isnull, b->second.value, b->second.isnull, &b->second_ssup);
+	}
 	MemoryContextSwitchTo(old);
 	if (++hr->bound_checks >= vexec_batch_rows)
 	{
 		MemoryContextReset(b->tmpcxt);
 		hr->bound_checks = 0;
 	}
-	if (past)
+	if (cmp > 0)
 		b->removed++;
-	return past;
+	return cmp > 0;
 }
 
 /*

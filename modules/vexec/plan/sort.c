@@ -1567,6 +1567,7 @@ vexec_sort_plan_running_bound(CustomScan *cscan)
 
 	vexec_sort_plan_decode(cscan, &plan);
 	plan.bound_attno = 0;
+	plan.bound_second_attno = 0;
 	plan.bound_before_quals = false;
 	if (vexec_enable_running_bound && plan.bound > 0 && plan.bound <= VEXEC_BOUND_ROWS &&
 		child != NULL && IsA(child, CustomScan) &&
@@ -1585,6 +1586,21 @@ vexec_sort_plan_running_bound(CustomScan *cscan)
 			plan.bound_before_quals = !bound_after_empty_text(scan, v) &&
 				!may_raise_walker((Node *) child->qual, NULL) &&
 				!may_raise_walker((Node *) scan->custom_exprs, NULL);
+			if (list_length(plan.keycols) > 1 && get_typbyval(v->vartype) &&
+				!operator_may_raise(linitial_oid(plan.operators), NIL) &&
+				!operator_may_raise(lsecond_oid(plan.operators), NIL))
+			{
+				TargetEntry *next = get_tle_by_resno(child->targetlist, lsecond_int(plan.keycols));
+
+				if (next != NULL && IsA(next->expr, Var))
+				{
+					Var *second = (Var *) next->expr;
+
+					if (second->varno == v->varno && second->varlevelsup == 0 &&
+						second->varattno > 0 && get_typbyval(second->vartype))
+						plan.bound_second_attno = second->varattno;
+				}
+			}
 		}
 	}
 	cscan->custom_private = vexec_sort_plan_encode(&plan);

@@ -458,6 +458,26 @@ typed_bound(const VexecSortBound *b, const VexecVec *v)
 		(v->shape.width == 4 && b->ssup.comparator == ssup_datum_int32_cmp);
 }
 
+static inline bool
+past_second_bound(VexecSortBound *b, VexecBatch *batch, int row)
+{
+	bool isnull;
+	Datum value = vexec_vec_datum(batch, &batch->cols[b->second_col], row, &isnull);
+
+	return ApplySortComparator(value, isnull, b->second.value, b->second.isnull,
+							   &b->second_ssup) > 0;
+}
+
+static inline bool
+past_batch_bound(VexecSortBound *b, VexecBatch *batch, const VexecVec *v, int row)
+{
+	bool isnull;
+	Datum value = vexec_vec_datum(batch, v, row, &isnull);
+	int cmp = ApplySortComparator(value, isnull, b->value, b->isnull, &b->ssup);
+
+	return cmp > 0 || (cmp == 0 && b->pair_active && past_second_bound(b, batch, row));
+}
+
 /*
  * F18: apply_bound() over a key typed_bound() takes, a word of rows at a
  * time: each value compared with the bound as the comparator compares them,
@@ -466,7 +486,7 @@ typed_bound(const VexecSortBound *b, const VexecVec *v)
  * -- with no Datum made and no comparator called a row.
  */
 static int
-apply_typed_bound(VexecSortBound *b, const VexecVec *v, uint64 *active, const uint64 *redo, int n)
+apply_typed_bound(VexecSortBound *b, VexecBatch *batch, const VexecVec *v, uint64 *active, const uint64 *redo, int n)
 {
 	bool		reverse = b->ssup.ssup_reverse;
 	int			removed = 0;
@@ -515,6 +535,27 @@ apply_typed_bound(VexecSortBound *b, const VexecVec *v, uint64 *active, const ui
 			if (!b->ssup.ssup_nulls_first)
 				past |= nulls;
 		}
+		if (b->pair_active)
+		{
+			/* The typed first-key bound is non-NULL. Read the second
+			 * column only on non-NULL first keys equal to it. */
+			uint64 candidates = live & ~past;
+
+			if (v->validity != NULL)
+				candidates &= v->validity[w];
+			while (candidates != 0)
+			{
+				int bit = pg_rightmost_one_pos64(candidates);
+				int row = base + bit;
+				bool tied = v->shape.width == 8 ?
+					((const int64 *) v->values)[row] == DatumGetInt64(b->value) :
+					((const int32 *) v->values)[row] == DatumGetInt32(b->value);
+
+				if (tied && past_second_bound(b, batch, row))
+					past |= UINT64CONST(1) << bit;
+				candidates &= candidates - 1;
+			}
+		}
 		past &= live;
 		active[w] &= ~past;
 		removed += pg_popcount64(past);
@@ -541,17 +582,13 @@ apply_bound(VexecNode *node, uint64 *active, const uint64 *redo, int n)
 	if (!b->active)
 		return 0;
 	if (typed_bound(b, v))
-		return apply_typed_bound(b, v, active, redo, n);
+		return apply_typed_bound(b, node->in, v, active, redo, n);
 	old = MemoryContextSwitchTo(b->tmpcxt);
 	for (row = 0; row < n; row++)
 	{
-		bool		isnull;
-		Datum		d;
-
 		if (!vexec_bit(active, row) || (redo != NULL && vexec_bit(redo, row)))
 			continue;
-		d = vexec_vec_datum(node->in, v, row, &isnull);
-		if (ApplySortComparator(d, isnull, b->value, b->isnull, &b->ssup) > 0)
+		if (past_batch_bound(b, node->in, v, row))
 		{
 			vexec_bit_clear(active, row);
 			removed++;
@@ -629,15 +666,12 @@ row_past_bound(VexecNode *node, int row)
 {
 	VexecSortBound *b = node->bound;
 	MemoryContext old;
-	bool		isnull;
-	Datum		d;
 	bool		past;
 
 	if (!b->active)
 		return false;
 	old = MemoryContextSwitchTo(b->tmpcxt);
-	d = vexec_vec_datum(node->in, &node->in->cols[node->bound_col], row, &isnull);
-	past = ApplySortComparator(d, isnull, b->value, b->isnull, &b->ssup) > 0;
+	past = past_batch_bound(b, node->in, &node->in->cols[node->bound_col], row);
 	MemoryContextSwitchTo(old);
 	MemoryContextReset(b->tmpcxt);
 	if (past)
@@ -847,8 +881,15 @@ eval_batch(VexecNode *node)
 		/* F19: after them, where the condition cache has yet to see the batch's granule whole */
 		if (node->bound_waits != NULL && node->bound_waits(node))
 			node->bound_waited = true;
-		else if (node->nsteps == 0 || load_steps(node, node->in_step[node->bound_col], active, NULL, n))
-			(void) apply_bound(node, active, NULL, n);
+		else
+		{
+			int step = node->nsteps ? node->in_step[node->bound_col] : 0;
+
+			if (node->nsteps && node->bound->second_attno)
+				step = Max(step, node->in_step[node->bound->second_col]);
+			if (node->nsteps == 0 || load_steps(node, step, active, NULL, n))
+				(void) apply_bound(node, active, NULL, n);
+		}
 	}
 	/* a VecHashJoin's inner keys before the quals, where none may raise (X6) */
 	if (node->jfilter != NULL && node->jfilter->before_quals && !node->jfilter_in_source &&

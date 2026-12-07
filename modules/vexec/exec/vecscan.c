@@ -923,6 +923,16 @@ vexec_scan_set_bound(PlanState *ps, VexecSortBound *bound)
 		return false;
 	s->node.bound = bound;
 	s->node.bound_col = col;
+	if (bound->second_attno > 0)
+	{
+		for (col = 0; col < s->nattrs; col++)
+			if (s->attrs[col] == bound->second_attno)
+				break;
+		if (col < s->nattrs)
+			bound->second_col = col;
+		else
+			bound->second_attno = 0;
+	}
 	s->node.bound_in_source = false;
 	bound_source_key(s);
 	if (s->scan != NULL)
@@ -1170,7 +1180,11 @@ plan_steps(VexecScanState *s)
 
 	memset(step, -1, sizeof(int8) * s->nattrs);
 	if (node->bound != NULL && node->bound->before_quals && !node->bound_in_source)
+	{
 		step[node->bound_col] = 0;
+		if (node->bound->second_attno > 0)
+			step[node->bound->second_col] = 0;
+	}
 	if (node->jfilter != NULL && node->jfilter->before_quals && !node->jfilter_in_source &&
 		node->jfilter_col < s->nattrs)
 		step[node->jfilter_col] = 0;

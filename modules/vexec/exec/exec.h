@@ -179,6 +179,7 @@ typedef struct VexecSortPlan
 	 * raise an error, else after them.  0: none.
 	 */
 	AttrNumber	bound_attno;
+	AttrNumber	bound_second_attno; /* optional fixed-width tie breaker */
 	bool		bound_before_quals;
 	bool		device;			/* V8d: the device's order, planned;
 								 * decided again as the node begins */
@@ -195,6 +196,11 @@ typedef struct VexecSortPlan
 typedef struct VexecSortBound
 {
 	AttrNumber	attno;			/* the scan's relation's column */
+	AttrNumber	second_attno;
+	int			second_col;		/* input vector of second_attno */
+	SortSupportData second_ssup;
+	NullableDatum second;
+	bool		pair_active;	/* first and second came from the same local row */
 	bool		before_quals;	/* checked before the scan's quals */
 	Oid			sortop;			/* the first key's ordering operator */
 	SortSupportData ssup;		/* the first key's order */

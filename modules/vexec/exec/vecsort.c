@@ -49,25 +49,15 @@
  * columns the scan tuple reads (vexec_source.h's fetch_columns(), minor 4,
  * VC16), which it then decodes alone, the slot's other attributes NULL.
  *
- * The running bound (H6, §3.14).  Where the planner made it so
- * (plan/sort.c), the sort lends its child, a vector scan, the first key of
- * the N-th of the rows it holds (VexecSortBound, exec.h), and the scan
- * drops a row whose first key is strictly past it.  tuplesort keeps no such
- * key where one can read it, so the sort keeps its own: a heap of the
- * first keys of the N smallest rows put so far, which are the first keys
- * of the N rows tuplesort holds -- the N smallest rows' first keys are the
- * N smallest first keys -- and its top is that of tuplesort's N-th row.
- * It is set once the sort has put 2N+1 rows, the row at which tuplesort has
- * switched to its bounded heap (tuplesort.c, puttuple_common(), earlier
- * where memory runs out): from then on tuplesort discards, as it comes,
- * every row that compares at or past its N-th row (TSS_BOUNDED), which a
- * row whose first key is strictly past that row's first key does.  So the
- * rows the scan drops are rows tuplesort would have discarded unread, and
- * the sort keeps the rows it keeps without the bound, the order of their
- * arrival and the rows that tie at the bound's key among them; below 2N+1
- * rows nothing is dropped, and tuplesort's quicksort sees what it sees
- * without.  A row whose first key equals the bound's is never dropped: its
- * later keys decide it.
+ * The running bound (H6, §3.14). A bounded sort over a vector scan
+ * maintains a heap of the best N key prefixes it has seen. Once tuplesort
+ * has seen 2N+1 rows and switched to its bounded heap, a scan row strictly
+ * past that prefix cannot enter the result. Ties stay in arrival order so
+ * tuplesort can decide them using any remaining ORDER BY keys.
+ *
+ * The prefix is the first sort column, or the first two when both are
+ * by-value scan columns with built-in comparisons. Workers share only the
+ * leading key. A tighter bound from another worker has no second key.
  *
  * The device's order (V8d, §3.11).  An unbounded sort whose keys the
  * device orders as their operators do keeps its vector child's batches,
@@ -150,6 +140,8 @@ typedef struct VexecSortState
 
 	/* the running bound (H6): a max-heap of the first keys, by their order */
 	VexecSortBound *bound;		/* lent to the child; NULL: none */
+	AttrNumber	second_keycol;
+	NullableDatum *kh_second;	/* optional tie breaker, always by value */
 	AttrNumber	bound_keycol;	/* the first key, a column of the child's rows */
 	int16		key_typlen;
 	bool		key_typbyval;
@@ -252,6 +244,7 @@ vexec_sort_plan_encode(const VexecSortPlan *plan)
 						 makeInteger((int) plan->bound_attno),
 						 makeInteger(plan->bound_before_quals ? 1 : 0));
 	figures = lappend(figures, makeInteger(plan->device ? 1 : 0));
+	figures = lappend(figures, makeInteger(plan->bound_second_attno));
 	return list_make5(list_copy(plan->keycols), list_copy(plan->operators),
 					  list_copy(plan->collations), nullsfirst, figures);
 }
@@ -260,6 +253,7 @@ void
 vexec_sort_plan_decode(CustomScan *cscan, VexecSortPlan *plan)
 {
 	List	   *p = cscan->custom_private;
+	List	   *figures;
 
 	if (list_length(p) != 5)
 		elog(ERROR, "vexec: a VecSort's plan of %d parts", list_length(p));
@@ -267,14 +261,16 @@ vexec_sort_plan_decode(CustomScan *cscan, VexecSortPlan *plan)
 	plan->operators = list_nth(p, 1);
 	plan->collations = list_nth(p, 2);
 	plan->nullsfirst = list_nth(p, 3);
-	if (list_length((List *) list_nth(p, 4)) != 6)
-		elog(ERROR, "vexec: a VecSort's plan of %d figures", list_length((List *) list_nth(p, 4)));
-	plan->bound = intVal(linitial(list_nth(p, 4)));
-	plan->late_tidcol = intVal(lsecond(list_nth(p, 4)));
-	plan->late_relid = (Index) intVal(lthird(list_nth(p, 4)));
-	plan->bound_attno = (AttrNumber) intVal(lfourth(list_nth(p, 4)));
-	plan->bound_before_quals = intVal(list_nth((List *) list_nth(p, 4), 4)) != 0;
-	plan->device = intVal(list_nth((List *) list_nth(p, 4), 5)) != 0;
+	figures = list_nth(p, 4);
+	if (list_length(figures) != 6 && list_length(figures) != 7)
+		elog(ERROR, "vexec: a VecSort's plan of %d figures", list_length(figures));
+	plan->bound = intVal(linitial(figures));
+	plan->late_tidcol = intVal(lsecond(figures));
+	plan->late_relid = (Index) intVal(lthird(figures));
+	plan->bound_attno = (AttrNumber) intVal(lfourth(figures));
+	plan->bound_before_quals = intVal(list_nth(figures, 4)) != 0;
+	plan->device = intVal(list_nth(figures, 5)) != 0;
+	plan->bound_second_attno = list_length(figures) == 7 ? intVal(list_nth(figures, 6)) : 0;
 	if (list_length(plan->keycols) == 0 ||
 		list_length(plan->operators) != list_length(plan->keycols) ||
 		list_length(plan->collations) != list_length(plan->keycols) ||
@@ -460,6 +456,19 @@ bound_begin(VexecSortState *s)
 	b->ssup.ssup_attno = s->bound_keycol;
 	b->ssup.abbreviate = false;
 	PrepareSortSupportFromOrderingOp(linitial_oid(s->plan.operators), &b->ssup);
+	/* Keep the extra heap storage within the sort's memory budget. */
+	if ((uint64) s->plan.bound * (sizeof(NullableDatum) + sizeof(Datum) + sizeof(bool)) <=
+		(uint64) work_mem * 1024)
+		b->second_attno = s->plan.bound_second_attno;
+	if (b->second_attno > 0)
+	{
+		s->second_keycol = lsecond_int(s->plan.keycols);
+		b->second_ssup.ssup_cxt = CurrentMemoryContext;
+		b->second_ssup.ssup_collation = lsecond_oid(s->plan.collations);
+		b->second_ssup.ssup_nulls_first = lsecond_int(s->plan.nullsfirst) != 0;
+		b->second_ssup.ssup_attno = s->second_keycol;
+		PrepareSortSupportFromOrderingOp(lsecond_oid(s->plan.operators), &b->second_ssup);
+	}
 	b->tmpcxt = AllocSetContextCreate(CurrentMemoryContext, "vexec running bound",
 									  ALLOCSET_SMALL_SIZES);
 	if (!vexec_scan_set_bound(s->child, b))
@@ -505,12 +514,24 @@ bound_begin(VexecSortState *s)
 									  ALLOCSET_DEFAULT_SIZES);
 }
 
-/* The heap's order: its top is the greatest of the keys, by the first key's. */
+/* The heap root is the worst retained key prefix in the sort order. */
+static inline int
+kh_order(VexecSortState *s, Datum value, bool isnull, const NullableDatum *second, int j)
+{
+	int cmp = ApplySortComparator(value, isnull, s->kh_values[j], s->kh_nulls[j],
+								  &s->bound->ssup);
+
+	if (cmp == 0 && second != NULL)
+		cmp = ApplySortComparator(second->value, second->isnull,
+								  s->kh_second[j].value, s->kh_second[j].isnull,
+								  &s->bound->second_ssup);
+	return cmp;
+}
+
 static inline int
 kh_compare(VexecSortState *s, int i, int j)
 {
-	return ApplySortComparator(s->kh_values[i], s->kh_nulls[i],
-							   s->kh_values[j], s->kh_nulls[j], &s->bound->ssup);
+	return kh_order(s, s->kh_values[i], s->kh_nulls[i], s->kh_second ? &s->kh_second[i] : NULL, j);
 }
 
 static inline void
@@ -523,6 +544,13 @@ kh_swap(VexecSortState *s, int i, int j)
 	s->kh_nulls[i] = s->kh_nulls[j];
 	s->kh_values[j] = v;
 	s->kh_nulls[j] = n;
+	if (s->kh_second != NULL)
+	{
+		NullableDatum tmp = s->kh_second[i];
+
+		s->kh_second[i] = s->kh_second[j];
+		s->kh_second[j] = tmp;
+	}
 }
 
 static void
@@ -646,12 +674,17 @@ bound_note(VexecSortState *s, TupleTableSlot *slot)
 	Datum		d = slot_getattr(slot, s->bound_keycol, &isnull);
 	MemoryContext old;
 	bool		moved = false;
+	NullableDatum second;
 
 	if (s->kh_values == NULL)
 	{
 		s->kh_values = MemoryContextAlloc(s->node.mcxt, sizeof(Datum) * n);
 		s->kh_nulls = MemoryContextAlloc(s->node.mcxt, sizeof(bool) * n);
+		if (b->second_attno > 0)
+			s->kh_second = MemoryContextAlloc(s->node.mcxt, sizeof(NullableDatum) * n);
 	}
+	if (s->kh_second != NULL)
+		second.value = slot_getattr(slot, s->second_keycol, &second.isnull);
 
 	/* the comparisons' detoasted values in the bound's short-lived context */
 	old = MemoryContextSwitchTo(b->tmpcxt);
@@ -662,10 +695,12 @@ bound_note(VexecSortState *s, TupleTableSlot *slot)
 			datumCopy(d, s->key_typbyval, s->key_typlen);
 		MemoryContextSwitchTo(b->tmpcxt);
 		s->kh_nulls[s->kh_count] = isnull;
+		if (s->kh_second != NULL)
+			s->kh_second[s->kh_count] = second;
 		s->kh_count++;
 		kh_sift_up(s, s->kh_count - 1);
 	}
-	else if (ApplySortComparator(d, isnull, s->kh_values[0], s->kh_nulls[0], &b->ssup) < 0)
+	else if (kh_order(s, d, isnull, s->kh_second ? &second : NULL, 0) < 0)
 	{
 		if (!s->key_typbyval && !s->kh_nulls[0])
 			pfree(DatumGetPointer(s->kh_values[0]));
@@ -673,6 +708,8 @@ bound_note(VexecSortState *s, TupleTableSlot *slot)
 		s->kh_values[0] = isnull ? (Datum) 0 : datumCopy(d, s->key_typbyval, s->key_typlen);
 		MemoryContextSwitchTo(b->tmpcxt);
 		s->kh_nulls[0] = isnull;
+		if (s->kh_second != NULL)
+			s->kh_second[0] = second;
 		kh_sift_down(s, 0);
 		moved = true;
 	}
@@ -688,14 +725,21 @@ bound_note(VexecSortState *s, TupleTableSlot *slot)
 		Datum		top = s->kh_values[0];
 		bool		top_null = s->kh_nulls[0];
 
+		b->pair_active = s->kh_second != NULL;
+		if (b->pair_active)
+			b->second = s->kh_second[0];
 		if (s->share_len > 0 && !top_null)
 		{
 			uint64		u = share_read(s);
 
 			if (u < share_encode(s, top))
+			{
 				top = share_decode(s, u);
+				b->pair_active = false;
+			}
 		}
-		if (!b->active || b->isnull != top_null || (!top_null && b->value != top) || moved)
+		if (!b->active || b->isnull != top_null || (!top_null && b->value != top) ||
+			(moved && !s->key_typbyval))
 			b->version++;
 		b->value = top;
 		b->isnull = top_null;
@@ -2160,8 +2204,9 @@ sort_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyText("Columns", "the keys and TIDs sorted, the rest fetched by TID", es);
 	if (es->verbose && s->plan.bound_attno > 0)
 		ExplainPropertyText("Running Bound",
-							s->plan.bound_before_quals ? "the first key, before the scan's quals" :
-							"the first key, after the scan's quals", es);
+							psprintf("%s, %s the scan's quals",
+									 s->bound && s->bound->second_attno ? "two sort keys" : "the first key",
+									 s->plan.bound_before_quals ? "before" : "after"), es);
 	vexec_node_explain_properties(&s->node, ancestors, es);
 	if (es->verbose)
 		ExplainPropertyText("Input", s->child_batches ? "batches" : "rows", es);
