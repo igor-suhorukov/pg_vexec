@@ -22,6 +22,7 @@ typedef struct Bucket
 {
 	Node *predicate;
 	int64 low, high;
+	Node *lower, *upper;
 } Bucket;
 
 typedef struct BucketOutput
@@ -50,7 +51,7 @@ integer_type(Oid type)
 static bool
 range_bounds(Query *q, Buckets *b, Bucket *range)
 {
-	List *quals = make_ands_implicit((Expr *) q->jointree->quals);
+	List *quals = list_copy(make_ands_implicit((Expr *) q->jointree->quals));
 	Var *key = b->key;
 	bool lower = false, upper = false;
 	ListCell *lc;
@@ -63,6 +64,11 @@ range_bounds(Query *q, Buckets *b, Bucket *range)
 		char *name;
 		int64 value;
 
+		if (is_andclause(op))
+		{
+			quals = list_concat(quals, ((BoolExpr *) op)->args);
+			continue;
+		}
 		if (!IsA(op, OpExpr) || op->opno >= FirstNormalObjectId || list_length(op->args) != 2)
 			continue;
 		v = linitial(op->args);
@@ -80,12 +86,20 @@ range_bounds(Query *q, Buckets *b, Bucket *range)
 			c->consttype == INT4OID ? DatumGetInt32(c->constvalue) : DatumGetInt16(c->constvalue);
 		if (name[0] == '>')
 		{
-			range->low = lower ? Max(range->low, value) : value;
+			if (!lower || value > range->low)
+			{
+				range->lower = (Node *) op;
+				range->low = value;
+			}
 			lower = true;
 		}
 		else
 		{
-			range->high = upper ? Min(range->high, value) : value;
+			if (!upper || value < range->high)
+			{
+				range->upper = (Node *) op;
+				range->high = value;
+			}
 			upper = true;
 		}
 	}
@@ -130,16 +144,17 @@ add_output(Query *q, TargetEntry *t, SubLink *link, Buckets *b)
 	else
 		b->scan = q;
 	agg = (Aggref *) t->expr;
-	if (agg->agglevelsup || agg->aggorder || agg->aggfilter || agg->aggdistinct)
+	if (agg->agglevelsup || agg->aggorder || agg->aggfilter ||
+		(agg->aggdistinct && (agg->aggfnoid != F_COUNT_ANY || list_length(agg->aggdistinct) != 1)))
 		return false;
 	if (agg->aggfnoid != F_COUNT_ || !agg->aggstar)
 	{
 		Var *v;
-		if (agg->aggfnoid != F_AVG_NUMERIC || list_length(agg->args) != 1)
+		if ((agg->aggfnoid != F_AVG_NUMERIC && agg->aggfnoid != F_COUNT_ANY) || list_length(agg->args) != 1)
 			return false;
 		v = (Var *) linitial_node(TargetEntry, agg->args)->expr;
 		if (!IsA(v, Var) || v->varlevelsup || v->varno != 1 || v->varattno <= 0 ||
-			v->vartypmod < VARHDRSZ)
+			v->vartype != NUMERICOID || v->vartypmod < VARHDRSZ)
 			return false;
 	}
 	range = palloc0(sizeof(*range));
@@ -217,6 +232,7 @@ bucket_query(Buckets *b)
 	ParseState *parser;
 	Query *pivot, *groups, *scan;
 	CaseExpr *route = makeNode(CaseExpr);
+	Bucket *lo = linitial(b->ranges), *hi = lo;
 	ListCell *lc;
 
 	initStringInfo(&sql);
@@ -225,7 +241,7 @@ bucket_query(Buckets *b)
 	{
 		BucketOutput *o = lfirst(lc);
 		Aggref *a = list_nth(b->states, o->state - 1);
-		bool count = a->aggfnoid == F_COUNT_;
+		bool count = a->aggfnoid == F_COUNT_ || a->aggfnoid == F_COUNT_ANY;
 		appendStringInfo(&sql, "%s%spg_catalog.max(CASE WHEN b OPERATOR(pg_catalog.=) %d "
 						 "THEN s%d END)%s AS v%d", lc == list_head(b->outputs) ? "" : ",",
 						 count ? "coalesce(" : "", o->bucket, o->state,
@@ -238,6 +254,8 @@ bucket_query(Buckets *b)
 		Aggref *a = lfirst(lc);
 		if (a->aggstar)
 			appendStringInfo(&sql, ",pg_catalog.count(*) AS s%d", i);
+		else if (a->aggfnoid == F_COUNT_ANY)
+			appendStringInfo(&sql, ",pg_catalog.count(%sx%d) AS s%d", a->aggdistinct ? "DISTINCT " : "", i, i);
 		else
 			appendStringInfo(&sql, ",pg_catalog.avg(x%d) AS s%d", i, i);
 	}
@@ -265,12 +283,17 @@ bucket_query(Buckets *b)
 	{
 		Bucket *r = lfirst(lc);
 		CaseWhen *w = makeNode(CaseWhen);
+		if (r->low < lo->low)
+			lo = r;
+		if (r->high > hi->high)
+			hi = r;
 		w->expr = (Expr *) copyObject(r->predicate);
 		w->result = (Expr *) makeConst(INT4OID, -1, InvalidOid, 4,
 									  Int32GetDatum(foreach_current_index(lc) + 1), false, true);
 		w->location = -1;
 		route->args = lappend(route->args, w);
 	}
+	scan->jointree->quals = (Node *) make_andclause(list_make2(copyObject(lo->lower), copyObject(hi->upper)));
 	linitial_node(TargetEntry, scan->targetList)->expr = (Expr *) route;
 	{
 		int att = 1;
@@ -285,6 +308,44 @@ bucket_query(Buckets *b)
 	return pivot;
 }
 
+/* A Cartesian product of scalar aggregate branches has exactly one row.
+ * Verify every outer reference before replacing the product with a pivot. */
+static int *
+collect_product(Query *q, Buckets *b)
+{
+	int count = list_length(q->rtable);
+	int *offsets;
+	ListCell *lc;
+
+	if (count < 2 || count > 128 || count != list_length(q->jointree->fromlist) ||
+		q->jointree->quals || q->rteperminfos || q->distinctClause ||
+		contain_var_clause(q->limitCount) || contain_var_clause(q->limitOffset))
+		return NULL;
+	offsets = palloc0_array(int, count);
+	foreach(lc, q->jointree->fromlist)
+	{
+		int i = foreach_current_index(lc);
+		RangeTblEntry *r = rt_fetch(i + 1, q->rtable);
+		ListCell *tc;
+		if (!IsA(lfirst(lc), RangeTblRef) || lfirst_node(RangeTblRef, lc)->rtindex != i + 1 ||
+			r->rtekind != RTE_SUBQUERY || r->lateral || r->security_barrier)
+			return NULL;
+		offsets[i] = list_length(b->outputs);
+		foreach(tc, r->subquery->targetList)
+			if (!add_output(r->subquery, lfirst_node(TargetEntry, tc), NULL, b))
+				return NULL;
+	}
+	foreach(lc, q->targetList)
+	{
+		Var *v = (Var *) lfirst_node(TargetEntry, lc)->expr;
+		if (!IsA(v, Var) || v->varlevelsup || v->varnullingrels || v->varno < 1 ||
+			v->varno > count || v->varattno <= 0 ||
+			v->varattno > list_length(rt_fetch(v->varno, q->rtable)->subquery->targetList))
+			return NULL;
+	}
+	return offsets;
+}
+
 void
 vexec_route_aggregates(Query *q)
 {
@@ -294,11 +355,20 @@ vexec_route_aggregates(Query *q)
 	RangeTblRef *ref;
 	List *names = NIL;
 	ListCell *lc;
+	int *offsets = NULL;
 
-	if (q->commandType != CMD_SELECT || !q->hasSubLinks || q->hasAggs || q->hasRowSecurity ||
+	if (q->commandType != CMD_SELECT || q->hasAggs || q->hasRowSecurity ||
 		q->hasModifyingCTE || q->cteList || q->setOperations || q->rowMarks || q->hasTargetSRFs ||
-		q->windowClause || q->groupClause || q->havingQual || !q->jointree ||
-		collect_sublinks((Node *) q->targetList, &b) || list_length(b.ranges) < 2)
+		q->windowClause || q->groupClause || q->havingQual || !q->jointree)
+		return;
+	if (q->hasSubLinks)
+	{
+		if (collect_sublinks((Node *) q->targetList, &b))
+			return;
+	}
+	else if ((offsets = collect_product(q, &b)) == NULL)
+		return;
+	if (list_length(b.ranges) < 2)
 		return;
 	pivot = bucket_query(&b);
 	if (!pivot)
@@ -310,10 +380,23 @@ vexec_route_aggregates(Query *q)
 	r->eref = makeAlias("__vexec_buckets", names);
 	r->subquery = pivot;
 	r->inFromCl = true;
+	if (offsets)
+	{
+		foreach(lc, q->targetList)
+		{
+			TargetEntry *t = lfirst_node(TargetEntry, lc);
+			Var *v = (Var *) t->expr;
+			t->expr = (Expr *) makeVar(1, offsets[v->varno - 1] + v->varattno,
+									   v->vartype, v->vartypmod, v->varcollid, 0);
+		}
+		q->rtable = NIL;
+		q->jointree->fromlist = NIL;
+	}
 	q->rtable = lappend(q->rtable, r);
 	ref = makeNode(RangeTblRef);
 	b.index = ref->rtindex = list_length(q->rtable);
 	q->jointree->fromlist = lappend(q->jointree->fromlist, ref);
-	q->targetList = (List *) replace_sublinks((Node *) q->targetList, &b);
+	if (!offsets)
+		q->targetList = (List *) replace_sublinks((Node *) q->targetList, &b);
 	q->hasSubLinks = checkExprHasSubLink((Node *) q);
 }
