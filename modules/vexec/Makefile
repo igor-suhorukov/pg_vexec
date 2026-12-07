@@ -72,6 +72,7 @@ OBJS = \
 	motion/gpcore.o \
 	plan/shape.o \
 	plan/pivot.o \
+	plan/neighbors.o \
 	plan/rollup.o \
 	plan/buckets.o \
 	plan/countmerge.o \
