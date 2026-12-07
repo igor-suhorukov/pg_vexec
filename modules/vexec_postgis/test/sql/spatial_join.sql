@@ -394,3 +394,37 @@ SELECT pg_temp.spatial_plan('SELECT FROM topo_left a JOIN untyped b ON ST_Touche
        pg_temp.spatial_plan('SELECT FROM topo_left a JOIN other_srid b ON ST_Crosses(a.g,b.g)') AS mixed;
 CREATE TEMP TABLE topo_z(g geometry(LineStringZ,4326));
 SELECT pg_temp.spatial_plan('SELECT FROM topo_z a JOIN topo_right b ON ST_Overlaps(a.g,b.g)') AS uses_z;
+-- Duplicate preserved rows and crossing probe boxes, in a spilled semi join.
+SET work_mem='64kB';
+SET seq_page_cost=0.01;
+CREATE TEMP TABLE semi_rows(id int,g geometry(Point,4326),payload text);
+CREATE TEMP TABLE semi_shapes(g geometry(Geometry,4326));
+INSERT INTO semi_rows SELECT i%250,ST_SetSRID(ST_Point(i%500,0),4326),repeat((i%17)::text,600)
+  FROM generate_series(1,2000)i;
+INSERT INTO semi_rows VALUES (-1,NULL,'null'),(-1,'SRID=4326;POINT EMPTY','empty');
+INSERT INTO semi_shapes SELECT g FROM semi_rows WHERE id%3=0;
+INSERT INTO semi_shapes SELECT ST_MakeEnvelope(80,-1,420,1,4326) FROM generate_series(1,4);
+ANALYZE semi_rows;
+ANALYZE semi_shapes;
+CREATE TEMP VIEW semi_hits AS SELECT a.id,md5(a.payload) AS h FROM semi_rows a WHERE EXISTS
+  (SELECT FROM semi_shapes b WHERE ST_Intersects(a.g,b.g));
+SELECT tree,agrees FROM pg_temp.check_pairs('TABLE semi_hits');
+CREATE FUNCTION pg_temp.semi_strategy() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE semi_hits' INTO p;
+  p := jsonb_path_query_first(p,'$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin")');
+  RETURN p->>'Join Type'='Semi' AND (p->>'Spatial Partitions')::int > 1 AND (p->>'Spilled Rows')::int > 0
+    AND (p->>'Exact Predicate Tests')::int = 1580 AND (p->>'Box Candidates')::int > 1580;
+END $$;
+SELECT pg_temp.semi_strategy() AS semi_stops_after_match;
+TRUNCATE semi_shapes;
+SELECT count(*) AS empty_inner FROM semi_hits;
+-- After the first probe matches the block, later probes would divide by zero.
+CREATE TEMP VIEW early_semi AS SELECT FROM anti_keys a WHERE EXISTS (
+  SELECT FROM anti_probes p WHERE 10 / p.id > 0 AND ST_Intersects(a.g,p.g));
+SELECT pg_temp.spatial_plan('TABLE early_semi') AS uses_tree, count(*) AS matched FROM early_semi;
+-- LIMIT also stops before a later preserved row's filter would raise.
+SELECT 1 AS first_match FROM anti_probes p WHERE 10 / p.id > 0 AND EXISTS
+  (SELECT FROM anti_keys a WHERE ST_Intersects(a.g,p.g)) LIMIT 1;
+RESET seq_page_cost;

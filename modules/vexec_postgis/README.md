@@ -84,7 +84,7 @@ candidate positions in batches of up to 64. Only matches form joined tuples.
 Compare `Box Candidates` and `Joined Tuples Formed` in EXPLAIN ANALYZE to
 see how many candidate pairs avoided copying the projected attributes.
 
-`SpatialBoxJoin` also supports inner joins and `NOT EXISTS` with these
+`SpatialBoxJoin` also supports inner joins, `EXISTS`, and `NOT EXISTS` with these
 PostGIS predicates on columns declaring the same positive SRID.
 
 - `ST_Touches`, `ST_Crosses`, and `ST_Overlaps` use overlapping boxes to
@@ -102,6 +102,11 @@ PostGIS predicates on columns declaring the same positive SRID.
   must be finite, nonnegative, and below the maximum single-precision float
   used by PostGIS's distance routine. Other radii and the `geography`
   overload use PostgreSQL's ordinary plans.
+
+For a spatial `EXISTS`, the executor indexes a block of outer rows and
+returns each one at its first match. A match bit follows each physical row
+through its block, preserving duplicates when multiple shapes or partitions
+match. EXPLAIN identifies this path with `Join Type: Semi`.
 
 For an unfiltered inner join with an indexed point column, the planner can
 also choose a nested loop with a `SpatialExtentFilter`. It costs the number

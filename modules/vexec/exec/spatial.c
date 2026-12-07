@@ -81,7 +81,8 @@ typedef struct SpatialState
 	uint64		prepared_tests;
 	uint64		prepared_rows, prepared_bytes;
 	Size		prepare_budget;
-	bool		strict, anti, emitting;
+	JoinType	jointype;
+	bool		strict, emitting;
 	int			next_unmatched, remaining;
 	AttrNumber	probe_key,
 				build_key;
@@ -436,7 +437,7 @@ extent_probe_cost(PlannerInfo *root, RelOptInfo *join, IndexPath *ip,
 
 static void
 add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Path *build,
-			 Var *a, Var *b, FuncExpr *predicate, OpExpr *guard, List *quals, double candidates)
+			 Var *a, Var *b, FuncExpr *predicate, OpExpr *guard, JoinPathExtraData *extra, double candidates)
 {
 	CustomPath *path;
 	QualCost test;
@@ -447,10 +448,21 @@ add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Pa
 		!vexec_expr_may_raise((Node *) extract_actual_clauses(probe->parent->baserestrictinfo, false)) &&
 		!vexec_expr_may_raise((Node *) extract_actual_clauses(build->parent->baserestrictinfo, false));
 	double probes, spill_pages, spill_reads, blocks, levels;
+	double rechecks = candidates;
 
+	if (type == JOIN_SEMI)
+	{
+		double matched = build->rows * extra->semifactors.outer_match_frac;
+		double pairs = matched * extra->semifactors.match_count;
+
+		/* Every matching outer needs only its first true pair. Retain the
+		 * cost of false-positive candidates unless we know they can be skipped. */
+		candidates = Max(candidates, pairs);
+		rechecks = candidates - pairs + matched;
+	}
 	blocks = Max(1, ceil(build->rows / block_capacity()));
 	levels = log2(Max(2.0, build->rows / blocks));
-	cost_qual_eval(&test, quals, root);
+	cost_qual_eval(&test, extra->restrictlist, root);
 	/* Charge a sequential write and random reads for spilled payload.
 	 * Repeated reads beyond effective_cache_size may miss again. */
 	spill_pages = Max(0.0, build->rows * (build->pathtarget->width + SizeofMinimalTupleHeader + 16) -
@@ -504,7 +516,7 @@ add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Pa
 		path->path.startup_cost = build->total_cost + probe->total_cost + routing + packing / blocks + test.startup;
 	path->path.total_cost = build->total_cost + (partition ? 1 : blocks) * probe->total_cost + routing + test.startup +
 		packing + traversal +
-		candidates * (cpu_tuple_cost + test.per_tuple);
+		rechecks * (cpu_tuple_cost + test.per_tuple) + (candidates - rechecks) * cpu_operator_cost;
 	/* Each block or routed partition starts a new run for a probe. Allow
 	 * for the first call and the call that constructs its prepared index. */
 	if (type == JOIN_INNER && list_length(predicate->args) == 2)
@@ -529,7 +541,7 @@ add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Pa
 	if (type == JOIN_ANTI)
 		path->path.startup_cost += traversal / blocks +
 			(partition && blocks > 1 ? 0 : probe->total_cost - probe->startup_cost);
-	spill_reads = candidates + (type == JOIN_ANTI ? join->rows : 0);
+	spill_reads = rechecks + (type == JOIN_INNER ? 0 : join->rows);
 	path->path.total_cost += seq_page_cost * spill_pages + random_page_cost *
 		(Min(spill_pages, spill_reads) + Max(0.0, spill_reads - spill_pages) *
 		 Max(0.0, 1.0 - effective_cache_size / Max(1.0, spill_pages)));
@@ -642,7 +654,7 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 		candidates = box_candidates(points, polygons, join, ri);
 		candidates = Min(candidates, point_scan->rows * filtered->path.rows);
 		add_box_join(root, join, JOIN_INNER, point_scan, &filtered->path, point, polygon,
-					 predicate, NULL, extra->restrictlist, candidates);
+					 predicate, NULL, extra, candidates);
 	}
 
 	foreach(lc, points->pathlist)
@@ -693,7 +705,7 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	double candidates;
 
 	if ((ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE) ||
-		(type != JOIN_INNER && type != JOIN_ANTI) || IS_GROUPED_REL(join) || join->lateral_relids ||
+		(type != JOIN_INNER && type != JOIN_ANTI && type != JOIN_SEMI) || IS_GROUPED_REL(join) || join->lateral_relids ||
 		root->parse->hasRowSecurity || extra->restrictlist == NIL ||
 		list_length(extra->restrictlist) > 2)
 		return;
@@ -763,13 +775,16 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	if (!guard && type == JOIN_INNER && list_length(predicate->args) == 2)
 		consider_extent(root, join, outer, inner, a, b, ri, extra);
 
-	/* Pack a block of preserved outer rows for NOT EXISTS. A matched
-	 * bit then lives only as long as this block, even when estimates
-	 * understate the build size. Scan all inner rows before emitting it. */
-	if (type == JOIN_ANTI)
+	/* Pack preserved rows for EXISTS and NOT EXISTS. Each physical outer
+	 * row owns one match bit in its block, including when partitions spill. */
+	if (type != JOIN_INNER)
 	{
 		Var *tmp = a;
 
+		/* Filling a semi-join block can read beyond a LIMIT's first match. */
+		if (type == JOIN_SEMI && root->tuple_fraction > 0 &&
+			vexec_expr_may_raise((Node *) extract_actual_clauses(outer->baserestrictinfo, false)))
+			return;
 		a = b;
 		b = tmp;
 		probe = inner->cheapest_total_path;
@@ -777,7 +792,7 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	}
 	candidates = box_candidates(inner, outer, join, ri);
 	add_box_join(root, join, type, probe, build, a, b, predicate, guard,
-				 extra->restrictlist, candidates);
+				 extra, candidates);
 	ps->joins_built = true;
 }
 
@@ -1048,7 +1063,7 @@ partition_inputs(SpatialState *s, TupleTableSlot *extra)
 			MemoryContextSwitchTo(query);
 			if (!matchable)
 			{
-				if (!s->anti)
+				if (s->jointype != JOIN_ANTI)
 					continue;
 				box = (VexecBox2D){INFINITY, -INFINITY, INFINITY, -INFINITY};
 			}
@@ -1211,7 +1226,7 @@ next_partition:
 		MemoryContextSwitchTo(old);
 		if (!matchable)
 		{
-			if (!s->anti)
+			if (s->jointype != JOIN_ANTI)
 				continue;
 			row->box = (VexecBox2D){INFINITY, -INFINITY, INFINITY, -INFINITY};
 		}
@@ -1312,7 +1327,7 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 	s->strict = func_strict(f->funcid);
 	s->probe_key = linitial_int(scan->custom_private);
 	s->build_key = lsecond_int(scan->custom_private);
-	s->anti = lthird_int(scan->custom_private) == JOIN_ANTI;
+	s->jointype = lthird_int(scan->custom_private);
 	s->can_partition = list_nth_int(scan->custom_private, 3);
 	s->disk_probe = ExecInitExtraTupleSlot(estate, ExecGetResultType(outerPlanState(css)), &TTSOpsMinimalTuple);
 	if (!guard && s->reader && list_length(f->args) == 2)
@@ -1429,7 +1444,7 @@ spatial_exec(CustomScanState *css)
 			bool match = false;
 			bool key_loaded = false;
 
-			if (s->anti && row->matched)
+			if (row->matched)
 				continue;
 			if (row->visits_to_prepare && --row->visits_to_prepare == 0 &&
 				s->prepare_budget > ALLOCSET_SMALL_INITSIZE)
@@ -1466,18 +1481,21 @@ spatial_exec(CustomScanState *css)
 			}
 			if (match)
 			{
-				if (s->anti)
+				if (s->jointype != JOIN_INNER)
 				{
 					row->matched = true;
-					s->remaining--;
+					if (--s->remaining == 0)
+					{
+						s->next_hit = s->nhits;
+						s->walk_node = s->leaf_offset = 0;
+					}
+					if (s->jointype == JOIN_ANTI)
+						continue;
 				}
-				else
-				{
-					if (!key_loaded || row->spill_key)
-						load_build_tuple(s, row);
-					scan = spatial_tuple(s, s->probe);
-					return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo) : scan;
-				}
+				if (!key_loaded || row->spill_key)
+					load_build_tuple(s, row);
+				scan = spatial_tuple(s, s->jointype == JOIN_SEMI ? NULL : s->probe);
+				return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo) : scan;
 			}
 			continue;
 		}
@@ -1502,7 +1520,7 @@ spatial_exec(CustomScanState *css)
 		}
 		if (!s->block_ready && !load_block(s))
 			return NULL;
-		if (s->anti && !s->remaining)
+		if (s->jointype != JOIN_INNER && !s->remaining)
 			s->probe = NULL;
 		else if (s->nparts)
 			s->probe = read_record(s->parts[s->part].probe, &box, s->disk_probe);
@@ -1511,7 +1529,7 @@ spatial_exec(CustomScanState *css)
 		if (TupIsNull(s->probe))
 		{
 			s->block_ready = false;
-			s->emitting = s->anti;
+			s->emitting = s->jointype == JOIN_ANTI;
 			s->next_unmatched = 0;
 			continue;
 		}
@@ -1562,8 +1580,10 @@ spatial_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 {
 	SpatialState *s = (SpatialState *) css;
 
-	if (s->anti)
+	if (s->jointype == JOIN_ANTI)
 		ExplainPropertyText("Join Type", "Anti", es);
+	else if (s->jointype == JOIN_SEMI)
+		ExplainPropertyText("Join Type", "Semi", es);
 	if (es->analyze)
 	{
 		ExplainPropertyUInteger("Build Blocks", NULL, s->blocks_built, es);
