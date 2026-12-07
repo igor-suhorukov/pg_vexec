@@ -827,3 +827,29 @@ BEGIN
   END LOOP;
 END $$;
 ROLLBACK;
+-- Only a strict right join key can witness the absence of a matching row.
+BEGIN;
+CREATE TEMP TABLE missing_left(k int,t int);
+CREATE TEMP TABLE missing_right(k int,t int,val int);
+CREATE TEMP TABLE missing_dim(k int);
+INSERT INTO missing_left VALUES (1,1),(1,1),(2,2),(3,NULL),(4,4);
+INSERT INTO missing_right VALUES (1,1,NULL),(1,1,NULL),(2,2,9),(3,NULL,1);
+INSERT INTO missing_dim VALUES (1),(1),(2),(3),(4);
+DO $$
+DECLARE col text; q text; p jsonb;
+BEGIN
+  FOREACH col IN ARRAY ARRAY['k','val'] LOOP
+    q := format('SELECT l.k FROM missing_left l LEFT JOIN missing_right r
+      ON l.k=r.k AND l.t=r.t JOIN missing_dim d ON d.k=l.k WHERE r.%I IS NULL',col);
+    SET LOCAL vexec.mode=off;
+    EXECUTE 'CREATE TEMP TABLE absent_ref AS '||q;
+    SET LOCAL vexec.mode=auto;
+    EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+    IF col='k' AND p::text NOT LIKE '%Anti%' THEN RAISE EXCEPTION 'missing anti join'; END IF;
+    EXECUTE 'CREATE TEMP TABLE absent_got AS '||q;
+    IF EXISTS ((TABLE absent_ref EXCEPT ALL TABLE absent_got) UNION ALL
+               (TABLE absent_got EXCEPT ALL TABLE absent_ref)) THEN RAISE EXCEPTION 'anti join differs'; END IF;
+    DROP TABLE absent_ref,absent_got;
+  END LOOP;
+END $$;
+ROLLBACK;

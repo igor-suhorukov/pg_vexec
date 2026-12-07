@@ -478,7 +478,8 @@ rewrite_absent_match(Query *q)
 			!bms_equal(key->varnullingrels, bms_make_singleton(j->rtindex)))
 			continue;
 		match = (AntiMatch) {q, j, test, key->varno};
-		if (query_tree_walker(q, uses_nullable_input, &match, QTW_IGNORE_JOINALIASES) ||
+		if (contain_volatile_functions((Node *) q) ||
+			query_tree_walker(q, uses_nullable_input, &match, QTW_IGNORE_JOINALIASES) ||
 			!remaining_from(linitial(q->jointree->fromlist), j, &from, &edges))
 			continue;
 		pairs = make_ands_implicit((Expr *) j->quals);
