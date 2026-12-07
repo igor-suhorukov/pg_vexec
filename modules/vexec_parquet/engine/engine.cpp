@@ -10,6 +10,7 @@
 // footers read, S3's client -- is used from the backend's thread alone.
 
 #include "engine.h"
+#include "range_cost.h"
 
 #include <pthread.h>
 #include <signal.h>
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -576,12 +578,18 @@ Config		config;
 bool		configured = false;
 int			io_threads_set = 0;
 bool		s3_initialized = false;
-std::map<std::string, std::shared_ptr<fs::FileSystem>> s3_filesystems;	// by settings
+struct S3Client
+{
+	std::shared_ptr<fs::FileSystem> fs;
+	std::shared_ptr<vpq::RangeCost> range_cost;
+};
+std::map<std::string, S3Client> s3_filesystems;	// by settings
 std::shared_ptr<fs::FileSystem> local_fs;
 
 // A location resolved: its filesystem and the filesystem's path of it
 struct Located
 {
+	std::shared_ptr<vpq::RangeCost> range_cost;
 	std::shared_ptr<fs::FileSystem> fs;
 	std::string path;			// absolute for the local one, bucket/key for S3
 	bool		s3 = false;
@@ -695,7 +703,8 @@ locate_s3(const std::string &location)
 
 	if (it != s3_filesystems.end())
 	{
-		out.fs = it->second;
+		out.fs = it->second.fs;
+		out.range_cost = it->second.range_cost;
 		return out;
 	}
 
@@ -726,7 +735,8 @@ locate_s3(const std::string &location)
 		o.request_timeout = config.request_timeout;
 	ARROW_ASSIGN_OR_RAISE(auto s3fs, fs::S3FileSystem::Make(o));
 	out.fs = s3fs;
-	s3_filesystems[key] = s3fs;
+	out.range_cost = std::make_shared<vpq::RangeCost>();
+	s3_filesystems.emplace(key, S3Client{s3fs, out.range_cost});
 	return out;
 }
 
@@ -5106,13 +5116,29 @@ class PageRanges
 {
 	std::map<int64_t, std::shared_ptr<arrow::Buffer>> buffers;
 
+	// Shared with other readers of the same S3 client. Worker threads only
+	// update the model after I/O, outside the filesystem call.
+	std::shared_ptr<vpq::RangeCost> cost;
+
+	arrow::Result<std::shared_ptr<arrow::Buffer>> read_range(vpq_reader *r, int64_t offset, int64_t n) const
+	{
+		if (!cost)
+			return r->input->ReadAt(offset, n);
+		const auto start = std::chrono::steady_clock::now();
+		ARROW_ASSIGN_OR_RAISE(auto buffer, r->input->ReadAt(offset, n));
+		if (buffer->size() == n)
+			cost->observe(n, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+		return buffer;
+	}
+
   public:
 	arrow::Status prepare(vpq_reader *r, int rg, const int *cols, int ncols, int64_t lo, int64_t hi,
-						  const std::vector<int64_t> *selected = nullptr)
+						  const std::vector<int64_t> *selected = nullptr, bool parallel = false)
 	{
 		if (!r->file->loc.s3 || !config.prefetch || !r->input || lo < 0 || hi <= lo ||
 			rg < 0 || rg >= r->md->num_row_groups())
 			return arrow::Status::OK();
+		cost = r->file->loc.range_cost;
 		auto index = r->reader->parquet_reader()->GetPageIndexReader();
 		auto group = index ? index->RowGroup(rg) : nullptr;
 		if (!group)
@@ -5151,6 +5177,7 @@ class PageRanges
 		}
 		// Small holes cost less than another ranged GET. Cap both a single
 		// request and the bytes held alongside the decoder's own buffers.
+		const int64_t gap = cost->gap(parallel);
 		int64_t budget = 16 * 1024 * 1024;
 		for (auto it = ranges.begin(); it != ranges.end();)
 		{
@@ -5159,7 +5186,7 @@ class PageRanges
 				return arrow::Status::Invalid("invalid Parquet page range");
 			++it;
 			bool merged = false;
-			while (it != ranges.end() && it->first >= end && it->first - end <= 65536 &&
+			while (it != ranges.end() && it->first >= end && it->first - end <= gap &&
 				   it->second >= it->first && it->second <= r->file->size &&
 				   it->second - start <= std::min<int64_t>(budget, 4 * 1024 * 1024))
 			{
@@ -5168,7 +5195,7 @@ class PageRanges
 			}
 			if (merged)
 			{
-				ARROW_ASSIGN_OR_RAISE(auto data, r->input->ReadAt(start, end - start));
+				ARROW_ASSIGN_OR_RAISE(auto data, read_range(r, start, end - start));
 				if (data->size() != end - start)
 					return arrow::Status::IOError("short coalesced Parquet read");
 				buffers.emplace(start, std::move(data));
@@ -5188,7 +5215,7 @@ class PageRanges
 			if (relative <= it->second->size() - n)
 				return arrow::SliceBuffer(it->second, relative, n);
 		}
-		return r->input->ReadAt(offset, n);
+		return read_range(r, offset, n);
 	}
 };
 
@@ -5583,7 +5610,7 @@ vpq_reader_read_pages(vpq_reader *reader, int rg, int n, const int *cols, int64_
 		std::vector<std::string> errs(n);
 		PageRanges ranges;
 		if (row >= 0 && row < INT64_MAX)
-			CHECK_OK(ranges.prepare(reader, rg, cols, n, row, row + 1));
+			CHECK_OK(ranges.prepare(reader, rg, cols, n, row, row + 1, nullptr, threads > 1));
 
 		for (int i = 0; i < n; i++)
 			chunks[i] = nullptr;

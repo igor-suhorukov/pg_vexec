@@ -226,7 +226,7 @@ pg_vector_executor.md §3.37 (PQ8, PQ9, PQ12 to PQ14):
 | `vexec_parquet.enable_text_marks` | whether another writer's text a scan found UTF-8 whole is marked so in the shared footer cache, a column chunk at a time, and not checked again (on) |
 | `vexec_parquet.s3_endpoint`, `.s3_region`, `.s3_scheme`, `.s3_virtual_addressing` | S3's endpoint (or `AWS_ENDPOINT_URL`), region (or `AWS_REGION`), `https`, path-style addressing |
 | `vexec_parquet.s3_access_key_id`, `.s3_secret_access_key`, `.s3_session_token`, `.s3_anonymous` | credentials, superuser-only, the secrets never shown; empty for the AWS SDK's chain |
-| `vexec_parquet.s3_io_threads`, `.s3_prefetch`, `.s3_connect_timeout`, `.s3_request_timeout` | Arrow's I/O threads, a row group's column chunks fetched as coalesced concurrent ranges, timeouts |
+| `vexec_parquet.s3_io_threads`, `.s3_prefetch`, `.s3_connect_timeout`, `.s3_request_timeout` | Arrow's I/O threads, prefetch of S3 ranges, and timeouts. Sparse page reads initially coalesce gaps up to 64 KiB and adapt to measured GET latency and throughput on the same S3 client (4 KiB–1 MiB). Concurrent point reads cap the gap at 64 KiB. Merged reads are capped at 4 MiB each and 16 MiB per fetch. |
 
 An `s3://` URI's query may name its own `region`, `endpoint_override` and
 `scheme`; credentials in a URI are refused.  In an `s3://` URI `?` begins

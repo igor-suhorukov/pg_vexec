@@ -70,6 +70,8 @@ for part in ${PARQUET_PARTS:-suite parquet differential}; do
 			;;
 		parquet)
 			echo "== vexec_parquet's suite"
+			"${CXX:-c++}" -std=c++20 "$MOD/test/range_cost.cpp" -o "$W/range_cost" &&
+				"$W/range_cost" || { rc=1; continue; }
 			"$PYTHON" -I "$MOD/test/data/make_files.py" "$W/data" > /dev/null || { rc=1; continue; }
 			s3_up || { rc=1; continue; }
 			geo=""

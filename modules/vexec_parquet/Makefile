@@ -68,3 +68,4 @@ include $(PGXS)
 
 # Arrow's headers need C++20; the engine names no PostgreSQL header
 engine/engine.o: CXXFLAGS += -std=c++20 $(ARROW_CFLAGS)
+engine/engine.o: engine/range_cost.h
