@@ -5,6 +5,10 @@
 
 #include "access/table.h"
 #include "catalog/pg_inherits.h"
+#include "catalog/pg_statistic.h"
+#include "miscadmin.h"
+#include "utils/rel.h"
+#include "utils/syscache.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
@@ -144,7 +148,7 @@ add_output(Query *q, TargetEntry *t, SubLink *link, Buckets *b)
 	else
 		b->scan = q;
 	agg = (Aggref *) t->expr;
-	if (agg->agglevelsup || agg->aggorder || agg->aggfilter ||
+	if (vexec_missing_execute((Node *) agg, NULL) || agg->agglevelsup || agg->aggorder || agg->aggfilter ||
 		(agg->aggdistinct && (agg->aggfnoid != F_COUNT_ANY || list_length(agg->aggdistinct) != 1)))
 		return false;
 	if (agg->aggfnoid != F_COUNT_ || !agg->aggstar)
@@ -225,6 +229,113 @@ replace_sublinks(Node *n, Buckets *b)
 	return expression_tree_mutator(n, replace_sublinks, b);
 }
 
+typedef enum PriceLayout
+{
+	STANDARD_DISTINCT,
+	PRICE_FREQUENCIES,
+	PRICE_BITMAP_WORDS
+} PriceLayout;
+
+/* Fixed-scale numerics with at most nine digits have an injective int4
+ * encoding, including a spare code for NaN. Statistics only choose the
+ * layout. They never limit which observed values are counted. */
+static PriceLayout
+price_layout(Buckets *b, Var **price, int *multiplier)
+{
+	bool distinct = false;
+	ListCell *lc;
+	RangeTblEntry *r;
+	HeapTuple stats;
+	Relation rel;
+	double rows, ndv, words, limit;
+	int precision, scale, bound = 1;
+
+	foreach(lc, b->states)
+	{
+		Aggref *a = lfirst_node(Aggref, lc);
+		Var *v;
+		if (a->aggstar)
+			return STANDARD_DISTINCT;
+		v = (Var *) linitial_node(TargetEntry, a->args)->expr;
+		if (*price && !equal(v, *price))
+			return STANDARD_DISTINCT;
+		*price = v;
+		distinct |= a->aggdistinct != NIL;
+	}
+	if (!distinct)
+		return STANDARD_DISTINCT;
+	precision = (((*price)->vartypmod - VARHDRSZ) >> 16) & 0xffff;
+	scale = ((*price)->vartypmod - VARHDRSZ) & 0x7ff;
+	if (precision < 1 || precision > 9 || scale > precision)
+		return STANDARD_DISTINCT;
+	for (int i = 0; i < precision; i++)
+		bound *= 10;
+	*multiplier = 1;
+	for (int i = 0; i < scale; i++)
+		*multiplier *= 10;
+	r = rt_fetch(1, b->scan->rtable);
+	stats = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(r->relid),
+						   Int16GetDatum((*price)->varattno), BoolGetDatum(false));
+	if (!HeapTupleIsValid(stats))
+		return STANDARD_DISTINCT;
+	ndv = ((Form_pg_statistic) GETSTRUCT(stats))->stadistinct;
+	ReleaseSysCache(stats);
+	rel = table_open(r->relid, NoLock);
+	rows = rel->rd_rel->reltuples;
+	table_close(rel, NoLock);
+	if (ndv < 0)
+		ndv *= -rows;
+	if (ndv <= 0 || rows <= 0)
+		return STANDARD_DISTINCT;
+	/* Budget a hash entry and its aggregate states per observed price or
+	 * per occupied word. Wide sparse domains can keep ordinary DISTINCT. */
+	limit = work_mem * 1024.0 / (96.0 * list_length(b->ranges));
+	words = 2.0 * bound / 64 + 3;
+	if (words < ndv / 2 && words <= limit)
+		return PRICE_BITMAP_WORDS;
+	if (ndv <= limit && ndv * list_length(b->ranges) < rows / 4)
+		return PRICE_FREQUENCIES;
+	return STANDARD_DISTINCT;
+}
+
+/* First group by price, or by a 64-price word. Reconstruct AVG from the
+ * same numeric sum and non-null count as the original transition. Keeping
+ * the original numeric value preserves display scale and NaN semantics. */
+static void
+price_groups(StringInfo sql, Buckets *b, PriceLayout layout, int multiplier)
+{
+	ListCell *lc;
+	bool bitmap = layout == PRICE_BITMAP_WORDS;
+
+	appendStringInfoString(sql, " FROM (WITH partial AS MATERIALIZED (SELECT b,");
+	if (bitmap)
+		appendStringInfoString(sql, "code OPERATOR(pg_catalog.>>) 6 AS k,"
+			"pg_catalog.bit_or(1::pg_catalog.int8 OPERATOR(pg_catalog.<<) "
+			"(code OPERATOR(pg_catalog.&) 63)) AS bits,pg_catalog.sum(x) AS price,");
+	else
+		appendStringInfoString(sql, "code AS k,pg_catalog.min(x) AS price,");
+	appendStringInfo(sql, "pg_catalog.count(*) AS n FROM (SELECT b,x,CASE WHEN x "
+					 "OPERATOR(pg_catalog.=) 'NaN'::pg_catalog.numeric THEN '-2147483648'::pg_catalog.int4 "
+					 "ELSE (x OPERATOR(pg_catalog.*) %d::pg_catalog.numeric)::pg_catalog.int4 END AS code "
+					 "FROM (SELECT 0 AS b,NULL::pg_catalog.numeric AS x) src WHERE b IS NOT NULL "
+					 "AND x IS NOT NULL) priced GROUP BY 1,2) SELECT b", multiplier);
+	foreach(lc, b->states)
+	{
+		Aggref *a = lfirst_node(Aggref, lc);
+		const char *expr;
+		if (a->aggdistinct)
+			expr = bitmap ? "pg_catalog.sum(pg_catalog.bit_count(bits::pg_catalog.bit(64)))::pg_catalog.int8" :
+				"pg_catalog.count(*)";
+		else if (a->aggfnoid == F_COUNT_ANY)
+			expr = "pg_catalog.sum(n)::pg_catalog.int8";
+		else
+			expr = bitmap ? "pg_catalog.sum(price) OPERATOR(pg_catalog./) pg_catalog.sum(n)" :
+				"pg_catalog.sum(price OPERATOR(pg_catalog.*) n) OPERATOR(pg_catalog./) pg_catalog.sum(n)";
+		appendStringInfo(sql, ",%s AS s%d", expr, foreach_current_index(lc) + 1);
+	}
+	appendStringInfoString(sql, " FROM partial GROUP BY b) totals");
+}
+
 static Query *
 bucket_query(Buckets *b)
 {
@@ -233,6 +344,9 @@ bucket_query(Buckets *b)
 	Query *pivot, *groups, *scan;
 	CaseExpr *route = makeNode(CaseExpr);
 	Bucket *lo = linitial(b->ranges), *hi = lo;
+	Var *price = NULL;
+	int multiplier = 0;
+	PriceLayout layout = price_layout(b, &price, &multiplier);
 	ListCell *lc;
 
 	initStringInfo(&sql);
@@ -247,23 +361,28 @@ bucket_query(Buckets *b)
 						 count ? "coalesce(" : "", o->bucket, o->state,
 						 count ? ",0::pg_catalog.int8)" : "", foreach_current_index(lc) + 1);
 	}
-	appendStringInfoString(&sql, " FROM (SELECT b");
-	foreach(lc, b->states)
+	if (layout != STANDARD_DISTINCT)
+		price_groups(&sql, b, layout, multiplier);
+	else
 	{
-		int i = foreach_current_index(lc) + 1;
-		Aggref *a = lfirst(lc);
-		if (a->aggstar)
-			appendStringInfo(&sql, ",pg_catalog.count(*) AS s%d", i);
-		else if (a->aggfnoid == F_COUNT_ANY)
-			appendStringInfo(&sql, ",pg_catalog.count(%sx%d) AS s%d", a->aggdistinct ? "DISTINCT " : "", i, i);
-		else
-			appendStringInfo(&sql, ",pg_catalog.avg(x%d) AS s%d", i, i);
+		appendStringInfoString(&sql, " FROM (SELECT b");
+		foreach(lc, b->states)
+		{
+			int i = foreach_current_index(lc) + 1;
+			Aggref *a = lfirst(lc);
+			if (a->aggstar)
+				appendStringInfo(&sql, ",pg_catalog.count(*) AS s%d", i);
+			else if (a->aggfnoid == F_COUNT_ANY)
+				appendStringInfo(&sql, ",pg_catalog.count(%sx%d) AS s%d", a->aggdistinct ? "DISTINCT " : "", i, i);
+			else
+				appendStringInfo(&sql, ",pg_catalog.avg(x%d) AS s%d", i, i);
+		}
+		appendStringInfoString(&sql, " FROM (SELECT 0 AS b");
+		foreach(lc, b->states)
+			if (!lfirst_node(Aggref, lc)->aggstar)
+				appendStringInfo(&sql, ",NULL::pg_catalog.numeric AS x%d", foreach_current_index(lc) + 1);
+		appendStringInfoString(&sql, ") src WHERE b IS NOT NULL GROUP BY b) totals");
 	}
-	appendStringInfoString(&sql, " FROM (SELECT 0 AS b");
-	foreach(lc, b->states)
-		if (!lfirst_node(Aggref, lc)->aggstar)
-			appendStringInfo(&sql, ",NULL::pg_catalog.numeric AS x%d", foreach_current_index(lc) + 1);
-	appendStringInfoString(&sql, ") src WHERE b IS NOT NULL GROUP BY b) totals");
 	parser = make_parsestate(NULL);
 	parser->p_sourcetext = sql.data;
 	pivot = transformStmt(parser, linitial_node(RawStmt, raw_parser(sql.data, RAW_PARSE_DEFAULT))->stmt);
@@ -271,6 +390,11 @@ bucket_query(Buckets *b)
 	if (vexec_missing_execute((Node *) pivot, NULL))
 		return NULL;
 	groups = rt_fetch(1, pivot->rtable)->subquery;
+	if (layout != STANDARD_DISTINCT)
+	{
+		Query *partial = castNode(Query, linitial_node(CommonTableExpr, groups->cteList)->ctequery);
+		groups = rt_fetch(1, partial->rtable)->subquery;
+	}
 	scan = rt_fetch(1, groups->rtable)->subquery;
 	scan->rtable = copyObject(b->scan->rtable);
 	scan->rteperminfos = copyObject(b->scan->rteperminfos);
@@ -295,6 +419,9 @@ bucket_query(Buckets *b)
 	}
 	scan->jointree->quals = (Node *) make_andclause(list_make2(copyObject(lo->lower), copyObject(hi->upper)));
 	linitial_node(TargetEntry, scan->targetList)->expr = (Expr *) route;
+	if (layout != STANDARD_DISTINCT)
+		lsecond_node(TargetEntry, scan->targetList)->expr = (Expr *) copyObject(price);
+	else
 	{
 		int att = 1;
 		foreach(lc, b->states)
