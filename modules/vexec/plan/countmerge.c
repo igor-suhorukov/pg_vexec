@@ -38,8 +38,8 @@ comparison_type(Oid type)
 	}
 }
 
-static bool
-unsafe_predicate(Node *n, void *context)
+bool
+vexec_unsafe_merge_predicate(Node *n, void *context)
 {
 	if (!n)
 		return false;
@@ -80,7 +80,7 @@ unsafe_predicate(Node *n, void *context)
 		default:
 			return true;
 	}
-	return expression_tree_walker(n, unsafe_predicate, context);
+	return expression_tree_walker(n, vexec_unsafe_merge_predicate, context);
 }
 
 static bool
@@ -92,7 +92,7 @@ safe_from(Node *n)
 	{
 		JoinExpr *j = (JoinExpr *) n;
 
-		return j->jointype == JOIN_INNER && !unsafe_predicate(j->quals, NULL) &&
+		return j->jointype == JOIN_INNER && !vexec_unsafe_merge_predicate(j->quals, NULL) &&
 			safe_from(j->larg) && safe_from(j->rarg);
 	}
 	return false;
@@ -133,7 +133,7 @@ count_branch(Query *q)
 		if (!safe_from(lfirst(lc)))
 			return false;
 	return !contain_volatile_functions((Node *) q) &&
-		!unsafe_predicate(q->jointree->quals, NULL);
+		!vexec_unsafe_merge_predicate(q->jointree->quals, NULL);
 }
 
 void

@@ -71,6 +71,7 @@ OBJS = \
 	motion/frame.o \
 	motion/gpcore.o \
 	plan/rollup.o \
+	plan/buckets.o \
 	plan/countmerge.o \
 	plan/factjoin.o \
 	plan/correlated.o \
