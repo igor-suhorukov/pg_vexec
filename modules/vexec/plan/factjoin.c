@@ -143,8 +143,16 @@ selective_filter(Query *q, Node *n, int id, double rows)
 	else
 		return false;
 	arg = linitial(args);
-	if (opno >= FirstNormalObjectId || opno != lookup_type_cache(exprType(arg), TYPECACHE_EQ_OPR)->eq_opr)
+	if (opno >= FirstNormalObjectId)
 		return false;
+	if (opno != lookup_type_cache(exprType(arg), TYPECACHE_EQ_OPR)->eq_opr)
+	{
+		/* An integer literal commonly has a narrower type than the column. */
+		Oid fn = get_opcode(opno);
+		if (fn != F_INT84EQ && fn != F_INT48EQ && fn != F_INT82EQ &&
+			fn != F_INT28EQ && fn != F_INT42EQ && fn != F_INT24EQ)
+			return false;
+	}
 	if (IsA(arg, RelabelType))
 		arg = (Node *) ((RelabelType *) arg)->arg;
 	if (!IsA(arg, Var) || ((Var *) arg)->varattno <= 0 ||
@@ -421,6 +429,153 @@ split_join(Query *root, CommonTableExpr *parent)
 	return cte;
 }
 
+/* Two aliases of a calendar or other dimension can join fact streams on
+ * a coarser attribute than their individual dimension keys. Restrict the
+ * other alias to the actual coarse keys of the filtered alias. This also
+ * handles periods crossing the boundary of the filtered attribute. */
+static int
+fact_neighbor(List *edges, int dim, AttrNumber coarse)
+{
+	int fact = 0;
+	ListCell *lc;
+
+	foreach(lc, edges)
+	{
+		Var *a, *b, *v;
+		if (!join_keys(lfirst(lc), &a, &b) || (a->varno != dim && b->varno != dim))
+			continue;
+		v = a->varno == dim ? a : b;
+		if (v->varattno == coarse)
+			continue;
+		if (fact && fact != (v == a ? b : a)->varno)
+			return 0;
+		fact = (v == a ? b : a)->varno;
+	}
+	return fact;
+}
+
+static bool
+inner_edges(Node *n, List **edges)
+{
+	JoinExpr *j;
+	if (IsA(n, RangeTblRef))
+		return true;
+	if (!IsA(n, JoinExpr))
+		return false;
+	j = (JoinExpr *) n;
+	if (j->jointype != JOIN_INNER || !inner_edges(j->larg, edges) || !inner_edges(j->rarg, edges))
+		return false;
+	*edges = list_concat(*edges, make_ands_implicit((Expr *) j->quals));
+	return true;
+}
+
+static void
+restrict_dimension_peer(Query *q)
+{
+	List *edges = NIL, *quals;
+	ListCell *lc;
+	Node *tree;
+
+	if (!q->hasAggs || q->hasRowSecurity || q->hasSubLinks || q->setOperations ||
+		q->cteList || q->rowMarks || !q->jointree || list_length(q->jointree->fromlist) != 1)
+		return;
+	tree = linitial(q->jointree->fromlist);
+	while (IsA(tree, JoinExpr) && ((JoinExpr *) tree)->jointype == JOIN_LEFT)
+		tree = ((JoinExpr *) tree)->larg;
+	if (!inner_edges(tree, &edges) || list_length(edges) < 3)
+		return;
+	quals = make_ands_implicit((Expr *) q->jointree->quals);
+	foreach(lc, quals)
+	{
+		Var *a, *b;
+		RangeTblEntry *r, *peer;
+		ListCell *fc;
+		int left, right;
+		bool linked = false;
+
+		if (!join_keys(lfirst(lc), &a, &b) || a->varattno != b->varattno ||
+			a->varnullingrels || b->varnullingrels)
+			continue;
+		r = rt_fetch(a->varno, q->rtable);
+		peer = rt_fetch(b->varno, q->rtable);
+		if (r->rtekind != RTE_RELATION || peer->rtekind != RTE_RELATION ||
+			r->relkind != RELKIND_RELATION || r->relid != peer->relid || !r->perminfoindex || !peer->perminfoindex ||
+			r->inh != peer->inh || (r->inh && has_subclass(r->relid)) ||
+			r->tablesample || peer->tablesample || r->securityQuals || peer->securityQuals)
+			continue;
+		left = fact_neighbor(edges, a->varno, a->varattno);
+		right = fact_neighbor(edges, b->varno, b->varattno);
+		if (!left || !right || left == right)
+			continue;
+		foreach(fc, edges)
+		{
+			Var *x, *y;
+			if (join_keys(lfirst(fc), &x, &y) &&
+				((x->varno == left && y->varno == right) || (y->varno == left && x->varno == right)))
+				linked = true;
+		}
+		if (!linked)
+			continue;
+		foreach(fc, quals)
+		{
+			Node *n = lfirst(fc);
+			int id;
+			Var *src, *dst, *key;
+			Relation rel;
+			bool selective;
+			Query *domain;
+			RangeTblRef *ref;
+			RangeTblEntry *input;
+			SubLink *link;
+			Param *param;
+			Node *filter;
+
+			if (!bms_get_singleton_member(pull_varnos(NULL, n), &id) ||
+				(id != a->varno && id != b->varno))
+				continue;
+			rel = table_open(r->relid, NoLock);
+			selective = selective_filter(q, n, id, rel->rd_rel->reltuples);
+			table_close(rel, NoLock);
+			if (!selective || contain_volatile_functions(n))
+				continue;
+			src = id == a->varno ? a : b;
+			dst = id == a->varno ? b : a;
+			domain = makeNode(Query);
+			domain->commandType = CMD_SELECT;
+			domain->querySource = QSRC_ORIGINAL;
+			domain->canSetTag = true;
+			input = copyObject(rt_fetch(id, q->rtable));
+			domain->rteperminfos = list_make1(copyObject(getRTEPermissionInfo(q->rteperminfos, input)));
+			input->perminfoindex = 1;
+			domain->rtable = list_make1(input);
+			ref = makeNode(RangeTblRef);
+			ref->rtindex = 1;
+			filter = copyObject(n);
+			ChangeVarNodes(filter, id, 1, 0);
+			domain->jointree = makeFromExpr(list_make1(ref), filter);
+			key = copyObject(src);
+			key->varno = key->varnosyn = 1;
+			key->varattnosyn = key->varattno;
+			domain->targetList = list_make1(makeTargetEntry((Expr *) key, 1, pstrdup("k"), false));
+			param = makeNode(Param);
+			param->paramkind = PARAM_SUBLINK;
+			param->paramid = 1;
+			param->paramtype = key->vartype;
+			param->paramtypmod = key->vartypmod;
+			param->location = -1;
+			link = makeNode(SubLink);
+			link->subLinkType = ANY_SUBLINK;
+			link->subselect = (Node *) domain;
+			link->testexpr = (Node *) make_opclause(lfirst_node(OpExpr, lc)->opno, BOOLOID,
+											false, (Expr *) copyObject(dst), (Expr *) param, InvalidOid, InvalidOid);
+			link->location = -1;
+			q->jointree->quals = (Node *) make_ands_explicit(lappend(quals, link));
+			q->hasSubLinks = true;
+			return;
+		}
+	}
+}
+
 /* A selective dimension behind a filtered order/header can reject most
  * detail rows. Make the aggregate depend on the join only if building the
  * detail groups first could exhaust work_mem. On an inner equijoin the
@@ -543,7 +698,10 @@ vexec_split_fact_join(Query *root)
 	ListCell *lc;
 
 	if (root->commandType == CMD_SELECT)
+	{
 		aggregate_after_join(root);
+		restrict_dimension_peer(root);
+	}
 	if (root->commandType != CMD_SELECT || root->hasRecursive || root->hasModifyingCTE ||
 		root->hasRowSecurity || list_length(root->cteList) < 2)
 		return;
