@@ -120,6 +120,7 @@ typedef struct VexecDeclared
 } VexecDeclared;
 
 extern bool vexec_declared_find(Oid funcid, VexecDeclared *out);
+extern const struct VexecRadiusJoin *vexec_radius_join_find(Oid funcid);
 extern bool vexec_declared_never_raises(Oid funcid);
 extern const char *vexec_decl_kind_name(int kind);
 extern Datum vexec_kernel_packs(PG_FUNCTION_ARGS);

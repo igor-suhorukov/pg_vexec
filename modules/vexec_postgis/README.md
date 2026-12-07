@@ -70,6 +70,21 @@ The planner costs both input orientations alongside its usual paths. Use
 `EXPLAIN (ANALYZE, BUFFERS)` to see the chosen plan. A spatial join reports
 its build blocks, spilled rows, and exact predicate tests.
 
+`SpatialBoxJoin` also supports inner joins and `NOT EXISTS` with these
+PostGIS predicates on columns declaring the same positive SRID.
+
+- `ST_Contains(area.geom, point.geom)` and `ST_Covers(area.geom, point.geom)`
+  accept 2-D `Point` and `Polygon` or `MultiPolygon` columns. The executor
+  keeps SQL argument order whichever input it indexes. An eligible build
+  polygon can decide an interior point using its prepared edge index.
+  PostGIS checks boundary points, including points on the edge of a hole.
+- `ST_DWithin(a.geom, b.geom, 500.0)` uses a constant radius in the planar
+  geometry's coordinate units. The tree expands each probe box on all four
+  sides and PostGIS checks the exact distance of every candidate. The radius
+  must be finite, nonnegative, and below the maximum single-precision float
+  used by PostGIS's distance routine. Other radii and the `geography`
+  overload use PostgreSQL's ordinary plans.
+
 For an unfiltered inner join with an indexed point column, the planner can
 also choose a nested loop with a `SpatialExtentFilter`. It costs the number
 of polygon probes using PostGIS statistics. At execution it scans the points

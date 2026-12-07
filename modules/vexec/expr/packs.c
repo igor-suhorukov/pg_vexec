@@ -238,6 +238,32 @@ facts_match(const ProcFacts *f, const char *name, int nargs, const char *const *
 	return true;
 }
 
+/* Called at planning and executor startup, never in the probe loop. */
+const VexecRadiusJoin *
+vexec_radius_join_find(Oid funcid)
+{
+	const VexecKernelRegistry *reg = vexec_find_kernel_registry();
+	ProcFacts	f;
+
+	if (!reg || !reg->npacks || !vexec_kernel_permitted(funcid) || !proc_facts(funcid, &f))
+		return NULL;
+	for (int p = 0; p < reg->npacks; p++)
+	{
+		const VexecKernelPack *pack = reg->packs[p];
+
+		if (pack->minor >= 8 && VEXEC_KERNEL_PACK_HAS(pack, radius_join) && pack->radius_join)
+		{
+			const VexecRadiusJoin *join = pack->radius_join;
+			const char *types[] = {join->type, join->type, "float8"};
+
+			if (strcmp(pack->extension, f.extname) == 0 && version_named(pack, f.extversion) &&
+				facts_match(&f, join->name, lengthof(types), types, join->symbol, join->library))
+				return join;
+		}
+	}
+	return NULL;
+}
+
 /*
  * The declaration a function binds to (above), from the catalogs; *pack and
  * *decl NULL when none.

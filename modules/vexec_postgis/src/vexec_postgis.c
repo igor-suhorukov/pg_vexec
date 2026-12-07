@@ -63,6 +63,7 @@
  */
 #include "postgres.h"
 
+#include <float.h>
 #include <math.h>
 #include "access/detoast.h"
 #include "access/htup_details.h"
@@ -355,7 +356,7 @@ prepare_join(const VexecKernelDecl *decl, int build_arg, Datum value, Size budge
 }
 
 static bool
-read_join_box(Datum value, VexecBox2D *box)
+geometry_box(Datum value, VexecBox2D *box, bool distance)
 {
 	GsInfo g;
 
@@ -369,20 +370,68 @@ read_join_box(Datum value, VexecBox2D *box)
 		!isfinite(g.xmin) || !isfinite(g.xmax) || !isfinite(g.ymin) || !isfinite(g.ymax) ||
 		g.xmin > g.xmax || g.ymin > g.ymax)
 		return false;
+	/* Curved and collection distance algorithms can report errors even
+	 * on separated boxes. A saturated float bound can hide a nonfinite
+	 * coordinate. Let PostGIS evaluate those pairs. */
+	if (distance && (g.type > GS_MULTIPOLYGON ||
+		g.xmin <= -FLT_MAX || g.xmax >= FLT_MAX || g.ymin <= -FLT_MAX || g.ymax >= FLT_MAX))
+		return false;
 	*box = (VexecBox2D) {g.xmin, g.xmax, g.ymin, g.ymax};
 	return true;
+}
+
+static bool
+read_join_box(Datum value, VexecBox2D *box)
+{
+	return geometry_box(value, box, false);
+}
+
+static bool
+same_srid(int32 a, int32 b)
+{
+	/* Even disjoint geometries can raise a mixed-SRID error. */
+	return a >= 0 && b >= 0 && (a >> 8) > 0 && (a >> 8) <= 0xfffff && (a >> 8) == (b >> 8);
 }
 
 static VexecJoinBoxReader
 join_boxes(const VexecKernelDecl *decl, int32 a, int32 b)
 {
-	/* The upper typmod bits enforce the SRID. With unconstrained SRIDs,
-	 * even disjoint boxes could raise a mixed-SRID error. */
-	if (decl->fn != pf_intersects || a < 0 || b < 0 || (a >> 8) == 0 || (a >> 8) > 0xfffff ||
-		(a >> 8) != (b >> 8))
+	int left = a & 255, right = b & 255;
+
+	if (!same_srid(a, b))
 		return NULL;
-	return read_join_box;
+	if (decl->fn == pf_intersects)
+		return read_join_box;
+	if (decl->fn == pf_contains || decl->fn == pf_covers)
+	{
+		/* The tree is symmetric; the exact and prepared predicates retain
+		 * their SQL argument order. Only planar XY point/polygon pairs. */
+		int poly = left == (GS_POINT << 2) ? right : left;
+
+		if ((left == (GS_POINT << 2) || right == (GS_POINT << 2)) &&
+			(poly == (GS_POLYGON << 2) || poly == (GS_MULTIPOLYGON << 2)))
+			return read_join_box;
+	}
+	return NULL;
 }
+
+static bool
+read_distance_box(Datum value, VexecBox2D *box)
+{
+	return geometry_box(value, box, true);
+}
+
+static VexecJoinBoxReader
+distance_boxes(int32 a, int32 b, double radius)
+{
+	/* liblwgeom's initial minimum distance is FLT_MAX. At or above
+	 * that radius, even more distant pairs require an exact check. */
+	return same_srid(a, b) && radius < FLT_MAX ? read_distance_box : NULL;
+}
+
+static const VexecRadiusJoin dwithin = {
+	"st_dwithin", "geometry", "LWGEOM_dwithin", LIB, distance_boxes
+};
 
 static VexecJoinBoxReader
 guarded_join_boxes(const VexecKernelDecl *predicate, const VexecKernelDecl *guard)
@@ -467,6 +516,7 @@ static const VexecKernelPack pack = {
 	.guarded_join_boxes = guarded_join_boxes,
 	.estimate_point_extent = estimate_point_extent,
 	.extent_envelope = extent_envelope,
+	.radius_join = &dwithin,
 };
 
 /*

@@ -190,3 +190,78 @@ SELECT NOT EXISTS ((TABLE uncovered EXCEPT ALL TABLE anti_reference)
   UNION ALL (TABLE anti_reference EXCEPT ALL TABLE uncovered)) AS anti_agrees;
 TRUNCATE anti_inner;
 SELECT (SELECT count(*) FROM uncovered) = (SELECT count(*) FROM segments) AS empty_inner_agrees;
+
+-- Typed containment and constant-radius joins. Keep polygons small in
+-- number so that the point-in-polygon join can prepare the polygon side.
+SET work_mem = '4MB';
+CREATE TEMP TABLE areas(id int, g geometry(Polygon,4326));
+CREATE TEMP TABLE samples(id int, g geometry(Point,4326));
+INSERT INTO areas VALUES (0,'SRID=4326;POLYGON((0 0,8 0,8 8,0 8,0 0),(2 2,2 6,6 6,6 2,2 2))'),
+  (-1,NULL),(-2,'SRID=4326;POLYGON EMPTY');
+INSERT INTO areas SELECT i,ST_MakeEnvelope(i*20,0,i*20+8,8,4326) FROM generate_series(1,64) i;
+INSERT INTO samples SELECT id,ST_SetSRID(ST_Point(x,y),4326)
+FROM (VALUES (1,1,1),(1,1,1),(2,0,4),(3,8,8),(4,2,3),(5,3,3),(6,11,12),(7,12,12)) v(id,x,y);
+INSERT INTO samples VALUES (-1,NULL),(-2,'SRID=4326;POINT EMPTY');
+INSERT INTO samples SELECT 10+i,ST_SetSRID(ST_Point(20*(1+i%64)+4,4),4326) FROM generate_series(1,600) i;
+ANALYZE areas;
+ANALYZE samples;
+CREATE FUNCTION pg_temp.check_pairs(q text, OUT tree boolean, OUT prepared boolean,
+  OUT checks bigint, OUT agrees boolean) LANGUAGE plpgsql AS $$
+DECLARE plan jsonb;
+BEGIN
+  SET LOCAL vexec.mode = off;
+  EXECUTE 'CREATE TEMP TABLE native_hits ON COMMIT DROP AS ' || q;
+  SET LOCAL vexec.mode = auto;
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ' || q INTO plan;
+  tree := plan::text LIKE '%SpatialBoxJoin%';
+  prepared := jsonb_path_exists(plan,'$.**."Prepared Predicate Tests" ? (@ > 0)');
+  checks := (jsonb_path_query_first(plan,'$.**."Exact Predicate Tests"'))::bigint;
+  EXECUTE 'CREATE TEMP TABLE auto_hits ON COMMIT DROP AS ' || q;
+  SELECT NOT EXISTS ((TABLE native_hits EXCEPT ALL TABLE auto_hits)
+    UNION ALL (TABLE auto_hits EXCEPT ALL TABLE native_hits)) INTO agrees;
+  DROP TABLE native_hits, auto_hits;
+END $$;
+SELECT name, tree, prepared, checks > 0 AS rechecked, agrees
+FROM (VALUES ('contains','ST_Contains(a.g,p.g)'),('covers','ST_Covers(a.g,p.g)'),
+             ('reverse','ST_Contains(p.g,a.g)'),('reverse covers','ST_Covers(p.g,a.g)')) preds(name,onclause),
+LATERAL pg_temp.check_pairs('SELECT p.id AS pid,a.id AS aid FROM samples p JOIN areas a ON ' || onclause)
+ORDER BY name;
+-- Boundary of the exterior, its vertex and boundary of the hole.
+SELECT array_agg(p.id ORDER BY p.id) AS covered FROM samples p JOIN areas a ON ST_Covers(a.g,p.g) WHERE a.id=0;
+SELECT array_agg(p.id ORDER BY p.id) AS contained FROM samples p JOIN areas a ON ST_Contains(a.g,p.g) WHERE a.id=0;
+-- The anti join packs the preserved outer input: exercise both build orientations.
+SELECT tree, agrees FROM pg_temp.check_pairs(
+  'SELECT p.id FROM samples p WHERE NOT EXISTS (SELECT FROM areas a WHERE ST_Covers(a.g,p.g))');
+SELECT tree, agrees FROM pg_temp.check_pairs(
+  'SELECT a.id FROM areas a WHERE NOT EXISTS (SELECT FROM samples p WHERE ST_Contains(a.g,p.g))');
+-- 11,12 is exactly five units from the corner. 12,12 passes the expanded
+-- box but fails the exact distance. Zero is a valid radius.
+SELECT radius, tree, checks BETWEEN 1 AND 10000 AS pruned_and_rechecked, agrees
+FROM (VALUES (0),(5)) r(radius), LATERAL pg_temp.check_pairs(format(
+  'SELECT p.id AS pid,a.id AS aid FROM areas a JOIN samples p ON ST_DWithin(p.g,a.g,%s)',radius))
+ORDER BY radius;
+SELECT array_agg(p.id ORDER BY p.id) AS near FROM samples p JOIN areas a ON ST_DWithin(a.g,p.g,5) WHERE a.id=0;
+SELECT tree, agrees FROM pg_temp.check_pairs(
+  'SELECT p.id FROM samples p WHERE NOT EXISTS (SELECT FROM areas a WHERE ST_DWithin(a.g,p.g,5))');
+-- Rounding of a distance can include a point just beyond x - radius.
+INSERT INTO samples VALUES (-3,'SRID=4326;POINT(-1e-20 0)'),(-4,'SRID=4326;POINT(1 0)');
+SELECT tree, agrees FROM pg_temp.check_pairs(
+  'SELECT p.id AS pid,q.id AS qid FROM samples p JOIN samples q ON ST_DWithin(p.g,q.g,1)');
+-- Only typed equal SRIDs, and only a finite nonnegative float8 constant.
+SELECT expr, pg_temp.spatial_plan('SELECT FROM samples p JOIN areas a ON ' || expr) AS uses_tree
+FROM (VALUES ('ST_DWithin(p.g,a.g,p.id)'),('ST_DWithin(p.g,a.g,-1)'),
+             ('ST_DWithin(p.g,a.g,1e100)'),
+             ('ST_DWithin(p.g,a.g,''Infinity'')'),('ST_DWithin(p.g,a.g,''NaN'')')) v(expr) ORDER BY expr;
+SELECT pg_temp.spatial_plan('SELECT FROM samples p JOIN untyped a ON ST_Covers(a.g,p.g)') AS unconstrained,
+       pg_temp.spatial_plan('SELECT FROM samples p JOIN other_srid a ON ST_DWithin(p.g,a.g,1)') AS mixed;
+CREATE TEMP TABLE islands(id int,g geometry(MultiPolygon,4326));
+INSERT INTO islands SELECT id,ST_Multi(g) FROM areas;
+ANALYZE islands;
+SELECT tree,agrees FROM pg_temp.check_pairs(
+  'SELECT p.id AS pid,a.id AS aid FROM samples p JOIN islands a ON a.g && p.g AND ST_Covers(a.g,p.g)');
+CREATE TEMP TABLE geog(id int,g geography(Point,4326));
+SELECT pg_temp.spatial_plan('SELECT FROM geog a JOIN geog b ON ST_DWithin(a.g,b.g,5)') AS geodetic;
+SET plan_cache_mode = force_generic_plan;
+PREPARE radius_join(float8) AS SELECT FROM samples p JOIN areas a ON ST_DWithin(p.g,a.g,$1);
+SELECT pg_temp.spatial_plan('EXECUTE radius_join(5)') AS generic_radius;
+DEALLOCATE radius_join;

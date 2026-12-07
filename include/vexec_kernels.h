@@ -124,7 +124,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			7
+#define VEXEC_KERNELS_MINOR			8
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -168,6 +168,19 @@ typedef struct VexecBox2D
 } VexecBox2D;
 
 typedef bool (*VexecJoinBoxReader) (Datum value, VexecBox2D *box);
+
+/* A strict Boolean predicate (type, type, float8). A reader certifies
+ * pruning with one probe box expanded by the constant radius. The
+ * original predicate evaluates every candidate. This is a join capability
+ * only: it grants no permission to evaluate scalar calls ahead of order. */
+typedef struct VexecRadiusJoin
+{
+	const char *name;
+	const char *type;
+	const char *symbol;
+	const char *library;
+	VexecJoinBoxReader (*boxes) (int32 left_typmod, int32 right_typmod, double radius);
+} VexecRadiusJoin;
 
 /* A pack: the extension it serves, its versions, its declarations. */
 typedef struct VexecKernelPack
@@ -216,7 +229,13 @@ typedef struct VexecKernelPack
 	 * before detoasting if the remaining block budget is too small. */
 	VexecPreparedPredicate (*prepare_join) (const VexecKernelDecl *decl, int build_arg,
 											Datum value, Size budget, void **state);
+	/* Minor 8. Optional constant-radius spatial join. */
+	const VexecRadiusJoin *radius_join;
 } VexecKernelPack;
+
+/* Whether a pack has a member: it was built with a struct that long. */
+#define VEXEC_KERNEL_PACK_HAS(pack, member) \
+	((pack)->size >= offsetof(VexecKernelPack, member) + sizeof((pack)->member))
 
 /*
  * The registry the rendezvous variable points at.  Whichever module comes
@@ -280,6 +299,15 @@ vexec_register_kernel_pack(const VexecKernelPack *pack)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("a vexec kernel pack must name itself, its extension, a version of it, and its declarations")));
+	if (pack->minor >= 8 && VEXEC_KERNEL_PACK_HAS(pack, radius_join) && pack->radius_join)
+	{
+		const VexecRadiusJoin *join = pack->radius_join;
+
+		if (!join->name || !join->type || !join->symbol || !join->library || !join->boxes)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("incomplete radius join declaration in vexec kernel pack \"%s\"", pack->name)));
+	}
 	for (i = 0; i < pack->ndecls; i++)
 	{
 		const VexecKernelDecl *d = &pack->decls[i];
@@ -324,9 +352,5 @@ vexec_find_kernel_registry(void)
 		return NULL;
 	return *rv;
 }
-
-/* Whether a pack has a member: it was built with a struct that long. */
-#define VEXEC_KERNEL_PACK_HAS(pack, member) \
-	((pack)->size >= offsetof(VexecKernelPack, member) + sizeof((pack)->member))
 
 #endif							/* VEXEC_KERNELS_H */

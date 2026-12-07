@@ -12,6 +12,7 @@
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_type_d.h"
 #include "commands/defrem.h"
 #include "commands/explain_state.h"
 #include "commands/explain_format.h"
@@ -60,6 +61,7 @@ typedef struct SpatialState
 {
 	CustomScanState css;
 	VexecJoinBoxReader reader;
+	double		probe_radius;
 	VexecDeclared binding;
 	int			build_arg;
 	int32		probe_typmod;
@@ -89,15 +91,35 @@ typedef struct SpatialState
 } SpatialState;
 
 static VexecJoinBoxReader
-box_reader(FuncExpr *predicate, OpExpr *guard)
+box_reader(FuncExpr *predicate, OpExpr *guard, double *probe_radius)
 {
 	VexecDeclared bound;
 	Var		   *a = linitial_node(Var, predicate->args);
 	Var		   *b = lsecond_node(Var, predicate->args);
 
-	if (!func_strict(predicate->funcid) ||
-		func_volatile(predicate->funcid) != PROVOLATILE_IMMUTABLE ||
-		!vexec_declared_find(predicate->funcid, &bound) ||
+	if (!func_strict(predicate->funcid) || func_volatile(predicate->funcid) != PROVOLATILE_IMMUTABLE)
+		return NULL;
+	if (list_length(predicate->args) == 3)
+	{
+		Const *c = lthird(predicate->args);
+		const VexecRadiusJoin *join;
+		VexecJoinBoxReader reader;
+		double radius;
+
+		if (guard || !IsA(c, Const) || c->consttype != FLOAT8OID || c->constisnull)
+			return NULL;
+		radius = DatumGetFloat8(c->constvalue);
+		if (!isfinite(radius) || radius < 0)
+			return NULL;
+		join = vexec_radius_join_find(predicate->funcid);
+		if (!join)
+			return NULL;
+		reader = join->boxes(a->vartypmod, b->vartypmod, radius);
+		if (reader && probe_radius)
+			*probe_radius = nextafter(radius, INFINITY);
+		return reader;
+	}
+	if (!vexec_declared_find(predicate->funcid, &bound) ||
 		bound.pack->minor < 3 ||
 		bound.pack->size < offsetof(VexecKernelPack, join_boxes) + sizeof(bound.pack->join_boxes) ||
 		!bound.pack->join_boxes)
@@ -105,12 +127,19 @@ box_reader(FuncExpr *predicate, OpExpr *guard)
 	if (guard)
 	{
 		VexecDeclared op;
+		VexecJoinBoxReader reader;
 
 		if (bound.pack->minor < 4 || !VEXEC_KERNEL_PACK_HAS(bound.pack, guarded_join_boxes) ||
 			!bound.pack->guarded_join_boxes ||
 			!vexec_declared_find(get_opcode(guard->opno), &op) || op.pack != bound.pack)
 			return NULL;
-		return bound.pack->guarded_join_boxes(bound.decl, op.decl);
+		reader = bound.pack->guarded_join_boxes(bound.decl, op.decl);
+
+		if (reader || op.decl->kind != VEXEC_DECL_NEVER_RAISES ||
+			func_volatile(get_opcode(guard->opno)) != PROVOLATILE_IMMUTABLE)
+			return reader;
+		/* A typed predicate can independently prove a pair cannot match.
+		 * The skipped guard must also be safe to omit on that pair. */
 	}
 	return bound.pack->join_boxes(bound.decl, a->vartypmod, b->vartypmod);
 }
@@ -489,7 +518,7 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 		return;
 	guard = (OpExpr *) make_opclause(overlap, BOOLOID, false, (Expr *) polygon,
 									 (Expr *) point, InvalidOid, predicate->inputcollid);
-	if (!box_reader(predicate, guard))
+	if (!box_reader(predicate, guard, NULL))
 		return;
 
 	get_typlenbyval(point->vartype, &typlen, &typbyval);
@@ -601,7 +630,8 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	if (ri->pseudoconstant || ri->security_level || !IsA(ri->clause, FuncExpr))
 		return;
 	predicate = (FuncExpr *) ri->clause;
-	if (list_length(predicate->args) != 2 || !IsA(linitial(predicate->args), Var) ||
+	if ((list_length(predicate->args) != 2 && list_length(predicate->args) != 3) ||
+		!IsA(linitial(predicate->args), Var) ||
 		!IsA(lsecond(predicate->args), Var) || !plain_input(root, outer) ||
 		!plain_input(root, inner))
 		return;
@@ -636,10 +666,10 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 		a->varattno <= 0 || b->varattno <= 0 ||
 		!list_member(probe->pathtarget->exprs, a) || !list_member(build->pathtarget->exprs, b) ||
 		(ps->mode == VEXEC_MODE_AUTO && Max(probe->rows, build->rows) < vexec_min_rows) ||
-		!box_reader(predicate, guard))
+		!box_reader(predicate, guard, NULL))
 		return;
 
-	if (!guard && type == JOIN_INNER)
+	if (!guard && type == JOIN_INNER && list_length(predicate->args) == 2)
 		consider_extent(root, join, outer, inner, a, b, ri, extra);
 
 	/* Pack a block of preserved outer rows for NOT EXISTS. A matched
@@ -867,12 +897,12 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 
 	outerPlanState(css) = ExecInitNode(outerPlan(scan), estate, flags | EXEC_FLAG_REWIND);
 	innerPlanState(css) = ExecInitNode(innerPlan(scan), estate, flags);
-	s->reader = box_reader(f, guard);
+	s->reader = box_reader(f, guard, &s->probe_radius);
 	s->strict = func_strict(f->funcid);
 	s->probe_key = linitial_int(scan->custom_private);
 	s->build_key = lsecond_int(scan->custom_private);
 	s->anti = lthird_int(scan->custom_private) == JOIN_ANTI;
-	if (!guard && s->reader)
+	if (!guard && s->reader && list_length(f->args) == 2)
 	{
 		VexecDeclared binding;
 		Var *first = linitial_node(Var, f->args);
@@ -1020,7 +1050,18 @@ spatial_exec(CustomScanState *css)
 		matchable = slot_box(s, s->probe, s->probe_key, &box);
 		MemoryContextSwitchTo(old);
 		if (matchable)
+		{
+			if (s->probe_radius > 0)
+			{
+				/* Round outward even when subtracting nearly equal values.
+				 * PostGIS measures distance in floating point too. */
+				box.xmin = nextafter(box.xmin - s->probe_radius, -INFINITY);
+				box.ymin = nextafter(box.ymin - s->probe_radius, -INFINITY);
+				box.xmax = nextafter(box.xmax + s->probe_radius, INFINITY);
+				box.ymax = nextafter(box.ymax + s->probe_radius, INFINITY);
+			}
 			search_tree(s, 1, &box);
+		}
 	}
 }
 
@@ -1123,7 +1164,7 @@ extent_begin(CustomScanState *css, EState *estate, int flags)
 
 	outerPlanState(css) = ExecInitNode(outerPlan(plan), estate, flags);
 	innerPlanState(css) = ExecInitNode(innerPlan(plan), estate, flags);
-	s->reader = box_reader(lsecond_node(FuncExpr, plan->custom_private), NULL);
+	s->reader = box_reader(lsecond_node(FuncExpr, plan->custom_private), NULL, NULL);
 	s->polygon_key = linitial_int(linitial(plan->custom_private));
 	s->point_key = lsecond_int(linitial(plan->custom_private));
 	if (list_length(plan->custom_private) == 4 && s->reader)
