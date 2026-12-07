@@ -1,0 +1,441 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Bound join search for a reused wide inner join by materializing a
+ * selective fact/return pair and its two restrictions on the same key. */
+#include "postgres.h"
+
+#include "access/table.h"
+#include "access/transam.h"
+#include "catalog/pg_inherits.h"
+#include "catalog/pg_statistic.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/tlist.h"
+#include "parser/parse_relation.h"
+#include "parser/parsetree.h"
+#include "rewrite/rewriteManip.h"
+#include "utils/fmgroids.h"
+#include "utils/lsyscache.h"
+#include "utils/rel.h"
+#include "utils/syscache.h"
+#include "utils/typcache.h"
+#include "utils/array.h"
+
+#include "plan/plan.h"
+
+#define MAX_JOIN_INPUTS 32
+
+typedef struct FactJoin
+{
+	int domain;
+	int fact;
+	int item;
+	int returns;
+	AttrNumber key;
+	Bitmapset *members;
+	int input_index[MAX_JOIN_INPUTS + 1];
+	int result_index;
+	Query *input;
+} FactJoin;
+
+static bool
+join_keys(Node *n, Var **left, Var **right)
+{
+	OpExpr *op = (OpExpr *) n;
+	Oid func;
+
+	if (!IsA(n, OpExpr) || op->opno >= FirstNormalObjectId || list_length(op->args) != 2 ||
+		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
+		return false;
+	func = get_opcode(op->opno);
+	if (func != F_INT4EQ && func != F_INT8EQ && func != F_INT2EQ)
+		return false;
+	*left = linitial(op->args);
+	*right = lsecond(op->args);
+	return (*left)->varattno > 0 && (*right)->varattno > 0 &&
+		!(*left)->varlevelsup && !(*right)->varlevelsup && (*left)->varno != (*right)->varno;
+}
+
+/* A single-use grouped relation that exports its grouping key. */
+static AttrNumber
+domain_key(Query *root, RangeTblEntry *rte)
+{
+	ListCell *lc;
+
+	if (rte->ctelevelsup != 1 || rte->self_reference)
+		return 0;
+	foreach(lc, root->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+		Query *q;
+		TargetEntry *t;
+
+		if (strcmp(cte->ctename, rte->ctename) != 0)
+			continue;
+		q = castNode(Query, cte->ctequery);
+		if (cte->cterefcount != 1 || !q->hasAggs || !q->havingQual ||
+			q->groupingSets || list_length(q->groupClause) != 1 || q->rowMarks ||
+			q->hasRowSecurity || q->hasSubLinks || contain_volatile_functions((Node *) q))
+			return 0;
+		t = get_sortgroupclause_tle(linitial_node(SortGroupClause, q->groupClause), q->targetList);
+		return t->resjunk ? 0 : t->resno;
+	}
+	return 0;
+}
+
+/* An equality or a short IN list on an analyzed dimension column.
+ * Use its estimated distinct count to avoid fencing an unrestricted star. */
+static bool
+selective_filter(Query *q, Node *n, int id, double rows)
+{
+	List *args;
+	Oid opno;
+	Node *arg;
+	Var *v;
+	int values = 1;
+	HeapTuple stats;
+	double distinct;
+
+	if (IsA(n, OpExpr))
+	{
+		OpExpr *op = (OpExpr *) n;
+
+		opno = op->opno;
+		args = op->args;
+		if (list_length(args) != 2 || !IsA(lsecond(args), Const) ||
+			((Const *) lsecond(args))->constisnull)
+			return false;
+	}
+	else if (IsA(n, ScalarArrayOpExpr))
+	{
+		ScalarArrayOpExpr *op = (ScalarArrayOpExpr *) n;
+		Node *array;
+
+		opno = op->opno;
+		args = op->args;
+		if (!op->useOr || list_length(args) != 2)
+			return false;
+		array = lsecond(args);
+		/* varchar IN (...) resolves to text equality and a binary relabel
+		 * of each element. Its array still has the same cardinality. */
+		if (IsA(array, ArrayCoerceExpr) && IsA(((ArrayCoerceExpr *) array)->elemexpr, RelabelType))
+			array = (Node *) ((ArrayCoerceExpr *) array)->arg;
+		if (IsA(array, ArrayExpr))
+		{
+			List *elems = ((ArrayExpr *) array)->elements;
+			ListCell *lc;
+
+			foreach(lc, elems)
+				if (!IsA(lfirst(lc), Const))
+					return false;
+			values = list_length(elems);
+		}
+		else if (IsA(array, Const) && !((Const *) array)->constisnull)
+		{
+			ArrayType *a = DatumGetArrayTypeP(((Const *) array)->constvalue);
+
+			values = ArrayGetNItems(ARR_NDIM(a), ARR_DIMS(a));
+		}
+		else
+			return false;
+	}
+	else
+		return false;
+	arg = linitial(args);
+	if (opno >= FirstNormalObjectId || opno != lookup_type_cache(exprType(arg), TYPECACHE_EQ_OPR)->eq_opr)
+		return false;
+	if (IsA(arg, RelabelType))
+		arg = (Node *) ((RelabelType *) arg)->arg;
+	if (!IsA(arg, Var) || ((Var *) arg)->varattno <= 0 ||
+		rt_fetch(id, q->rtable)->rtekind != RTE_RELATION)
+		return false;
+	v = (Var *) arg;
+	stats = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(rt_fetch(id, q->rtable)->relid),
+						   Int16GetDatum(v->varattno), BoolGetDatum(false));
+	if (!HeapTupleIsValid(stats))
+		return false;
+	distinct = ((Form_pg_statistic) GETSTRUCT(stats))->stadistinct;
+	ReleaseSysCache(stats);
+	if (distinct < 0)
+		distinct *= -rows;
+	return values > 0 && distinct >= 4.0 * values;
+}
+
+/* Use only a fact with a smaller composite-key partner, a filtered
+ * dimension and a grouped input, both restricting the fact's same key. */
+static bool
+find_join(Query *root, Query *q, List *quals, FactJoin *j)
+{
+	AttrNumber domain_att = 0;
+	double rows[MAX_JOIN_INPUTS + 1] = {0};
+	Bitmapset *filtered = NULL;
+	Bitmapset *same_key = NULL, *other_key = NULL;
+	ListCell *lc;
+
+	foreach(lc, q->jointree->fromlist)
+	{
+		RangeTblRef *ref = lfirst(lc);
+		RangeTblEntry *r;
+		Relation rel;
+		int id;
+
+		if (!IsA(ref, RangeTblRef))
+			return false;
+		id = ref->rtindex;
+		r = rt_fetch(id, q->rtable);
+		if (r->rtekind == RTE_CTE && !j->domain)
+		{
+			domain_att = domain_key(root, r);
+			if (!domain_att)
+				return false;
+			j->domain = id;
+			continue;
+		}
+		if (r->rtekind != RTE_RELATION || r->relkind != RELKIND_RELATION ||
+			!r->perminfoindex || r->lateral || r->tablesample || r->securityQuals ||
+			(r->inh && has_subclass(r->relid)))
+			return false;
+		rel = table_open(r->relid, NoLock);
+		rows[id] = rel->rd_rel->reltuples;
+		table_close(rel, NoLock);
+	}
+	if (!j->domain)
+		return false;
+	foreach(lc, quals)
+	{
+		Node *n = lfirst(lc);
+		Var *a, *b;
+		int id;
+
+		if (join_keys(n, &a, &b) && (a->varno == j->domain || b->varno == j->domain))
+		{
+			Var *domain = a->varno == j->domain ? a : b;
+			Var *fact = domain == a ? b : a;
+
+			if (domain->varattno != domain_att || j->fact)
+				return false;
+			j->fact = fact->varno;
+			j->key = fact->varattno;
+		}
+		else if (bms_get_singleton_member(pull_varnos(NULL, n), &id) && selective_filter(q, n, id, rows[id]))
+			filtered = bms_add_member(filtered, id);
+	}
+	if (!j->fact || rows[j->fact] <= 0)
+		return false;
+	foreach(lc, quals)
+	{
+		Var *a, *b, *fact, *other;
+
+		if (!join_keys(lfirst(lc), &a, &b) || (a->varno != j->fact && b->varno != j->fact))
+			continue;
+		fact = a->varno == j->fact ? a : b;
+		other = fact == a ? b : a;
+		if (other->varno == j->domain)
+			continue;
+		if (fact->varattno == j->key)
+			same_key = bms_add_member(same_key, other->varno);
+		else
+			other_key = bms_add_member(other_key, other->varno);
+	}
+	if (!bms_get_singleton_member(bms_intersect(same_key, other_key), &j->returns) ||
+		!bms_get_singleton_member(bms_intersect(bms_difference(same_key, other_key), filtered), &j->item))
+		return false;
+	if (rows[j->returns] <= 0 || rows[j->returns] > rows[j->fact] / 2 ||
+		rows[j->item] <= 0 || rows[j->item] > rows[j->fact] / 4)
+		return false;
+	j->members = bms_add_member(bms_make_singleton(j->fact), j->returns);
+	j->members = bms_add_member(bms_add_member(j->members, j->item), j->domain);
+	return true;
+}
+
+static Node *
+project_member(Node *n, FactJoin *j)
+{
+	if (n && IsA(n, Var))
+	{
+		Var *v = (Var *) n;
+		Var *input;
+		TargetEntry *t;
+
+		if (!bms_is_member(v->varno, j->members))
+		{
+			/* A grouping Var can retain the source column as its syntactic
+			 * reference; the grouped expression itself is remapped below. */
+			Var *result = copyObject(v);
+
+			if (bms_is_member(result->varnosyn, j->members))
+			{
+				result->varnosyn = result->varno;
+				result->varattnosyn = result->varattno;
+			}
+			return (Node *) result;
+		}
+		input = copyObject(v);
+		input->varno = input->varnosyn = j->input_index[v->varno];
+		input->varattnosyn = input->varattno;
+		t = tlist_member((Expr *) input, j->input->targetList);
+		if (!t)
+		{
+			int att = list_length(j->input->targetList) + 1;
+
+			t = makeTargetEntry((Expr *) input, att, psprintf("c%d", att), false);
+			j->input->targetList = lappend(j->input->targetList, t);
+		}
+		return (Node *) makeVarFromTargetEntry(j->result_index, t);
+	}
+	return expression_tree_mutator(n, project_member, j);
+}
+
+static bool
+special_var(Node *n, void *context)
+{
+	if (!n)
+		return false;
+	if (IsA(n, Var))
+		return ((Var *) n)->varlevelsup || ((Var *) n)->varattno <= 0;
+	return expression_tree_walker(n, special_var, context);
+}
+
+static CommonTableExpr *
+split_join(Query *root, CommonTableExpr *parent)
+{
+	Query *q = castNode(Query, parent->ctequery);
+	FactJoin j = {0};
+	CommonTableExpr *cte;
+	Query *input;
+	List *quals, *inside = NIL, *outside = NIL, *from = NIL;
+	List *rtable = NIL, *permissions = NIL;
+	RangeTblEntry *result;
+	RangeTblRef *ref;
+	ListCell *lc;
+
+	if (parent->cterefcount < 2 || parent->ctematerialized == CTEMaterializeNever ||
+		q->commandType != CMD_SELECT || q->hasSubLinks || q->hasRowSecurity ||
+		!q->hasAggs || !q->groupClause || q->groupingSets || q->constraintDeps ||
+		q->windowClause || q->rowMarks || q->hasTargetSRFs || q->setOperations || q->cteList ||
+		!q->jointree || list_length(q->jointree->fromlist) < 12 ||
+		list_length(q->rtable) > MAX_JOIN_INPUTS ||
+		query_tree_walker(q, special_var, NULL, QTW_IGNORE_RC_SUBQUERIES) ||
+		contain_volatile_functions((Node *) q))
+		return NULL;
+	quals = make_ands_implicit((Expr *) q->jointree->quals);
+	if (!find_join(root, q, quals, &j))
+		return NULL;
+	cte = makeNode(CommonTableExpr);
+	cte->ctename = pstrdup("__vexec_fact_join");
+	foreach(lc, root->cteList)
+		if (strcmp(lfirst_node(CommonTableExpr, lc)->ctename, cte->ctename) == 0)
+			return NULL;
+	input = j.input = makeNode(Query);
+	input->commandType = CMD_SELECT;
+	input->querySource = QSRC_ORIGINAL;
+	input->canSetTag = true;
+	input->jointree = makeFromExpr(NIL, NULL);
+	/* Keep the member indexes in ascending order so rebasing a predicate
+	 * with ChangeVarNodes never remaps an already translated variable. */
+	for (int i = -1; (i = bms_next_member(j.members, i)) >= 0;)
+	{
+		RangeTblEntry *r = copyObject(rt_fetch(i, q->rtable));
+
+		if (r->rtekind == RTE_RELATION)
+		{
+			input->rteperminfos = lappend(input->rteperminfos,
+				copyObject(getRTEPermissionInfo(q->rteperminfos, r)));
+			r->perminfoindex = list_length(input->rteperminfos);
+		}
+		input->rtable = lappend(input->rtable, r);
+		ref = makeNode(RangeTblRef);
+		ref->rtindex = j.input_index[i] = list_length(input->rtable);
+		input->jointree->fromlist = lappend(input->jointree->fromlist, ref);
+	}
+	foreach(lc, quals)
+	{
+		Node *n = lfirst(lc);
+		Bitmapset *used = pull_varnos(NULL, n);
+
+		if (used && bms_is_subset(used, j.members))
+			inside = lappend(inside, copyObject(n));
+		else
+			outside = lappend(outside, n);
+	}
+	for (int i = -1; (i = bms_next_member(j.members, i)) >= 0;)
+		ChangeVarNodes((Node *) inside, i, j.input_index[i], 0);
+	input->jointree->quals = (Node *) make_ands_explicit(inside);
+	j.result_index = list_length(q->rtable) + 1;
+	foreach(lc, q->jointree->fromlist)
+		if (!bms_is_member(lfirst_node(RangeTblRef, lc)->rtindex, j.members))
+			from = lappend(from, lfirst(lc));
+	ref = makeNode(RangeTblRef);
+	ref->rtindex = j.result_index;
+	q->jointree = makeFromExpr(lcons(ref, from), (Node *) make_ands_explicit(outside));
+	q = query_tree_mutator(q, project_member, &j, QTW_IGNORE_RC_SUBQUERIES);
+	parent->ctequery = (Node *) q;
+	cte->ctematerialized = CTEMaterializeAlways;
+	cte->ctequery = (Node *) input;
+	cte->cterefcount = 1;
+	cte->location = -1;
+	if (!input->targetList)
+		input->targetList = list_make1(makeTargetEntry((Expr *) makeBoolConst(true, false),
+													  1, pstrdup("matched"), false));
+	foreach(lc, input->targetList)
+	{
+		TargetEntry *t = lfirst_node(TargetEntry, lc);
+
+		cte->ctecolnames = lappend(cte->ctecolnames, makeString(t->resname));
+		cte->ctecoltypes = lappend_oid(cte->ctecoltypes, exprType((Node *) t->expr));
+		cte->ctecoltypmods = lappend_int(cte->ctecoltypmods, exprTypmod((Node *) t->expr));
+		cte->ctecolcollations = lappend_oid(cte->ctecolcollations, exprCollation((Node *) t->expr));
+	}
+	result = makeNode(RangeTblEntry);
+	result->rtekind = RTE_CTE;
+	result->ctename = cte->ctename;
+	result->ctelevelsup = 1;
+	result->coltypes = cte->ctecoltypes;
+	result->coltypmods = cte->ctecoltypmods;
+	result->colcollations = cte->ctecolcollations;
+	result->eref = makeAlias(cte->ctename, copyObject(cte->ctecolnames));
+	result->inFromCl = true;
+	q->rtable = lappend(q->rtable, result);
+
+	/* Move, rather than duplicate, the four range entries and their ACLs.
+	 * In particular the grouped domain still has exactly one CTE reference. */
+	foreach(lc, q->rtable)
+	{
+		int old = foreach_current_index(lc) + 1;
+		RangeTblEntry *r = lfirst_node(RangeTblEntry, lc);
+
+		if (bms_is_member(old, j.members))
+			continue;
+		rtable = lappend(rtable, r);
+		if (r->perminfoindex)
+		{
+			permissions = lappend(permissions, getRTEPermissionInfo(q->rteperminfos, r));
+			r->perminfoindex = list_length(permissions);
+		}
+		if (old != list_length(rtable))
+			ChangeVarNodes((Node *) q, old, list_length(rtable), 0);
+	}
+	q->rtable = rtable;
+	q->rteperminfos = permissions;
+	return cte;
+}
+
+void
+vexec_split_fact_join(Query *root)
+{
+	ListCell *lc;
+
+	if (root->commandType != CMD_SELECT || root->hasRecursive || root->hasModifyingCTE ||
+		root->hasRowSecurity || list_length(root->cteList) < 2)
+		return;
+	foreach(lc, root->cteList)
+	{
+		CommonTableExpr *cte = split_join(root, lfirst_node(CommonTableExpr, lc));
+
+		if (cte)
+		{
+			root->cteList = list_insert_nth(root->cteList, foreach_current_index(lc), cte);
+			return;
+		}
+	}
+}

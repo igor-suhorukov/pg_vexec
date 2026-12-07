@@ -514,6 +514,38 @@ BEGIN
   END IF;
 END $$;
 DROP TABLE witness_lines, witness_names;
+-- A narrow fact/return intersection in a reused wide join keeps every
+-- duplicate. The grouped input and remaining dimensions keep their scope.
+CREATE TEMP TABLE fj_fact(k int, ticket int);
+CREATE TEMP TABLE fj_return(k int, ticket int);
+CREATE TEMP TABLE fj_dim(k int, flag varchar);
+INSERT INTO fj_fact SELECT g,1 FROM generate_series(1,500) g;
+INSERT INTO fj_return VALUES (1,1),(1,1),(2,1);
+INSERT INTO fj_dim VALUES (1,'one'),(2,'two');
+INSERT INTO fj_dim SELECT g,g::text FROM generate_series(3,60) g;
+ANALYZE fj_fact, fj_return, fj_dim;
+DO $$
+DECLARE
+  q text := 'WITH keys AS (SELECT k FROM fj_dim GROUP BY k HAVING count(*)>0),
+    facts AS (SELECT f.k,count(*) AS n FROM fj_fact f,fj_return r,keys, fj_dim item';
+  predicate text := ' WHERE f.k=r.k AND f.ticket=r.ticket AND f.k=keys.k
+                      AND f.k=item.k AND item.flag IN (''one'',''two'')';
+  n bigint;
+  p json;
+BEGIN
+  FOR i IN 1..8 LOOP
+    q := q || format(', fj_dim d%s',i);
+    predicate := predicate || format(' AND f.ticket=d%s.k',i);
+  END LOOP;
+  q := q || predicate || ' GROUP BY f.k)
+    SELECT sum(a.n*b.n) FROM facts a,facts b WHERE a.k=b.k';
+  EXECUTE q INTO n;
+  EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO p;
+  IF n IS DISTINCT FROM 5 OR p::text NOT LIKE '%__vexec_fact_join%' THEN
+    RAISE EXCEPTION 'incorrect fact join materialization';
+  END IF;
+END $$;
+DROP TABLE fj_fact, fj_return, fj_dim;
 CREATE TEMP TABLE filter_pairs(a int, b int);
 INSERT INTO filter_pairs VALUES (1,1),(2,2),(2,2),(3,NULL),(0,0);
 ANALYZE filter_pairs;

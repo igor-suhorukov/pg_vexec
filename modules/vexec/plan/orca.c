@@ -182,6 +182,7 @@ orca_begin(Query *parse, int cursorOptions, struct ExplainState *es)
 	ps->gate_open = ps->gate_reason == NULL;
 	if (ps->gate_open && (vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE))
 	{
+		vexec_split_fact_join(parse);
 		vexec_rewrite_correlated(parse);
 		vexec_rewrite_membership(parse);
 	}
