@@ -87,7 +87,8 @@ see how many candidate pairs avoided copying the projected attributes.
 `SpatialBoxJoin` also supports inner joins and `NOT EXISTS` with these
 PostGIS predicates on columns declaring the same positive SRID.
 
-- `ST_Contains(area.geom, point.geom)` and `ST_Covers(area.geom, point.geom)`
+- `ST_Contains(area.geom, point.geom)`, `ST_Covers(area.geom, point.geom)`,
+  `ST_Within(point.geom, area.geom)` and `ST_CoveredBy(point.geom, area.geom)`
   accept 2-D `Point` and `Polygon` or `MultiPolygon` columns. The executor
   keeps SQL argument order whichever input it indexes. An eligible build
   polygon can decide an interior point using its prepared edge index.

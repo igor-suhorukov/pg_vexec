@@ -240,7 +240,9 @@ BEGIN
 END $$;
 SELECT name, tree, prepared, checks > 0 AS rechecked, agrees
 FROM (VALUES ('contains','ST_Contains(a.g,p.g)'),('covers','ST_Covers(a.g,p.g)'),
-             ('reverse','ST_Contains(p.g,a.g)'),('reverse covers','ST_Covers(p.g,a.g)')) preds(name,onclause),
+             ('reverse','ST_Contains(p.g,a.g)'),('reverse covers','ST_Covers(p.g,a.g)'),
+             ('within','ST_Within(p.g,a.g)'),('covered by','ST_CoveredBy(p.g,a.g)'),
+             ('reverse within','ST_Within(a.g,p.g)'),('reverse covered by','ST_CoveredBy(a.g,p.g)')) preds(name,onclause),
 LATERAL pg_temp.check_pairs('SELECT p.id AS pid,a.id AS aid FROM samples p JOIN areas a ON ' || onclause)
 ORDER BY name;
 -- Boundary of the exterior, its vertex and boundary of the hole.
@@ -344,3 +346,13 @@ BEGIN
     AND (p->>'Spill Payload Reads')::int < (p->>'Exact Predicate Tests')::int / 2;
 END $$;
 SELECT pg_temp.spill_reads() AS deferred_reads, agrees FROM pg_temp.check_pairs('TABLE spill_pairs');
+-- The inverse predicates delegate the edge and vertex cases to PostGIS.
+SELECT array_agg(p.id ORDER BY p.id) FILTER (WHERE ST_Within(p.g,a.g)) AS within,
+       array_agg(p.id ORDER BY p.id) AS covered_by
+FROM samples p JOIN areas a ON ST_CoveredBy(p.g,a.g) WHERE a.id=0;
+SELECT tree,agrees FROM pg_temp.check_pairs(
+  'SELECT p.id FROM samples p WHERE NOT EXISTS (SELECT FROM islands a WHERE ST_CoveredBy(p.g,a.g))');
+SELECT tree,agrees FROM pg_temp.check_pairs(
+  'SELECT a.id FROM islands a WHERE NOT EXISTS (SELECT FROM samples p WHERE ST_Within(p.g,a.g))');
+SELECT pg_temp.spatial_plan('SELECT FROM samples p JOIN untyped a ON ST_CoveredBy(p.g,a.g)') AS unconstrained,
+       pg_temp.spatial_plan('SELECT FROM samples p JOIN other_srid a ON ST_Within(p.g,a.g)') AS mixed;

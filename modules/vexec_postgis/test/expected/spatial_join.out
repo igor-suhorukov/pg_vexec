@@ -308,15 +308,21 @@ BEGIN
 END $$;
 SELECT name, tree, prepared, checks > 0 AS rechecked, agrees
 FROM (VALUES ('contains','ST_Contains(a.g,p.g)'),('covers','ST_Covers(a.g,p.g)'),
-             ('reverse','ST_Contains(p.g,a.g)'),('reverse covers','ST_Covers(p.g,a.g)')) preds(name,onclause),
+             ('reverse','ST_Contains(p.g,a.g)'),('reverse covers','ST_Covers(p.g,a.g)'),
+             ('within','ST_Within(p.g,a.g)'),('covered by','ST_CoveredBy(p.g,a.g)'),
+             ('reverse within','ST_Within(a.g,p.g)'),('reverse covered by','ST_CoveredBy(a.g,p.g)')) preds(name,onclause),
 LATERAL pg_temp.check_pairs('SELECT p.id AS pid,a.id AS aid FROM samples p JOIN areas a ON ' || onclause)
 ORDER BY name;
 name|tree|prepared|rechecked|agrees
 contains|t|t|t|t
+covered by|t|t|t|t
 covers|t|t|t|t
 reverse|t|f|t|t
+reverse covered by|t|f|t|t
 reverse covers|t|f|t|t
-(4 rows)
+reverse within|t|f|t|t
+within|t|t|t|t
+(8 rows)
 -- Boundary of the exterior, its vertex and boundary of the hole.
 SELECT array_agg(p.id ORDER BY p.id) AS covered FROM samples p JOIN areas a ON ST_Covers(a.g,p.g) WHERE a.id=0;
 covered
@@ -470,4 +476,26 @@ END $$;
 SELECT pg_temp.spill_reads() AS deferred_reads, agrees FROM pg_temp.check_pairs('TABLE spill_pairs');
 deferred_reads|agrees
 t|t
+(1 row)
+-- The inverse predicates delegate the edge and vertex cases to PostGIS.
+SELECT array_agg(p.id ORDER BY p.id) FILTER (WHERE ST_Within(p.g,a.g)) AS within,
+       array_agg(p.id ORDER BY p.id) AS covered_by
+FROM samples p JOIN areas a ON ST_CoveredBy(p.g,a.g) WHERE a.id=0;
+within|covered_by
+{1,1}|{-4,1,1,2,3,4}
+(1 row)
+SELECT tree,agrees FROM pg_temp.check_pairs(
+  'SELECT p.id FROM samples p WHERE NOT EXISTS (SELECT FROM islands a WHERE ST_CoveredBy(p.g,a.g))');
+tree|agrees
+t|t
+(1 row)
+SELECT tree,agrees FROM pg_temp.check_pairs(
+  'SELECT a.id FROM islands a WHERE NOT EXISTS (SELECT FROM samples p WHERE ST_Within(p.g,a.g))');
+tree|agrees
+t|t
+(1 row)
+SELECT pg_temp.spatial_plan('SELECT FROM samples p JOIN untyped a ON ST_CoveredBy(p.g,a.g)') AS unconstrained,
+       pg_temp.spatial_plan('SELECT FROM samples p JOIN other_srid a ON ST_Within(p.g,a.g)') AS mixed;
+unconstrained|mixed
+f|f
 (1 row)

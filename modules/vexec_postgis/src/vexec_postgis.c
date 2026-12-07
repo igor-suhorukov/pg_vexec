@@ -402,7 +402,8 @@ join_boxes(const VexecKernelDecl *decl, int32 a, int32 b)
 		return NULL;
 	if (decl->fn == pf_intersects)
 		return read_join_box;
-	if (decl->fn == pf_contains || decl->fn == pf_covers)
+	if (decl->fn == pf_contains || decl->fn == pf_covers ||
+		decl->fn == pf_within || decl->fn == pf_coveredby)
 	{
 		/* The tree is symmetric; the exact and prepared predicates retain
 		 * their SQL argument order. Only planar XY point/polygon pairs. */
