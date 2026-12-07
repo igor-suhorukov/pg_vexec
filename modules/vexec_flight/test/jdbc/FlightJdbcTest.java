@@ -72,6 +72,14 @@ public class FlightJdbcTest {
 				}
 				check("reads a query's rows", rows == 100 && ids == 5050, rows + " rows, ids " + ids);
 			}
+			try (Statement st = conn.createStatement();
+				 ResultSet rs = st.executeQuery("SELECT '[1.5,-2,3]'::vector(3) AS embedding")) {
+				rs.next();
+				Object[] values = (Object[]) rs.getArray("embedding").getArray();
+				check("reads float32 embedding elements", values.length == 3 &&
+					  Float.valueOf(1.5f).equals(values[0]) && Float.valueOf(-2f).equals(values[1]) &&
+					  Float.valueOf(3f).equals(values[2]), java.util.Arrays.toString(values));
+			}
 			// DDL counts 0 rows: the driver takes an update count of -1 for a query's,
 			// and asks for its result by GetFlightInfo, which would run it again
 			try (Statement st = conn.createStatement()) {

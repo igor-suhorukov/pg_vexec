@@ -176,6 +176,7 @@ for i in $(seq 1 100); do
 done
 
 corpus() {
+	sql flight "CREATE EXTENSION IF NOT EXISTS vector" || exit 1
 	"$BINDIR/psql" -X -q -d flight -v ON_ERROR_STOP=1 -f /src/modules/vexec/sql/vexec_corpus_setup.sql > "$D/corpus.log" 2>&1 \
 		|| { echo "the corpus did not load:"; tail -20 "$D/corpus.log"; exit 1; }
 }

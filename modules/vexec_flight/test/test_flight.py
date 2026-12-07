@@ -330,6 +330,111 @@ def batches_and_rows_alike():
 
 
 @test
+def embedding_batches():
+    """pgvector tensors and variable-length lists through Flight SQL and ADBC"""
+    import numpy as np
+
+    psql("DROP TABLE IF EXISTS flight_embeddings; "
+         "CREATE TABLE flight_embeddings (id int, v vector(3), h halfvec(3), u vector, uh halfvec); "
+         "INSERT INTO flight_embeddings SELECT i, "
+         "CASE WHEN i % 1024 <> 0 THEN ARRAY[i, -2, 3]::vector END, "
+         "ARRAY[1.5, -2, 0.25]::halfvec, "
+         "CASE WHEN i % 2 = 0 THEN '[1]'::vector ELSE '[2,3]'::vector END, "
+         "CASE WHEN i % 2 = 0 THEN '[1]'::halfvec ELSE '[2,3]'::halfvec END "
+         "FROM generate_series(0, 2100) i; GRANT SELECT ON flight_embeddings TO flight")
+    query = 'SELECT id, v, h FROM flight_embeddings WHERE id >= 0'
+    with adbc(session={'vexec.mode': 'force', 'vexec.batch_rows': '1024'}) as conn:
+        for sql in (query, 'WITH r AS MATERIALIZED (' + query + ') SELECT * FROM r'):
+            with conn.cursor() as cur:
+                cur.execute(sql)
+                rows = 0
+                batches = 0
+                for batch in cur.fetch_record_batch():
+                    batch.validate(full=True)
+                    ids, v, h = batch.columns
+                    assert v.type == pa.fixed_shape_tensor(pa.float32(), [3])
+                    assert h.type == pa.fixed_shape_tensor(pa.float16(), [3])
+                    for key, item in zip(ids.to_pylist(), v.storage.to_pylist()):
+                        assert item == (None if key % 1024 == 0 else [key, -2, 3])
+                    matrix = h.to_numpy_ndarray()
+                    assert matrix.dtype == np.float16 and matrix.shape == (len(h), 3)
+                    assert matrix.ctypes.data == h.storage.values.buffers()[1].address
+                    assert (matrix == [1.5, -2, 0.25]).all()
+                    rows += len(batch)
+                    batches += 1
+                assert rows == 2101 and batches >= 3
+        t = fetch(conn, 'SELECT u, uh FROM flight_embeddings WHERE id < 2 ORDER BY id')
+        for a, dtype in zip(t.columns, (pa.float32(), pa.float16())):
+            assert pa.types.is_list(a.type) and a.type.value_type == dtype
+            assert a.to_pylist() == [[1], [2, 3]]
+        bound = fetch(conn, 'SELECT $1::vector(3)', ('[1,2,3]',))
+        assert bound.column(0).chunk(0).storage.to_pylist() == [[1, 2, 3]]
+
+    client, opts = flight_client()
+    try:
+        descriptor = fl.FlightDescriptor.for_command(any_cmd(
+            'CommandStatementQuery', fstr(1, query + ' AND false')))
+        schema = client.get_schema(descriptor, opts).schema
+        info = client.get_flight_info(descriptor, opts)
+        # Changing the default after GetFlightInfo must preserve the ticket's schema.
+        entry = fstr(1, 'vexec.arrow_embeddings') + fbytes(2, fstr(1, 'off'))
+        list(client.do_action(fl.Action('SetSessionOptions', fbytes(1, entry)), opts))
+        assert client.get_schema(descriptor, opts).schema.field('v').type == pa.string()
+        result = client.do_get(info.endpoints[0].ticket, opts).read_all()
+        assert schema.equals(info.schema, check_metadata=True)
+        assert schema.equals(result.schema, check_metadata=True) and result.num_rows == 0
+        assert schema.field('v').type == pa.fixed_shape_tensor(pa.float32(), [3])
+    finally:
+        client.close()
+    with adbc(session={'vexec.arrow_embeddings': 'off'}) as conn:
+        t = fetch(conn, 'SELECT v, h, u, uh FROM flight_embeddings WHERE id = 1')
+        assert all(f.type == pa.string() for f in t.schema)
+        assert t.column('h').to_pylist() == ['[1.5,-2,0.25]']
+
+
+@test
+def embedding_type_identity_and_toast():
+    """a domain preserves the dimension; an unrelated type of the same name stays text"""
+    with adbc() as conn, conn.cursor() as cur:
+        cur.execute("CREATE DOMAIN pg_temp.fixed_embedding AS vector(1536)")
+        cur.execute("CREATE TYPE pg_temp.vector AS ENUM ('other')")
+        cur.execute("CREATE TEMP TABLE toasted_embedding (v pg_temp.fixed_embedding)")
+        cur.execute("ALTER TABLE toasted_embedding ALTER COLUMN v SET STORAGE EXTERNAL")
+        cur.execute("INSERT INTO toasted_embedding "
+                    "SELECT ARRAY(SELECT g::real FROM generate_series(1,1536) g)::public.vector(1536)")
+        cur.execute("SELECT v, 'other'::pg_temp.vector AS other FROM toasted_embedding")
+        result = cur.fetch_arrow_table()
+        col = result.column('v').chunk(0)
+        assert col.type == pa.fixed_shape_tensor(pa.float32(), [1536])
+        assert col.to_numpy_ndarray()[0].tolist() == list(range(1, 1537))
+        assert result.column('other').type == pa.string()
+
+
+@test
+def real_array_batches():
+    """real[] keeps its dimensions, lower bounds, empty arrays and element NULLs"""
+    sql = """SELECT a FROM (VALUES
+        (0, NULL::real[]), (1, '{}'::real[]), (2, ARRAY[0,1,2,3,4,5,6,7,8]::real[]),
+        (3, '[0:1][-2:-1]={{1,NULL},{-3,4}}'::real[]),
+        (4, ARRAY[NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL]::real[]),
+        (5, ARRAY[5]::real[])) AS r(i,a) ORDER BY i"""
+    with adbc() as conn:
+        a = fetch(conn, sql).column(0)
+        a.validate(full=True)
+        assert a.type.field('values').type.value_type == pa.float32()
+        assert a.type.field('dimensions').type.value_type == pa.int32()
+        assert a.to_pylist() == [
+            None, {'values': [], 'dimensions': [], 'lower_bounds': []},
+            {'values': list(range(9)), 'dimensions': [9], 'lower_bounds': [1]},
+            {'values': [1, None, -3, 4], 'dimensions': [2, 2], 'lower_bounds': [0, -2]},
+            {'values': [None] * 9, 'dimensions': [9], 'lower_bounds': [1]},
+            {'values': [5], 'dimensions': [1], 'lower_bounds': [1]}]
+    with adbc(session={'vexec.arrow_embeddings': 'off'}) as conn:
+        a = fetch(conn, sql).column(0)
+        assert a.type == pa.string() and a[3].as_py() == '[0:1][-2:-1]={{1,NULL},{-3,4}}'
+
+
+@test
 def cluster_rows_come_from_the_segments():
     """on the port's coordinator: the corpus lies on every segment, and a Flight query gathers it"""
     if SEGMENTS == 0:

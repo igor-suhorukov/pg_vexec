@@ -119,6 +119,7 @@ double		vexec_compact_threshold = 0.25;
 
 /* the rows a batch is filled with (F24, §3.38), and the batch formats (§3.4.4) */
 int			vexec_batch_rows = VEXEC_BATCH_ROWS_SETTING_MAX;
+bool		vexec_arrow_embeddings = true;
 int			vexec_batch_format = VEXEC_FORMAT_POSTGRES;
 int			vexec_batch_varlena_layout = VEXEC_VARLENA_FORMAT;
 int			vexec_batch_bool_layout = VEXEC_BOOL_FORMAT;
@@ -812,6 +813,12 @@ define_settings(void)
 							VEXEC_BATCH_ROWS_SETTING_MAX,
 							PGC_USERSET, GUC_EXPLAIN,
 							check_batch_rows, NULL, NULL);
+	DefineCustomBoolVariable("vexec.arrow_embeddings",
+							 "Export pgvector embeddings and real arrays as numeric Arrow columns.",
+							 "Disable to use PostgreSQL's text representation in Arrow results.",
+							 &vexec_arrow_embeddings, true, PGC_USERSET, 0,
+							 NULL, NULL, NULL);
+
 	DefineCustomEnumVariable("vexec.batch_format",
 							 "The in-memory format of batches.",
 							 "postgres holds values as PostgreSQL holds them; arrow is Arrow's columnar "

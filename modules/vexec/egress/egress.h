@@ -35,6 +35,9 @@ extern void vexec_egress_check_active(void);
 extern void vexec_egress_send(VexecEgressWriteFn write, void *arg,
 							  const VexecIpcMessage *msg);
 
+/* embedding.c */
+extern void vexec_egress_bind_formats(TupleDesc desc, VexecEgressField *fields, bool parameters);
+
 /* receiver.c */
 extern DestReceiver *vexec_egress_receiver(VexecEgressWriteFn write, void *arg,
 										   const VexecEgressField *fields, int nfields);

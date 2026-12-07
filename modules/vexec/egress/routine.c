@@ -132,6 +132,7 @@ static const VexecEgressRoutine egress_routine = {
 	.ingest_rows = vexec_egress_ingest_rows,
 	.ingest_finished = vexec_egress_ingest_finished,
 	.ingest_end = vexec_egress_ingest_end,
+	.bind_formats = vexec_egress_bind_formats,
 };
 
 /*

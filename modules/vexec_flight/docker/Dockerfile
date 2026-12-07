@@ -35,6 +35,14 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
         libnghttp2-dev libprotobuf-c-dev protobuf-c-compiler libprotobuf-dev libssl-dev \
         openssl curl openjdk-21-jdk-headless \
     && rm -rf /var/lib/apt/lists/*
+# The port already carries pgvector. The vanilla leg needs it for the
+# embedding schema and value tests against a real extension installation.
+ARG PGVECTOR_TAG=v0.8.7
+RUN if [ ! -f "$(pg_config --sharedir)/extension/vector.control" ]; then \
+        git clone --depth 1 --branch "$PGVECTOR_TAG" https://github.com/pgvector/pgvector.git /tmp/pgvector \
+        && make -C /tmp/pgvector OPTFLAGS="" -j4 && make -C /tmp/pgvector install \
+        && rm -rf /tmp/pgvector; \
+    fi
 ARG ADBC_VERSION=1.12.0
 RUN /opt/arrow/bin/pip install --no-cache-dir \
         "adbc-driver-manager==${ADBC_VERSION}" \

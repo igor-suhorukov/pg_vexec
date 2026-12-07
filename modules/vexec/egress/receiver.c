@@ -53,6 +53,7 @@
 #include "batch/arrow_abi.h"
 #include "batch/batch.h"
 #include "egress/egress.h"
+#include "egress/embedding.h"
 #include "exec/exec.h"
 #include "expr/expr.h"
 #include "ipc/ipc.h"
@@ -85,6 +86,7 @@ typedef enum EgressKind
 	EGRESS_TEXT,				/* text's bytes: text, varchar, bpchar, json */
 	EGRESS_NAME,
 	EGRESS_BYTEA,
+	EGRESS_EMBEDDING,
 	EGRESS_OUTPUT				/* the type's output function */
 } EgressKind;
 
@@ -114,6 +116,7 @@ typedef struct EgressColumn
 	bool		not_null;
 	bool		to_utf8;		/* text of another encoding */
 	bool		check_utf8;		/* SQL_ASCII: bytes checked as UTF-8 */
+	VexecEmbedding *embedding;
 	FmgrInfo	output;			/* EGRESS_OUTPUT */
 	char	   *metadata;		/* the field's, C Data Interface encoding */
 
@@ -141,6 +144,7 @@ typedef struct EgressReceiver
 	MemoryContext mcxt;			/* the receiver's */
 	MemoryContext batchcxt;		/* a batch's buffers */
 	bool		started;
+	bool		split_wide_batches;
 	int			ncols;
 	EgressColumn *cols;
 	struct ArrowSchema schema;	/* "+s", a child a column */
@@ -257,6 +261,7 @@ column_init(EgressColumn *c, Form_pg_attribute att, const VexecEgressField *fiel
 	const char *values[16];
 	int			nmeta = 0;
 	const char *extension = NULL;
+	const char *extension_metadata = "";
 	Oid			basetype;
 	int			i;
 
@@ -367,7 +372,10 @@ column_init(EgressColumn *c, Form_pg_attribute att, const VexecEgressField *fiel
 			strcpy(c->format, "z");
 			break;
 		default:
-			c->kind = EGRESS_OUTPUT;
+			if (field && field->format ? strcmp(field->format, "u") != 0 : vexec_arrow_embeddings)
+				c->embedding = vexec_embedding_type(c->type, c->format, sizeof(c->format),
+													&extension, &extension_metadata);
+			c->kind = c->embedding ? EGRESS_EMBEDDING : EGRESS_OUTPUT;
 			break;
 	}
 	if (c->kind == EGRESS_OUTPUT)
@@ -418,7 +426,7 @@ column_init(EgressColumn *c, Form_pg_attribute att, const VexecEgressField *fiel
 		keys[nmeta] = "ARROW:extension:name";
 		values[nmeta++] = extension;
 		keys[nmeta] = "ARROW:extension:metadata";
-		values[nmeta++] = "";
+		values[nmeta++] = extension_metadata;
 	}
 	if (field && field->nmetadata > 0)
 	{
@@ -439,6 +447,7 @@ column_init(EgressColumn *c, Form_pg_attribute att, const VexecEgressField *fiel
 static void
 schema_init(EgressReceiver *r)
 {
+	int64		embedding_bytes = 0;
 	int			i;
 
 	memset(&r->schema, 0, sizeof(r->schema));
@@ -458,8 +467,14 @@ schema_init(EgressReceiver *r)
 		s->metadata = c->metadata;
 		s->flags = c->not_null ? 0 : ARROW_FLAG_NULLABLE;
 		s->release = release_schema;
+		if (c->embedding)
+		{
+			vexec_embedding_schema(c->embedding, s);
+			embedding_bytes += vexec_embedding_max_bytes(c->embedding);
+		}
 		r->children[i] = s;
 	}
+	r->split_wide_batches = embedding_bytes * vexec_batch_rows > EGRESS_BATCH_BYTES;
 }
 
 /* The columns of a result, and its schema, in the receiver's context. */
@@ -518,6 +533,9 @@ column_begin(EgressReceiver *r, EgressColumn *c)
 	memset(&c->data, 0, sizeof(c->data));
 	switch (c->kind)
 	{
+		case EGRESS_EMBEDDING:
+			vexec_embedding_begin(c->embedding, r->room);
+			break;
 		case EGRESS_BOOL:
 			c->values = MemoryContextAllocZero(r->batchcxt, VEXEC_WORDS(r->room) * 8);
 			break;
@@ -536,6 +554,7 @@ column_begin(EgressReceiver *r, EgressColumn *c)
 static void
 batch_begin(EgressReceiver *r)
 {
+	MemoryContext old = MemoryContextSwitchTo(r->batchcxt);
 	int			i;
 
 	r->room = vexec_batch_rows;
@@ -543,6 +562,7 @@ batch_begin(EgressReceiver *r)
 		column_begin(r, &r->cols[i]);
 	r->nrows = 0;
 	r->bytes = 0;
+	MemoryContextSwitchTo(old);
 }
 
 /*
@@ -656,6 +676,8 @@ column_append(EgressReceiver *r, EgressColumn *c, int row, Datum d, bool isnull)
 				vexec_bit_set(c->validity, i);
 		}
 		c->nulls++;
+		if (c->embedding)
+			r->bytes += vexec_embedding_append(c->embedding, row, d, true);
 		if (c->offsets)
 			c->offsets[row + 1] = c->offsets[row];
 		return;
@@ -665,6 +687,9 @@ column_append(EgressReceiver *r, EgressColumn *c, int row, Datum d, bool isnull)
 
 	switch (c->kind)
 	{
+		case EGRESS_EMBEDDING:
+			r->bytes += vexec_embedding_append(c->embedding, row, d, false);
+			break;
 		case EGRESS_BOOL:
 			if (DatumGetBool(d))
 				vexec_bit_set((uint64 *) c->values, row);
@@ -867,6 +892,8 @@ send_columns(EgressReceiver *r, int nrows)
 		a->n_buffers = c->out_data ? 3 : 2;
 		a->buffers = bufs;
 		a->release = release_array;
+		if (c->embedding)
+			vexec_embedding_array(c->embedding, a);
 		children[i] = a;
 	}
 	msg = vexec_ipc_write_batch(r->writer, &r->schema, &root);
@@ -1173,7 +1200,9 @@ vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, 
 	redo = (node->redo != NULL && vexec_bits_any(node->redo, n)) ||
 		(node->child_redo != NULL && vexec_bits_any(node->child_redo, n));
 
-	if (redo)
+	/* Wide embeddings may fill the byte budget before the end of a vector
+	 * batch. Flush at row boundaries, while retaining the node's selection. */
+	if (redo || r->split_wide_batches)
 	{
 		Datum	   *values = palloc(sizeof(Datum) * Max(r->ncols, 1));
 		bool	   *isnull = palloc(sizeof(bool) * Max(r->ncols, 1));

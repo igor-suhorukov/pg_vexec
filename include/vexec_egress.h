@@ -53,7 +53,13 @@
  *								typmod or past 38 digits, arrays,
  *								composites, ranges ...
  *
- * and a domain its base type's.  Every field's metadata names the column's
+ * With vexec.arrow_embeddings enabled (the default), pgvector vector(N)
+ * and halfvec(N) are arrow.fixed_shape_tensor over fixed-size lists of
+ * float32 and float16. Without a dimension, each is a variable-size list.
+ * real[] is a struct of lists: values (float32), dimensions and lower_bounds
+ * (int32). All three types use utf8 for input parameters or when disabled.
+ *
+ * A domain uses its base type. Every field's metadata names the column's
  * PostgreSQL type, "pg_type" (its schema and name) and "pg_typmod", as
  * vexec's export does, and the caller's own keys follow.  A value its
  * column's Arrow type cannot hold fails the statement, naming the column:
@@ -111,7 +117,7 @@
 
 #define VEXEC_EGRESS_RENDEZVOUS	"vexec/egress_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_EGRESS_MINOR		1	/* 1: ingest (§3.16) */
+#define VEXEC_EGRESS_MINOR		2	/* 1: ingest; 2: bind formats */
 #define VEXEC_EGRESS_MAGIC		0x56584531	/* "VXE1" */
 
 /* The Arrow C Data Interface's structures: a caller defines them itself. */
@@ -175,6 +181,7 @@ typedef struct VexecIngestColumn
  * type.  format, when set, converts the column: an integer column -- int2,
  * int4, int8, oid -- to any integer format ("c", "C", "s", "S", "i", "I",
  * "l", "L"), a value out of the format's range failing the statement.
+ * For embeddings it selects native nested output or UTF-8 ("u").
  */
 typedef struct VexecEgressField
 {
@@ -255,6 +262,10 @@ typedef struct VexecEgressRoutine
 	int64		(*ingest_rows) (void *stream);
 	bool		(*ingest_finished) (void *stream);
 	void		(*ingest_end) (void *stream);
+	/* minor 2: fill unset format overrides for types with configurable
+	 * result formats or a different input representation. The fields and
+	 * strings (allocated in the current context) can be kept with a plan. */
+	void		(*bind_formats) (TupleDesc desc, VexecEgressField *fields, bool parameters);
 } VexecEgressRoutine;
 
 /* The routine vexec published in this process, or NULL. */

@@ -171,6 +171,7 @@ extern PGDLLIMPORT bool vexec_orca_cost_model;
 extern PGDLLIMPORT char *vexec_orca_settings;
 extern PGDLLIMPORT double vexec_compact_threshold;
 extern PGDLLIMPORT int vexec_batch_rows;
+extern PGDLLIMPORT bool vexec_arrow_embeddings;
 extern PGDLLIMPORT int vexec_batch_format;
 extern PGDLLIMPORT int vexec_batch_varlena_layout;
 extern PGDLLIMPORT int vexec_batch_bool_layout;

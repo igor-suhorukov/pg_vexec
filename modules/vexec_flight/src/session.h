@@ -37,6 +37,7 @@ typedef struct FlightStatement
 	char	   *query;
 	CachedPlanSource *plansource;
 	TupleDesc	result;			/* NULL: the statement returns no rows */
+	VexecEgressField *result_fields;	/* advertised schema, kept with the ticket */
 	int			nparams;
 	Oid		   *paramtypes;
 	List	   *paramsets;		/* ParamListInfo, one a set DoPut bound */

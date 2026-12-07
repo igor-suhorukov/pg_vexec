@@ -14,6 +14,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
                  name                  |          setting          | unit |  context   | vartype | min_val |   max_val    |          enumvals           | explain 
 ---------------------------------------+---------------------------+------+------------+---------+---------+--------------+-----------------------------+---------
  vexec.aggregate_statistics            | on                        |      | user       | bool    |         |              |                             | f
+ vexec.arrow_embeddings                | on                        |      | user       | bool    |         |              |                             | f
  vexec.batch_bool_layout               | format                    |      | user       | enum    |         |              | {format,byte,bit}           | t
  vexec.batch_dictionary                | on                        |      | user       | bool    |         |              |                             | t
  vexec.batch_format                    | postgres                  |      | user       | enum    |         |              | {postgres,arrow}            | t
@@ -110,7 +111,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.scan_row_bytes                  | 32                        |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.scan_rows_per_worker            | 163840                    |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.trust_source_text               | on                        |      | user       | bool    |         |              |                             | f
-(97 rows)
+(98 rows)
 
 -- the modes
 SET vexec.mode = explain;

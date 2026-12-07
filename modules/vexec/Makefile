@@ -22,6 +22,7 @@ OBJS = \
 	batch/numeric.o \
 	batch/rows.o \
 	batch/types.o \
+	egress/embedding.o \
 	egress/ingest.o \
 	egress/params.o \
 	egress/receiver.o \

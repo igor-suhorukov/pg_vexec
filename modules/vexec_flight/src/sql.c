@@ -48,6 +48,8 @@
 
 #include "session.h"
 
+static VexecEgressField *result_fields(TupleDesc desc, List *tlist);
+
 /* ---------------------------------------------------------------------
  * The session's statements
  * ---------------------------------------------------------------------
@@ -199,11 +201,15 @@ flight_statement_create(const char *query, bool prepared)
 	stmt->query = MemoryContextStrdup(mcxt, query);
 	stmt->plansource = psrc;
 	stmt->result = NULL;
+	stmt->result_fields = NULL;
 	if (psrc->resultDesc)
 	{
 		MemoryContext old = MemoryContextSwitchTo(mcxt);
 
 		stmt->result = CreateTupleDescCopy(psrc->resultDesc);
+		stmt->result_fields = result_fields(stmt->result, CachedPlanGetTargetList(psrc, NULL));
+		if (VEXEC_EGRESS_HAS(flight_session->egress, bind_formats))
+			flight_session->egress->bind_formats(stmt->result, stmt->result_fields, false);
 		MemoryContextSwitchTo(old);
 	}
 	stmt->nparams = nparams;
@@ -293,9 +299,8 @@ void
 flight_statement_schema(FlightStatement *stmt, StringInfo out)
 {
 	TupleDesc	desc = stmt->result ? stmt->result : CreateTemplateTupleDesc(0);
-	List	   *tlist = stmt->result ? CachedPlanGetTargetList(stmt->plansource, NULL) : NIL;
 
-	flight_schema_bytes(desc, result_fields(desc, tlist), desc->natts, out);
+	flight_schema_bytes(desc, stmt->result_fields, desc->natts, out);
 }
 
 /* The parameters' schema: a field a parameter, "$1", "$2" ... */
@@ -303,12 +308,16 @@ void
 flight_statement_parameter_schema(FlightStatement *stmt, StringInfo out)
 {
 	TupleDesc	desc = CreateTemplateTupleDesc(stmt->nparams);
+	VexecEgressField *fields;
 	int			i;
 
 	for (i = 0; i < stmt->nparams; i++)
 		TupleDescInitEntry(desc, (AttrNumber) (i + 1), psprintf("$%d", i + 1),
 						   stmt->paramtypes[i], -1, 0);
-	flight_schema_bytes(desc, flight_sql_fields(desc), desc->natts, out);
+	fields = flight_sql_fields(desc);
+	if (VEXEC_EGRESS_HAS(flight_session->egress, bind_formats))
+		flight_session->egress->bind_formats(desc, fields, true);
+	flight_schema_bytes(desc, fields, desc->natts, out);
 }
 
 /* ---------------------------------------------------------------------
@@ -405,8 +414,7 @@ flight_statement_run(FlightCall *call, FlightStatement *stmt)
 {
 	CountingWrite cw = {call, 0};
 	DestReceiver *dest;
-	VexecEgressField *fields = NULL;
-	int			nfields = 0;
+	int			nfields = stmt->result ? stmt->result->natts : 0;
 	ListCell   *lc;
 
 	if (stmt->nparams > 0 && stmt->paramsets == NIL)
@@ -414,13 +422,8 @@ flight_statement_run(FlightCall *call, FlightStatement *stmt)
 					 "the prepared statement has %d parameters, and none is bound: bind them with DoPut",
 					 stmt->nparams);
 	refuse_if_cancelled(stmt);
-	if (stmt->result)
-	{
-		fields = result_fields(stmt->result, CachedPlanGetTargetList(stmt->plansource, NULL));
-		nfields = stmt->result->natts;
-	}
 	flight_statement_begins(stmt->query, stmt->handle);
-	dest = flight_session->egress->receiver(counting_write, &cw, fields, nfields);
+	dest = flight_session->egress->receiver(counting_write, &cw, stmt->result_fields, nfields);
 	if (stmt->paramsets == NIL)
 		(void) run_once(stmt, NULL, dest);
 	else

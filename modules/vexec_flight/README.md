@@ -45,6 +45,41 @@ vanilla PostgreSQL 19 and on the port's coordinator.
 | `CancelFlightInfo`, `CancelQuery` | the statement's session signalled, as `pg_cancel_backend()` does |
 | `CommandStatementSubstraitPlan`, `DoExchange` | not served |
 
+## Embeddings and real arrays
+
+With pgvector installed, `SELECT embedding FROM items` returns a numeric
+Arrow column. The SQL result type determines the schema even for empty results.
+
+| PostgreSQL result type | Arrow result |
+|---|---|
+| `vector(N)` | `arrow.fixed_shape_tensor`, shape `[N]`, stored as a fixed-size list of `float32` |
+| `halfvec(N)` | The same tensor with `float16` elements |
+| `vector`, `halfvec` | Variable-size list of `float32` or `float16` |
+| `real[]` | Struct with three lists. `values` contains the `float32` elements in PostgreSQL array order, including element NULLs. `dimensions` and `lower_bounds` contain one `int32` per axis. |
+
+For example, given a Flight SQL ADBC cursor and a `vector(768)` column,
+PyArrow exposes each batch as a two-dimensional CPU array sharing its values
+buffer. This example excludes SQL NULL embeddings before handing data to a model.
+
+```python
+cursor.execute("SELECT embedding FROM items WHERE embedding IS NOT NULL")
+for batch in cursor.fetch_record_batch():
+    matrix = batch.column(0).to_numpy_ndarray()
+    predictions = model(torch.from_numpy(matrix))
+```
+
+With PyArrow 26 and PyTorch, `torch.from_dlpack(batch.column(0))` exposes
+the same CPU buffer directly as a PyTorch tensor. The Flight SQL JDBC 19
+driver reads the underlying numeric list through `ResultSet.getArray()`.
+
+For one-dimensional `real[]` data, `batch.column(0).flatten()[0]` gives
+the numeric lists with SQL NULL rows preserved. For finite, non-NULL elements,
+`SELECT embedding::vector(768) FROM items` checks the dimension and returns
+the same tensor representation. To request PostgreSQL text for an individual
+column, select `embedding::text`. To use the previous UTF-8 schemas for a
+session, set `vexec.arrow_embeddings = off` before preparing its queries.
+Prepared parameters for these types continue to accept PostgreSQL text.
+
 ## Settings
 
 | Setting | Default | Context | What |
@@ -72,7 +107,7 @@ test/run.sh serve [vanilla|port]                       # the tests' server, left
 ```
 
 It needs nghttp2, protobuf-c and its compiler, protobuf's well-known
-`.proto` files, and OpenSSL; the tests need pyarrow, the ADBC drivers for
+`.proto` files, and OpenSSL; the tests need pgvector, pyarrow, the ADBC drivers for
 Flight SQL and PostgreSQL, and the Flight SQL JDBC driver
 (`docker/Dockerfile`, which pins each).  The legs build vexec from the tree
 this module is in, `../..`, or from `VEXEC_SRC`.
