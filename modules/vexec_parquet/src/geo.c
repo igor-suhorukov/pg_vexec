@@ -677,7 +677,7 @@ vpq_geo_wkb_with_srid(const char *wkb, int len, int32 srid, char *out)
 /*
  * A geometry column's bounds in each of a file's units (PQ18), into
  * stats[unit * stride]: its column chunk's GeospatialStatistics, else
- * GeoParquet's bbox of the file's column; none for spherical edges
+ * its covering column statistics, else the file's bbox; none for spherical edges
  */
 void
 vpq_geo_stats(vpq_file *file, int fcol, int nunits, VpqStat *stats, int stride)
@@ -698,7 +698,17 @@ vpq_geo_stats(vpq_file *file, int fcol, int nunits, VpqStat *stats, int stride)
 
 		if (vpq_file_column_geo_bounds(file, u, fcol, &s->box[0], &s->box[1], &s->box[2], &s->box[3]))
 			s->has_box = true;
-		else if (g.has_bbox)
+		else if (g.wkb && g.cover[0][0])
+		{
+			int status = vpq_file_cover_bounds(file, u, fcol, g.cover, s->box);
+
+			if (status != VPQ_NOT_FOUND)
+			{
+				VPQ_CHECK(status, "reading GeoParquet covering statistics");
+				s->has_box = true;
+			}
+		}
+		if (!s->has_box && g.has_bbox)
 		{
 			memcpy(s->box, g.bbox, sizeof(s->box));
 			s->has_box = true;

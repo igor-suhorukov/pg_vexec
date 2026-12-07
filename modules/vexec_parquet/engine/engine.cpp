@@ -949,6 +949,10 @@ struct Footer
 	std::vector<std::vector<vpq_type>> children;
 	std::vector<std::vector<uint8_t>> child_nullable;
 	bool		has_nested = false;
+	// GeoParquet covering statistics. Both bitmaps share this immutable footer's lifetime.
+	bool checked_nan_counts = false;
+	std::vector<bool> no_nans;        // by row group and physical leaf
+	std::vector<bool> checked_cover;  // by row group and geometry field
 };
 
 const size_t footer_cache_bytes = 256u << 20;
@@ -1692,6 +1696,9 @@ describe_footer(Footer &f)
 		leaf += count_leaves(node);
 	}
 	f.bytes = f.md->size() + sizeof(Footer) + 256 * root->field_count() + f.geo.size();
+	if (!f.geo.empty())
+		f.bytes += 2 * sizeof(uint64_t) + ((size_t) f.md->num_row_groups() *
+			(f.md->num_columns() + (size_t) root->field_count()) + 7) / 8;
 	for (const auto &crs : f.geo_crs)
 		f.bytes += crs.size();
 	return arrow::Status::OK();
@@ -4008,33 +4015,43 @@ reader_column(vpq_reader *reader, int col)
 
 }								// namespace
 
+// A plaintext footer. A projected reader and a GeoParquet covering reader
+// both need fields of the original compact Thrift message.
+static arrow::Result<std::shared_ptr<arrow::Buffer>>
+read_footer_bytes(vpq_file *file)
+{
+	fs::FileInfo info(file->loc.path, fs::FileType::File);
+	uint8_t tail[8];
+
+	if (file->size < 12)
+		return nullptr;
+	info.set_size(file->size);
+	ARROW_ASSIGN_OR_RAISE(auto input, open_input(file->loc.fs, info));
+	ARROW_ASSIGN_OR_RAISE(auto got, input->ReadAt(file->size - 8, 8, tail));
+	if (got != 8 || memcmp(tail + 4, "PAR1", 4) != 0)
+		return nullptr;
+	uint32_t len = (uint32_t) tail[0] | ((uint32_t) tail[1] << 8) |
+		((uint32_t) tail[2] << 16) | ((uint32_t) tail[3] << 24);
+	if (len > file->size - 12)
+		return nullptr;
+	ARROW_ASSIGN_OR_RAISE(auto bytes, input->ReadAt(file->size - 8 - len, len));
+	return bytes->size() == len ? bytes : nullptr;
+}
+
 extern "C" int
 vpq_file_index(vpq_file *file, char **index, size_t *len)
 {
 	ENGINE_TRY
 	{
-		fs::FileInfo info(file->loc.path, fs::FileType::File);
-		uint8_t		tail[8];
-		uint32_t	foot_len;
 		FooterIndex x;
 
 		*index = nullptr;
 		*len = 0;
-		if (file->size < 12)
+		ASSIGN_OR_FAIL(auto foot, read_footer_bytes(file));
+		if (!foot || !walk_footer(foot->data(), foot->size(), x))
 			return VPQ_NOT_FOUND;
-		info.set_size(file->size);
-		ASSIGN_OR_FAIL(std::shared_ptr<arrow::io::RandomAccessFile> input, open_input(file->loc.fs, info));
-		ASSIGN_OR_FAIL(int64_t got, input->ReadAt(file->size - 8, 8, tail));
-		if (got != 8 || memcmp(tail + 4, "PAR1", 4) != 0)
-			return VPQ_NOT_FOUND;
-		memcpy(&foot_len, tail, 4);
-		if ((int64_t) foot_len + 8 > file->size - 4)
-			return VPQ_NOT_FOUND;
-		ASSIGN_OR_FAIL(std::shared_ptr<arrow::Buffer> foot, input->ReadAt(file->size - 8 - foot_len, foot_len));
-		if (foot->size() != foot_len || !walk_footer(foot->data(), foot_len, x))
-			return VPQ_NOT_FOUND;
-		x.foot_start = file->size - 8 - foot_len;
-		x.foot_len = foot_len;
+		x.foot_start = file->size - 8 - foot->size();
+		x.foot_len = foot->size();
 
 		std::string bytes = footer_index_bytes(x);
 
@@ -4342,10 +4359,157 @@ vpq_reader_open_cols(vpq_file *file, const bool *dictionaries, const int *cols, 
 	return vpq_reader_open(file, dictionaries, reader);
 }
 
+static std::vector<int>
+cover_leaves(const Footer &footer, const char *paths[4][2])
+{
+	const auto &schema = *footer.md->schema();
+	std::vector<int> leaves;
+	for (int i = 0; i < 4; ++i)
+	{
+		std::vector<std::string> path{paths[i][0], paths[i][1]};
+		auto parent = footer.schema->GetFieldByName(path[0]);
+		if (!parent || parent->type()->id() != arrow::Type::STRUCT)
+			return {};
+		auto field = static_cast<const arrow::StructType &>(*parent->type()).GetFieldByName(path[1]);
+		if (!field || (field->type()->id() != arrow::Type::FLOAT && field->type()->id() != arrow::Type::DOUBLE))
+			return {};
+		int leaf = schema.ColumnIndex(parquet::schema::ColumnPath(path).ToDotString());
+		if (leaf < 0 || schema.Column(leaf)->path()->ToDotVector() != path ||
+			schema.Column(leaf)->max_repetition_level() != 0 ||
+			(schema.Column(leaf)->physical_type() != parquet::Type::FLOAT &&
+			 schema.Column(leaf)->physical_type() != parquet::Type::DOUBLE))
+			return {};
+		leaves.push_back(leaf);
+	}
+	return leaves;
+}
+
+// Read Statistics.nan_count (field 9), currently absent from Arrow's public
+// Statistics API. Min/max deliberately exclude NaNs. Record only explicit
+// zeroes, and discard every result if the Thrift shape differs from Arrow's.
+static Span
+thrift_field(const uint8_t *base, Span span, int id, int type)
+{
+	Walk in(base, span);
+	int last = 0;
+	TField f;
+	while (in.field(last, f))
+	{
+		uint32_t begin = in.at();
+		in.skip(f.type, false);
+		if (f.id == id && f.type == type)
+			return {begin, in.at()};
+	}
+	return {};
+}
+
+static std::vector<bool>
+footer_no_nans(vpq_file *file)
+{
+	auto bytes = read_footer_bytes(file);
+	if (!bytes.ok() || !*bytes)
+		return {};
+	const uint8_t *base = (*bytes)->data();
+	auto &md = *file->footer->md;
+	try
+	{
+		auto groups = thrift_field(base, {0, (uint32_t) (*bytes)->size()}, FMD_ROW_GROUPS, T_LIST);
+		int elem;
+		auto rgs = Walk(base, groups).elements(elem);
+		if (elem != T_STRUCT || rgs.size() != (size_t) md.num_row_groups())
+			return {};
+		std::vector<bool> result;
+		result.reserve(rgs.size() * md.num_columns());
+		for (auto rg : rgs)
+		{
+			auto columns = thrift_field(base, rg, RG_COLUMNS, T_LIST);
+			auto chunks = Walk(base, columns).elements(elem);
+			if (elem != T_STRUCT || chunks.size() != (size_t) md.num_columns())
+				return {};
+			for (auto chunk : chunks)
+			{
+				auto meta = thrift_field(base, chunk, 3, T_STRUCT); // ColumnChunk.meta_data
+				auto stats = meta.e ? thrift_field(base, meta, 12, T_STRUCT) : Span{};
+				auto count = stats.e ? thrift_field(base, stats, 9, T_I64) : Span{};
+				result.push_back(count.e && Walk(base, count).zigzag() == 0);
+			}
+		}
+		return result;
+	}
+	catch (const Bad &)
+	{
+		return {};
+	}
+}
+
+static bool
+cover_extrema(const parquet::RowGroupMetaData &group, const std::vector<int> &leaves,
+			 double box[4], bool &ordered)
+{
+	double low[4], high[4];
+	for (int i = 0; i < 4; ++i)
+	{
+		auto chunk = group.ColumnChunk(leaves[i]);
+		auto stats = chunk->statistics();
+		if (!stats || !stats->HasMinMax() || !stats->is_min_value_exact().value_or(false) ||
+			!stats->is_max_value_exact().value_or(false) || !stats->HasNullCount() ||
+			stats->null_count() != 0 || stats->num_values() != group.num_rows())
+			return false;
+		if (chunk->type() == parquet::Type::DOUBLE)
+		{
+			auto &s = static_cast<const parquet::DoubleStatistics &>(*stats);
+			low[i] = s.min();
+			high[i] = s.max();
+		}
+		else
+		{
+			auto &s = static_cast<const parquet::FloatStatistics &>(*stats);
+			low[i] = s.min();
+			high[i] = s.max();
+		}
+		if (!std::isfinite(low[i]) || !std::isfinite(high[i]) || low[i] > high[i])
+			return false;
+		box[i] = (i % 2 == 0) ? low[i] : high[i];
+	}
+	// Even when the union looks ordered, a single row can have a wrapped box.
+	ordered = (leaves[0] == leaves[1] || high[0] <= low[1]) &&
+			  (leaves[2] == leaves[3] || high[2] <= low[3]);
+	return box[0] <= box[1] && box[2] <= box[3];
+}
+
+extern "C" int
+vpq_file_cover_bounds(vpq_file *file, int rg, int col, const char *paths[4][2], double box[4])
+{
+	ENGINE_TRY
+	{
+		if (!file->footer)
+			CHECK_OK(read_footer(file));
+		auto &f = *file->footer;
+		auto leaves = cover_leaves(f, paths);
+		bool ordered;
+		if (leaves.empty() || !cover_extrema(*f.md->RowGroup(rg), leaves, box, ordered))
+			return VPQ_NOT_FOUND;
+		if (!f.checked_cover.empty() && f.checked_cover[(size_t) rg * f.schema->num_fields() + col])
+			return VPQ_OK;
+		if (!ordered)
+			return VPQ_NOT_FOUND;
+		if (!f.checked_nan_counts)
+		{
+			f.no_nans = footer_no_nans(file);
+			f.checked_nan_counts = true;
+		}
+		for (int leaf : leaves)
+			if (f.no_nans.empty() || !f.no_nans[(size_t) rg * f.md->num_columns() + leaf])
+				return VPQ_NOT_FOUND;
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
 // Read just the four covering leaves. Unknown, empty and wrapped boxes must
 // reach the exact geometry predicate, as must rows with a missing bound.
 extern "C" int
-vpq_cover_rows(vpq_file *file, int rg, const char *paths[4][2], int64_t lo, int64_t end,
+vpq_cover_rows(vpq_file *file, int rg, int col, const char *paths[4][2], int64_t lo, int64_t end,
 			   const double box[4], bool (*overlap)(const double *, const double *), uint8_t *keep)
 {
 	ENGINE_TRY
@@ -4355,19 +4519,9 @@ vpq_cover_rows(vpq_file *file, int rg, const char *paths[4][2], int64_t lo, int6
 		if (status != VPQ_OK)
 			return status;
 		std::unique_ptr<vpq_reader> reader(raw);
-		auto schema = reader->md->schema();
-		std::vector<int> leaves;
-		for (int i = 0; i < 4; ++i)
-		{
-			std::vector<std::string> path{paths[i][0], paths[i][1]};
-			int leaf = schema->ColumnIndex(parquet::schema::ColumnPath(path).ToDotString());
-			if (leaf < 0 || schema->Column(leaf)->path()->ToDotVector() != path ||
-				schema->Column(leaf)->max_repetition_level() != 0 ||
-				(schema->Column(leaf)->physical_type() != parquet::Type::FLOAT &&
-				 schema->Column(leaf)->physical_type() != parquet::Type::DOUBLE))
-				return VPQ_NOT_FOUND;
-			leaves.push_back(leaf);
-		}
+		auto leaves = cover_leaves(*file->footer, paths);
+		if (leaves.empty())
+			return VPQ_NOT_FOUND;
 		ASSIGN_OR_FAIL(auto table, reader->reader->ReadRowGroup(rg, leaves));
 		if (end > table->num_rows())
 			return fail("covering columns are shorter than their row group");
@@ -4386,6 +4540,12 @@ vpq_cover_rows(vpq_file *file, int rg, const char *paths[4][2], int64_t lo, int6
 			if (bounds[i]->type_id() != arrow::Type::DOUBLE && bounds[i]->type_id() != arrow::Type::FLOAT)
 				return VPQ_NOT_FOUND;
 		}
+		auto &footer = *file->footer;
+		double extent[4];
+		bool ordered;
+		auto group = reader->md->RowGroup(rg);
+		bool complete = lo == 0 && end == group->num_rows() && end == table->num_rows() &&
+			cover_extrema(*group, leaves, extent, ordered);
 		for (int64_t row = lo; row < end; ++row)
 		{
 			double b[4];
@@ -4402,7 +4562,18 @@ vpq_cover_rows(vpq_file *file, int rg, const char *paths[4][2], int64_t lo, int6
 					valid = std::isfinite(b[i]);
 				}
 			}
-			keep[row-lo] = !valid || b[0] > b[1] || b[2] > b[3] || overlap(b, box);
+			valid = valid && b[0] <= b[1] && b[2] <= b[3];
+			keep[row-lo] = !valid || overlap(b, box);
+			complete = complete && valid && extent[0] <= b[0] && b[1] <= extent[1] &&
+				extent[2] <= b[2] && b[3] <= extent[3];
+		}
+		if (complete)
+		{
+			// Older files omit NaN counts. A full pass already checked every
+			// coordinate and its bounds, including parent struct validity.
+			if (footer.checked_cover.empty())
+				footer.checked_cover.resize((size_t) footer.md->num_row_groups() * footer.schema->num_fields());
+			footer.checked_cover[(size_t) rg * footer.schema->num_fields() + col] = true;
 		}
 		return VPQ_OK;
 	}

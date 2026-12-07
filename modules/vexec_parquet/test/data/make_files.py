@@ -246,6 +246,67 @@ covered = pa.table({"id": range(len(points)), "g": points, "bounds": cover})
 pq.write_table(covered.replace_schema_metadata({b"geo": json.dumps(meta).encode()}),
                os.path.join(geo_dir, "cover.parquet"), write_page_index=True, data_page_size=1024)
 
+# The pinned Arrow writer omits Statistics.nan_count. Add that optional
+# compact-Thrift field to selected DOUBLE statistics in this fixture. Each
+# leaf has a unique pair of bounds, and we touch only the original footer.
+def include_nan_counts(path, counts):
+    with open(path, "rb") as f:
+        data = f.read()
+    footer_size, = struct.unpack("<I", data[-8:-4])
+    start = len(data) - 8 - footer_size
+    footer = data[start:-8]
+    for low, high, count in counts:
+        # Fields 5 and 6 (max_value, min_value), both eight-byte binaries.
+        bounds = bytes([0x28, 8]) + struct.pack("<d", high) + bytes([0x18, 8]) + struct.pack("<d", low)
+        assert footer.count(bounds) == 1
+        pos = footer.index(bounds) + len(bounds)
+        last = 6
+        while footer[pos] & 15 in (1, 2):  # optional exactness flags, fields 7 and 8
+            last += footer[pos] >> 4
+            pos += 1
+        if footer[pos] == 0:
+            footer = footer[:pos] + bytes([(9-last) * 16 + 6, 2*count]) + footer[pos:]
+        else:
+            # A newer writer may already emit the field.
+            assert footer[pos:pos+3] == bytes([(9-last) * 16 + 6, 2*count, 0])
+    with open(path, "wb") as f:
+        f.write(data[:start] + footer + struct.pack("<I", len(footer)) + b"PAR1")
+
+
+groups_path = os.path.join(geo_dir, "cover_groups.parquet")
+group_meta = geo_meta("1.1.0", bbox=[0., -1., 110., 1.],
+                      covering={"bbox": {f: ["bounds", f] for f in fields}})
+lines, boxes, counts = [], [], []
+for group, base in enumerate([10., 50., 60., 70., 80., 90., 100.]):
+    records = []
+    for row in range(16):
+        # Group 5 contains valid separated boxes in a legacy file.
+        x = base + (row / 8 if group == 5 else 0)
+        y = -0.75 + group / 32
+        bounds = dict(xmin=x, xmax=x+1, ymin=y, ymax=y+1)
+        if row == 0 and group in (2, 3, 4, 6):
+            # A malformed cover must keep this geometry in the exact check.
+            if group in (2, 6):
+                bounds["xmin"] = float("nan")
+            elif group == 3:
+                bounds["xmin"] = x+2
+            else:
+                bounds["ymax"] = None
+            x = 50.
+        lines.append(wkb(2, [(x, y), (x+1, y+1)]))
+        records.append(bounds)
+    boxes.extend(records)
+    if group in (0, 2, 3):
+        for field in fields:
+            finite = [r[field] for r in records if r[field] == r[field]]
+            counts.append((min(finite), max(finite), len(records) - len(finite)))
+group_table = pa.table({"id": range(len(lines)), "g": lines, "bounds": boxes}).replace_schema_metadata(
+    {b"geo": json.dumps(group_meta).encode()})
+pq.write_table(group_table, groups_path, row_group_size=16)
+pq.write_table(group_table, os.path.join(geo_dir, "cover_nostats.parquet"), row_group_size=16,
+               write_statistics=False)
+include_nan_counts(groups_path, counts)
+
 # A plain Arrow field with different physical dictionary codes in each row group.
 # Each row group spans two default decode batches.
 rows = range(4 * 32768)

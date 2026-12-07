@@ -183,5 +183,38 @@ BEGIN
   END IF;
 END $$;
 DROP TABLE g_cover;
+-- Check whole groups with row-range pruning disabled. Only group 0 has
+-- complete footer evidence. The other disjoint valid group can be certified
+-- by an ordinary full pass over its covering values.
+\pset format unaligned
+SET client_min_messages=warning;
+CREATE EXTENSION IF NOT EXISTS vexec;
+CREATE EXTENSION IF NOT EXISTS vexec_test;
+RESET client_min_messages;
+SELECT :'data' || '/geo/cover_groups.parquet' AS group_file \gset
+CREATE TABLE g_groups(id bigint,g geometry) USING vexec_parquet WITH (location=:'group_file');
+CREATE TEMP VIEW group_hits AS SELECT id FROM g_groups WHERE g && ST_MakeEnvelope(50,0,51,0.25,4326);
+SET vexec_parquet.enable_row_ranges=off;
+SELECT value AS cold_groups_pruned FROM vexec_test.otel_report('SELECT sum(id) FROM group_hits')
+WHERE key = 'vexec_parquet.units_pruned';
+SET vexec_parquet.enable_pruning=off;
+CREATE TEMP TABLE reference_hits AS TABLE group_hits;
+RESET vexec_parquet.enable_pruning;
+RESET vexec_parquet.enable_row_ranges;
+CREATE TEMP TABLE covered_hits AS TABLE group_hits;
+SELECT count(*) AS hits, NOT EXISTS ((TABLE covered_hits EXCEPT ALL TABLE reference_hits)
+  UNION ALL (TABLE reference_hits EXCEPT ALL TABLE covered_hits)) AS agrees FROM covered_hits;
+SET vexec_parquet.enable_row_ranges=off;
+SELECT value AS warm_groups_pruned FROM vexec_test.otel_report('SELECT sum(id) FROM group_hits')
+WHERE key = 'vexec_parquet.units_pruned';
+RESET vexec_parquet.enable_row_ranges;
+SELECT :'data' || '/geo/cover_nostats.parquet' AS nostats_file \gset
+CREATE TABLE g_nostats(id bigint,g geometry) USING vexec_parquet WITH (location=:'nostats_file');
+SELECT value AS no_stats_groups_pruned FROM vexec_test.otel_report(
+  'SELECT sum(id) FROM g_nostats WHERE g && ST_MakeEnvelope(50,0,51,0.25,4326)')
+WHERE key = 'vexec_parquet.units_pruned';
+DROP TABLE g_nostats;
+DROP VIEW group_hits;
+DROP TABLE g_groups;
 RESET vexec.mode;
 RESET max_parallel_workers_per_gather;

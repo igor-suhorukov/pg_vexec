@@ -339,9 +339,15 @@ footer for them.  For `geometry`:
   are not a geometry's: declared `geometry` they are an error; `geography`
   reads them.
 - **`&&` against a constant prunes row groups** where vexec reads the table
-  (`vexec.mode` auto or force): by the row group's GeospatialStatistics, else
-  by GeoParquet's `bbox` of the file's column -- V1's, the whole file's.  Both
-  boxes are rounded outward to floats, as PostGIS's `&&` compares them.
+  in `vexec.mode=auto` or `force`. The reader uses the row group's
+  GeospatialStatistics, then a GeoParquet 1.1 covering box, then the file's
+  `bbox`. It rounds boxes outward to floats for PostGIS's `&&`.
+  For a covering box, all four leaves must have exact, finite extrema and zero
+  nulls. The footer can exclude a group before reading any covering values
+  when it also records zero NaNs and proves every box is ordered on both axes.
+  Otherwise a row-level covering scan retains unknown or wrapped boxes for
+  PostGIS. If a full scan verifies every box against the footer extrema, later
+  scans in the same backend can use those extrema while the footer is cached.
 - `vexec_parquet.columns()` and `column_list()` declare such a column
   `geometry`, of GeoParquet's `geometry_types` and the SRID where they are
   known, wherever PostGIS is installed; `bytea` for spherical edges.

@@ -633,7 +633,7 @@ cover_spans(SrcState *st, VpqReadCol *col, AttrNumber att, int unit, int64 lo, i
 	if (!box || end <= lo || file->unit_rows[ref->rg] > 2 * 1024 * 1024)
 		return;
 	keep = palloc(end - lo);
-	status = vpq_cover_rows(st->handle, ref->rg, col->cover,
+	status = vpq_cover_rows(st->handle, ref->rg, col->fcol, col->cover,
 							lo, end, box, vpq_geo_boxes_overlap, keep);
 	if (status != VPQ_NOT_FOUND)
 	{

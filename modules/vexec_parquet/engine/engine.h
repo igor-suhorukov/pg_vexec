@@ -458,7 +458,8 @@ typedef struct vpq_int_page
 	bool all_null;
 } vpq_int_page;
 
-extern int vpq_cover_rows(vpq_file *file, int rg, const char *paths[4][2], int64_t lo, int64_t end,
+extern int vpq_file_cover_bounds(vpq_file *file, int rg, int col, const char *paths[4][2], double box[4]);
+extern int vpq_cover_rows(vpq_file *file, int rg, int col, const char *paths[4][2], int64_t lo, int64_t end,
 						  const double box[4], bool (*overlap)(const double *, const double *), uint8_t *keep);
 extern int vpq_reader_int_pages(vpq_reader *reader, int rg, int col, const vpq_int_page **pages, int *n);
 /* Late payload columns, preserving batch positions. NOT_FOUND selects the sequential reader. */
