@@ -7,6 +7,7 @@
 #include "access/transam.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_statistic.h"
+#include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
@@ -420,11 +421,129 @@ split_join(Query *root, CommonTableExpr *parent)
 	return cte;
 }
 
+/* A selective dimension behind a filtered order/header can reject most
+ * detail rows. Make the aggregate depend on the join only if building the
+ * detail groups first could exhaust work_mem. On an inner equijoin the
+ * key comparison is true for every surviving row, including with NULLs. */
+static void
+aggregate_after_join(Query *q)
+{
+	List *quals;
+	ListCell *lc;
+	Aggref *sum = NULL;
+	TargetEntry *arg;
+	int fact;
+	double rows[MAX_JOIN_INPUTS + 1] = {0};
+	Bitmapset *restricted = NULL, *selective = NULL;
+	RangeTblEntry *group;
+	Node *match = NULL;
+
+	if (!q->hasAggs || !q->hasGroupRTE || q->hasSubLinks || q->hasRowSecurity ||
+		q->cteList || q->setOperations || q->groupingSets || q->havingQual ||
+		q->windowClause || q->rowMarks || !q->limitCount || !q->sortClause ||
+		!q->jointree || list_length(q->jointree->fromlist) < 3 ||
+		list_length(q->rtable) > MAX_JOIN_INPUTS)
+		return;
+	foreach(lc, q->targetList)
+	{
+		Expr *e = lfirst_node(TargetEntry, lc)->expr;
+
+		if (IsA(e, Var))
+			continue;
+		if (sum || !IsA(e, Aggref))
+			return;
+		sum = (Aggref *) e;
+	}
+	if (!sum || sum->aggfnoid != F_SUM_NUMERIC || list_length(sum->args) != 1 ||
+		sum->agglevelsup || sum->aggdistinct || sum->aggorder || sum->aggfilter)
+		return;
+	arg = linitial_node(TargetEntry, sum->args);
+	if (!IsA(arg->expr, OpExpr) ||
+		!bms_get_singleton_member(pull_varnos(NULL, (Node *) arg->expr), &fact))
+		return;
+	group = llast_node(RangeTblEntry, q->rtable);
+	if (group->rtekind != RTE_GROUP)
+		return;
+	foreach(lc, q->jointree->fromlist)
+	{
+		RangeTblRef *ref = lfirst(lc);
+		RangeTblEntry *r;
+		Relation rel;
+
+		if (!IsA(ref, RangeTblRef))
+			return;
+		r = rt_fetch(ref->rtindex, q->rtable);
+		if (r->rtekind != RTE_RELATION || r->relkind != RELKIND_RELATION ||
+			r->tablesample || r->securityQuals || (r->inh && has_subclass(r->relid)))
+			return;
+		rel = table_open(r->relid, NoLock);
+		rows[ref->rtindex] = rel->rd_rel->reltuples;
+		table_close(rel, NoLock);
+	}
+	if (rows[fact] * sizeof(Datum) <= work_mem * 1024.0)
+		return;
+	quals = make_ands_implicit((Expr *) q->jointree->quals);
+	foreach(lc, quals)
+	{
+		Node *n = lfirst(lc);
+		int id;
+
+		if (IsA(n, OpExpr) && bms_get_singleton_member(pull_varnos(NULL, n), &id))
+		{
+			restricted = bms_add_member(restricted, id);
+			if (selective_filter(q, n, id, rows[id]))
+				selective = bms_add_member(selective, id);
+		}
+	}
+	foreach(lc, quals)
+	{
+		Var *a, *b, *key;
+		int header;
+		ListCell *jc;
+
+		if (!join_keys(lfirst(lc), &a, &b) || (a->varno != fact && b->varno != fact))
+			continue;
+		key = a->varno == fact ? a : b;
+		header = key == a ? b->varno : a->varno;
+		if (!list_member(group->groupexprs, key) || !bms_is_member(header, restricted) ||
+			rows[header] <= 0 || rows[fact] < 2 * rows[header])
+			continue;
+		foreach(jc, quals)
+		{
+			Var *l, *r;
+			int dim;
+
+			if (!join_keys(lfirst(jc), &l, &r) || (l->varno != header && r->varno != header))
+				continue;
+			dim = l->varno == header ? r->varno : l->varno;
+			if (dim != fact && bms_is_member(dim, selective) && rows[dim] > 0 &&
+				rows[dim] < rows[header])
+				match = lfirst(lc);
+		}
+	}
+	if (match)
+	{
+		CaseExpr *e = makeNode(CaseExpr);
+		CaseWhen *w = makeNode(CaseWhen);
+
+		w->expr = (Expr *) copyObject(match);
+		w->result = arg->expr;
+		w->location = -1;
+		e->args = list_make1(w);
+		e->casetype = NUMERICOID;
+		e->defresult = (Expr *) makeNullConst(NUMERICOID, -1, InvalidOid);
+		e->location = -1;
+		arg->expr = (Expr *) e;
+	}
+}
+
 void
 vexec_split_fact_join(Query *root)
 {
 	ListCell *lc;
 
+	if (root->commandType == CMD_SELECT)
+		aggregate_after_join(root);
 	if (root->commandType != CMD_SELECT || root->hasRecursive || root->hasModifyingCTE ||
 		root->hasRowSecurity || list_length(root->cteList) < 2)
 		return;
