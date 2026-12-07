@@ -853,3 +853,31 @@ BEGIN
   END LOOP;
 END $$;
 ROLLBACK;
+-- The two integer domains overlap completely; only a few pairs match.
+-- Include old tuples with an ADD COLUMN default, duplicates and NULL keys.
+BEGIN;
+SET LOCAL max_parallel_workers_per_gather=0;
+SET LOCAL enable_nestloop=off;
+SET LOCAL enable_mergejoin=off;
+CREATE TEMP TABLE pair_p AS SELECT i, (i%89)::smallint a, NULL::text pad FROM generate_series(1,32000)i;
+ALTER TABLE pair_p ADD COLUMN b bigint DEFAULT 7;
+INSERT INTO pair_p VALUES (32001,7,'after alter',NULL),(32002,NULL,NULL,7);
+CREATE TEMP TABLE pair_b AS SELECT i%89 a,(i%89)::int b,i v FROM generate_series(1,3200)i;
+ANALYZE pair_p,pair_b;
+DO $$
+DECLARE q text := 'SELECT count(*),sum(i::bigint+v) FROM pair_p JOIN pair_b USING(a,b)';
+  p jsonb; ref record; got record; budget text;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE q INTO ref;
+  SET LOCAL vexec.mode=force;
+  FOREACH budget IN ARRAY ARRAY['16MB','64kB'] LOOP
+    PERFORM set_config('work_mem',budget,true);
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) '||q INTO p;
+    IF NOT jsonb_path_exists(p,'$.**."Rows Removed by Composite Key" ? (@ > 0)')
+      THEN RAISE EXCEPTION 'composite heap filter inactive at %',budget; END IF;
+    EXECUTE q INTO got;
+    IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION 'composite join differs at %',budget; END IF;
+  END LOOP;
+END $$;
+ROLLBACK;

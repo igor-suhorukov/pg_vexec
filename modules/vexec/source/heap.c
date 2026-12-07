@@ -951,11 +951,44 @@ check_passes(const VexecHeapCheck *k, const char *p)
 #define HEAP_JOINED		2		/* dropped by a join's inner keys (X6) */
 
 static inline bool
-join_key_passes(VexecHeapReader *hr, int64 key, bool isnull)
+join_key_passes(VexecHeapReader *hr, int64 key, bool isnull, HeapTupleHeader tup,
+				const char *tp, int cached)
 {
 	hr->jf_checked++;
 	if (isnull || !vexec_join_filter_has(hr->jf, key))
 		return false;
+	if (hr->jf->pair_words)
+	{
+		int			att = hr->jf->pair_attno - 1;
+		CompactAttribute *attr = TupleDescCompactAttr(hr->desc, att);
+		int64		second;
+		uint64		hash, mask;
+
+		if (att < cached)
+		{
+			const char *p = tp + attr->attcacheoff;
+
+			second = attr->attlen == 8 ? *(const int64 *) p :
+				attr->attlen == 4 ? *(const int32 *) p : *(const int16 *) p;
+		}
+		else
+		{
+			HeapTupleData tuple = {0};
+			Datum d;
+
+			tuple.t_data = tup;
+			d = heap_getattr(&tuple, att + 1, hr->desc, &isnull);
+			second = attr->attlen == 8 ? DatumGetInt64(d) :
+				attr->attlen == 4 ? DatumGetInt32(d) : DatumGetInt16(d);
+		}
+		hash = vexec_pair_hash(key, second);
+		mask = vexec_pair_bits(hash);
+		if (isnull || (hr->jf->pair_words[hash & hr->jf->pair_mask] & mask) != mask)
+		{
+			hr->jf->pair_removed++;
+			return false;
+		}
+	}
 	hr->jf_passed++;
 	return true;
 }
@@ -1029,7 +1062,7 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 			}
 			key = hr->jf_typlen == 8 ? *(const int64 *) p :
 				hr->jf_typlen == 4 ? *(const int32 *) p : *(const int16 *) p;
-			if (!join_key_passes(hr, key, false))
+			if (!join_key_passes(hr, key, false, tup, tp, cached))
 				return HEAP_JOINED;
 		}
 		for (int i = 0; i < hr->nchecks; i++)
@@ -1109,7 +1142,7 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 				key = hr->jf_typlen == 8 ? DatumGetInt64(d) :
 					hr->jf_typlen == 4 ? DatumGetInt32(d) : DatumGetInt16(d);
 		}
-		if (!join_key_passes(hr, key, isnull))
+		if (!join_key_passes(hr, key, isnull, tup, tp, cached))
 			return HEAP_JOINED;
 	}
 

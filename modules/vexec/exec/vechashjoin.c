@@ -434,6 +434,7 @@ typedef struct HjState
 	 * none can be lent
 	 */
 	int			jf_key;
+	int			jf_pair_key;
 	AttrNumber	jf_attno;
 	VexecJoinFilter *jfilter;
 	PlanState  *jf_scan;		/* direct probe scan, or a lower join's build scan */
@@ -2701,6 +2702,34 @@ bloom_insert(VexecJoinFilter *f, int64 v)
 	f->bloom[b / 64] |= UINT64CONST(1) << (b % 64);
 }
 
+/* Size a private filter from the build, with a bounded share of join
+ * memory. A rescan must start from the new build's keys. */
+static void
+begin_pair_filter(HjState *s, double rows)
+{
+	VexecJoinFilter *f = s->jfilter;
+	Size		limit = Min(s->memlimit / 16, (Size) 4 * 1024 * 1024);
+	uint32		words = 1;
+
+	if (s->jf_pair_key < 0)
+		return;
+	while ((Size) words * 2 * sizeof(uint64) <= limit && words * 8.0 < rows)
+		words *= 2;
+	if (f->pair_words)
+		pfree(f->pair_words);
+	f->pair_words = MemoryContextAllocZero(s->node.mcxt, words * sizeof(uint64));
+	f->pair_mask = words - 1;
+}
+
+static inline void
+add_pair(HjState *s, const HjKeyVal *keys)
+{
+	VexecJoinFilter *f = s->jfilter;
+	uint64 h = vexec_pair_hash(keys[s->jf_key].u.i, keys[s->jf_pair_key].u.i);
+
+	f->pair_words[h & f->pair_mask] |= vexec_pair_bits(h);
+}
+
 /* A side's row, its keys and its hash, to the level's file its hash picks. */
 static void
 spill_write(HjState *s, HjSide *side, TupleTableSlot *row, const HjKeyVal *kv, uint32 hash)
@@ -2717,6 +2746,8 @@ spill_write(HjState *s, HjSide *side, TupleTableSlot *row, const HjKeyVal *kv, u
 		f->min = Min(f->min, v);
 		f->max = Max(f->max, v);
 		bloom_insert(f, v);
+		if (f->pair_words)
+			add_pair(s, kv);
 	}
 	slot_getallattrs(row);
 	ExecClearTuple(out);
@@ -3193,6 +3224,7 @@ maybe_spill(HjState *s)
 		f->min = PG_INT64_MAX;
 		f->max = PG_INT64_MIN;
 		f->nvalues = 0;
+		begin_pair_filter(s, Max(s->nrows, s->side[1].ps->plan->plan_rows));
 		s->jf_spill = true;
 	}
 	s->level = 1;
@@ -3550,6 +3582,7 @@ join_filter_setup(HjState *s, List *okeys, List *ikeys)
 	HjState    *lower = NULL;
 
 	s->jf_key = -1;
+	s->jf_pair_key = -1;
 	if (!vexec_enable_join_filter || !s->simple ||
 		!(s->jointype == JOIN_INNER || s->jointype == JOIN_SEMI || s->jointype == JOIN_RIGHT) ||
 		!IsA(probe, CustomScanState))
@@ -3586,7 +3619,7 @@ join_filter_setup(HjState *s, List *okeys, List *ikeys)
 	if (!IsA(scan->plan, CustomScan) || ((Scan *) scan->plan)->scanrelid == 0 ||
 		!vexec_is_vector_node(scan->plan))
 		return;
-	for (int k = 0; k < s->nkeys && s->jf_key < 0; k++)
+	for (int k = 0; k < s->nkeys; k++)
 	{
 		Var		   *v = (Var *) list_nth(okeys, k);
 		TargetEntry *tle;
@@ -3613,6 +3646,19 @@ join_filter_setup(HjState *s, List *okeys, List *ikeys)
 		sv = (Var *) tle->expr;
 		if (sv->varno != ((Scan *) scan->plan)->scanrelid || sv->varattno < 1 || sv->varlevelsup != 0)
 			continue;
+		if (s->jf_key >= 0)
+		{
+			if (!lower && s->jointype == JOIN_INNER && !probe->plan->parallel_aware &&
+				!s->node.css.ss.ps.plan->parallel_aware &&
+				sv->varattno != s->jf_attno && vexec_scan_can_filter_heap_pairs(scan))
+			{
+				s->jf_pair_key = k;
+				s->jfilter->pair_attno = sv->varattno;
+				break;
+			}
+			continue;
+		}
+		s->jfilter = palloc0(sizeof(VexecJoinFilter));
 		s->jf_key = k;
 		s->jf_attno = sv->varattno;
 		s->jf_scan = scan;
@@ -3624,7 +3670,6 @@ join_filter_setup(HjState *s, List *okeys, List *ikeys)
 	}
 	if (s->jf_key >= 0)
 	{
-		s->jfilter = palloc0(sizeof(VexecJoinFilter));
 		s->jfilter->attno = s->jf_attno;
 		/* VC3: and its source, which the table is then built for first */
 		s->jf_source = vexec_scan_takes_join_keys(s->jf_scan, s->jf_attno);
@@ -3807,6 +3852,7 @@ join_filter_lend(HjState *s)
 		f->bloom = MemoryContextAllocZero(s->node.mcxt, VEXEC_JOIN_BLOOM_BITS / 8);
 		f->bloom_mask = (uint32) (VEXEC_JOIN_BLOOM_BITS - 1);
 	}
+	begin_pair_filter(s, s->nrows);
 	for (int c = 0; c < s->nchunks; c++)
 	{
 		HjChunk    *ch = s->chunks[c];
@@ -3814,6 +3860,9 @@ join_filter_lend(HjState *s)
 		for (int r = 0; r < ch->nrows; r++)
 		{
 			int64		v = ch->keys[r * s->nkeys + s->jf_key].u.i;
+
+			if (f->pair_words)
+				add_pair(s, &ch->keys[r * s->nkeys]);
 
 			if (f->bits != NULL)
 			{
@@ -6056,6 +6105,7 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		/* X6: the inner keys lent to the outer scan */
 		if (s->jf_lent && s->jfilter != NULL)
 			ExplainPropertyText(s->jf_chain ? "Keys Lent to Nested Build Scan" : "Keys Lent to Outer Scan",
+								s->jfilter->pair_words ? "integer range and composite Bloom filter" :
 								s->jfilter->bits != NULL ? "range and bitmap" :
 								s->jfilter->bloom != NULL ? "range and Bloom filter" : "range",
 								es);

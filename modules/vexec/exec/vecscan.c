@@ -956,6 +956,17 @@ join_filter_to_reader(VexecScanState *s)
 	}
 }
 
+bool
+vexec_scan_can_filter_heap_pairs(PlanState *ps)
+{
+	return IsA(ps, CustomScanState) &&
+		((CustomScanState *) ps)->methods == &scan_exec_methods &&
+		((VexecScanState *) ps)->heap_pages &&
+		!vexec_expr_may_raise((Node *) ps->plan->qual) &&
+		!vexec_expr_may_raise((Node *) ps->plan->targetlist) &&
+		!vexec_expr_may_raise((Node *) ((CustomScan *) ps->plan)->custom_exprs);
+}
+
 /*
  * VC3: whether the scan's source takes a join's inner keys on attribute
  * attno, a column it reads (vexec_source.h, set_join_keys): one that has
@@ -3824,6 +3835,8 @@ scan_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		int			maxpins;
 		int64		copied;
 
+		if (s->node.jfilter && s->node.jfilter->pair_words)
+			ExplainPropertyInteger("Rows Removed by Composite Key", NULL, s->node.jfilter->pair_removed, es);
 		ExplainPropertyInteger("Heap Pages", NULL, vexec_heap_reader_pages(s->heap), es);
 		if (s->nchecks > 0)
 			ExplainPropertyInteger("Rows Prefiltered", NULL,

@@ -34,6 +34,7 @@
 #define VEXEC_EXEC_H
 
 #include "access/tableam.h"
+#include "common/hashfn.h"
 #include "port/atomics.h"
 #include "nodes/execnodes.h"
 #include "nodes/extensible.h"
@@ -238,6 +239,10 @@ typedef struct VexecSortBound
 typedef struct VexecJoinFilter
 {
 	AttrNumber	attno;			/* the scan's relation's column */
+	AttrNumber	pair_attno;		/* optional second integer key for the heap reader */
+	uint64	   *pair_words;
+	uint32		pair_mask;		/* number of words minus one */
+	int64		pair_removed;	/* rejected after passing the single-key filter */
 	bool		before_quals;	/* checked before the scan's quals */
 	bool		active;			/* the table is built */
 	int64		min;			/* the inner keys' range */
@@ -252,6 +257,20 @@ typedef struct VexecJoinFilter
 	int64		removed;		/* rows dropped, EXPLAIN ANALYZE's */
 	int64		off_batches;	/* batches the filter was off for */
 } VexecJoinFilter;
+
+/* Two bits in the same word keep a pair probe to one random load. */
+static inline uint64
+vexec_pair_hash(int64 first, int64 second)
+{
+	return murmurhash64(hash_combine64((uint64) first, (uint64) second));
+}
+
+static inline uint64
+vexec_pair_bits(uint64 hash)
+{
+	return (UINT64CONST(1) << (hash >> 58)) |
+		(UINT64CONST(1) << ((hash >> 52) & 63));
+}
 
 /*
  * Whether an inner row may have key v: within the range, and its bit set,
@@ -831,6 +850,7 @@ typedef struct VexecLateEntry
 
 extern void vexec_scan_reserve_late(PlanState *ps, int n);
 extern VexecLateShare *vexec_scan_late_share(PlanState *ps);
+extern bool vexec_scan_can_filter_heap_pairs(PlanState *ps);
 extern bool vexec_scan_set_join_filter(PlanState *ps, VexecJoinFilter *filter);
 extern bool vexec_scan_takes_join_keys(PlanState *ps, AttrNumber attno);
 
