@@ -253,6 +253,8 @@ typedef struct HjSide
  */
 typedef struct HjChunk
 {
+	int64	   *minimum;		/* per-key extrema for an integer <> join qual */
+	int64	   *maximum;
 	VexecBatch *batch;			/* the inner side's columns, in store shapes */
 	int			nrows;
 	uint32	   *hashes;
@@ -393,6 +395,7 @@ typedef struct HjState
 	int64		dense_min;		/* first integer represented in heads */
 	uint64		dense_width;	/* nonzero for a direct-address table */
 	bool		dense_duplicates;
+	AttrNumber	unequal_col[2]; /* outer and inner residual columns, from 1 */
 	bool		key_only;		/* one entry per distinct key; no inner payload */
 	bool		prefetch_probes;
 	bool		cache_dict_probes;
@@ -1660,6 +1663,11 @@ chunk_new(HjState *s)
 	MemoryContext old = MemoryContextSwitchTo(s->tablecxt);
 	HjChunk    *ch = palloc0(sizeof(HjChunk));
 
+	if (s->unequal_col[1])
+	{
+		ch->minimum = palloc(sizeof(int64) * HJ_CHUNK_ROWS * 2);
+		ch->maximum = ch->minimum + HJ_CHUNK_ROWS;
+	}
 	if (!s->key_only)
 	{
 		ch->batch = vexec_batch_create_compact(s->tablecxt, in->ncols, in->types);
@@ -1855,6 +1863,19 @@ table_rebucket(HjState *s, uint64 nb)
 	}
 }
 
+static bool
+unequal_value(HjBatch *hb, int row, AttrNumber attno, int64 *value)
+{
+	VexecVec *v = &hb->batch->cols[attno - 1];
+	bool isnull;
+	Datum d = vexec_vec_datum(hb->batch, v, row, &isnull);
+
+	if (isnull)
+		return false;
+	*value = key_int(d, v->type->typlen);
+	return true;
+}
+
 /* Insert each distinct integer once, retaining its bucket link for probing. */
 static void
 table_add_keys(HjState *s, HjBatch *hb, const int *rows, int n)
@@ -1869,6 +1890,10 @@ table_add_keys(HjState *s, HjBatch *hb, const int *rows, int n)
 		uint32		head = s->heads[bucket];
 		HjChunk    *ch;
 		int			cr;
+		int64		value = 0;
+
+		if (s->unequal_col[1] && !unequal_value(hb, r, s->unequal_col[1], &value))
+			continue;
 
 		while (head != 0)
 		{
@@ -1879,7 +1904,14 @@ table_add_keys(HjState *s, HjBatch *hb, const int *rows, int n)
 			head = ch->next[cr];
 		}
 		if (head != 0)
+		{
+			if (s->unequal_col[1])
+			{
+				ch->minimum[cr] = Min(ch->minimum[cr], value);
+				ch->maximum[cr] = Max(ch->maximum[cr], value);
+			}
 			continue;
+		}
 		if ((uint64) s->nrows > s->mask && s->mask < PG_INT32_MAX)
 		{
 			table_rebucket(s, table_buckets(s->nrows + 1));
@@ -1887,6 +1919,8 @@ table_add_keys(HjState *s, HjBatch *hb, const int *rows, int n)
 		}
 		cr = s->nrows & (HJ_CHUNK_ROWS - 1);
 		ch = cr == 0 ? chunk_new(s) : s->chunks[s->nchunks - 1];
+		if (s->unequal_col[1])
+			ch->minimum[cr] = ch->maximum[cr] = value;
 		ch->keys[cr] = hb->keys[r];
 		ch->hashes[cr] = hash;
 		ch->next[cr] = s->heads[bucket];
@@ -2612,6 +2646,17 @@ spill_table(HjState *s)
 			{
 				/* spill_write stores the normalized key separately. */
 				ExecStoreAllNullTuple(rs);
+				if (s->unequal_col[1])
+				{
+					int col = s->unequal_col[1] - 1;
+
+					/* The integer residual is by value on this server. */
+					rs->tts_isnull[col] = false;
+					rs->tts_values[col] = (Datum) ch->minimum[r];
+					if (ch->minimum[r] != ch->maximum[r])
+						spill_write(s, in, rs, &ch->keys[r], ch->hashes[r]);
+					rs->tts_values[col] = (Datum) ch->maximum[r];
+				}
 				spill_write(s, in, rs, &ch->keys[r], ch->hashes[r]);
 				continue;
 			}
@@ -4519,7 +4564,17 @@ probe_round(HjState *s)
 				{
 					if (!keys_equal(s, okv, &ch->keys[cr * s->nkeys]))
 						continue;
-					st = s->nl1 == 0 ? HJ_C_MATCH : HJ_C_EVAL;
+					if (s->unequal_col[0])
+					{
+						int64 value;
+
+						if (!unequal_value(ob, row, s->unequal_col[0], &value) ||
+							(ch->minimum[cr] == value && ch->maximum[cr] == value))
+							continue;
+						st = HJ_C_MATCH;
+					}
+					else
+						st = s->nl1 == 0 ? HJ_C_MATCH : HJ_C_EVAL;
 				}
 				else
 					st = HJ_C_EVAL;
@@ -5025,6 +5080,45 @@ reads_inner_column(Node *expr, int *nouter)
 	return expression_tree_walker(expr, reads_inner_column, nouter);
 }
 
+/* A strict integer inequality is decided by the extremes of the matching
+ * build group. NULL residuals have no witness on either side. */
+static bool
+summarize_inequality(HjState *s)
+{
+	OpExpr *op;
+	Var *a, *b;
+
+	if (list_length(s->joinqual) != 1 || !IsA(linitial(s->joinqual), OpExpr))
+		return false;
+	op = linitial_node(OpExpr, s->joinqual);
+	switch (get_opcode(op->opno))
+	{
+		case F_INT2NE: case F_INT4NE: case F_INT8NE:
+		case F_INT24NE: case F_INT42NE: case F_INT28NE:
+		case F_INT82NE: case F_INT48NE: case F_INT84NE:
+			break;
+		default:
+			return false;
+	}
+	if (list_length(op->args) != 2 || !IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
+		return false;
+	a = linitial_node(Var, op->args);
+	b = lsecond_node(Var, op->args);
+	if (a->varattno > b->varattno)
+	{
+		Var *tmp = a;
+		a = b;
+		b = tmp;
+	}
+	if (a->varno != INDEX_VAR || b->varno != INDEX_VAR || a->varattno <= 0 ||
+		a->varattno > s->plan.nouter || b->varattno <= s->plan.nouter ||
+		b->varattno > s->nscan || !get_typbyval(b->vartype))
+		return false;
+	s->unequal_col[0] = a->varattno;
+	s->unequal_col[1] = b->varattno - s->plan.nouter;
+	return true;
+}
+
 static void
 hj_begin(CustomScanState *css, EState *estate, int eflags)
 {
@@ -5228,9 +5322,10 @@ hj_begin(CustomScanState *css, EState *estate, int eflags)
 		s->nl1 == 0 && s->nkeys == 1 && s->keys[0].kind == HJ_KEY_BYTES;
 	s->key_only = (s->jointype == JOIN_SEMI || s->jointype == JOIN_ANTI) &&
 		!cscan->scan.plan.parallel_aware && s->dev == NULL && s->simple &&
-		s->nl1 == 0 && s->nkeys == 1 && s->keys[0].kind == HJ_KEY_INT &&
+		s->nkeys == 1 && s->keys[0].kind == HJ_KEY_INT &&
 		!reads_inner_column((Node *) cscan->scan.plan.targetlist, &s->plan.nouter) &&
-		!reads_inner_column((Node *) cscan->scan.plan.qual, &s->plan.nouter);
+		!reads_inner_column((Node *) cscan->scan.plan.qual, &s->plan.nouter) &&
+		(s->nl1 == 0 || summarize_inequality(s));
 }
 
 static void
@@ -5573,6 +5668,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		if (s->nl1 > 0)
 			ExplainPropertyInteger("Rows Removed by Join Filter", NULL, s->join_filtered, es);
 		ExplainPropertyInteger("Inner Rows", NULL, s->inner_rows, es);
+		if (s->unequal_col[1])
+			ExplainPropertyBool("Build Key Extrema", true, es);
 		if (s->key_only && !s->spilled)
 			ExplainPropertyInteger("Distinct Build Keys", NULL, s->nrows, es);
 		if (s->dense_width)

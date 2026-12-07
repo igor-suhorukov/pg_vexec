@@ -303,6 +303,20 @@ BEGIN
   IF join_check('SELECT jo.id FROM jo WHERE NOT EXISTS (SELECT FROM ji WHERE ji.id = jo.id)')
      <> 'same, VecHashJoin' THEN RAISE EXCEPTION 'spilled key set differs'; END IF;
 END $$;
+DO $$
+DECLARE
+  q text;
+BEGIN
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT jo.id FROM jo WHERE EXISTS (SELECT FROM ji WHERE ji.k = jo.k AND jo.nk <> ji.nk)',
+    'SELECT jo.id FROM jo WHERE NOT EXISTS (SELECT FROM ji WHERE ji.id = jo.id AND ji.s <> jo.s)'
+  ] LOOP
+    IF NOT EXISTS (SELECT FROM join_explain(q, 'Build Key Extrema')) OR
+       join_check(q) <> 'same, VecHashJoin' THEN
+      RAISE EXCEPTION 'incorrect extrema join for %', q;
+    END IF;
+  END LOOP;
+END $$;
 SELECT join_check('SELECT jo.id, ji.id, ji.pad FROM jo JOIN ji ON jo.b = ji.b');
 SELECT join_check('SELECT jo.id, ji.id, ji.pad FROM jo LEFT JOIN ji ON jo.nk = ji.nk');
 SELECT join_check('SELECT jo.id, ji.id, ji.pad FROM jo RIGHT JOIN ji ON jo.nk = ji.nk');
