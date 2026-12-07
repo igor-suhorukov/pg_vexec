@@ -163,6 +163,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/numeric.h"
+#include "parser/parsetree.h"
 #include "utils/pg_locale.h"
 #include "utils/ruleutils.h"
 #include "utils/typcache.h"
@@ -516,6 +517,10 @@ struct VexecAggState
 	bool		keys_vectored;	/* this batch's: rowhash set, rowkeys not */
 	VexecAggProbe *vprobe;		/* a row's probe, made as it is looked up */
 	int64		vector_key_batches;
+	VexecGroupFilter join_filter;
+	void	   *filter_owner;
+	int			filter_cols[2];
+	int64		filtered_rows;
 	/* F37 (§3.38): the inputs' expressions, for the scan below (agg_tell_lengths()) */
 	List	   *input_exprs;
 	bool		lengths_told;
@@ -3759,6 +3764,15 @@ agg_batch(VexecAggState *s)
 		nlist = 0;
 		VEXEC_FOREACH_ROW(all, n, r)
 			s->rows[nlist++] = r;
+	}
+	if (s->join_filter && !any_redo && nlist > 0)
+	{
+		int kept = s->join_filter(s->filter_owner, in, s->filter_cols, s->rows, nlist);
+
+		s->filtered_rows += nlist - kept;
+		nlist = kept;
+		if (nlist == 0)
+			return;
 	}
 	/*
 	 * F31: a batch of one key, as a plain aggregation's into its group --
@@ -8529,6 +8543,84 @@ vexec_agg_read_ahead_safe(PlanState *ps)
 	return true;
 }
 
+/* Restrict the optimization to groups whose removal cannot suppress an
+ * error or observable computation. A SUM of typmod-bounded numerics fits
+ * Numeric even for INT64_MAX inputs, also when scaled by a short literal. */
+bool
+vexec_agg_join_filter(PlanState *ps, List *keys, VexecGroupFilter filter, void *owner)
+{
+	VexecAggState *s = (VexecAggState *) ps;
+	ListCell *lc;
+	int i = 0;
+
+	if (s->strategy != AGG_HASHED || s->nkeys != 2 || ps->plan->parallel_aware ||
+		ps->initPlan || ps->qual || s->any_lazy || s->topk || s->topn ||
+		s->split != AGGSPLIT_SIMPLE || !vexec_state_read_ahead_safe(s->child))
+		return false;
+	for (int t = 0; t < s->ntrans; t++)
+	{
+		Aggref *agg = s->trans[t].aggref;
+		Var *arg;
+
+		if (agg->aggfilter || agg->aggdistinct || agg->aggorder)
+			return false;
+		if (agg->aggfnoid == F_COUNT_)
+			continue;
+		if (agg->aggfnoid != F_SUM_NUMERIC || list_length(agg->args) != 1)
+			return false;
+		arg = (Var *) linitial_node(TargetEntry, agg->args)->expr;
+		if (!IsA(arg, Var) || arg->vartypmod < VARHDRSZ)
+			return false;
+	}
+	foreach(lc, ps->plan->targetlist)
+	{
+		Expr *expr = lfirst_node(TargetEntry, lc)->expr;
+		OpExpr *op;
+		Const *c;
+		Var *v;
+
+		if (IsA(expr, Var))
+			continue;
+		if (!IsA(expr, OpExpr))
+			return false;
+		op = (OpExpr *) expr;
+		if (get_opcode(op->opno) != F_NUMERIC_MUL || list_length(op->args) != 2)
+			return false;
+		c = linitial(op->args);
+		v = lsecond(op->args);
+		if (!IsA(c, Const) || c->constisnull || !IsA(v, Var) || v->varno != INDEX_VAR ||
+			v->varattno < 1 || v->varattno > s->noutcols ||
+			s->outkind[v->varattno - 1] != VEXEC_AGGCOL_AGG ||
+			strlen(DatumGetCString(DirectFunctionCall1(numeric_out, c->constvalue))) > 64)
+			return false;
+	}
+	foreach(lc, keys)
+	{
+		Var *outer = lfirst(lc);
+		TargetEntry *tle;
+		Var *v;
+		VexecAggKeyCol *k;
+
+		if (!IsA(outer, Var) || outer->varno != INDEX_VAR || outer->varattno < 1)
+			return false;
+		tle = get_tle_by_resno(ps->plan->targetlist, outer->varattno);
+		if (!tle || !IsA(tle->expr, Var))
+			return false;
+		v = (Var *) tle->expr;
+		if (v->varno != INDEX_VAR || v->varattno < 1 || v->varattno > s->noutcols ||
+			s->outkind[v->varattno - 1] != VEXEC_AGGCOL_KEY)
+			return false;
+		k = &s->keys[s->outsrc[v->varattno - 1]];
+		if (k->kind != KEY_BITS ||
+			(v->vartype != INT2OID && v->vartype != INT4OID && v->vartype != INT8OID))
+			return false;
+		s->filter_cols[i++] = k->col;
+	}
+	s->join_filter = filter;
+	s->filter_owner = owner;
+	return true;
+}
+
 /*
  * X9: the hashes of the groups of the batch the node last handed up, a
  * row's each; NULL where it keeps none, its n best (C3).
@@ -9335,6 +9427,8 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	int			i;
 
 	CbExplainRelabel(css, es, agg_label(s), NULL);
+	if (es->analyze && s->filtered_rows)
+		ExplainPropertyInteger("Rows Removed Before Grouping", NULL, s->filtered_rows, es);
 	if (s->nkeys > 0)
 	{
 		List	   *context = set_deparse_context_plan(es->deparse_cxt, css->ss.ps.plan, ancestors);

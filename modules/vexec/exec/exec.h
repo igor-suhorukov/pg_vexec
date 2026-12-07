@@ -719,6 +719,10 @@ extern uint32 vexec_key_hash_slot(VexecKeyHash *kh, TupleTableSlot *slot);
 extern bool vexec_agg_hashes_keys(VexecNode *node, List *keycols, List *eqops,
 								  List *collations);
 extern uint32 vexec_agg_last_hash(VexecNode *node);
+/* A resident private join build can reject rows before a two-key grouping. */
+typedef int (*VexecGroupFilter) (void *owner, VexecBatch *in, const int cols[2],
+								 int *rows, int nrows);
+extern bool vexec_agg_join_filter(PlanState *ps, List *keys, VexecGroupFilter filter, void *owner);
 extern bool vexec_agg_read_ahead_safe(PlanState *ps);
 extern const uint32 *vexec_agg_batch_hashes(VexecNode *node);
 extern void vexec_agg_set_topk_shared(VexecNode *node, pg_atomic_uint32 *shared);

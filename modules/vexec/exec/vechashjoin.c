@@ -422,6 +422,7 @@ typedef struct HjState
 	VexecJoinFilter *jfilter;
 	PlanState  *jf_scan;		/* direct probe scan, or a lower join's build scan */
 	bool		jf_chain;
+	bool		group_filter;
 	bool		filtered_build;	/* a parent may change the keys between rescans */
 	bool		jf_lent;
 	bool		jf_spill;
@@ -3200,6 +3201,58 @@ chain_input_safe(PlanState *ps)
 		vexec_is_vector_node(plan) && chain_exprs_safe(plan);
 }
 
+/* Compact the aggregate's selection against the parent's complete build.
+ * Keep every row during prefetch, partitioned execution, or a rebuild. */
+static int
+filter_group_rows(void *owner, VexecBatch *in, const int cols[2], int *rows, int n)
+{
+	HjState *s = owner;
+	int kept = 0;
+
+	if (!s->built || s->spilled || !s->heads || s->shared)
+		return n;
+	for (int j = 0; j < n; j++)
+	{
+		int row = rows[j];
+		HjKeyVal keys[2];
+		uint32 hash = 0;
+		int k;
+
+		for (k = 0; k < 2; k++)
+		{
+			VexecVec *v = &in->cols[cols[k]];
+			bool isnull;
+			Datum d = vexec_vec_datum(in, v, row, &isnull);
+
+			if (isnull)
+				break;
+			keys[k].u.i = key_int(d, v->type->typlen);
+			hash = pg_rotate_left32(hash, 1) ^ key_hash(&s->keys[k], 0, &keys[k]);
+		}
+		if (k == 2)
+		{
+			uint32 head;
+
+			hash = murmurhash32(hash);
+			head = s->heads[hash & s->mask];
+			while (head)
+			{
+				uint32 rid = head - 1;
+				HjChunk *ch = s->chunks[rid >> HJ_CHUNK_SHIFT];
+				int r = rid & (HJ_CHUNK_ROWS - 1);
+
+				if (ch->hashes[r] == hash && keys_equal(s, keys, &ch->keys[r * 2]))
+				{
+					rows[kept++] = row;
+					break;
+				}
+				head = ch->next[r];
+			}
+		}
+	}
+	return kept;
+}
+
 /*
  * X6: whether the join can lend the vector scan on its outer side its inner
  * keys (exec.h): an inner, semi or right join, which meets an outer row of
@@ -3208,7 +3261,7 @@ chain_input_safe(PlanState *ps)
  * relation as it is.
  */
 static void
-join_filter_setup(HjState *s, List *okeys)
+join_filter_setup(HjState *s, List *okeys, List *ikeys)
 {
 	PlanState  *probe = s->side[0].ps;
 	PlanState  *scan = probe;
@@ -3219,6 +3272,19 @@ join_filter_setup(HjState *s, List *okeys)
 		!(s->jointype == JOIN_INNER || s->jointype == JOIN_SEMI || s->jointype == JOIN_RIGHT) ||
 		!IsA(probe, CustomScanState))
 		return;
+	if (s->jointype == JOIN_INNER && s->nkeys == 2 &&
+		!s->node.css.ss.ps.plan->parallel_aware &&
+		s->keys[0].kind == HJ_KEY_INT && s->keys[1].kind == HJ_KEY_INT &&
+		((CustomScan *) probe->plan)->methods == vexec_agg_methods())
+	{
+		/* Reading this build first must not force an InitPlan or a
+		 * parameterized input that an empty probe would otherwise skip. */
+		if (!probe->plan->allParam && !s->side[1].ps->plan->allParam &&
+			!s->side[1].ps->initPlan && vexec_state_read_ahead_safe(s->side[1].ps) &&
+			!vexec_expr_may_raise((Node *) ikeys))
+			s->group_filter = vexec_agg_join_filter(probe, okeys, filter_group_rows, s);
+		return;
+	}
 	if (((CustomScanState *) probe)->methods == &hj_exec_methods)
 	{
 		/* For (A JOIN B) JOIN C, C's keys restrict B's scan. The lower
@@ -3511,7 +3577,7 @@ build_phase(HjState *s)
 		 * VC3: not where the outer scan's source takes the table's keys,
 		 * which its first unit would be read without
 		 */
-		if (!s->fill_inner && !s->jf_source && !s->jf_chain &&
+		if (!s->fill_inner && !s->jf_source && !s->jf_chain && !s->group_filter &&
 			(s->fill_outer ||
 			 (outer->startup_cost < inner->total_cost && !s->outer_not_empty)))
 		{
@@ -5243,7 +5309,7 @@ hj_begin(CustomScanState *css, EState *estate, int eflags)
 	side_init(s, &s->side[0], outerPlanState(css), 0, 1, s->plan.nouter, okeys, estate);
 	side_init(s, &s->side[1], innerPlanState(css), 1, s->plan.nouter + 1, s->plan.ninner,
 			  ikeys, estate);
-	join_filter_setup(s, okeys);
+	join_filter_setup(s, okeys, ikeys);
 
 	/* the first level: the hash clauses the keys do not decide, the join quals */
 	l1exprs = list_concat(s->simple ? NIL : list_copy(s->hashclauses), list_copy(s->joinqual));

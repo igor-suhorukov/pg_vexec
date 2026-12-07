@@ -432,6 +432,21 @@ BEGIN
 END $$;
 ROLLBACK;
 DROP TABLE multi_wh;
+CREATE TEMP TABLE filter_pairs(a int, b int);
+INSERT INTO filter_pairs VALUES (1,1),(2,2),(2,2),(3,NULL),(0,0);
+ANALYZE filter_pairs;
+DO $$
+DECLARE
+  q text := 'SELECT g.k,g.nk,g.n FROM
+    (SELECT k,nk,count(*) n FROM jo GROUP BY k,nk) g
+    JOIN filter_pairs f ON f.a=g.k AND f.b=g.nk';
+BEGIN
+  IF NOT EXISTS (SELECT FROM join_explain(q, 'Rows Removed Before Grouping')) OR
+     join_check(q) <> 'same, VecHashJoin' THEN
+    RAISE EXCEPTION 'two-key grouping filter differs';
+  END IF;
+END $$;
+DROP TABLE filter_pairs;
 SET vexec.mode = explain;
 DROP FUNCTION join_check(text);
 DROP FUNCTION join_error(text);
