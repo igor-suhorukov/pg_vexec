@@ -16,6 +16,7 @@
 #include "parser/parser.h"
 #include "parser/parsetree.h"
 #include "parser/parse_relation.h"
+#include "rewrite/rewriteManip.h"
 #include "utils/acl.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
@@ -413,6 +414,30 @@ uses_nullable_input(Node *n, AntiMatch *m)
 	return expression_tree_walker(n, uses_nullable_input, m);
 }
 
+/* Make the remaining inner joins a FROM list. Their old join aliases
+ * include nullable columns that no longer have a binding after conversion. */
+static bool
+remaining_from(Node *n, JoinExpr *removed, List **from, List **quals)
+{
+	if (n == (Node *) removed)
+		return remaining_from(removed->larg, removed, from, quals);
+	if (IsA(n, RangeTblRef))
+	{
+		*from = lappend(*from, n);
+		return true;
+	}
+	if (IsA(n, JoinExpr))
+	{
+		JoinExpr *j = (JoinExpr *) n;
+		if (j->jointype != JOIN_INNER || j->usingClause || j->alias || j->isNatural)
+			return false;
+		*quals = list_concat(*quals, make_ands_implicit((Expr *) j->quals));
+		return remaining_from(j->larg, removed, from, quals) &&
+			remaining_from(j->rarg, removed, from, quals);
+	}
+	return false;
+}
+
 static void
 rewrite_absent_match(Query *q)
 {
@@ -430,7 +455,8 @@ rewrite_absent_match(Query *q)
 		Node **slot;
 		JoinExpr *j;
 		AntiMatch match;
-		List *pairs, *conditions = NIL;
+		List *pairs, *conditions = NIL, *from = NIL, *edges = NIL;
+		List *rtable = NIL, *perms = NIL;
 		ListCell *jc;
 		bool rejects_null = false;
 		RangeTblEntry *r;
@@ -452,7 +478,8 @@ rewrite_absent_match(Query *q)
 			!bms_equal(key->varnullingrels, bms_make_singleton(j->rtindex)))
 			continue;
 		match = (AntiMatch) {q, j, test, key->varno};
-		if (query_tree_walker(q, uses_nullable_input, &match, QTW_IGNORE_JOINALIASES))
+		if (query_tree_walker(q, uses_nullable_input, &match, QTW_IGNORE_JOINALIASES) ||
+			!remaining_from(linitial(q->jointree->fromlist), j, &from, &edges))
 			continue;
 		pairs = make_ands_implicit((Expr *) j->quals);
 		foreach(jc, pairs)
@@ -497,9 +524,25 @@ rewrite_absent_match(Query *q)
 		exists->subLinkType = EXISTS_SUBLINK;
 		exists->subselect = (Node *) sub;
 		exists->location = -1;
-		*slot = j->larg;
 		lfirst(lc) = make_notclause((Expr *) exists);
-		q->jointree->quals = (Node *) make_ands_explicit(quals);
+		q->jointree = makeFromExpr(from, (Node *) make_ands_explicit(list_concat(quals, edges)));
+		foreach(jc, q->rtable)
+		{
+			RangeTblEntry *entry = lfirst_node(RangeTblEntry, jc);
+			int old = foreach_current_index(jc) + 1;
+			if (entry->rtekind == RTE_JOIN || old == key->varno)
+				continue;
+			rtable = lappend(rtable, entry);
+			if (entry->perminfoindex)
+			{
+				perms = lappend(perms, getRTEPermissionInfo(q->rteperminfos, entry));
+				entry->perminfoindex = list_length(perms);
+			}
+			if (old != list_length(rtable))
+				ChangeVarNodes((Node *) q, old, list_length(rtable), 0);
+		}
+		q->rtable = rtable;
+		q->rteperminfos = perms;
 		q->hasSubLinks = true;
 		return;
 	}
