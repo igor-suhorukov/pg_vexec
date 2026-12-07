@@ -292,6 +292,17 @@ SELECT join_check($$SELECT o.v, ss.* FROM (SELECT DISTINCT k AS v FROM jo WHERE 
 -- again where they do not fit
 SET work_mem = '64kB';
 SET hash_mem_multiplier = 1;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT jo.id FROM jo WHERE NOT EXISTS
+           (SELECT FROM ji WHERE ji.k = jo.k)' INTO p;
+  IF (p->0->'Plan'->>'Distinct Build Keys')::int IS DISTINCT FROM 120 THEN
+    RAISE EXCEPTION 'expected one build entry per distinct key';
+  END IF;
+  IF join_check('SELECT jo.id FROM jo WHERE NOT EXISTS (SELECT FROM ji WHERE ji.id = jo.id)')
+     <> 'same, VecHashJoin' THEN RAISE EXCEPTION 'spilled key set differs'; END IF;
+END $$;
 SELECT join_check('SELECT jo.id, ji.id, ji.pad FROM jo JOIN ji ON jo.b = ji.b');
 SELECT join_check('SELECT jo.id, ji.id, ji.pad FROM jo LEFT JOIN ji ON jo.nk = ji.nk');
 SELECT join_check('SELECT jo.id, ji.id, ji.pad FROM jo RIGHT JOIN ji ON jo.nk = ji.nk');

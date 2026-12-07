@@ -392,6 +392,7 @@ typedef struct HjState
 	int64		dense_min;		/* first integer represented in heads */
 	uint64		dense_width;	/* nonzero for a direct-address table */
 	bool		dense_duplicates;
+	bool		key_only;		/* one entry per distinct key; no inner payload */
 	bool		prefetch_probes;
 	uint32	   *heads;			/* per bucket: its first row, rid + 1 */
 	uint32		mask;
@@ -1594,7 +1595,9 @@ vexec_hash_build_bytes(double rows, int width, int ncols, int nkeys)
 static bool
 table_full(HjState *s)
 {
-	return table_memory(s) + table_buckets(s->nrows) * sizeof(uint32) > s->memlimit;
+	/* The key-only build has already allocated its buckets. */
+	return table_memory(s) + (s->key_only ? 0 : table_buckets(s->nrows) * sizeof(uint32)) >
+		s->memlimit;
 }
 
 /* A new chunk, its columns empty in their store shapes. */
@@ -1605,13 +1608,16 @@ chunk_new(HjState *s)
 	MemoryContext old = MemoryContextSwitchTo(s->tablecxt);
 	HjChunk    *ch = palloc0(sizeof(HjChunk));
 
-	ch->batch = vexec_batch_create_compact(s->tablecxt, in->ncols, in->types);
-	for (int i = 0; i < in->ncols; i++)
+	if (!s->key_only)
 	{
-		VexecVec   *v = &ch->batch->cols[i];
+		ch->batch = vexec_batch_create_compact(s->tablecxt, in->ncols, in->types);
+		for (int i = 0; i < in->ncols; i++)
+		{
+			VexecVec   *v = &ch->batch->cols[i];
 
-		vexec_vec_init(ch->batch, v, &s->store_shape[i], HJ_CHUNK_ROWS);
-		v->nvalues = 0;
+			vexec_vec_init(ch->batch, v, &s->store_shape[i], HJ_CHUNK_ROWS);
+			v->nvalues = 0;
+		}
 	}
 	/* the rows' hashes, links and matches in one piece, as the table holds them */
 	ch->hashes = palloc0(sizeof(uint32) * 2 * HJ_CHUNK_ROWS +
@@ -1773,6 +1779,70 @@ chunk_put_keys(HjState *s, HjChunk *ch, int j, const HjKeyVal *from)
 	}
 }
 
+/* Rebuild the bucket chains from the resident keys. */
+static void
+table_rebucket(HjState *s, uint64 nb)
+{
+	if (s->heads != NULL)
+		pfree(s->heads);
+	s->heads = MemoryContextAllocExtended(s->tablecxt, sizeof(uint32) * nb,
+										  MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+	s->mask = (uint32) (nb - 1);
+	for (int c = 0; c < s->nchunks; c++)
+	{
+		HjChunk    *ch = s->chunks[c];
+
+		for (int r = 0; r < ch->nrows; r++)
+		{
+			uint32		rid = ((uint32) c << HJ_CHUNK_SHIFT) | (uint32) r;
+			uint32		b = ch->hashes[r] & s->mask;
+
+			ch->next[r] = s->heads[b];
+			s->heads[b] = rid + 1;
+		}
+	}
+}
+
+/* Insert each distinct integer once, retaining its bucket link for probing. */
+static void
+table_add_keys(HjState *s, HjBatch *hb, const int *rows, int n)
+{
+	if (s->heads == NULL)
+		table_rebucket(s, table_buckets(0));
+	for (int j = 0; j < n; j++)
+	{
+		int			r = rows[j];
+		uint32		hash = hb->hashes[r];
+		uint32		bucket = hash & s->mask;
+		uint32		head = s->heads[bucket];
+		HjChunk    *ch;
+		int			cr;
+
+		while (head != 0)
+		{
+			ch = s->chunks[(head - 1) >> HJ_CHUNK_SHIFT];
+			cr = (head - 1) & (HJ_CHUNK_ROWS - 1);
+			if (ch->keys[cr].u.i == hb->keys[r].u.i)
+				break;
+			head = ch->next[cr];
+		}
+		if (head != 0)
+			continue;
+		if ((uint64) s->nrows > s->mask && s->mask < PG_INT32_MAX)
+		{
+			table_rebucket(s, table_buckets(s->nrows + 1));
+			bucket = hash & s->mask;
+		}
+		cr = s->nrows & (HJ_CHUNK_ROWS - 1);
+		ch = cr == 0 ? chunk_new(s) : s->chunks[s->nchunks - 1];
+		ch->keys[cr] = hb->keys[r];
+		ch->hashes[cr] = hash;
+		ch->next[cr] = s->heads[bucket];
+		ch->nrows++;
+		s->heads[bucket] = (uint32) ++s->nrows;
+	}
+}
+
 /* Rows of a side batch into the table, in their order. */
 static void
 table_add(HjState *s, HjBatch *hb, const int *rows, int n)
@@ -1780,6 +1850,11 @@ table_add(HjState *s, HjBatch *hb, const int *rows, int n)
 	HjSide	   *in = &s->side[1];
 	int			done = 0;
 
+	if (s->key_only)
+	{
+		table_add_keys(s, hb, rows, n);
+		return;
+	}
 	while (done < n)
 	{
 		HjChunk    *ch = s->nchunks > 0 ? s->chunks[s->nchunks - 1] : NULL;
@@ -1874,34 +1949,13 @@ prefetch_join_probes(HjState *s)
 	return bytes > vexec_l2_cache_bytes;
 }
 
-/* The buckets over the table's rows: each one's rows, the last first. */
+/* The general build links once. The key set links as keys arrive. */
 static void
 table_link(HjState *s)
 {
-	uint64		nb = table_buckets(s->nrows);
-
-	if (table_link_dense(s))
-	{
-		(void) table_memory(s);
-		return;
-	}
-	s->heads = MemoryContextAllocExtended(s->tablecxt, sizeof(uint32) * nb,
-										  MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
-	s->mask = (uint32) (nb - 1);
-	s->prefetch_probes = prefetch_join_probes(s);
-	for (int c = 0; c < s->nchunks; c++)
-	{
-		HjChunk    *ch = s->chunks[c];
-
-		for (int r = 0; r < ch->nrows; r++)
-		{
-			uint32		rid = ((uint32) c << HJ_CHUNK_SHIFT) | (uint32) r;
-			uint32		b = ch->hashes[r] & s->mask;
-
-			ch->next[r] = s->heads[b];
-			s->heads[b] = rid + 1;
-		}
-	}
+	if (s->heads == NULL && !table_link_dense(s))
+		table_rebucket(s, table_buckets(s->nrows));
+	s->prefetch_probes = !s->dense_width && prefetch_join_probes(s);
 	(void) table_memory(s);
 }
 
@@ -2499,6 +2553,13 @@ spill_table(HjState *s)
 
 		for (int r = 0; r < ch->nrows; r++)
 		{
+			if (s->key_only)
+			{
+				/* spill_write stores the normalized key separately. */
+				ExecStoreAllNullTuple(rs);
+				spill_write(s, in, rs, &ch->keys[r], ch->hashes[r]);
+				continue;
+			}
 			ExecClearTuple(rs);
 			for (int i = 0; i < in->ncols; i++)
 				rs->tts_values[i] = vexec_vec_datum(ch->batch, &ch->batch->cols[i], r,
@@ -2649,7 +2710,8 @@ load_partition(HjState *s, HjPart *part)
 	}
 	if (part->blocked && s->nrows)
 		s->blocked_builds++;
-	s->inner_rows += s->nrows;
+	if (!s->key_only)
+		s->inner_rows += s->nrows;
 	table_link(s);
 	return true;
 }
@@ -2778,6 +2840,8 @@ inner_keep(HjState *s, HjBatch *hb, const int *rows, int n)
 
 	if (n == 0)
 		return;
+	if (s->key_only)
+		s->inner_rows += n;
 	if (!s->spilled)
 	{
 		table_add(s, hb, rows, n);
@@ -2876,7 +2940,8 @@ build(HjState *s)
 	s->built = true;
 	if (!s->spilled)
 	{
-		s->inner_rows += s->nrows;
+		if (!s->key_only)
+			s->inner_rows += s->nrows;
 		table_link(s);
 	}
 }
@@ -4387,7 +4452,7 @@ probe_round(HjState *s)
 	}
 
 	Assert(s->r_n > 0);
-	s->jr_src = HJ_SRC_TABLE;
+	s->jr_src = s->key_only ? HJ_SRC_NONE : HJ_SRC_TABLE;
 	first_level(s);
 	assign(s);
 	if (s->jr_n > 0)
@@ -4853,6 +4918,21 @@ clauses_are_keys(HjState *s, List *okeys, List *ikeys)
 	return true;
 }
 
+/* A key-only match can supply only outer columns to post-join expressions. */
+static bool
+reads_inner_column(Node *expr, int *nouter)
+{
+	if (expr == NULL)
+		return false;
+	if (IsA(expr, Var))
+	{
+		Var *v = (Var *) expr;
+
+		return v->varno != INDEX_VAR || v->varattno <= 0 || v->varattno > *nouter;
+	}
+	return expression_tree_walker(expr, reads_inner_column, nouter);
+}
+
 static void
 hj_begin(CustomScanState *css, EState *estate, int eflags)
 {
@@ -5051,6 +5131,11 @@ hj_begin(CustomScanState *css, EState *estate, int eflags)
 
 	/* V8c: the device strategy, where the node may take it */
 	dev_setup(s);
+	s->key_only = (s->jointype == JOIN_SEMI || s->jointype == JOIN_ANTI) &&
+		!cscan->scan.plan.parallel_aware && s->dev == NULL && s->simple &&
+		s->nl1 == 0 && s->nkeys == 1 && s->keys[0].kind == HJ_KEY_INT &&
+		!reads_inner_column((Node *) cscan->scan.plan.targetlist, &s->plan.nouter) &&
+		!reads_inner_column((Node *) cscan->scan.plan.qual, &s->plan.nouter);
 }
 
 static void
@@ -5391,6 +5476,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		if (s->nl1 > 0)
 			ExplainPropertyInteger("Rows Removed by Join Filter", NULL, s->join_filtered, es);
 		ExplainPropertyInteger("Inner Rows", NULL, s->inner_rows, es);
+		if (s->key_only && !s->spilled)
+			ExplainPropertyInteger("Distinct Build Keys", NULL, s->nrows, es);
 		if (s->dense_width)
 			ExplainPropertyUInteger("Direct Integer Slots", NULL, s->dense_width, es);
 		if (s->shared_rows > 0)
