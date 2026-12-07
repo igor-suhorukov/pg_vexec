@@ -631,6 +631,7 @@ extern const CustomExecMethods *vexec_aggjoin_exec_methods(void);
 extern void vexec_aggjoin_figures(PlanState *ps, int64 *groups_joined, int64 *inner_groups);
 
 /* node.c: what every node shares */
+extern void vexec_check_execute(Oid funcid, Oid roleid);
 extern void vexec_node_begin(VexecNode *node, EState *estate);
 extern int	vexec_node_nested_use(VexecNode *node, int col);
 extern void vexec_node_parent_nested(VexecNode *parent, VexecNode *child, const bool *excluded);

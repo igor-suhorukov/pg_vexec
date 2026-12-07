@@ -3508,3 +3508,37 @@ BEGIN
   IF jsonb_path_exists(p, '$.**."Group Count Array"') THEN RAISE EXCEPTION 'count array exceeds budget'; END IF;
 END $$;
 ROLLBACK;
+-- Both ranks share peer boundaries, including NULLs and ties longer than a batch.
+BEGIN;
+SET LOCAL vexec.mode=off;
+SET LOCAL max_parallel_workers_per_gather=0;
+CREATE TEMP TABLE rank_input AS SELECT i, CASE WHEN i%5=0 THEN NULL ELSE i%3 END AS p,
+  NULLIF(i%2,0) AS k, CASE WHEN i%7=0 THEN 'NaN'::float8 ELSE (i%3)::float8 END AS z
+  FROM generate_series(1,60000)i;
+CREATE TEMP VIEW rank_values AS SELECT i, rank() OVER w AS r, dense_rank() OVER w AS d
+  FROM rank_input WINDOW w AS (PARTITION BY p ORDER BY k DESC NULLS LAST,z);
+CREATE TEMP TABLE rank_ref AS TABLE rank_values;
+SET LOCAL vexec.mode=force;
+DO $$
+DECLARE plan_doc jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) TABLE rank_values' INTO plan_doc;
+  IF NOT jsonb_path_exists(plan_doc,'$.**."Rank Peer Keys" ? (@ == 2)') THEN
+    RAISE EXCEPTION 'ordered ranks did not stream'; END IF;
+  IF EXISTS ((TABLE rank_ref EXCEPT ALL TABLE rank_values) UNION ALL
+             (TABLE rank_values EXCEPT ALL TABLE rank_ref)) THEN
+    RAISE EXCEPTION 'peer ranks differ'; END IF;
+  IF EXISTS (SELECT FROM (SELECT rank() OVER w AS r,dense_rank() OVER w AS d
+                         FROM rank_input WINDOW w AS (PARTITION BY p)) q WHERE r<>1 OR d<>1)
+    THEN RAISE EXCEPTION 'rank without order keys differs'; END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT rank() OVER (ORDER BY i::text) FROM rank_input' INTO plan_doc;
+  IF plan_doc::text LIKE '%StreamingWindow%' THEN RAISE EXCEPTION 'unexpected by-reference peer key'; END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT * FROM (SELECT rank() OVER (PARTITION BY p ORDER BY k) AS r FROM rank_input) q WHERE r<=3' INTO plan_doc;
+  IF plan_doc::text LIKE '%StreamingWindow%' THEN RAISE EXCEPTION 'rank run condition lost'; END IF;
+  BEGIN
+    PERFORM rank() IGNORE NULLS OVER (ORDER BY i) FROM rank_input;
+    RAISE EXCEPTION 'rank accepted unsupported null treatment';
+  EXCEPTION WHEN feature_not_supported THEN NULL;
+  END;
+END $$;
+ROLLBACK;

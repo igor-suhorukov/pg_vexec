@@ -36,6 +36,8 @@
 #include "postgres.h"
 
 #include "access/sysattr.h"
+#include "catalog/objectaccess.h"
+#include "catalog/pg_proc_d.h"
 #include "catalog/pg_type_d.h"
 #include "commands/explain.h"
 #include "commands/explain_format.h"
@@ -46,6 +48,7 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
+#include "utils/acl.h"
 #include "utils/datum.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -64,6 +67,19 @@
 #include "expr/expr.h"
 #include "expr/kernel.h"
 #include "motion/motion.h"
+
+void
+vexec_check_execute(Oid funcid, Oid roleid)
+{
+	AclResult	aclresult;
+
+	if (!OidIsValid(funcid))
+		return;
+	aclresult = object_aclcheck(ProcedureRelationId, funcid, roleid, ACL_EXECUTE);
+	if (aclresult != ACLCHECK_OK)
+		aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(funcid));
+	InvokeFunctionExecuteHook(funcid);
+}
 
 /*
  * A lazy target's results, kept by the value of the one input column it

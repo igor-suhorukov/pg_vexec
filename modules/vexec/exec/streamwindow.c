@@ -21,6 +21,7 @@
 
 #include "vexec.h"
 #include "exec/exec.h"
+#include "expr/kernel.h"
 #include "plan/plan.h"
 
 typedef struct ExtremumEntry
@@ -46,6 +47,10 @@ typedef struct StreamState
 {
 	CustomScanState css;
 	int64		position;
+	bool		ranks;			/* a computed output needs peer ranks */
+	int64		rank;
+	int64		dense_rank;
+	int			npartkeys;		/* partition keys precede peer keys */
 	int			nkeys;
 	AttrNumber *keys;
 	FmgrInfo   *equal;
@@ -70,8 +75,10 @@ stream_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *tlist,
 	List	   *equal = NIL;
 	List	   *collations = NIL;
 	ListCell   *lc;
+	List	   *partkeys = linitial(path->custom_private);
+	List	   *allkeys = list_concat_copy(partkeys, lthird(path->custom_private));
 
-	foreach(lc, (List *) linitial(path->custom_private))
+	foreach(lc, allkeys)
 	{
 		SortGroupClause *group = lfirst(lc);
 		TargetEntry *tle = get_sortgroupref_tle(group->tleSortGroupRef, child->targetlist);
@@ -99,9 +106,15 @@ stream_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *tlist,
 	scan->scan.plan.targetlist = tlist;
 	scan->scan.plan.lefttree = child;
 	scan->custom_private = list_make5(keys, equal, collations, outputs,
-		list_make3(functions, arguments, lsecond(path->custom_private)));
+		list_make4(functions, arguments, lsecond(path->custom_private), makeInteger(list_length(partkeys))));
 	scan->methods = vexec_stream_window_methods();
 	return &scan->scan.plan;
+}
+
+static bool
+peer_rank(Oid function)
+{
+	return function == F_RANK_ || function == F_DENSE_RANK_;
 }
 
 /* After setrefs, the scan descriptor is used only for types and EXPLAIN.
@@ -122,8 +135,8 @@ vexec_stream_window_finish(CustomScan *scan)
 		if (attno)
 			tle->expr = (Expr *) makeVarFromTargetEntry(OUTER_VAR,
 				get_tle_by_resno(scan->scan.plan.lefttree->targetlist, attno));
-		else if (((WindowFunc *) tle->expr)->winfnoid == F_ROW_NUMBER)
-			tle->expr = (Expr *) makeFuncExpr(F_ROW_NUMBER, INT8OID, NIL, InvalidOid,
+		else if (!((WindowFunc *) tle->expr)->winagg)
+			tle->expr = (Expr *) makeFuncExpr(((WindowFunc *) tle->expr)->winfnoid, INT8OID, NIL, InvalidOid,
 											 InvalidOid, COERCE_EXPLICIT_CALL);
 		else
 		{
@@ -152,7 +165,7 @@ static const CustomPathMethods stream_path = {
 };
 
 static bool
-streamable(WindowAggPath *wp, int *width)
+streamable(WindowAggPath *wp, int *width, List **peer_keys)
 {
 	WindowClause *win = wp->winclause;
 	int			frame = FRAMEOPTION_ROWS | FRAMEOPTION_END_CURRENT_ROW;
@@ -160,6 +173,7 @@ streamable(WindowAggPath *wp, int *width)
 	bool		found = false;
 	ListCell   *lc;
 
+	*peer_keys = NIL;
 	if (wp->runCondition || wp->qual || win->endOffset)
 		return false;
 	*width = 0;
@@ -183,9 +197,16 @@ streamable(WindowAggPath *wp, int *width)
 
 		if (list_member(wp->subpath->pathtarget->exprs, f))
 			continue;
-		if (!IsA(f, WindowFunc) || f->winref != win->winref || f->aggfilter)
+		if (!IsA(f, WindowFunc) || f->winref != win->winref || f->aggfilter ||
+			f->ignore_nulls != NO_NULLTREATMENT)
 			return false;
-		if (f->winfnoid != F_ROW_NUMBER)
+		if (peer_rank(f->winfnoid))
+		{
+			if (!vexec_kernel_permitted(f->winfnoid))
+				return false;
+			*peer_keys = win->orderClause;
+		}
+		else if (f->winfnoid != F_ROW_NUMBER)
 		{
 			if ((win->frameOptions & frame) != frame || (win->frameOptions & FRAMEOPTION_EXCLUSION) ||
 				(!*width && !(win->frameOptions & FRAMEOPTION_START_UNBOUNDED_PRECEDING)))
@@ -221,7 +242,7 @@ streamable(WindowAggPath *wp, int *width)
 		}
 		found = true;
 	}
-	foreach(lc, win->partitionClause)
+	foreach(lc, list_concat_copy(win->partitionClause, *peer_keys))
 	{
 		SortGroupClause *g = lfirst(lc);
 		PathTarget *target = wp->subpath->pathtarget;
@@ -235,7 +256,9 @@ streamable(WindowAggPath *wp, int *width)
 				break;
 			}
 
-		if (!e || g->eqop >= FirstNormalObjectId || !get_typbyval(exprType((Node *) e)))
+		if (!e || g->eqop >= FirstNormalObjectId || !get_typbyval(exprType((Node *) e)) ||
+			(foreach_current_index(lc) >= list_length(win->partitionClause) &&
+			 exprType((Node *) e) >= FirstNormalObjectId))
 			return false;
 	}
 	return found;
@@ -254,8 +277,9 @@ vexec_consider_stream_window(RelOptInfo *rel, VexecPlanState *ps)
 		WindowAggPath *wp = lfirst(lc);
 		CustomPath *p;
 		int width;
+		List *peer_keys;
 
-		if (!IsA(wp, WindowAggPath) || !streamable(wp, &width))
+		if (!IsA(wp, WindowAggPath) || !streamable(wp, &width, &peer_keys))
 			continue;
 		p = makeNode(CustomPath);
 		p->path.pathtype = T_CustomScan;
@@ -266,9 +290,9 @@ vexec_consider_stream_window(RelOptInfo *rel, VexecPlanState *ps)
 		p->path.disabled_nodes = wp->subpath->disabled_nodes;
 		p->path.startup_cost = wp->subpath->startup_cost;
 		p->path.total_cost = wp->subpath->total_cost + cpu_operator_cost *
-			(1 + list_length(wp->winclause->partitionClause)) * wp->path.rows;
+			(1 + list_length(wp->winclause->partitionClause) + list_length(peer_keys)) * wp->path.rows;
 		p->custom_paths = list_make1(wp->subpath);
-		p->custom_private = list_make2(wp->winclause->partitionClause, makeInteger(width));
+		p->custom_private = list_make3(wp->winclause->partitionClause, makeInteger(width), peer_keys);
 		p->methods = &stream_path;
 		paths = lappend(paths, p);
 	}
@@ -288,6 +312,7 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 
 	outerPlanState(css) = ExecInitNode(outerPlan(css->ss.ps.plan), estate, flags);
 	s->nkeys = list_length(keys);
+	s->npartkeys = list_length(spec) > 3 ? intVal(lfourth(spec)) : s->nkeys;
 	s->outputs = lfourth(priv);
 	s->width = intVal(lthird(spec));
 	s->aggs = palloc0(sizeof(StreamAggregate) * list_length(s->outputs));
@@ -296,6 +321,8 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 		StreamAggregate *a = &s->aggs[i];
 		a->function = list_nth_oid(linitial(spec), i);
 		a->argument = list_nth_int(lsecond(spec), i);
+		vexec_check_execute(a->function, GetUserId());
+		s->ranks |= peer_rank(a->function);
 		if (a->function == F_MIN_INT4 || a->function == F_MAX_INT4)
 			a->deque = palloc_array(ExtremumEntry, s->width);
 		else if (s->width && a->argument)
@@ -312,9 +339,12 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 	s->nulls = palloc0(sizeof(bool) * Max(s->nkeys, 1));
 	for (int i = 0; i < s->nkeys; i++)
 	{
+		Oid			eqfn = list_nth_oid(lsecond(priv), i);
+
+		vexec_check_execute(eqfn, GetUserId());
 		s->keys[i] = list_nth_int(keys, i);
 		s->collations[i] = list_nth_oid(lthird(priv), i);
-		fmgr_info(list_nth_oid(lsecond(priv), i), &s->equal[i]);
+		fmgr_info(eqfn, &s->equal[i]);
 	}
 }
 
@@ -347,6 +377,25 @@ frame_extremum(StreamAggregate *a, int width, int slot, Datum input, bool *isnul
 	return *isnull ? (Datum) 0 : Int32GetDatum(a->deque[a->head].value);
 }
 
+/* The child is already ordered. Save each by-value key even after the
+ * first mismatch, so the next comparison sees the complete preceding row. */
+static inline bool
+same_keys(StreamState *s, TupleTableSlot *slot, int first, int end, bool same)
+{
+	for (int k = first; k < end; k++)
+	{
+		bool		isnull;
+		Datum		v = slot_getattr(slot, s->keys[k], &isnull);
+
+		if (same)
+			same = isnull == s->nulls[k] &&
+				(isnull || DatumGetBool(FunctionCall2Coll(&s->equal[k], s->collations[k], v, s->previous[k])));
+		s->previous[k] = v;
+		s->nulls[k] = isnull;
+	}
+	return same;
+}
+
 static TupleTableSlot *
 stream_exec(CustomScanState *css)
 {
@@ -360,18 +409,13 @@ stream_exec(CustomScanState *css)
 	if (TupIsNull(slot))
 		return ExecClearTuple(css->ss.ps.ps_ResultTupleSlot);
 	ResetExprContext(ec);
-	for (int k = 0; k < s->nkeys; k++)
-	{
-		bool		isnull;
-		Datum		v = slot_getattr(slot, s->keys[k], &isnull);
-
-		if (same)
-			same = isnull == s->nulls[k] &&
-				(isnull || DatumGetBool(FunctionCall2Coll(&s->equal[k], s->collations[k], v, s->previous[k])));
-		s->previous[k] = v;
-		s->nulls[k] = isnull;
-	}
+	same = same_keys(s, slot, 0, s->npartkeys, same);
 	s->position = same ? s->position + 1 : 1;
+	if (s->ranks && !same_keys(s, slot, s->npartkeys, s->nkeys, same))
+	{
+		s->rank = s->position;
+		s->dense_rank = same ? s->dense_rank + 1 : 1;
+	}
 	ExecClearTuple(scan);
 	foreach(lc, s->outputs)
 	{
@@ -421,6 +465,10 @@ stream_exec(CustomScanState *css)
 				result = a->function == F_SUM_INT4 ? a->sum : a->count;
 				scan->tts_isnull[i] = a->function == F_SUM_INT4 && !a->count;
 			}
+			else if (a->function == F_RANK_)
+				result = s->rank;
+			else if (a->function == F_DENSE_RANK_)
+				result = s->dense_rank;
 			else if (a->function == F_COUNT_ && s->width)
 				result = Min(s->position, s->width);
 			scan->tts_values[i] = Int64GetDatum(result);
@@ -450,9 +498,11 @@ static void
 stream_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 {
 	StreamState *s = (StreamState *) css;
+	if (s->ranks)
+		ExplainPropertyInteger("Rank Peer Keys", NULL, s->nkeys - s->npartkeys, es);
 	if (s->width)
 		ExplainPropertyInteger("Window Frame Rows", NULL, s->width, es);
-	else
+	else if (!s->ranks)
 		ExplainPropertyText("Calculation", "running aggregates within each partition", es);
 }
 

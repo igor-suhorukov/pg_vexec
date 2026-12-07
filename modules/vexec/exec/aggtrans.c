@@ -88,6 +88,7 @@
 #include "batch/batch.h"
 #include "exec/aggtrans.h"
 #include "exec/device.h"
+#include "exec/exec.h"
 #include "expr/expr.h"
 #include "expr/kernel.h"
 
@@ -370,19 +371,6 @@ agg_init_value(Datum textInitVal, Oid transtype)
 	return initVal;
 }
 
-static void
-check_execute(Oid funcid, Oid roleid)
-{
-	AclResult	aclresult;
-
-	if (!OidIsValid(funcid))
-		return;
-	aclresult = object_aclcheck(ProcedureRelationId, funcid, roleid, ACL_EXECUTE);
-	if (aclresult != ACLCHECK_OK)
-		aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(funcid));
-	InvokeFunctionExecuteHook(funcid);
-}
-
 /*
  * A transition's working state, as build_pertrans_for_aggref() fills it for
  * an aggregate with no ORDER BY and no DISTINCT
@@ -541,9 +529,9 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState 
 			elog(ERROR, "cache lookup failed for function %u", aggref->aggfnoid);
 		aggOwner = ((Form_pg_proc) GETSTRUCT(procTuple))->proowner;
 		ReleaseSysCache(procTuple);
-		check_execute(finalfn_oid, aggOwner);
-		check_execute(serialfn_oid, aggOwner);
-		check_execute(deserialfn_oid, aggOwner);
+		vexec_check_execute(finalfn_oid, aggOwner);
+		vexec_check_execute(serialfn_oid, aggOwner);
+		vexec_check_execute(deserialfn_oid, aggOwner);
 
 		numArguments = get_aggregate_argtypes(aggref, inputTypes);
 		peragg->numFinalArgs = aggform->aggfinalextra ? numArguments + 1 : 1;
@@ -577,7 +565,7 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState 
 			}
 			else
 				transfn_oid = aggform->aggtransfn;
-			check_execute(transfn_oid, aggOwner);
+			vexec_check_execute(transfn_oid, aggOwner);
 			t->user_combine = OidIsValid(aggform->aggcombinefn) &&
 				aggform->aggcombinefn >= FirstNormalObjectId;
 
