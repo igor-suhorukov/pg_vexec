@@ -3318,6 +3318,32 @@ BEGIN
   THEN RAISE EXCEPTION 'bounded window differs'; END IF;
 END $$;
 ROLLBACK;
+-- Expiring extrema, ties, all-NULL frames, and repeated ring wraparound.
+BEGIN;
+CREATE TEMP TABLE frame_input AS SELECT i, CASE WHEN i > 2400 THEN NULL ELSE i / 800 END AS g,
+  CASE WHEN i % 177 < 40 THEN NULL WHEN i % 47 = 0 THEN -2147483648
+       WHEN i % 53 = 0 THEN 2147483647 ELSE (i%31)-15 END::integer AS x FROM generate_series(1,4000) i;
+DO $$
+DECLARE p jsonb;
+  q text := 'SELECT i, min(x) OVER w AS lo, max(x) OVER w AS hi, sum(x) OVER w AS total
+             FROM frame_input WINDOW w AS (PARTITION BY g ORDER BY i ROWS 31 PRECEDING)';
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE 'CREATE TEMP TABLE frame_ref AS ' || q;
+  SET LOCAL vexec.mode=force;
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) ' || q INTO p;
+  IF NOT jsonb_path_exists(p, '$.**."Window Frame Rows" ? (@ == 32)') THEN
+    RAISE EXCEPTION 'expected streaming frame extrema'; END IF;
+  EXECUTE 'CREATE TEMP TABLE frame_got AS ' || q;
+  IF EXISTS ((TABLE frame_got EXCEPT ALL TABLE frame_ref) UNION ALL (TABLE frame_ref EXCEPT ALL TABLE frame_got))
+    THEN RAISE EXCEPTION 'streaming extrema differ'; END IF;
+  IF EXISTS (SELECT FROM (SELECT x, min(x) OVER (ORDER BY i ROWS 0 PRECEDING) AS lo FROM frame_input) f
+             WHERE x IS DISTINCT FROM lo) THEN RAISE EXCEPTION 'single row frame differs'; END IF;
+  SET LOCAL work_mem='64kB';
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT min(x) OVER (ORDER BY i ROWS 20000 PRECEDING) FROM frame_input' INTO p;
+  IF p::text LIKE '%StreamingWindow%' THEN RAISE EXCEPTION 'frame exceeds work_mem'; END IF;
+END $$;
+ROLLBACK;
 -- A bytea bitmap crosses the Gather; overlapping values in different workers
 -- and NULL-only groups must count exactly once or zero.
 BEGIN;

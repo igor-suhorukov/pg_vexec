@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Running counts and row numbers over input already ordered by PostgreSQL. */
+/* Streaming windows over input already ordered by PostgreSQL. */
 #include "postgres.h"
 
 #include "catalog/pg_aggregate.h"
@@ -23,6 +23,12 @@
 #include "exec/exec.h"
 #include "plan/plan.h"
 
+typedef struct ExtremumEntry
+{
+	int32		value;
+	int			slot;			/* row position modulo the frame width */
+} ExtremumEntry;
+
 typedef struct StreamAggregate
 {
 	Oid			function;
@@ -31,6 +37,9 @@ typedef struct StreamAggregate
 	int64		count;
 	int32	   *values;
 	bool	   *present;
+	ExtremumEntry *deque;
+	int			head;
+	int			length;
 } StreamAggregate;
 
 typedef struct StreamState
@@ -130,7 +139,7 @@ vexec_stream_window_finish(CustomScan *scan)
 				count->args = list_make1(makeTargetEntry((Expr *) v, 1, NULL, false));
 				count->aggargtypes = list_make1_oid(v->vartype);
 			}
-			count->aggtype = INT8OID;
+			count->aggtype = w->wintype;
 			count->aggstar = w->winstar;
 			count->aggkind = AGGKIND_NORMAL;
 			tle->expr = (Expr *) count;
@@ -147,7 +156,7 @@ streamable(WindowAggPath *wp, int *width)
 {
 	WindowClause *win = wp->winclause;
 	int			frame = FRAMEOPTION_ROWS | FRAMEOPTION_END_CURRENT_ROW;
-	int			nargs = 0;
+	int64		frame_bytes = 0;
 	bool		found = false;
 	ListCell   *lc;
 
@@ -183,13 +192,30 @@ streamable(WindowAggPath *wp, int *width)
 				return false;
 			if (f->winfnoid != F_COUNT_ || !f->winstar)
 			{
-				if ((f->winfnoid != F_COUNT_ANY && f->winfnoid != F_SUM_INT4) ||
-					(f->winfnoid == F_SUM_INT4 && (!*width || (Size) *width > MaxAllocSize / sizeof(int32))) ||
-					(Size) *width > MaxAllocSize / sizeof(bool) ||
+				Size		entry_bytes;
+
+				switch (f->winfnoid)
+				{
+					case F_MIN_INT4:
+					case F_MAX_INT4:
+						entry_bytes = sizeof(ExtremumEntry);
+						break;
+					case F_SUM_INT4:
+						entry_bytes = sizeof(int32) + sizeof(bool);
+						break;
+					case F_COUNT_ANY:
+						entry_bytes = sizeof(bool);
+						break;
+					default:
+						return false;
+				}
+				if ((!*width && f->winfnoid != F_COUNT_ANY) ||
+					(Size) *width > MaxAllocSize / entry_bytes ||
 					list_length(f->args) != 1 || !IsA(linitial(f->args), Var) ||
 					!list_member(wp->subpath->pathtarget->exprs, linitial(f->args)))
 					return false;
-				if (++nargs * (int64) *width * (sizeof(int32) + sizeof(bool)) > work_mem * INT64CONST(1024))
+				frame_bytes += *width * entry_bytes;
+				if (frame_bytes > work_mem * INT64CONST(1024))
 					return false;
 			}
 		}
@@ -270,7 +296,9 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 		StreamAggregate *a = &s->aggs[i];
 		a->function = list_nth_oid(linitial(spec), i);
 		a->argument = list_nth_int(lsecond(spec), i);
-		if (s->width && a->argument)
+		if (a->function == F_MIN_INT4 || a->function == F_MAX_INT4)
+			a->deque = palloc_array(ExtremumEntry, s->width);
+		else if (s->width && a->argument)
 		{
 			a->present = palloc0(sizeof(bool) * s->width);
 			if (a->function == F_SUM_INT4)
@@ -288,6 +316,35 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 		s->collations[i] = list_nth_oid(lthird(priv), i);
 		fmgr_info(list_nth_oid(lsecond(priv), i), &s->equal[i]);
 	}
+}
+
+/* Entries are ordered by value, best first. Each is inserted and removed once. */
+static Datum
+frame_extremum(StreamAggregate *a, int width, int slot, Datum input, bool *isnull)
+{
+	if (a->length && a->deque[a->head].slot == slot)
+	{
+		a->head = (a->head + 1) % width;
+		a->length--;
+	}
+	if (!*isnull)
+	{
+		int32		value = DatumGetInt32(input);
+		int			tail;
+
+		while (a->length)
+		{
+			tail = (a->head + a->length - 1) % width;
+			if (a->function == F_MIN_INT4 ? a->deque[tail].value < value : a->deque[tail].value > value)
+				break;
+			a->length--;
+		}
+		tail = (a->head + a->length) % width;
+		a->deque[tail] = (ExtremumEntry) {value, slot};
+		a->length++;
+	}
+	*isnull = (a->length == 0);
+	return *isnull ? (Datum) 0 : Int32GetDatum(a->deque[a->head].value);
 }
 
 static TupleTableSlot *
@@ -336,6 +393,14 @@ stream_exec(CustomScanState *css)
 				int at = s->width ? (s->position - 1) % s->width : 0;
 				int32 value = !isnull && a->function == F_SUM_INT4 ? DatumGetInt32(v) : 0;
 
+				if (a->deque)
+				{
+					if (!same)
+						a->head = a->length = 0;
+					scan->tts_values[i] = frame_extremum(a, s->width, at, v, &isnull);
+					scan->tts_isnull[i] = isnull;
+					continue;
+				}
 				if (!same)
 					a->sum = a->count = 0;
 				if (s->width && s->position > s->width && a->present[at])
