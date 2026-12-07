@@ -1179,6 +1179,29 @@ BEGIN
   END IF;
 END $$;
 DROP TABLE multi_wh;
+-- Repeated dimension keys multiply the outer SUM, while every eligible
+-- fact row contributes once to its partition average, including NULL inputs.
+CREATE TEMP TABLE avg_dim(k int, flag text);
+CREATE TEMP TABLE avg_fact(k int, qty numeric, price numeric);
+INSERT INTO avg_dim VALUES (1,'yes'),(1,'yes'),(2,'no'),(NULL,'yes');
+INSERT INTO avg_fact VALUES (1,1,7),(1,9,101),(1,NULL,11),(NULL,1,90);
+INSERT INTO avg_fact SELECT 2,1,1 FROM generate_series(1,40);
+ANALYZE avg_dim;
+ANALYZE avg_fact;
+DO $$
+DECLARE
+  q text := 'SELECT sum(price) FROM avg_fact f, avg_dim d WHERE d.k=f.k AND flag=''yes''
+             AND f.qty < (SELECT 0.5*avg(g.qty) FROM avg_fact g WHERE g.k=d.k)';
+  v numeric;
+  p json;
+BEGIN
+  EXECUTE q INTO v;
+  EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO p;
+  IF v IS DISTINCT FROM 14 OR p::text NOT LIKE '%WindowAgg%' THEN
+    RAISE EXCEPTION 'incorrect selective partition average';
+  END IF;
+END $$;
+DROP TABLE avg_fact, avg_dim;
 CREATE TEMP TABLE filter_pairs(a int, b int);
 INSERT INTO filter_pairs VALUES (1,1),(2,2),(2,2),(3,NULL),(0,0);
 ANALYZE filter_pairs;
