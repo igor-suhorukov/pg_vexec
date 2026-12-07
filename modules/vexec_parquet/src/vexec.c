@@ -157,6 +157,7 @@ typedef struct SrcState
 	int			nsteps;			/* 1 without VEXEC_SRC_STEPS */
 	int		   *col_step;
 	bool		tids;
+	bool		count_quals;
 	uint32		max_rows;
 	VpqPruner  *pruner;
 	/* the open file */
@@ -332,6 +333,7 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 			st->any_nested = true;
 	}
 	st->tids = (flags & VEXEC_SRC_TIDS) != 0;
+	st->count_quals = (flags & VEXEC_SRC_COUNT_QUALS) != 0;
 	st->max_rows = spec->max_rows > 0 ? (uint32) spec->max_rows : 1024;
 	st->nsteps = 1;
 	if ((flags & VEXEC_SRC_STEPS) && spec->size >= offsetof(VexecSourceSpec, step_ends) + sizeof(spec->step_ends) &&
@@ -2048,12 +2050,13 @@ src_set_join_keys(void *arg, int nkeys, const ScanKeyData *keys)
  */
 static void
 estimate_units(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, double *rows, double *bytes,
-			   double *units, bool *exact)
+			   double *units, uint32 *flags)
 {
 	VpqTable   *t = vpq_table(rel);
 	VpqListing *l = vpq_listing(rel, t, snapshot);
 	VpqPruner  *pruner = vpq_pruner_make(t, spec->quals, spec->nkeys, spec->keys);
-	bool		all_exact = !l->any_dead || spec->ncolumns == 0;
+	bool		all_exact = spec->quals == NIL && spec->nkeys == 0 && (!l->any_dead || spec->ncolumns == 0);
+	bool		all_covered = vpq_pruner_can_count(pruner);
 
 	*rows = *bytes = *units = 0;
 	PG_TRY();
@@ -2072,6 +2075,8 @@ estimate_units(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, dou
 				continue;
 			*rows += f->unit_rows[ref->rg];
 			*units += 1;
+			if (all_covered && !vpq_pruner_all_match(pruner, f, ref->rg))
+				all_covered = false;
 			for (int i = 0; i < spec->ncolumns; i++)
 			{
 				AttrNumber	attnum = spec->attnums[i];
@@ -2095,16 +2100,16 @@ estimate_units(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, dou
 		vpq_listing_release(l);
 	}
 	PG_END_TRY();
-	*exact = all_exact;
+	*flags = all_exact ? VEXEC_EST_AGG_EXACT : all_covered ? VEXEC_EST_COUNT_QUALS : 0;
 }
 
 static void
 src_estimate(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, double *rows, double *bytes)
 {
 	double		units;
-	bool		exact;
+	uint32		flags;
 
-	estimate_units(rel, snapshot, spec, rows, bytes, &units, &exact);
+	estimate_units(rel, snapshot, spec, rows, bytes, &units, &flags);
 }
 
 /* W55: a fetch's part of its own, in columns' parts (src_estimate_ex()) */
@@ -2137,16 +2142,16 @@ src_estimate_ex(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, Ve
 	double		rows;
 	double		bytes;
 	double		units;
-	bool		exact;
+	uint32		flags;
 	int			threads = fetch_threads(spec->ncolumns);
 
-	estimate_units(rel, snapshot, spec, &rows, &bytes, &units, &exact);
+	estimate_units(rel, snapshot, spec, &rows, &bytes, &units, &flags);
 	est->rows = rows;
 	est->bytes = bytes;
 	if (est->size >= offsetof(VexecSourceEstimate, units) + sizeof(est->units))
 		est->units = units;
 	if (est->size >= offsetof(VexecSourceEstimate, flags) + sizeof(est->flags))
-		est->flags = exact && spec->quals == NIL && spec->nkeys == 0 && !tids ? VEXEC_EST_AGG_EXACT : 0;
+		est->flags = tids ? 0 : flags;
 	/*
 	 * a row fetched by its TID (scan.c): each of the spec's columns' data
 	 * page holding it, at most a page's bytes of its row group's -- the
@@ -2269,6 +2274,14 @@ answer_from_stats(SrcState *st, VpqFileEntry *f, int rg, int ndead, const VexecS
 }
 
 static bool
+src_count_under_quals(void *arg)
+{
+	SrcState   *st = arg;
+
+	return st->count_quals && vpq_pruner_can_count(st->pruner);
+}
+
+static bool
 src_aggregate(void *arg, int nreqs, const VexecSourceAgg *reqs, VexecSourceAggAnswer *answers, int64 *nrows)
 {
 	SrcState   *st = arg;
@@ -2289,10 +2302,12 @@ src_aggregate(void *arg, int nreqs, const VexecSourceAgg *reqs, VexecSourceAggAn
 		return false;
 	ref = &st->listing->units[unit];
 	f = &st->listing->files[ref->file];
-	if (hi >= 0)
+	if (hi >= 0 || (st->count_quals && !vpq_pruner_all_match(st->pruner, f, ref->rg)))
 	{
-		/* a range of a row group's rows (PQ12), which its statistics do not tell of: read by next() */
-		begin_unit_rows(st, unit, lo, hi, false);
+		/* Keep normal page-index pruning for the rows the scan must judge. */
+		clear_spans(st);
+		if (!plan_page_spans(st, unit, lo, hi))
+			begin_unit_rows(st, unit, lo, hi, false);
 		return false;
 	}
 	MemoryContextReset(st->answer_cxt);
@@ -2819,6 +2834,7 @@ static VexecSourceRoutine source = {
 	.end = src_end,
 	.estimate = src_estimate,
 	.aggregate = src_aggregate,
+	.count_under_quals = src_count_under_quals,
 	.set_keys = src_set_keys,
 	.dictionary_id = src_dictionary_id,
 	.estimate_ex = src_estimate_ex,

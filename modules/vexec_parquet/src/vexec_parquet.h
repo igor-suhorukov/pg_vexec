@@ -260,6 +260,7 @@ typedef struct VpqStat
 	bool		bytewise;		/* min and max as bytes: a string's, a binary's */
 	bool		may_nan;		/* a float column whose NaNs the range leaves out */
 	bool		exact;			/* min and max are values of the unit */
+	bool		integer_conversion; /* file integers need conversion to the column's type */
 	Datum		min;			/* of the column's base type; bytewise: its bytes as bytea */
 	Datum		max;
 	bool		has_box;		/* PQ18: a geometry column's X and Y bounds (geo.c) */
@@ -369,6 +370,8 @@ extern VpqPruner *vpq_pruner_make(VpqTable *t, List *quals, int nkeys, const Sca
 extern void vpq_pruner_set_keys(VpqPruner *p, int which, int nkeys, const ScanKeyData *keys);
 extern const double *vpq_pruner_box(VpqPruner *p, AttrNumber attnum);
 extern bool vpq_pruner_active(VpqPruner *p);
+extern bool vpq_pruner_can_count(VpqPruner *p);
+extern bool vpq_pruner_all_match(VpqPruner *p, VpqFileEntry *file, int rg);
 extern bool vpq_pruner_uses_column(VpqPruner *p, AttrNumber attnum);
 extern bool vpq_pruner_may_match(VpqPruner *p, VpqStatFn stat, VpqBloomFn bloom, void *arg, int64 rows);
 

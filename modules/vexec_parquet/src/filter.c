@@ -90,6 +90,8 @@ struct VpqPruner
 	VpqTable   *t;
 	MemoryContext cxt;
 	PNode	   *quals;			/* AND of the quals' prunable parts, or NULL */
+	Atom	   *count_qual;		/* the complete qual is one integer comparison */
+	unsigned	keysets_present;	/* includes keys the pruner cannot compile */
 	List	   *keysets[NKEYSETS];	/* Atom *: the spec's keys, set_keys()'s, set_join_keys()'s */
 };
 
@@ -482,7 +484,22 @@ vpq_pruner_make(VpqTable *t, List *quals, int nkeys, const ScanKeyData *keys)
 		PNode	   *n = compile(p, lfirst(lc));
 
 		if (n)
+		{
 			and->args = lappend(and->args, n);
+			/* A partial AND can reject a group, but cannot prove every row
+			 * qualifies. Accept only a single original, built-in comparison. */
+			if (list_length(quals) == 1 && IsA(lfirst(lc), OpExpr) && n->kind == NODE_ATOM)
+			{
+				OpExpr	   *op = lfirst_node(OpExpr, lc);
+				Atom	   *a = n->atom;
+				Oid			type = t->cols[a->attnum - 1].typid;
+
+				if (op->opno < FirstNormalObjectId &&
+					(type == INT2OID || type == INT4OID || type == INT8OID) &&
+					(a->right_type == INT2OID || a->right_type == INT4OID || a->right_type == INT8OID))
+					p->count_qual = a;
+			}
+		}
 	}
 	p->quals = and->args != NIL ? and : NULL;
 	MemoryContextSwitchTo(old);
@@ -495,6 +512,10 @@ vpq_pruner_set_keys(VpqPruner *p, int which, int nkeys, const ScanKeyData *keys)
 {
 	MemoryContext old = MemoryContextSwitchTo(p->cxt);
 
+	if (nkeys)
+		p->keysets_present |= 1U << which;
+	else
+		p->keysets_present &= ~(1U << which);
 	p->keysets[which] = NIL;
 	for (int i = 0; i < nkeys; i++)
 	{
@@ -606,6 +627,38 @@ one_may_match(Atom *a, const VpqStat *s, Datum v)
 			return compare(a, s, s->max, v) > 0;
 	}
 	return true;
+}
+
+bool
+vpq_pruner_can_count(VpqPruner *p)
+{
+	return vpq_enable_pruning && p->count_qual != NULL && p->keysets_present == 0;
+}
+
+/* Every physical row satisfies the comparison, hence every visible row does. */
+bool
+vpq_pruner_all_match(VpqPruner *p, VpqFileEntry *file, int rg)
+{
+	Atom	   *a = p->count_qual;
+	const VpqStat *s = vpq_unit_stat(p->t, file, rg, a->attnum);
+	Datum		v = a->values[0];
+
+	if (a->isnull || s == NULL || s->nulls != 0 || !s->has_minmax || !s->exact || s->integer_conversion)
+		return false;
+	switch (a->strategy)
+	{
+		case BTLessStrategyNumber:
+			return compare(a, s, s->max, v) < 0;
+		case BTLessEqualStrategyNumber:
+			return compare(a, s, s->max, v) <= 0;
+		case BTEqualStrategyNumber:
+			return compare(a, s, s->min, v) == 0 && compare(a, s, s->max, v) == 0;
+		case BTGreaterEqualStrategyNumber:
+			return compare(a, s, s->min, v) >= 0;
+		case BTGreaterStrategyNumber:
+			return compare(a, s, s->min, v) > 0;
+	}
+	return false;
 }
 
 static bool

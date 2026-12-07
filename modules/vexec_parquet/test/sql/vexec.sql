@@ -30,6 +30,25 @@ BEGIN
      NOT jsonb_path_exists(p, '$.**."Rows From Statistics" ? (@ == 99989)')
   THEN RAISE EXCEPTION 'expected snapshot-visible rows from statistics'; END IF;
 END $$;
+-- A pruned group, a group with a NULL, and a covered group with a tombstone.
+CREATE TABLE count_groups(k integer) USING vexec_parquet;
+INSERT INTO count_groups VALUES (0), (1);
+INSERT INTO count_groups VALUES (2), (3), (NULL);
+INSERT INTO count_groups VALUES (4), (5), (6);
+DELETE FROM count_groups WHERE k = 5;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather = 0;
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT count(*) FROM count_groups WHERE 2 <= k' INTO p;
+  IF (SELECT count(*) FROM count_groups WHERE 2 <= k) <> 4 OR
+     NOT jsonb_path_exists(p, '$.**."Rows From Statistics" ? (@ == 2)') OR
+     NOT jsonb_path_exists(p, '$.**."Units From Statistics" ? (@ == 1)')
+  THEN RAISE EXCEPTION 'expected only the covered group to contribute visible rows'; END IF;
+  IF (SELECT count(*) FROM count_groups WHERE k >= 2 AND k % 2 = 0) <> 3
+  THEN RAISE EXCEPTION 'residual predicate was skipped'; END IF;
+END $$;
+DROP TABLE count_groups;
 -- a text's minimum and maximum too, under C's collation, which orders it as
 -- its statistics do (pg_vector_executor.md §3.36, "Universal?"): the planner
 -- priced them answered, and VecAgg asked the source none, reading every unit

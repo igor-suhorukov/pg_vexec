@@ -541,6 +541,9 @@ vpq_stat_from_footer(VpqTable *t, VpqColumn *col, vpq_file *file, int fcol, int 
 		case VPQ_K_INT2:
 		case VPQ_K_INT4:
 		case VPQ_K_INT8:
+			out->integer_conversion = !((col->kind == VPQ_K_INT2 && type.id == VPQ_T_INT16) ||
+										(col->kind == VPQ_K_INT4 && type.id == VPQ_T_INT32) ||
+										(col->kind == VPQ_K_INT8 && type.id == VPQ_T_INT64));
 			switch (type.id)
 			{
 				case VPQ_T_INT8:
