@@ -38,3 +38,35 @@ BEGIN
   IF p::text LIKE '%lag(%' THEN RAISE EXCEPTION 'accepted tied ranks'; END IF;
 END $$;
 ROLLBACK;
+-- The two date predicates stay in each branch. Other dimension multiplicities
+-- and NULL prices survive the shared joins and final aggregate.
+BEGIN;
+CREATE TEMP TABLE sd_a(i int, d int, x numeric);
+CREATE TEMP TABLE sd_b(d int, x numeric, i int);
+CREATE TEMP TABLE sd_date(d int, y bigint, m bigint);
+CREATE TEMP TABLE sd_item(i int, k text);
+INSERT INTO sd_date VALUES (1,7,2),(1,7,2),(2,7,1);
+INSERT INTO sd_item VALUES (1,'A'),(1,'A'),(2,'B');
+INSERT INTO sd_a VALUES (1,1,3),(2,1,NULL),(1,2,100);
+INSERT INTO sd_b VALUES (1,5,1),(1,7,9);
+DO $$
+DECLARE q text := 'WITH a AS (SELECT k,sum(x) s FROM sd_a f,sd_date d,sd_item i
+    WHERE f.d=d.d AND f.i=i.i AND d.y=7 AND d.m=2 GROUP BY k),
+  b AS (SELECT k,sum(x) s FROM sd_b f,sd_date d,sd_item i
+    WHERE f.d=d.d AND f.i=i.i AND d.y=7 AND d.m=2 GROUP BY k)
+  SELECT k,sum(s) AS total FROM (SELECT * FROM a UNION ALL SELECT * FROM b) u GROUP BY k'; p jsonb;
+BEGIN
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF jsonb_array_length(jsonb_path_query_array(p,'strict $.**."Relation Name" ? (@ == "sd_item")', '{}', true))<>1
+    THEN RAISE EXCEPTION 'dimensions were not shared'; END IF;
+  EXECUTE 'CREATE TEMP TABLE sd_result AS '||q;
+  IF (SELECT count(*) FROM sd_result)<>2 OR NOT EXISTS (SELECT FROM sd_result WHERE k='A' AND total=32)
+    OR NOT EXISTS (SELECT FROM sd_result WHERE k='B' AND total IS NULL) THEN RAISE EXCEPTION 'incorrect sums'; END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||replace(q,'f.d=d.d AND f.i=i.i AND d.y=7 AND d.m=2 GROUP BY k)
+  SELECT','f.d=d.d AND f.i=i.i AND d.y=8 AND d.m=2 GROUP BY k)
+  SELECT') INTO p;
+  IF jsonb_array_length(jsonb_path_query_array(p,'strict $.**."Relation Name" ? (@ == "sd_item")', '{}', true))<>2
+    THEN RAISE EXCEPTION 'unequal branch filters were shared'; END IF;
+END $$;
+ROLLBACK;

@@ -208,6 +208,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 		{
 			vexec_pivot_groups(parse);
 			vexec_adjacent_ranks(parse);
+			vexec_share_dimensions(parse);
 			vexec_cascade_rollups(parse);
 			vexec_route_aggregates(parse);
 			vexec_merge_counts(parse, true);

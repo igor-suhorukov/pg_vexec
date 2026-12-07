@@ -73,6 +73,7 @@ OBJS = \
 	plan/shape.o \
 	plan/pivot.o \
 	plan/neighbors.o \
+	plan/sharedims.o \
 	plan/rollup.o \
 	plan/buckets.o \
 	plan/countmerge.o \
