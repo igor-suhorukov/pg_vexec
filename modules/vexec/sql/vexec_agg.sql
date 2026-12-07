@@ -1455,12 +1455,13 @@ ROLLBACK;
 -- ROLLUP combines exact states, including NULL keys and empty grand totals.
 BEGIN;
 CREATE TEMP TABLE roll_states AS SELECT nullif(i%7,1) AS k, (i%3)::varchar(10) AS b,
-  CASE WHEN i%7=2 THEN NULL ELSE i END AS x FROM generate_series(1,16000)i;
+  nullif(i%5,3) AS c, CASE WHEN i%7=2 THEN NULL ELSE i END AS x FROM generate_series(1,16000)i;
 ANALYZE roll_states;
 DO $$
 DECLARE q text; p jsonb; differs boolean;
 BEGIN
   FOREACH q IN ARRAY ARRAY[
+    'SELECT c,k,b,avg(x) v FROM roll_states GROUP BY ROLLUP(k,b,c)',
     'SELECT b,k,avg(x) v FROM roll_states GROUP BY ROLLUP(k,b)',
     'SELECT k,b,sum(x::numeric/3) v FROM roll_states GROUP BY ROLLUP(k,b)',
     'SELECT k,b,avg(x) v FROM roll_states WHERE x<0 GROUP BY ROLLUP(k,b)']
@@ -1469,7 +1470,8 @@ BEGIN
     EXECUTE 'CREATE TEMP TABLE roll_ref AS '||q;
     SET LOCAL vexec.mode=auto;
     EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
-    IF p::text NOT LIKE '%CTE l2%' THEN RAISE EXCEPTION 'missing cascade'; END IF;
+    IF p::text NOT LIKE '%CTE l2%' AND p::text NOT LIKE '%CTE l3%' THEN RAISE EXCEPTION 'missing cascade'; END IF;
+    IF p::text LIKE '%CTE l1%' THEN RAISE EXCEPTION 'short prefix was materialized'; END IF;
     EXECUTE 'CREATE TEMP TABLE roll_got AS '||q;
     SELECT EXISTS ((TABLE roll_got EXCEPT ALL TABLE roll_ref)
       UNION ALL (TABLE roll_ref EXCEPT ALL TABLE roll_got)) INTO differs;

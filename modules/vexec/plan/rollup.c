@@ -171,6 +171,40 @@ typed_null(Expr *expr)
 		psprintf("null::%s", type);
 }
 
+/* Merge short prefixes in a single grouped aggregate. The level is itself
+ * a group key: a real NULL in a key column never merges with a subtotal.
+ * The scalar aggregate emits the grand total even on empty input. */
+static void
+merge_prefixes(StringInfo sql, Expr **keys, int count, int levels, bool average)
+{
+	for (int grand = 0; grand <= 1; grand++)
+	{
+		appendStringInfoString(sql, " UNION ALL SELECT ");
+		for (int k = 1; k <= count; k++)
+		{
+			if (!grand && k <= levels)
+				appendStringInfo(sql, "CASE WHEN depth OPERATOR(pg_catalog.>=) %d THEN k%d END,", k, k);
+			else
+				appendStringInfo(sql, "%s,", typed_null(keys[k - 1]));
+		}
+		if (average)
+			appendStringInfoString(sql, "CASE WHEN pg_catalog.sum(n) OPERATOR(pg_catalog.>) 0::pg_catalog.numeric "
+								   "THEN pg_catalog.sum(s) OPERATOR(pg_catalog./) pg_catalog.sum(n) END");
+		else
+			appendStringInfoString(sql, "pg_catalog.sum(s)");
+		appendStringInfo(sql, " FROM l%d", levels + 1);
+		if (!grand)
+		{
+			appendStringInfoString(sql, " CROSS JOIN (VALUES ");
+			for (int k = 1; k <= levels; k++)
+				appendStringInfo(sql, "%s(%d)", k > 1 ? "," : "", k);
+			appendStringInfoString(sql, ") lv(depth) GROUP BY depth");
+			for (int k = 1; k <= levels; k++)
+				appendStringInfo(sql, ",%d", k);
+		}
+	}
+}
+
 static void
 cascade_rollup(Query *q)
 {
@@ -179,6 +213,7 @@ cascade_rollup(Query *q)
 	Expr *keys[MAX_CASCADE_KEYS];
 	int positions[MAX_CASCADE_KEYS] = {0};
 	int count;
+	int levels;
 	Aggref *agg = NULL;
 	Expr *arg;
 	bool average;
@@ -229,16 +264,21 @@ cascade_rollup(Query *q)
 	arg = linitial_node(TargetEntry, agg->args)->expr;
 	average = agg->aggfnoid != F_SUM_NUMERIC;
 
+	/* Keep cascading while the keys span several dimensions. Once a
+	 * prefix belongs to one dimension, expanding its reduced states
+	 * avoids a separate redistribution and materialization per level. */
+	levels = 1;
+	while (levels < count - 1 &&
+		   ((Var *) keys[levels])->varno == ((Var *) keys[0])->varno)
+		levels++;
+
 	initStringInfo(&sql);
 	appendStringInfoString(&sql, "WITH ");
-	for (int level = count; level >= 0; level--)
+	for (int level = count; level > levels; level--)
 	{
 		appendStringInfo(&sql, "l%d AS MATERIALIZED (SELECT ", level);
-		if (level > 0)
-		{
-			key_list(&sql, level);
-			appendStringInfoChar(&sql, ',');
-		}
+		key_list(&sql, level);
+		appendStringInfoChar(&sql, ',');
 		if (level == count)
 		{
 			appendStringInfoString(&sql, "pg_catalog.sum(x) s");
@@ -256,14 +296,11 @@ cascade_rollup(Query *q)
 				appendStringInfoString(&sql, ",pg_catalog.sum(n) n");
 			appendStringInfo(&sql, " FROM l%d", level + 1);
 		}
-		if (level > 0)
-		{
-			appendStringInfoString(&sql, " GROUP BY ");
-			key_list(&sql, level);
-		}
-		appendStringInfoString(&sql, level == 0 ? ") " : "), ");
+		appendStringInfoString(&sql, " GROUP BY ");
+		key_list(&sql, level);
+		appendStringInfoString(&sql, level == levels + 1 ? ") " : "), ");
 	}
-	for (int level = count; level >= 0; level--)
+	for (int level = count; level > levels; level--)
 	{
 		appendStringInfoString(&sql, level == count ? "SELECT " : " UNION ALL SELECT ");
 		for (int k = 0; k < count; k++)
@@ -282,6 +319,7 @@ cascade_rollup(Query *q)
 								   "THEN s OPERATOR(pg_catalog./) n END");
 		appendStringInfo(&sql, " FROM l%d", level);
 	}
+	merge_prefixes(&sql, keys, count, levels, average);
 	state = make_parsestate(NULL);
 	state->p_sourcetext = sql.data;
 	rolled = transformStmt(state, linitial_node(RawStmt, raw_parser(sql.data, RAW_PARSE_DEFAULT))->stmt);
