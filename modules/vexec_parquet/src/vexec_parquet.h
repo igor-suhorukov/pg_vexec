@@ -369,7 +369,7 @@ typedef const VpqStat *(*VpqStatFn) (void *arg, AttrNumber attnum);
 typedef bool (*VpqBloomFn) (void *arg, AttrNumber attnum, const int64 *values, int n);
 extern VpqPruner *vpq_pruner_make(VpqTable *t, List *quals, int nkeys, const ScanKeyData *keys);
 extern void vpq_pruner_set_keys(VpqPruner *p, int which, int nkeys, const ScanKeyData *keys);
-extern const double *vpq_pruner_box(VpqPruner *p, AttrNumber attnum);
+extern const double *vpq_pruner_box(VpqPruner *p, AttrNumber attnum, const VpqStat *stat);
 extern bool vpq_pruner_active(VpqPruner *p);
 extern bool vpq_pruner_can_count(VpqPruner *p);
 extern bool vpq_pruner_all_match(VpqPruner *p, VpqFileEntry *file, int rg);

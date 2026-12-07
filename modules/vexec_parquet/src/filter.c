@@ -776,18 +776,19 @@ vpq_pruner_may_match(VpqPruner *p, VpqStatFn stat, VpqBloomFn bloom, void *arg, 
 
 /* Only a required conjunct can eliminate rows by itself. */
 static const double *
-required_box(PNode *n, AttrNumber att)
+required_box(PNode *n, AttrNumber att, bool geo_checked)
 {
 	ListCell *lc;
 
 	if (!n || n->kind == NODE_OR)
 		return NULL;
 	if (n->kind == NODE_ATOM)
-		return n->atom->attnum == att && n->atom->strategy == ATOM_GEO_OVERLAPS &&
-			!n->atom->isnull ? n->atom->box : NULL;
+		return n->atom->attnum == att && !n->atom->isnull &&
+			(n->atom->strategy == ATOM_GEO_OVERLAPS ||
+			 (geo_checked && n->atom->strategy == ATOM_GEO_INTERSECTS)) ? n->atom->box : NULL;
 	foreach(lc, n->args)
 	{
-		const double *box = required_box(lfirst(lc), att);
+		const double *box = required_box(lfirst(lc), att, geo_checked);
 
 		if (box)
 			return box;
@@ -796,7 +797,7 @@ required_box(PNode *n, AttrNumber att)
 }
 
 const double *
-vpq_pruner_box(VpqPruner *p, AttrNumber att)
+vpq_pruner_box(VpqPruner *p, AttrNumber att, const VpqStat *stat)
 {
-	return p ? required_box(p->quals, att) : NULL;
+	return p ? required_box(p->quals, att, stat && stat->geo_checked) : NULL;
 }

@@ -623,7 +623,8 @@ cover_spans(SrcState *st, VpqReadCol *col, AttrNumber att, int unit, int64 lo, i
 {
 	VpqUnitRef *ref = &st->listing->units[unit];
 	VpqFileEntry *file = &st->listing->files[ref->file];
-	const double *box = vpq_pruner_box(st->pruner, att);
+	const VpqStat *stat = vpq_unit_stat(st->t, file, ref->rg, att);
+	const double *box = vpq_pruner_box(st->pruner, att, stat);
 	SrcPart spans[128];
 	int used = 0;
 	int64 kept = 0;

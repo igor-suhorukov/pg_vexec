@@ -553,3 +553,35 @@ DROP VIEW direct_hits;
 DROP TABLE typed_lines,wrong_wkb,short_wkb;
 RESET vexec.mode;
 RESET max_parallel_workers_per_gather;
+-- Direct intersections may cut a validated group's covering ranges. Row 1025
+-- has a missing covering box. An OR arm can independently keep another row.
+SET vexec.mode=force;
+SET max_parallel_workers_per_gather=0;
+CREATE TABLE typed_points(id bigint,g geometry(Point,4326)) USING vexec_parquet WITH (location=:'cover_file');
+SELECT * FROM vexec_parquet.scan_stats(true) \gset
+SELECT array_agg(id ORDER BY id) AS cold FROM typed_points
+WHERE ST_Intersects(g,ST_MakeEnvelope(1024,-1,1026,1,4326));
+cold
+{1024,1025,1026}
+(1 row)
+SELECT units_cut AS cold_cuts FROM vexec_parquet.scan_stats(true);
+cold_cuts
+0
+(1 row)
+SELECT array_agg(id ORDER BY id) AS warm FROM typed_points
+WHERE ST_Intersects(ST_MakeEnvelope(1024,-1,1026,1,4326),g);
+warm
+{1024,1025,1026}
+(1 row)
+SELECT units_cut > 0 AS warm_cut FROM vexec_parquet.scan_stats();
+warm_cut
+t
+(1 row)
+SELECT array_agg(id ORDER BY id) AS disjunction FROM typed_points
+WHERE id=0 OR ST_Intersects(g,ST_MakeEnvelope(1024,-1,1026,1,4326));
+disjunction
+{0,1024,1025,1026}
+(1 row)
+DROP TABLE typed_points;
+RESET max_parallel_workers_per_gather;
+RESET vexec.mode;

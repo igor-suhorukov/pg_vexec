@@ -353,8 +353,10 @@ footer for them.  For `geometry`:
   positive SRID. A full vectorized read of a group's geometry column checks
   every WKB against its declared type and records that fact in the shared
   footer cache. Subsequent scans can prune that group while the entry is
-  cached. Surviving rows still run the original predicate, including holes
-  and boundaries.
+  cached. Within a validated group, a required intersection filter can also
+  use GeoParquet covering columns to skip disjoint row ranges. Missing or
+  uncertain covering bounds keep the row. Surviving rows still run the
+  original predicate, including holes and boundaries.
 - `vexec_parquet.columns()` and `column_list()` declare such a column
   `geometry`, of GeoParquet's `geometry_types` and the SRID where they are
   known, wherever PostGIS is installed; `bytea` for spherical edges.
