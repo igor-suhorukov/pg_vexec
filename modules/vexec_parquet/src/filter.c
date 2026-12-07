@@ -51,6 +51,7 @@
 #define ATOM_ISNULL		100
 #define ATOM_NOTNULL	101
 #define ATOM_GEO_OVERLAPS	102	/* PQ18: a geometry column && a constant: box its bounds */
+#define ATOM_GEO_INTERSECTS	103
 
 typedef struct Atom
 {
@@ -206,24 +207,44 @@ as_const(Node *node)
 
 static PNode *compile(VpqPruner *p, Node *node);
 
-/*
- * PQ18: a geometry column && a constant geometry, by the constant's bounds;
- * NULL where the operator is another, or the constant empty
- */
+/* A geometry column and a literal whose XY bounds can reject a group. */
 static PNode *
-compile_geo(VpqPruner *p, AttrNumber attnum, Oid opno, Const *c)
+geo_box_atom(VpqPruner *p, AttrNumber attnum, int strategy, Const *c)
 {
 	Atom	   *a;
 
-	if (!vpq_geo_overlaps_func(get_opcode(opno)) || vpq_geo_type(c->consttype) != VPQ_GEO_GEOMETRY)
-		return NULL;
 	a = MemoryContextAllocZero(p->cxt, sizeof(Atom));
 	a->attnum = attnum;
-	a->strategy = ATOM_GEO_OVERLAPS;
+	a->strategy = strategy;
 	a->isnull = c->constisnull;
 	if (!a->isnull && !vpq_geo_const_box(c->constvalue, c->consttype, a->box))
 		return NULL;
 	return atom_node(p, a);
+}
+
+static PNode *
+compile_intersects(VpqPruner *p, FuncExpr *fn)
+{
+	AttrNumber att;
+	Const *c;
+	VpqColumn *col;
+
+	if (list_length(fn->args) != 2)
+		return NULL;
+	att = var_attnum(linitial(fn->args));
+	c = as_const(lsecond(fn->args));
+	if (!att || !c)
+	{
+		att = var_attnum(lsecond(fn->args));
+		c = as_const(linitial(fn->args));
+	}
+	if (!att || att > p->t->natts || !c || c->constisnull)
+		return NULL;
+	col = &p->t->cols[att - 1];
+	if (col->geo != VPQ_GEO_GEOMETRY || col->typid != c->consttype ||
+		!vpq_geo_intersects_literal(fn->funcid, col, c->constvalue))
+		return NULL;
+	return geo_box_atom(p, att, ATOM_GEO_INTERSECTS, c);
 }
 
 static PNode *
@@ -263,7 +284,11 @@ compile_opexpr(VpqPruner *p, OpExpr *op)
 	if (col->kind == VPQ_K_DROPPED)
 		return NULL;
 	if (col->geo == VPQ_GEO_GEOMETRY)
-		return compile_geo(p, attnum, opno, c);
+	{
+		if (vpq_geo_overlaps_func(get_opcode(opno)) && vpq_geo_type(c->consttype) == VPQ_GEO_GEOMETRY)
+			return geo_box_atom(p, attnum, ATOM_GEO_OVERLAPS, c);
+		return NULL;
+	}
 	family = column_family(col);
 	if (!OidIsValid(family) || !op_in_opfamily(opno, family))
 		return NULL;
@@ -337,6 +362,8 @@ compile(VpqPruner *p, Node *node)
 		return NULL;
 	if (IsA(node, OpExpr))
 		return compile_opexpr(p, (OpExpr *) node);
+	if (IsA(node, FuncExpr))
+		return compile_intersects(p, (FuncExpr *) node);
 	if (IsA(node, ScalarArrayOpExpr))
 		return compile_saop(p, (ScalarArrayOpExpr *) node);
 	if (IsA(node, NullTest))
@@ -675,9 +702,11 @@ atom_may_match(Atom *a, VpqStatFn stat, VpqBloomFn bloom, void *arg, int64 rows)
 		return s == NULL || s->nulls != 0;
 	if (a->strategy == ATOM_NOTNULL)
 		return s == NULL || s->nulls < 0 || s->nulls < rows;
+	if (a->strategy == ATOM_GEO_INTERSECTS && (!s || !s->geo_checked))
+		return true;
 	if (a->isnull || (s && s->nulls >= rows))
 		return false;
-	if (a->strategy == ATOM_GEO_OVERLAPS)
+	if (a->strategy == ATOM_GEO_OVERLAPS || a->strategy == ATOM_GEO_INTERSECTS)
 		return s == NULL || !s->has_box || vpq_geo_boxes_overlap(s->box, a->box);
 	for (int i = 0; i < a->nvalues; i++)
 	{

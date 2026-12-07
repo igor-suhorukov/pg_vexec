@@ -202,9 +202,9 @@ typedef struct SrcState
 	VpqPruner  *cut_pruner;		/* the spec's quals alone, as every participant's */
 	SrcPart    *parts;
 	int			nparts;
-	/* PQ14: per spec column, its chunk's text found UTF-8 whole before; its rows checked in order, -1 not */
+	/* Per column: known UTF-8 text, and contiguous validated text or geometry rows. */
 	bool	   *text_known;
-	int64	   *text_next;
+	int64	   *checked_next;
 } SrcState;
 
 static uint64 null_row = 0;		/* a constant's validity: its one value NULL */
@@ -224,14 +224,14 @@ src_supports(Relation rel, AttrNumber attnum)
 }
 
 static bool text_kind(VpqKind kind);
-static void mark_text(SrcState *st);
+static void mark_checked_columns(SrcState *st);
 
 static void
 release_unit(SrcState *st)
 {
 	/* PQ14: not as the scan is cleaned up, an error's perhaps */
 	if (!st->ended)
-		mark_text(st);
+		mark_checked_columns(st);
 	if (st->stream)
 		vpq_stream_close(st->stream);
 	st->stream = NULL;
@@ -323,7 +323,7 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 	st->want = palloc(Max(st->ncols, 1));
 	st->col_step = palloc0(sizeof(int) * Max(st->ncols, 1));
 	st->text_known = palloc0(sizeof(bool) * Max(st->ncols, 1));
-	st->text_next = palloc0(sizeof(int64) * Max(st->ncols, 1));
+	st->checked_next = palloc0(sizeof(int64) * Max(st->ncols, 1));
 	for (int i = 0; i < st->ncols; i++)
 	{
 		st->attnums[i] = spec->attnums[i];
@@ -773,7 +773,7 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi, bool indexed)
 	{
 		VpqReadCol *rc = &st->rcols[i];
 
-		st->text_next[i] = 0;
+		st->checked_next[i] = 0;
 		st->text_known[i] = vpq_enable_text_marks && !rc->own && rc->fcol >= 0 && text_kind(rc->col->kind) &&
 			vpq_file_text_checked(st->handle, ref->rg, rc->fcol);
 	}
@@ -907,6 +907,11 @@ make_parts(SrcState *st)
 	if (!vpq_enable_row_ranges || !vpq_scan_is_parallel(st->scan) || max_parallel_workers_per_gather < 1 ||
 		!vpq_pruner_active(st->cut_pruner) || vpq_device_may_read())
 		return;
+	/* Geometry and covering validation can advance between workers. Use
+	 * the same whole-group work items everywhere and prune after claiming. */
+	for (int i = 0; i < st->t->natts; i++)
+		if (st->t->cols[i].geo == VPQ_GEO_GEOMETRY && vpq_pruner_uses_column(st->cut_pruner, i + 1))
+			return;
 	keep = palloc0(sizeof(bool) * Max(st->listing->nunits, 1));
 	for (int u = 0; u < st->listing->nunits; u++)
 	{
@@ -1309,29 +1314,23 @@ text_known(SrcState *st, int i)
 
 /* PQ14: column i's rows [upos, upos + n) of the unit checked -- counted on where they follow those before */
 static void
-text_checked(SrcState *st, int i, int64 upos, int n)
+rows_checked(SrcState *st, int i, int64 upos, int n)
 {
-	if (st->text_next[i] == upos)
-		st->text_next[i] = upos + n;
-	else if (st->text_next[i] < upos)
-		st->text_next[i] = -1;
+	if (st->checked_next[i] == upos)
+		st->checked_next[i] = upos + n;
+	else if (st->checked_next[i] < upos)
+		st->checked_next[i] = -1;
 }
 
-/*
- * PQ14: the unit's chunks of another writer's text whose every value was
- * checked, in order -- the unit its row group whole -- marked so in the
- * file's facts in the shared footer cache, for each later reader to pass
- * their check over.  The check of a value a time took 17% of ClickBench's
- * Q20 and Q22 at 100M rows on the CPU after PQ9, and found the same bytes
- * whole at every query.
- */
+/* Record successful validation only after reading every physical row of
+ * the group. A partial range or a sparsely decoded batch cannot qualify. */
 static void
-mark_text(SrcState *st)
+mark_checked_columns(SrcState *st)
 {
 	VpqUnitRef *ref;
 	VpqFileEntry *f;
 
-	if (!vpq_enable_text_marks || st->unit < 0 || st->lo != 0 || st->rows <= 0)
+	if (st->unit < 0 || st->lo != 0 || st->rows <= 0)
 		return;
 	ref = &st->listing->units[st->unit];
 	f = &st->listing->files[ref->file];
@@ -1339,10 +1338,19 @@ mark_text(SrcState *st)
 		return;
 	for (int i = 0; i < st->ncols; i++)
 	{
+		VpqReadCol *rc = &st->rcols[i];
 		uint8		byte;
 		int64		at;
 
-		if (st->text_known[i] || st->text_next[i] != st->rows)
+		if (st->checked_next[i] != st->rows)
+			continue;
+		if (rc->mode == VPQ_RM_RECV && rc->col->geo == VPQ_GEO_GEOMETRY)
+		{
+			if (f->mtime >= 0 && vpq_footers_enabled())
+				vpq_geo_mark(f, ref->rg, rc);
+			continue;
+		}
+		if (!vpq_enable_text_marks || st->text_known[i])
 			continue;
 		at = vpq_file_text_mark(st->handle, ref->rg, st->rcols[i].fcol, &byte);
 		if (at >= 0 && vpq_footers_set_byte(f->path, f->size, f->mtime, (Size) at, (char) byte))
@@ -1378,7 +1386,7 @@ strings_as_they_lie(SrcState *st, int i, VpqReadCol *rc, const vpq_array *a, int
 		text_whole((const char *) a->data, (const int32 *) a->values + a->offset + pos, NULL, n))
 	{
 		vpq_scan_stats.text_batches++;
-		text_checked(st, i, upos, n);
+		rows_checked(st, i, upos, n);
 		return true;
 	}
 	for (int k = 0; k < n; k++)
@@ -1392,7 +1400,7 @@ strings_as_they_lie(SrcState *st, int i, VpqReadCol *rc, const vpq_array *a, int
 		(void) pg_verify_mbstr(PG_UTF8, bytes, len, false);
 	}
 	vpq_scan_stats.text_values += n;
-	text_checked(st, i, upos, n);
+	rows_checked(st, i, upos, n);
 	return true;
 }
 
@@ -1755,7 +1763,7 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 							(void) pg_verify_mbstr(PG_UTF8, data + off[k], off[k + 1] - off[k], false);
 						vpq_scan_stats.text_values += n;
 					}
-					text_checked(st, i, upos, n);
+					rows_checked(st, i, upos, n);
 				}
 				set_shape(vc, VEXEC_OFFSETS, 0, 0);
 				vc->values = off;
@@ -1771,6 +1779,8 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 			break;
 		default:
 			generic_column(st, out, vc, rc, a, pos, n);
+			if (rc->mode == VPQ_RM_RECV && col->geo == VPQ_GEO_GEOMETRY && col->typmod >= 0)
+				rows_checked(st, i, upos, n);
 			break;
 	}
 	if (text_kind(col->kind))
@@ -1949,7 +1959,7 @@ src_next_rest(void *arg, VexecSourceBatch *batch, int step, const uint64 *select
 				/* A sparse batch cannot certify every string in the physical chunk. */
 				for (int i = 0; i < st->ncols; i++)
 					if (st->col_step[i] == step)
-						st->text_next[i] = -1;
+						st->checked_next[i] = -1;
 			}
 		}
 		if (out->rest[step] == NULL && !indexed_step(st, step))

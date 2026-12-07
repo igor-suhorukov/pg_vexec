@@ -805,7 +805,7 @@ ensure_stats(VpqTable *t, VpqFileEntry *f, AttrNumber attnum)
 				}
 				/* PQ18: a geometry column's bounds, for && (geo.c) */
 				if (col->geo == VPQ_GEO_GEOMETRY)
-					vpq_geo_stats(h, fcol, f->nunits, &f->stats[attnum - 1], t->natts);
+					vpq_geo_stats(h, fcol, f, col, &f->stats[attnum - 1], t->natts);
 			}
 		}
 		PG_FINALLY();

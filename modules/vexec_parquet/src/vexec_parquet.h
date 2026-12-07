@@ -264,6 +264,7 @@ typedef struct VpqStat
 	Datum		min;			/* of the column's base type; bytewise: its bytes as bytea */
 	Datum		max;
 	bool		has_box;		/* PQ18: a geometry column's X and Y bounds (geo.c) */
+	bool		geo_checked;	/* every WKB passed this column's typed receive */
 	double		box[4];			/* xmin, xmax, ymin, ymax */
 } VpqStat;
 
@@ -470,7 +471,9 @@ extern int	vpq_geo_type(Oid typid);
 extern void vpq_geo_facts(vpq_file *file, int fcol, const char *name, VpqGeoFacts *g);
 extern void vpq_geo_read_setup(VpqReadCol *rc, vpq_file *file, const char *fname);
 extern int	vpq_geo_wkb_with_srid(const char *wkb, int len, int32 srid, char *out);
-extern void vpq_geo_stats(vpq_file *file, int fcol, int nunits, VpqStat *stats, int stride);
+extern void vpq_geo_stats(vpq_file *file, int fcol, VpqFileEntry *f, VpqColumn *col, VpqStat *stats, int stride);
+extern void vpq_geo_mark(VpqFileEntry *f, int rg, VpqReadCol *rc);
+extern bool vpq_geo_intersects_literal(Oid funcid, VpqColumn *col, Datum literal);
 extern bool vpq_geo_overlaps_func(Oid funcid);
 extern bool vpq_geo_const_box(Datum geom, Oid geomtype, double box[4]);
 extern bool vpq_geo_boxes_overlap(const double a[4], const double b[4]);

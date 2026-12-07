@@ -348,6 +348,13 @@ footer for them.  For `geometry`:
   Otherwise a row-level covering scan retains unknown or wrapped boxes for
   PostGIS. If a full scan verifies every box against the footer extrema, later
   scans in the same backend can use those extrema while the footer is cached.
+- `ST_Intersects(g, literal)` and `ST_Intersects(literal, g)` can skip
+  disjoint row groups when the geometry column and literal have the same
+  positive SRID. A full vectorized read of a group's geometry column checks
+  every WKB against its declared type and records that fact in the shared
+  footer cache. Subsequent scans can prune that group while the entry is
+  cached. Surviving rows still run the original predicate, including holes
+  and boundaries.
 - `vexec_parquet.columns()` and `column_list()` declare such a column
   `geometry`, of GeoParquet's `geometry_types` and the SRID where they are
   known, wherever PostGIS is installed; `bytea` for spherical edges.

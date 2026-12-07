@@ -49,6 +49,7 @@
 #include "catalog/pg_type.h"
 #include "commands/extension.h"
 #include "mb/pg_wchar.h"
+#include "miscadmin.h"
 #include "nodes/miscnodes.h"
 #include "nodes/value.h"
 #include "parser/parse_func.h"
@@ -126,6 +127,22 @@ typmod_srid(int32 typmod)
 	if (!OidIsValid(f))
 		return 0;
 	return DatumGetInt32(OidFunctionCall1(f, Int32GetDatum(typmod)));
+}
+
+/* A planar intersection whose SQL operands have the same known SRID. */
+bool
+vpq_geo_intersects_literal(Oid funcid, VpqColumn *col, Datum literal)
+{
+	Oid types[2] = {col->typid, col->typid};
+	Oid get_srid;
+	int32 srid;
+
+	if (col->typmod < 0 || funcid != postgis_function("st_intersects", 2, types))
+		return false;
+	srid = typmod_srid(col->typmod);
+	get_srid = postgis_function("st_srid", 1, types);
+	return srid > 0 && OidIsValid(get_srid) &&
+		DatumGetInt32(OidFunctionCall1(get_srid, literal)) == srid;
 }
 
 /* Whether a function is PostGIS's geometry_overlaps(geometry, geometry): the operator && */
@@ -674,28 +691,64 @@ vpq_geo_wkb_with_srid(const char *wkb, int len, int32 srid, char *out)
 	return len + 4;
 }
 
+/* External WKB can carry its own SRID or fail PostGIS's receive function.
+ * Associate completed reads with the physical field and the SQL declaration
+ * under the same immutable file identity as the ordinary footer cache. */
+static char *
+geo_mark_key(VpqFileEntry *f, int fcol, VpqColumn *col)
+{
+	return psprintf("\x01geo %u %d %u %d %d %s", MyDatabaseId, fcol, col->typid,
+					col->typmod, col->notnull, f->path);
+}
+
+void
+vpq_geo_mark(VpqFileEntry *f, int rg, VpqReadCol *rc)
+{
+	char *key = geo_mark_key(f, rc->fcol, rc->col);
+
+	if (!vpq_footers_set_byte(key, f->size, f->mtime, rg, 1))
+	{
+		char *marks = palloc0(f->nunits);
+
+		vpq_footers_put(key, f->size, f->mtime, marks, f->nunits);
+		vpq_footers_set_byte(key, f->size, f->mtime, rg, 1);
+		pfree(marks);
+	}
+	pfree(key);
+}
+
 /*
  * A geometry column's bounds in each of a file's units (PQ18), into
  * stats[unit * stride]: its column chunk's GeospatialStatistics, else
  * its covering column statistics, else the file's bbox; none for spherical edges
  */
 void
-vpq_geo_stats(vpq_file *file, int fcol, int nunits, VpqStat *stats, int stride)
+vpq_geo_stats(vpq_file *file, int fcol, VpqFileEntry *f, VpqColumn *col, VpqStat *stats, int stride)
 {
 	const char *name;
 	int			field_id;
 	vpq_type	type;
 	bool		nullable;
 	VpqGeoFacts g;
+	char	   *marks = NULL;
+	Size		len = 0;
 
 	(void) vpq_file_column(file, fcol, &name, &field_id, &type, &nullable);
 	vpq_geo_facts(file, fcol, name, &g);
 	if (!g.geo || g.spherical)
 		return;
-	for (int u = 0; u < nunits; u++)
+	if (col->typmod >= 0 && g.wkb && f->mtime >= 0 && vpq_footers_enabled())
+	{
+		char *key = geo_mark_key(f, fcol, col);
+
+		marks = vpq_footers_get(key, f->size, f->mtime, &len);
+		pfree(key);
+	}
+	for (int u = 0; u < f->nunits; u++)
 	{
 		VpqStat    *s = &stats[(Size) u * stride];
 
+		s->geo_checked = marks && len == f->nunits && marks[u] == 1;
 		if (vpq_file_column_geo_bounds(file, u, fcol, &s->box[0], &s->box[1], &s->box[2], &s->box[3]))
 			s->has_box = true;
 		else if (g.wkb && g.cover[0][0])
@@ -714,6 +767,8 @@ vpq_geo_stats(vpq_file *file, int fcol, int nunits, VpqStat *stats, int stride)
 			s->has_box = true;
 		}
 	}
+	if (marks)
+		pfree(marks);
 }
 
 /*
