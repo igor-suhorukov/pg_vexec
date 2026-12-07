@@ -44,6 +44,7 @@
 #include "source/source.h"
 
 #define LEAF_ROWS 8
+#define HIT_BATCH 64
 
 typedef struct SpatialRow
 {
@@ -71,13 +72,18 @@ typedef struct SpatialState
 	AttrNumber	probe_key,
 				build_key;
 	TupleTableSlot *probe,
-			   *build;
+			   *build,
+			   *keys;
+	int			build_key_index;
 	MemoryContext tuples;
 	BufFile	   *spill;
 	uint64		spilled_rows;
 	SpatialRow *rows;
 	VexecBox2D *tree;
-	int		   *hits;
+	int			hits[HIT_BATCH];
+	int			walk_node, leaf_offset;
+	VexecBox2D	probe_box;
+	uint64		candidate_batches, candidates, tuples_formed;
 	int			capacity,
 				nrows,
 				leaves;
@@ -187,13 +193,13 @@ static const CustomPathMethods spatial_path = {
 	.CustomName = "SpatialBoxJoin",.PlanCustomPath = spatial_plan
 };
 
-/* Half the budget holds the box index and hit array. A payload that
+/* Half the budget holds the rows and box index. A payload that
  * exceeds the remaining budget is fetched by file position on a hit. */
 static int
 block_capacity(void)
 {
 	return Min(65536, (int64) work_mem * 512 /
-			   (sizeof(SpatialRow) + sizeof(VexecBox2D) + sizeof(int)));
+			   (sizeof(SpatialRow) + sizeof(VexecBox2D)));
 }
 
 static bool
@@ -764,24 +770,50 @@ pack_tree(SpatialState *s)
 		s->tree[i] = box_union(s->tree[2 * i], s->tree[2 * i + 1]);
 }
 
+/* Traverse left to right and suspend at a leaf when the candidate buffer
+ * fills. Exact checks consume these positions only as the parent asks for
+ * matches, including when LIMIT stops partway through the batch. */
 static void
-search_tree(SpatialState *s, int node, const VexecBox2D *box)
+next_candidates(SpatialState *s)
 {
-	if (!overlaps(&s->tree[node], box))
-		return;
-	if (node < s->leaves)
-	{
-		search_tree(s, 2 * node, box);
-		search_tree(s, 2 * node + 1, box);
-	}
-	else
-	{
-		int			first = (node - s->leaves) * LEAF_ROWS;
+	int node = s->walk_node;
 
-		for (int i = first; i < Min(first + LEAF_ROWS, s->nrows); i++)
-			if (overlaps(&s->rows[i].box, box))
-				s->hits[s->nhits++] = i;
+	s->next_hit = s->nhits = 0;
+	while (node)
+	{
+		if (s->leaf_offset || overlaps(&s->tree[node], &s->probe_box))
+		{
+			int first;
+
+			if (node < s->leaves)
+			{
+				node *= 2;
+				continue;
+			}
+			first = (node - s->leaves) * LEAF_ROWS;
+			while (s->leaf_offset < LEAF_ROWS && first + s->leaf_offset < s->nrows)
+			{
+				int i = first + s->leaf_offset++;
+
+				if (overlaps(&s->rows[i].box, &s->probe_box))
+				{
+					s->hits[s->nhits++] = i;
+					if (s->nhits == HIT_BATCH)
+						goto done;
+				}
+			}
+			s->leaf_offset = 0;
+		}
+		/* Advance to the next right sibling, ascending past finished subtrees. */
+		while (node & 1)
+			node >>= 1;
+		if (node)
+			node++;
 	}
+done:
+	s->walk_node = node;
+	s->candidate_batches += s->nhits > 0;
+	s->candidates += s->nhits;
 }
 
 /* Keep retained geometry and edge indexes for this build block only. */
@@ -818,7 +850,7 @@ load_block(SpatialState *s)
 {
 	ExprContext *ec = s->css.ss.ps.ps_ExprContext;
 	int64		budget = (int64) work_mem * 1024 -
-		s->capacity * (sizeof(SpatialRow) + sizeof(int) + sizeof(VexecBox2D));
+		s->capacity * (sizeof(SpatialRow) + sizeof(VexecBox2D));
 	int64		bytes = 0;
 
 	ExecClearTuple(s->build);
@@ -923,18 +955,16 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 		max_leaves *= 2;
 	s->tree = palloc(sizeof(VexecBox2D) * 2 * max_leaves);
 	s->rows = palloc(sizeof(SpatialRow) * s->capacity);
-	s->hits = palloc(sizeof(int) * s->capacity);
+	s->keys = ExecInitExtraTupleSlot(estate, css->ss.ss_ScanTupleSlot->tts_tupleDescriptor, &TTSOpsVirtual);
+	memset(s->keys->tts_isnull, true, s->keys->tts_tupleDescriptor->natts * sizeof(bool));
+	s->build_key_index = ExecGetResultType(outerPlanState(css))->natts + s->build_key - 1;
+	ExecStoreVirtualTuple(s->keys);
 	s->tuples = AllocSetContextCreate(CurrentMemoryContext, "spatial join tuples", ALLOCSET_DEFAULT_SIZES);
 }
 
-static TupleTableSlot *
-spatial_tuple(SpatialState *s, SpatialRow *row, TupleTableSlot *probe)
+static void
+load_build_tuple(SpatialState *s, SpatialRow *row)
 {
-	CustomScanState *css = &s->css;
-	TupleTableSlot *scan = css->ss.ss_ScanTupleSlot;
-	ExprContext *ec = css->ss.ps.ps_ExprContext;
-	int nprobe = ExecGetResultType(outerPlanState(css))->natts;
-
 	if (row->tuple)
 		ExecStoreMinimalTuple(row->tuple, s->build, false);
 	else
@@ -948,6 +978,17 @@ spatial_tuple(SpatialState *s, SpatialRow *row, TupleTableSlot *probe)
 		BufFileReadExact(s->spill, tuple, row->len);
 		ExecStoreMinimalTuple(tuple, s->build, true);
 	}
+}
+
+static TupleTableSlot *
+spatial_tuple(SpatialState *s, TupleTableSlot *probe)
+{
+	CustomScanState *css = &s->css;
+	TupleTableSlot *scan = css->ss.ss_ScanTupleSlot;
+	ExprContext *ec = css->ss.ps.ps_ExprContext;
+	int nprobe = ExecGetResultType(outerPlanState(css))->natts;
+
+	s->tuples_formed++;
 	if (probe)
 		slot_getallattrs(probe);
 	slot_getallattrs(s->build);
@@ -1004,9 +1045,15 @@ spatial_exec(CustomScanState *css)
 						continue;
 				}
 			}
-			scan = spatial_tuple(s, row, s->probe);
+			if (!decided || !s->anti)
+				load_build_tuple(s, row);
 			if (!decided)
 			{
+				TupleTableSlot *keys = s->keys;
+				int k = s->build_key_index;
+
+				keys->tts_values[k] = slot_getattr(s->build, s->build_key, &keys->tts_isnull[k]);
+				ec->ecxt_scantuple = keys;
 				s->exact_tests++;
 				match = ExecQual(css->ss.ps.qual, ec);
 			}
@@ -1018,8 +1065,16 @@ spatial_exec(CustomScanState *css)
 					s->remaining--;
 				}
 				else
+				{
+					scan = spatial_tuple(s, s->probe);
 					return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo) : scan;
+				}
 			}
+			continue;
+		}
+		if (s->walk_node)
+		{
+			next_candidates(s);
 			continue;
 		}
 		if (s->emitting)
@@ -1030,7 +1085,8 @@ spatial_exec(CustomScanState *css)
 
 				if (row->matched)
 					continue;
-				scan = spatial_tuple(s, row, NULL);
+				load_build_tuple(s, row);
+				scan = spatial_tuple(s, NULL);
 				return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo) : scan;
 			}
 			s->emitting = false;
@@ -1060,7 +1116,10 @@ spatial_exec(CustomScanState *css)
 				box.xmax = nextafter(box.xmax + s->probe_radius, INFINITY);
 				box.ymax = nextafter(box.ymax + s->probe_radius, INFINITY);
 			}
-			search_tree(s, 1, &box);
+			s->probe_box = box;
+			s->walk_node = 1;
+			s->keys->tts_values[s->probe_key - 1] = slot_getattr(s->probe, s->probe_key,
+				&s->keys->tts_isnull[s->probe_key - 1]);
 		}
 	}
 }
@@ -1071,7 +1130,7 @@ spatial_rescan(CustomScanState *css)
 	SpatialState *s = (SpatialState *) css;
 
 	s->emitting = s->block_ready = s->probed = s->build_done = false;
-	s->next_hit = s->nhits = 0;
+	s->next_hit = s->nhits = s->walk_node = s->leaf_offset = 0;
 	if (!outerPlanState(css)->chgParam)
 		ExecReScan(outerPlanState(css));
 	if (!innerPlanState(css)->chgParam)
@@ -1101,6 +1160,9 @@ spatial_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	if (es->analyze)
 	{
 		ExplainPropertyUInteger("Build Blocks", NULL, s->blocks_built, es);
+		ExplainPropertyUInteger("Box Candidates", NULL, s->candidates, es);
+		ExplainPropertyUInteger("Candidate Batches", NULL, s->candidate_batches, es);
+		ExplainPropertyUInteger("Joined Tuples Formed", NULL, s->tuples_formed, es);
 		ExplainPropertyUInteger("Spilled Rows", NULL, s->spilled_rows, es);
 		if (s->prepared_tests)
 			ExplainPropertyUInteger("Prepared Predicate Tests", NULL, s->prepared_tests, es);

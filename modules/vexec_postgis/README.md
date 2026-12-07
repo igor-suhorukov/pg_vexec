@@ -68,7 +68,10 @@ PostgreSQL evaluates the guard first. It retains both SQL predicates. For
 example, `geometry(LineString,4326)` can join to `geometry(Geometry,4326)`.
 The planner costs both input orientations alongside its usual paths. Use
 `EXPLAIN (ANALYZE, BUFFERS)` to see the chosen plan. A spatial join reports
-its build blocks, spilled rows, and exact predicate tests.
+its build blocks, spilled rows, and exact predicate tests. The tree returns
+candidate positions in batches of up to 64. Only matches form joined tuples.
+Compare `Box Candidates` and `Joined Tuples Formed` in EXPLAIN ANALYZE to
+see how many candidate pairs avoided copying the projected attributes.
 
 `SpatialBoxJoin` also supports inner joins and `NOT EXISTS` with these
 PostGIS predicates on columns declaring the same positive SRID.

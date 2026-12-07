@@ -380,3 +380,25 @@ generic_radius
 f
 (1 row)
 DEALLOCATE radius_join;
+-- More than one candidate batch per probe. Most lines lie inside a hole.
+CREATE TEMP TABLE rings (g geometry(Polygon,4326));
+CREATE TEMP TABLE lines (g geometry(LineString,4326));
+INSERT INTO rings SELECT g FROM areas CROSS JOIN generate_series(1,130) WHERE id=0;
+INSERT INTO lines SELECT ST_SetSRID(ST_MakeLine(ST_Point(3,3),
+  ST_Point(CASE WHEN i%10=0 THEN 8 ELSE 4 END,4)),4326) FROM generate_series(1,150) i;
+ANALYZE rings;
+ANALYZE lines;
+CREATE FUNCTION pg_temp.batched_join(OUT batched boolean, OUT late boolean)
+LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+    SELECT * FROM lines l JOIN rings r ON ST_Intersects(l.g,r.g)' INTO p;
+  p := jsonb_path_query_first(p,'$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin")');
+  batched := (p->>'Box Candidates')::int = 19500 AND (p->>'Candidate Batches')::int > 150;
+  late := (p->>'Exact Predicate Tests')::int = 19500 AND (p->>'Joined Tuples Formed')::int = 1950;
+END $$;
+SELECT * FROM pg_temp.batched_join();
+batched|late
+t|t
+(1 row)
