@@ -52,10 +52,12 @@
 
 #include <math.h>
 
+#include "access/stratnum.h"
 #include "access/table.h"
 #include "access/transam.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_namespace.h"
+#include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_type.h"
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
@@ -2566,17 +2568,19 @@ bitmap_stage(PlannerInfo *root, RelOptInfo *rel, Path *input, PathTarget *target
 
 /* Bounds enforced by the input relation, shared by all partial and final
  * states. Statistics and individual arms of a disjunction cannot prove them. */
-static List *
-int4_distinct_range(RelOptInfo *rel, const Aggref *agg)
+static bool
+integer_key_range(RelOptInfo *rel, Expr *key, int maxwidth, int64 *lower, int *width)
 {
-	Expr	   *key = linitial_node(TargetEntry, agg->args)->expr;
-	int64		lo = PG_INT32_MIN;
-	int64		hi = PG_INT32_MAX;
+	Oid			type = exprType((Node *) key);
+	int128		lo;
+	int128		hi;
 	ListCell   *lc;
 
-	if (rel->reloptkind != RELOPT_BASEREL || !IsA(key, Var) ||
-		((Var *) key)->varno != rel->relid)
-		return NIL;
+	if (rel->reloptkind != RELOPT_BASEREL || !IsA(key, Var) || ((Var *) key)->varno != rel->relid ||
+		(type != INT2OID && type != INT4OID && type != INT8OID))
+		return false;
+	lo = type == INT2OID ? PG_INT16_MIN : type == INT4OID ? PG_INT32_MIN : PG_INT64_MIN;
+	hi = type == INT2OID ? PG_INT16_MAX : type == INT4OID ? PG_INT32_MAX : PG_INT64_MAX;
 	foreach(lc, rel->baserestrictinfo)
 	{
 		Expr	   *clause = lfirst_node(RestrictInfo, lc)->clause;
@@ -2584,7 +2588,7 @@ int4_distinct_range(RelOptInfo *rel, const Aggref *agg)
 		Node	   *left;
 		Node	   *right;
 		Oid			opno;
-		int64		v;
+		int128		v;
 
 		if (!IsA(clause, OpExpr))
 			continue;
@@ -2601,32 +2605,82 @@ int4_distinct_range(RelOptInfo *rel, const Aggref *agg)
 			opno = get_commutator(opno);
 		}
 		if (!OidIsValid(opno) || !equal(left, key) || !IsA(right, Const) ||
-			((Const *) right)->constisnull || ((Const *) right)->consttype != INT4OID)
+			((Const *) right)->constisnull)
 			continue;
-		v = DatumGetInt32(((Const *) right)->constvalue);
-		switch (get_opcode(opno))
+		switch (((Const *) right)->consttype)
 		{
-			case F_INT4EQ:
+			case INT2OID:
+				v = DatumGetInt16(((Const *) right)->constvalue);
+				break;
+			case INT4OID:
+				v = DatumGetInt32(((Const *) right)->constvalue);
+				break;
+			case INT8OID:
+				v = DatumGetInt64(((Const *) right)->constvalue);
+				break;
+			default:
+				continue;
+		}
+		switch (get_op_opfamily_strategy(opno, INTEGER_BTREE_FAM_OID))
+		{
+			case BTEqualStrategyNumber:
 				lo = Max(lo, v);
 				hi = Min(hi, v);
 				break;
-			case F_INT4GE:
+			case BTGreaterEqualStrategyNumber:
 				lo = Max(lo, v);
 				break;
-			case F_INT4GT:
+			case BTGreaterStrategyNumber:
 				lo = Max(lo, v + 1);
 				break;
-			case F_INT4LE:
+			case BTLessEqualStrategyNumber:
 				hi = Min(hi, v);
 				break;
-			case F_INT4LT:
+			case BTLessStrategyNumber:
 				hi = Min(hi, v - 1);
 				break;
 		}
 	}
-	if (lo > hi || hi - lo >= VEXEC_INT2_BITMAP_BYTES * 8)
+	if (lo > hi || hi - lo >= maxwidth)
+		return false;
+	*lower = (int64) lo;
+	*width = (int) (hi - lo + 1);
+	return true;
+}
+
+static List *
+int4_distinct_range(RelOptInfo *rel, const Aggref *agg)
+{
+	int64		lo;
+	int			width;
+
+	if (!integer_key_range(rel, linitial_node(TargetEntry, agg->args)->expr,
+						   VEXEC_INT2_BITMAP_BYTES * 8, &lo, &width))
 		return NIL;
-	return list_make2_int((int32) lo, (int) (hi - lo + 1));
+	return list_make2_int((int32) lo, width);
+}
+
+/* Each dimension retains slot zero for NULL, as in array_slot(). */
+static List *
+group_key_ranges(RelOptInfo *input, List *keys)
+{
+	List	   *ranges = NIL;
+	int			remaining = VEXEC_AGG_ARRAY_SLOTS;
+	ListCell   *lc;
+
+	foreach(lc, keys)
+	{
+		int64		lo;
+		int			width;
+		Const	   *minimum;
+
+		if (!integer_key_range(input, lfirst(lc), remaining - 1, &lo, &width))
+			return NIL;
+		remaining /= width + 1;
+		minimum = makeConst(INT8OID, -1, InvalidOid, sizeof(int64), Int64GetDatum(lo), false, FLOAT8PASSBYVAL);
+		ranges = lappend(ranges, list_make2(minimum, makeInteger(width)));
+	}
+	return ranges;
 }
 
 static List *
@@ -3938,6 +3992,10 @@ plan_vecagg(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 		plan.outkind = lappend_int(plan.outkind, VEXEC_AGGCOL_KEY);
 		plan.outsrc = lappend_int(plan.outsrc, foreach_current_index(lc));
 	}
+
+	if (plan.strategy == AGG_HASHED && list_length(as.groupexprs) > 1)
+		plan.group_ranges = group_key_ranges(((Path *) linitial(best_path->custom_paths))->parent,
+											 as.groupexprs);
 
 	/* the aggregates and the first row's columns the output reads */
 	scan_upper((Node *) target->exprs, &as);

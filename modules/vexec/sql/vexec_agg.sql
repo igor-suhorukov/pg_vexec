@@ -1161,6 +1161,29 @@ BEGIN
   THEN RAISE EXCEPTION 'outlier lost a group'; END IF;
 END $$;
 ROLLBACK;
+-- Later batches introduce new regions inside the proven composite domain.
+BEGIN;
+SET LOCAL max_parallel_workers_per_gather=0;
+CREATE TEMP TABLE bounded_groups(region bigint, status smallint) USING vexec_test_am;
+INSERT INTO bounded_groups SELECT 9223372036854775800::bigint + i/8192, (i%8)::smallint
+  FROM generate_series(0,65535) i;
+DO $$
+DECLARE p jsonb;
+  q text := 'SELECT region,status,count(*) FROM bounded_groups
+    WHERE region BETWEEN 9223372036854775800 AND 9223372036854775807
+      AND -1 < status AND status <= 7 GROUP BY region,status';
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE 'CREATE TEMP TABLE bounded_ref AS ' || q;
+  SET LOCAL vexec.mode=force;
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) ' || q INTO p;
+  IF NOT jsonb_path_exists(p, '$.**."Group Table" ? (@ == "array of 81 slots")') THEN
+    RAISE EXCEPTION 'expected a bounded multi-key array'; END IF;
+  EXECUTE 'CREATE TEMP TABLE bounded_got AS ' || q;
+  IF EXISTS ((TABLE bounded_got EXCEPT ALL TABLE bounded_ref) UNION ALL
+             (TABLE bounded_ref EXCEPT ALL TABLE bounded_got)) THEN RAISE EXCEPTION 'bounded groups differ'; END IF;
+END $$;
+ROLLBACK;
 -- A bounded frame crosses input batches and restarts at NULL-safe partition boundaries.
 BEGIN;
 CREATE TEMP TABLE sliding_input AS SELECT i, i/3200 AS g, nullif(i%13,0) AS x FROM generate_series(1,12000)i;

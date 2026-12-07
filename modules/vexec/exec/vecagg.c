@@ -257,9 +257,6 @@ typedef struct VexecAggPartition
 
 struct AggDevice;
 
-/* X5: the most slots an array of groups has, Velox's 2M (velox/exec/HashTable.h) */
-#define VEXEC_AGG_ARRAY_SLOTS		(1 << 21)
-
 /* C2: the bytes a first stage's table freezes at, ClickHouse's 4 MiB */
 #define VEXEC_AGG_FREEZE_BYTES		((Size) 4 * 1024 * 1024)
 
@@ -461,6 +458,7 @@ struct VexecAggState
 	 * X5: the array mode (above): the table an array of groups, a slot for
 	 * each combination of the keys' values in their ranges, NULL's first
 	 */
+	List	   *group_ranges;	/* proven lower bound and width per dimension */
 	bool		array_ok;		/* every key an integer's bits */
 	bool		array_decided;	/* for the current table */
 	bool		array_mode;
@@ -777,8 +775,10 @@ vexec_agg_plan_encode(const VexecAggPlan *plan)
 	head = lappend(head, makeInteger(plan->device ? 1 : 0));
 	head = lappend(head, plan->whole_cols);
 	head = lappend(head, makeFloat(psprintf("%.1f", plan->group_bytes)));
-	if (plan->bitmap_range)
+	if (plan->bitmap_range || plan->group_ranges)
 		head = lappend(head, plan->bitmap_range);
+	if (plan->group_ranges)
+		head = lappend(head, plan->group_ranges);
 	return list_make5(head, list_make3(plan->keycols, plan->eqops, plan->collations),
 					  list_make2(plan->outkind, plan->outsrc),
 					  plan->aggrefs,
@@ -807,6 +807,7 @@ vexec_agg_plan_decode(CustomScan *cscan, VexecAggPlan *plan)
 	plan->whole_cols = list_length(head) > 6 ? (List *) list_nth(head, 6) : NIL;
 	plan->group_bytes = list_length(head) > 7 ? floatVal(list_nth(head, 7)) : 0;
 	plan->bitmap_range = list_length(head) > 8 ? list_nth(head, 8) : NIL;
+	plan->group_ranges = list_length(head) > 9 ? list_nth(head, 9) : NIL;
 	plan->keycols = linitial(keys);
 	plan->eqops = lsecond(keys);
 	plan->collations = lthird(keys);
@@ -2328,6 +2329,32 @@ array_slot(VexecAggState *s, const VexecAggProbe *p, int64 *slot)
 	return true;
 }
 
+/* The planner bounded the product of these dimensions by VEXEC_AGG_ARRAY_SLOTS. */
+static int64
+bounded_array_slots(VexecAggState *s)
+{
+	int64		slots = 1;
+	ListCell   *lc;
+
+	if (!s->group_ranges)
+		return 0;
+	foreach(lc, s->group_ranges)
+	{
+		List	   *range = lfirst(lc);
+		int			k = foreach_current_index(lc);
+		int			width = intVal(lsecond(range));
+
+		s->alo[k] = DatumGetInt64(linitial_node(Const, range)->constvalue);
+		s->ahi[k] = s->alo[k] + (width - 1);
+		s->awidth[k] = width + 1;
+		slots *= s->awidth[k];
+	}
+	if (slots > Max(4096.0, 8 * s->numgroups) ||
+		table_memory(s) + slots * sizeof(char *) > s->memlimit)
+		return 0;
+	return slots;
+}
+
 /*
  * Whether the empty table becomes an array, by the keys of its first batch,
  * as Velox's VectorHasher chooses (velox/exec/HashTable.cpp, decideHashMode):
@@ -2335,18 +2362,12 @@ array_slot(VexecAggState *s, const VexecAggProbe *p, int64 *slot)
  * NULL, multiplied, no more than VEXEC_AGG_ARRAY_SLOTS -- else the range
  * alone.  The array is in the table's memory.
  */
-static void
-array_decide(VexecAggState *s, int nlist)
+static int64
+sample_array_slots(VexecAggState *s, int nlist)
 {
-	int128		total = 1;
+	int128		total;
 	int			k;
 
-	s->array_decided = true;
-	if (nlist == 0)
-	{
-		s->array_decided = false;	/* the next batch decides */
-		return;
-	}
 	for (int pass = 0; pass < 2; pass++)
 	{
 		total = 1;
@@ -2392,11 +2413,22 @@ array_decide(VexecAggState *s, int nlist)
 				break;
 		}
 		if (total <= VEXEC_AGG_ARRAY_SLOTS)
-			break;
+			return (int64) total;
 	}
-	if (total > VEXEC_AGG_ARRAY_SLOTS)
+	return 0;
+}
+
+static void
+array_decide(VexecAggState *s, int nlist)
+{
+	if (!nlist)
 		return;
-	s->nslots = (int64) total;
+	s->array_decided = true;
+	s->nslots = bounded_array_slots(s);
+	if (!s->nslots)
+		s->nslots = sample_array_slots(s, nlist);
+	if (!s->nslots)
+		return;
 	s->slots = MemoryContextAllocExtended(s->hashcxt, sizeof(char *) * s->nslots,
 										  MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
 	s->array_mode = true;
@@ -8830,6 +8862,7 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 	s->split = plan.split;
 	s->numgroups = plan.numgroups;
 	s->group_bytes = plan.group_bytes;
+	s->group_ranges = plan.group_ranges;
 	s->dev_planned = plan.device;
 	s->whole_cols = plan.whole_cols;
 	/* VC4: in the keys' order, or hashed, decided at the first group asked for */

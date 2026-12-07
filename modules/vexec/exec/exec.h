@@ -89,6 +89,8 @@ typedef enum VexecNodeKind
 #define VEXEC_AGGCOL_EXTRA	1	/* outsrc: the child's column, from 1 */
 #define VEXEC_AGGCOL_AGG	2	/* outsrc: the aggregate's aggno */
 
+#define VEXEC_AGG_ARRAY_SLOTS (1 << 21)
+
 typedef struct VexecAggPlan
 {
 	AggStrategy strategy;		/* AGG_PLAIN or AGG_HASHED */
@@ -99,6 +101,7 @@ typedef struct VexecAggPlan
 	List	   *collations;
 	List	   *outkind;		/* per scan tuple column, VEXEC_AGGCOL_* */
 	List	   *outsrc;
+	List	   *group_ranges;	/* proven integer ranges in grouping-key order */
 	List	   *bitmap_range;	/* bounded distinct: lower bound and number of values */
 	List	   *aggrefs;		/* each aggno once, in aggno order */
 	int			ntrans;			/* transition states: aggtransno's range */
