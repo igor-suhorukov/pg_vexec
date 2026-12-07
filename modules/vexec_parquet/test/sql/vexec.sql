@@ -115,6 +115,24 @@ SET vexec.mode = off;
 SELECT count(*) AS differ FROM ((TABLE copied EXCEPT ALL SELECT * FROM facts WHERE grp IN (1, 2))
 	UNION ALL (SELECT * FROM facts WHERE grp IN (1, 2) EXCEPT ALL TABLE copied)) x;
 SET vexec.mode = force;
+-- Uneven source batches put all-valid slices beside NULLs in a destination byte.
+CREATE TABLE slice_input(k int, s smallint, l bigint, f real, d double precision) USING vexec_parquet;
+INSERT INTO slice_input VALUES (1,NULL,1,NULL,1), (2,2,NULL,2,NULL), (3,3,3,3,3);
+INSERT INTO slice_input SELECT i, -i, i::bigint * i, i / 3.0, i / 7.0 FROM generate_series(4,2100) i;
+INSERT INTO slice_input VALUES (2101,NULL,NULL,NULL,NULL);
+CREATE TABLE slice_copy (LIKE slice_input) USING vexec_parquet;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  SET LOCAL vexec.batch_rows = 1024;
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) INSERT INTO slice_copy SELECT * FROM slice_input' INTO p;
+  IF NOT jsonb_path_exists(p, '$.**."Batches Through the Sink" ? (@ > 1)')
+  THEN RAISE EXCEPTION 'expected multiple sink batches'; END IF;
+  SET LOCAL vexec.mode = off;
+  IF EXISTS ((TABLE slice_copy EXCEPT ALL TABLE slice_input) UNION ALL (TABLE slice_input EXCEPT ALL TABLE slice_copy))
+  THEN RAISE EXCEPTION 'bulk numeric insert changed values or nulls'; END IF;
+END $$;
+DROP TABLE slice_copy, slice_input;
 -- the rows the sink wrote: updated, deleted, read back
 UPDATE copied SET name = 'changed' WHERE id < 100;
 DELETE FROM copied WHERE id > 99000;

@@ -1097,6 +1097,49 @@ batch_valid(const VexecColumn *vc, int i)
 	return vc->validity == NULL || (vc->validity[i >> 6] >> (i & 63)) & 1;
 }
 
+/* Native numeric values with no NULL in this slice can be appended as one buffer. */
+static bool
+copy_fixed_slice(ColBuf *c, const VexecColumn *vc, int from, int n, int64 row)
+{
+	int64		end = row + n;
+
+	switch (c->col.kind)
+	{
+		case VPQ_K_INT2:
+		case VPQ_K_INT4:
+		case VPQ_K_INT8:
+		case VPQ_K_FLOAT4:
+		case VPQ_K_FLOAT8:
+			break;
+		default:
+			return false;
+	}
+	if (vc->layout != VEXEC_FIXED || vc->stride != c->width || vc->width != c->width)
+		return false;
+	if (vc->validity)
+	{
+		for (int pos = from; pos < from + n;)
+		{
+			int			shift = pos & 63;
+			int			take = Min(64 - shift, from + n - pos);
+			uint64		mask = PG_UINT64_MAX >> (64 - take);
+
+			if ((~vc->validity[pos >> 6] >> shift) & mask)
+				return false;
+			pos += take;
+		}
+	}
+	memcpy(c->values + (Size) row * c->width, (const char *) vc->values + (Size) from * vc->stride,
+		   (Size) n * c->width);
+	while (row < end && (row & 7))
+		set_valid(c, row++);
+	memset(c->validity + (row >> 3), 0xff, (end - row) / 8);
+	row += (end - row) / 8 * 8;
+	while (row < end)
+		set_valid(c, row++);
+	return true;
+}
+
 /* rows [from, from + n) of a sink's batch into the buffer at its row `row` */
 static void
 put_batch_rows(WriteBuffer *b, Relation rel, const VexecColumn *columns, int from, int n)
@@ -1115,6 +1158,8 @@ put_batch_rows(WriteBuffer *b, Relation rel, const VexecColumn *columns, int fro
 			continue;
 		c = &b->cols[k++];
 		col = &c->col;
+		if (copy_fixed_slice(c, vc, from, n, row0))
+			continue;
 		for (int j = 0; j < n; j++)
 		{
 			int			src = from + j;
