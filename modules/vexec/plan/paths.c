@@ -205,7 +205,10 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 		ps->gate_reason = vexec_statement_gate(parse, cursorOptions);
 		ps->gate_open = ps->gate_reason == NULL;
 		if (ps->gate_open && (vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE))
+		{
+			vexec_rewrite_membership(parse);
 			vexec_transfer_predicates(parse);
+		}
 		ps->record = vexec_mode == VEXEC_MODE_EXPLAIN || vexec_explain_requested(es);
 		ps->layout = vexec_layout_config();
 		ps->statement = vexec_device_asked_token();

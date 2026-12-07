@@ -1126,6 +1126,45 @@ EXPLAIN (COSTS OFF) SELECT jo.id, ji.id FROM jo JOIN ji ON jo.id = ji.id;
          ->  Seq Scan on ji
 (5 rows)
 
+-- Pair multiplicity is invisible to both IN consumers, including a joined one.
+SET vexec.mode = auto;
+CREATE TEMP TABLE multi_wh(k int, x int);
+INSERT INTO multi_wh VALUES (1,NULL),(1,3),(1,3),(2,1),(2,2),(2,2),(NULL,1),(NULL,2);
+DO $$
+DECLARE
+  body text := 'WITH w AS (SELECT a.k, a.x x1, b.x x2 FROM multi_wh a, multi_wh b
+                WHERE a.k=b.k AND a.x<>b.x) ';
+  q text := body || 'SELECT array_agg(k ORDER BY k) FROM multi_wh m WHERE k IN (SELECT k FROM w)
+        AND k IN (SELECT t.k FROM multi_wh t,w WHERE w.k=t.k)';
+  p json;
+  keys int[];
+  n int;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON, VERBOSE) ' || q INTO p;
+  EXECUTE q INTO keys;
+  IF keys IS DISTINCT FROM ARRAY[2,2,2] OR p::text NOT LIKE '%min(%' THEN
+    RAISE EXCEPTION 'membership self join was not grouped correctly';
+  END IF;
+  EXECUTE body || 'SELECT count(*) FROM w WHERE x1 <> x2' INTO n;
+  IF n <> 4 THEN RAISE EXCEPTION 'observable pairs lost'; END IF;
+  EXECUTE body || 'SELECT count(*) FROM multi_wh WHERE k IN (SELECT x1 FROM w)' INTO n;
+  IF n <> 6 THEN RAISE EXCEPTION 'observable payload lost'; END IF;
+END $$;
+BEGIN;
+CREATE ROLE membership_reader;
+GRANT SELECT ON multi_wh TO membership_reader;
+REVOKE EXECUTE ON FUNCTION pg_catalog.min(integer) FROM PUBLIC;
+SET LOCAL ROLE membership_reader;
+DO $$
+DECLARE n int;
+BEGIN
+  WITH w AS (SELECT a.k FROM multi_wh a,multi_wh b WHERE a.k=b.k AND a.x<>b.x)
+  SELECT count(*) INTO n FROM multi_wh WHERE k IN (SELECT k FROM w);
+  IF n <> 3 THEN RAISE EXCEPTION 'unexpected membership result'; END IF;
+END $$;
+ROLLBACK;
+DROP TABLE multi_wh;
+SET vexec.mode = explain;
 DROP FUNCTION join_check(text);
 DROP FUNCTION join_error(text);
 DROP FUNCTION join_explain(text, text);

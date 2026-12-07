@@ -77,6 +77,7 @@ OBJS = \
 	plan/ingest.o \
 	plan/insert.o \
 	plan/join.o \
+	plan/membership.o \
 	plan/motion.o \
 	plan/oracle.o \
 	plan/orca.o \

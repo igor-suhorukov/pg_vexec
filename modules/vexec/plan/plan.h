@@ -31,6 +31,7 @@
 #include "vexec.h"
 #include "batch/batch.h"
 
+extern void vexec_rewrite_membership(Query *root);
 extern void vexec_transfer_predicates(Query *query);
 
 /*

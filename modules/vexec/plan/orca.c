@@ -180,6 +180,8 @@ orca_begin(Query *parse, int cursorOptions, struct ExplainState *es)
 	ps->mode = vexec_mode;
 	ps->gate_reason = vexec_statement_gate(parse, cursorOptions);
 	ps->gate_open = ps->gate_reason == NULL;
+	if (ps->gate_open && (vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE))
+		vexec_rewrite_membership(parse);
 	ps->record = vexec_mode == VEXEC_MODE_EXPLAIN || vexec_explain_requested(es);
 	ps->layout = vexec_layout_config();
 	ps->parse = parse;
