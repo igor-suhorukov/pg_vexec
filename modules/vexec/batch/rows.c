@@ -373,6 +373,11 @@ fixed_datum(VexecBatch *batch, const VexecVec *v, int row)
 Datum
 vexec_vec_datum(VexecBatch *batch, const VexecVec *v, int row, bool *isnull)
 {
+	if (v->encoding == VEXEC_JOIN_INDEXED)
+	{
+		row = v->row_index[row];
+		v = v->indexed_base;
+	}
 	if (vexec_vec_isnull(v, row))
 	{
 		*isnull = true;

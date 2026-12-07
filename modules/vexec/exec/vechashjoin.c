@@ -415,6 +415,8 @@ typedef struct HjState
 	uint64		fingerprint_batches;
 	bool		prefetch_probes;
 	bool		cache_dict_probes;
+	Bitmapset  *defer_outer;		/* input columns projected directly into a parent join */
+	int64		deferred_values;
 	uint64		probe_dict_id;
 	uint32	   *dict_matches;	/* indexed by code: 0 unseen, UINT32_MAX absent, else rid + 1 */
 	int			dict_capacity;
@@ -4682,6 +4684,55 @@ assign(HjState *s)
 	}
 }
 
+/* Resolve an adjacent child's row map once for all its deferred columns.
+ * Leave no borrowed row indexes in the result given to other operators. */
+static void
+take_probe_columns(HjState *s, VexecBatch *jb, int n)
+{
+	const int  *previous = NULL;
+
+	for (int c = 0; c < s->plan.nouter; c++)
+	{
+		VexecVec   *dst = &jb->cols[c];
+		const VexecVec *src;
+		const int  *rows = s->jr_outer;
+
+		if (!s->jr_ob)
+		{
+			vec_nulls(jb, dst, n);
+			continue;
+		}
+		src = &s->jr_ob->batch->cols[c];
+		if (src->encoding == VEXEC_JOIN_INDEXED)
+		{
+			if (previous != src->row_index)
+			{
+				for (int i = 0; i < n; i++)
+					s->jr_tmp[i] = rows[i] < 0 ? -1 : src->row_index[rows[i]];
+				previous = src->row_index;
+			}
+			vec_take(jb, dst, src->indexed_base, s->jr_tmp, n);
+		}
+		else if (s->defer_outer && bms_is_member(c + 1, s->defer_outer) &&
+				 src->encoding == VEXEC_FLAT && !s->spilled && n >= 16 &&
+				 (src->shape.layout == VEXEC_SCALED || src->shape.layout == VEXEC_VIEW ||
+				  src->shape.layout == VEXEC_OFFSETS || src->shape.layout == VEXEC_DATUM ||
+				  (src->shape.layout == VEXEC_FIXED && src->shape.width >= 8)))
+		{
+			/* Only inner joins lend their outer rows: every index denotes a
+			 * real row. The producer cannot advance while its parent probes. */
+			dst->shape = src->shape;
+			dst->encoding = VEXEC_JOIN_INDEXED;
+			dst->nvalues = n;
+			dst->indexed_base = src;
+			dst->row_index = rows;
+			s->deferred_values += n;
+		}
+		else
+			vec_take(jb, dst, src, rows, n);
+	}
+}
+
 /* The round's join rows, gathered: node->in, its rows still to be decided. */
 static void
 make_join_rows(HjState *s)
@@ -4694,13 +4745,7 @@ make_join_rows(HjState *s)
 	vexec_batch_reset(jb);
 	jb->nrows = n;
 	jb->selection = NULL;
-	for (c = 0; c < s->plan.nouter; c++)
-	{
-		if (s->jr_ob != NULL)
-			vec_take(jb, &jb->cols[c], &s->jr_ob->batch->cols[c], s->jr_outer, n);
-		else
-			vec_nulls(jb, &jb->cols[c], n);
-	}
+	take_probe_columns(s, jb, n);
 	if (s->jr_src == HJ_SRC_BATCH)
 		for (int j = 0; j < n; j++)
 			s->jr_tmp[j] = s->jr_inner[j] - 1;
@@ -5449,6 +5494,40 @@ index_attnos_walker(Node *node, Bitmapset **attnos)
 	return expression_tree_walker(node, index_attnos_walker, attnos);
 }
 
+/* Establish the handoff only on a direct, private, batch-consuming edge.
+ * The parent needs its hash keys immediately. A column used by a computed
+ * child target or qual must also be available to the child's evaluator. */
+static void
+defer_probe_payload(HjState *parent, List *keys)
+{
+	PlanState  *probe = parent->side[0].ps;
+	HjState    *child;
+	Bitmapset  *key_cols = NULL, *needed = NULL, *payload = NULL;
+	ListCell   *lc;
+
+	if (!parent->side[0].batches || parent->jointype != JOIN_INNER || parent->dev ||
+		!parent->simple || parent->nl1 || parent->node.css.ss.ps.plan->parallel_aware ||
+		!IsA(probe, CustomScanState) || ((CustomScanState *) probe)->methods != &hj_exec_methods ||
+		probe->plan->parallel_aware)
+		return;
+	child = (HjState *) probe;
+	if (child->jointype != JOIN_INNER || child->dev)
+		return;
+	(void) index_attnos_walker((Node *) keys, &key_cols);
+	(void) index_attnos_walker((Node *) probe->plan->qual, &needed);
+	foreach(lc, probe->plan->targetlist)
+	{
+		TargetEntry *t = lfirst(lc);
+		Var *v = (Var *) t->expr;
+
+		if (!IsA(v, Var) || bms_is_member(t->resno, key_cols))
+			(void) index_attnos_walker((Node *) t->expr, &needed);
+		else if (v->varno == INDEX_VAR && v->varattno > 0 && v->varattno <= child->plan.nouter)
+			payload = bms_add_member(payload, v->varattno);
+	}
+	child->defer_outer = bms_difference(payload, needed);
+}
+
 static void
 side_init(HjState *s, HjSide *side, PlanState *ps, int sidx, int first_attno, int ncols,
 		  List *keyexprs, EState *estate)
@@ -5787,6 +5866,7 @@ hj_begin(CustomScanState *css, EState *estate, int eflags)
 
 	/* V8c: the device strategy, where the node may take it */
 	dev_setup(s);
+	defer_probe_payload(s, okeys);
 	s->cache_dict_probes = s->jointype == JOIN_INNER && s->plan.inner_unique &&
 		!cscan->scan.plan.parallel_aware && s->dev == NULL && s->simple &&
 		s->nl1 == 0 && s->nkeys == 1 && s->keys[0].kind == HJ_KEY_BYTES;
@@ -6089,6 +6169,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 											   context, useprefix, false), es);
 	vexec_node_explain_properties(&s->node, ancestors, es);
 	hj_explain_device(s, es);
+	if (es->analyze && s->deferred_values)
+		ExplainPropertyInteger("Probe Payload Values Deferred", NULL, s->deferred_values, es);
 	if (es->verbose)
 	{
 		StringInfoData buf;
@@ -6100,6 +6182,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		if (s->nl1 > 0)
 			ExplainPropertyText("Vector Join Quals",
 								psprintf("%d of %d", s->l1_first_lazy, s->nl1), es);
+		if (s->defer_outer)
+			ExplainPropertyInteger("Deferred Probe Payload Columns", NULL, bms_num_members(s->defer_outer), es);
 		ExplainPropertyText("Outer Input", side_input(&s->side[0]), es);
 		ExplainPropertyText("Inner Input", side_input(&s->side[1]), es);
 		/* X6: the inner keys lent to the outer scan */

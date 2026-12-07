@@ -1612,3 +1612,43 @@ BEGIN
   END LOOP;
 END $$;
 ROLLBACK;
+-- Surviving rows gather the original payload, including repeated join rows
+-- and nullable text/numeric values. Each consumer finishes before reuse.
+BEGIN;
+SET LOCAL max_parallel_workers_per_gather=0;
+SET LOCAL enable_mergejoin=off;
+SET LOCAL enable_nestloop=off;
+SET LOCAL join_collapse_limit=1;
+SET LOCAL vexec.enable_join_filter=off;
+SET LOCAL vexec.batch_rows=1024;
+CREATE TEMP TABLE def_fact AS SELECT i, i%200 a, i%97 b,
+  CASE WHEN i%7<>0 THEN repeat(md5(i::text),4) END t,
+  (nullif(i%401,0)::numeric/100)::numeric(12,2) v FROM generate_series(1,18000)i;
+CREATE TEMP TABLE def_many AS SELECT i%200 a, i AS tag FROM generate_series(1,800)i;
+CREATE TEMP TABLE def_few AS SELECT i b FROM generate_series(1,5)i;
+ANALYZE def_fact,def_many,def_few;
+CREATE TEMP VIEW def_rows AS SELECT f.i,f.t,f.v,m.tag FROM (def_fact f
+  JOIN def_many m ON f.a=m.a) JOIN def_few d ON f.b=d.b;
+SET LOCAL vexec.mode=off;
+CREATE TEMP TABLE def_ref AS TABLE def_rows;
+SET LOCAL vexec.mode=force;
+DO $$
+DECLARE p jsonb; fmt text;
+BEGIN
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) TABLE def_rows' INTO p;
+    IF NOT jsonb_path_exists(p,'$.**."Probe Payload Values Deferred" ? (@ > 0)')
+      THEN RAISE EXCEPTION 'no deferred payload in %',fmt; END IF;
+    IF EXISTS ((TABLE def_ref EXCEPT ALL TABLE def_rows) UNION ALL
+               (TABLE def_rows EXCEPT ALL TABLE def_ref)) THEN
+      RAISE EXCEPTION 'deferred payload mismatch in %',fmt; END IF;
+  END LOOP;
+  INSERT INTO def_few SELECT i FROM generate_series(200,12200)i;
+  ANALYZE def_few;
+  SET LOCAL work_mem='64kB';
+  IF EXISTS ((TABLE def_ref EXCEPT ALL TABLE def_rows) UNION ALL
+             (TABLE def_rows EXCEPT ALL TABLE def_ref)) THEN
+    RAISE EXCEPTION 'payload mismatch with a spilling join'; END IF;
+END $$;
+ROLLBACK;

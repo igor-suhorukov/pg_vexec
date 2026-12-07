@@ -194,8 +194,16 @@ typedef struct VexecVec
 	int			nbuffers;
 	Datum	   *datums;			/* VIEW, OFFSETS: the Datums kept beside, or
 								 * NULL */
-	int32	   *codes;			/* DICT */
-	struct VexecVec *dictionary;	/* DICT: FLAT values, never NULL */
+	union
+	{
+		int32	   *codes;			/* DICT */
+		const int  *row_index;		/* borrowed join output row IDs */
+	};
+	union
+	{
+		struct VexecVec *dictionary;	/* DICT: FLAT values, never NULL */
+		const struct VexecVec *indexed_base;
+	};
 	uint64		dict_id;		/* DICT: the dictionary's identity, from
 								 * vexec_dict_new_id(), or 0 for none: two
 								 * columns with one hold the same values at
@@ -296,11 +304,21 @@ vexec_batch_column_changed(VexecBatch *batch, const VexecVec *v)
 		batch->filling = false;
 }
 
+/* Private to an adjacent pair of VecHashJoins. The parent consumes the
+ * current probe batch before asking its child for another. The backing
+ * vector is always flat and may contain duplicate values and NULLs. */
+#define VEXEC_JOIN_INDEXED 255
+
 /* Whether row i of a column is NULL, whatever its encoding. */
 static inline bool
 vexec_vec_isnull(const VexecVec *v, int row)
 {
-	if (v->encoding == VEXEC_CONST)
+	if (v->encoding == VEXEC_JOIN_INDEXED)
+	{
+		row = v->row_index[row];
+		v = v->indexed_base;
+	}
+	else if (v->encoding == VEXEC_CONST)
 		row = 0;
 	return v->validity != NULL && !vexec_bit(v->validity, row);
 }
