@@ -16,6 +16,7 @@
 #include "parser/parser.h"
 #include "parser/parsetree.h"
 #include "parser/parse_relation.h"
+#include "rewrite/rewriteManip.h"
 #include "utils/acl.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
@@ -365,12 +366,206 @@ group_correlated_exists(Query *root, Node *qual)
 	return make_and_qual((Node *) nonnull, (Node *) link);
 }
 
+typedef struct AntiMatch
+{
+	Query *query;
+	JoinExpr *join;
+	NullTest *test;
+	int right;
+} AntiMatch;
+
+/* Descend only through inner joins. A nullable ancestor could manufacture
+ * the NULL that the filter tests independently of this particular join. */
+static Node **
+nullable_input(Node **slot, Index right)
+{
+	if (IsA(*slot, JoinExpr))
+	{
+		JoinExpr *j = (JoinExpr *) *slot;
+		if (j->alias || j->usingClause || j->isNatural)
+			return NULL;
+		if (j->jointype == JOIN_LEFT && IsA(j->rarg, RangeTblRef) &&
+			((RangeTblRef *) j->rarg)->rtindex == right)
+			return slot;
+		if (j->jointype == JOIN_INNER)
+		{
+			Node **found = nullable_input(&j->larg, right);
+			return found ? found : nullable_input(&j->rarg, right);
+		}
+	}
+	return NULL;
+}
+
+static bool
+uses_nullable_input(Node *n, AntiMatch *m)
+{
+	if (!n || n == (Node *) m->test)
+		return false;
+	if (n == (Node *) m->join)
+		return uses_nullable_input(m->join->larg, m);
+	if (IsA(n, Query))
+		return true;
+	if (IsA(n, Var))
+	{
+		Var *v = (Var *) n;
+		return v->varlevelsup || v->varno == m->right ||
+			rt_fetch(v->varno, m->query->rtable)->rtekind == RTE_JOIN;
+	}
+	return expression_tree_walker(n, uses_nullable_input, m);
+}
+
+/* Make the remaining inner joins a FROM list. Their old join aliases
+ * include nullable columns that no longer have a binding after conversion. */
+static bool
+remaining_from(Node *n, JoinExpr *removed, List **from, List **quals)
+{
+	if (n == (Node *) removed)
+		return remaining_from(removed->larg, removed, from, quals);
+	if (IsA(n, RangeTblRef))
+	{
+		*from = lappend(*from, n);
+		return true;
+	}
+	if (IsA(n, JoinExpr))
+	{
+		JoinExpr *j = (JoinExpr *) n;
+		if (j->jointype != JOIN_INNER || j->usingClause || j->alias || j->isNatural)
+			return false;
+		*quals = list_concat(*quals, make_ands_implicit((Expr *) j->quals));
+		return remaining_from(j->larg, removed, from, quals) &&
+			remaining_from(j->rarg, removed, from, quals);
+	}
+	return false;
+}
+
+static void
+rewrite_absent_match(Query *q)
+{
+	List *quals;
+	ListCell *lc;
+	if (q->commandType != CMD_SELECT || q->hasRowSecurity || q->hasSubLinks ||
+		q->rowMarks || q->cteList || q->setOperations || !q->jointree ||
+		list_length(q->jointree->fromlist) != 1)
+		return;
+	quals = make_ands_implicit((Expr *) q->jointree->quals);
+	foreach(lc, quals)
+	{
+		NullTest *test = lfirst(lc);
+		Var *key;
+		Node **slot;
+		JoinExpr *j;
+		AntiMatch match;
+		List *pairs, *conditions = NIL, *from = NIL, *edges = NIL;
+		List *rtable = NIL, *perms = NIL;
+		ListCell *jc;
+		bool rejects_null = false;
+		RangeTblEntry *r;
+		RangeTblRef *ref;
+		Query *sub;
+		SubLink *exists;
+
+		if (!IsA(test, NullTest) || test->nulltesttype != IS_NULL || test->argisrow || !IsA(test->arg, Var))
+			continue;
+		key = (Var *) test->arg;
+		if (key->varlevelsup || key->varattno <= 0 || !key->varnullingrels)
+			continue;
+		slot = nullable_input((Node **) &linitial(q->jointree->fromlist), key->varno);
+		if (!slot)
+			continue;
+		j = (JoinExpr *) *slot;
+		r = rt_fetch(key->varno, q->rtable);
+		if (!base_table(r) || !r->perminfoindex || r->lateral ||
+			!bms_equal(key->varnullingrels, bms_make_singleton(j->rtindex)))
+			continue;
+		match = (AntiMatch) {q, j, test, key->varno};
+		if (contain_volatile_functions((Node *) q) ||
+			query_tree_walker(q, uses_nullable_input, &match, QTW_IGNORE_JOINALIASES) ||
+			!remaining_from(linitial(q->jointree->fromlist), j, &from, &edges))
+			continue;
+		pairs = make_ands_implicit((Expr *) j->quals);
+		foreach(jc, pairs)
+		{
+			OpExpr *op = lfirst(jc);
+			Var *a, *b;
+			if (!comparison((Node *) op, true) || !local_column(linitial(op->args)) ||
+				!local_column(lsecond(op->args)))
+				break;
+			op = copyObject(op);
+			a = linitial(op->args);
+			b = lsecond(op->args);
+			if ((a->varno == key->varno) == (b->varno == key->varno))
+				break;
+			if (b->varno == key->varno)
+			{
+				Var *tmp = a;
+				a = b;
+				b = tmp;
+			}
+			rejects_null |= a->varattno == key->varattno;
+			a->varno = a->varnosyn = 1;
+			a->varattnosyn = a->varattno;
+			b->varlevelsup = 1;
+			conditions = lappend(conditions, op);
+		}
+		if (!rejects_null || list_length(conditions) != list_length(pairs))
+			continue;
+		sub = makeNode(Query);
+		sub->commandType = CMD_SELECT;
+		sub->querySource = QSRC_ORIGINAL;
+		sub->canSetTag = true;
+		sub->rteperminfos = list_make1(copyObject(getRTEPermissionInfo(q->rteperminfos, r)));
+		r = copyObject(r);
+		r->perminfoindex = 1;
+		sub->rtable = list_make1(r);
+		ref = makeNode(RangeTblRef);
+		ref->rtindex = 1;
+		sub->jointree = makeFromExpr(list_make1(ref), (Node *) make_ands_explicit(conditions));
+		sub->targetList = list_make1(makeTargetEntry((Expr *) makeBoolConst(true, false), 1, NULL, false));
+		exists = makeNode(SubLink);
+		exists->subLinkType = EXISTS_SUBLINK;
+		exists->subselect = (Node *) sub;
+		exists->location = -1;
+		lfirst(lc) = make_notclause((Expr *) exists);
+		q->jointree = makeFromExpr(from, (Node *) make_ands_explicit(list_concat(quals, edges)));
+		foreach(jc, q->rtable)
+		{
+			RangeTblEntry *entry = lfirst_node(RangeTblEntry, jc);
+			int old = foreach_current_index(jc) + 1;
+			if (entry->rtekind == RTE_JOIN || old == key->varno)
+				continue;
+			rtable = lappend(rtable, entry);
+			if (entry->perminfoindex)
+			{
+				perms = lappend(perms, getRTEPermissionInfo(q->rteperminfos, entry));
+				entry->perminfoindex = list_length(perms);
+			}
+			if (old != list_length(rtable))
+				ChangeVarNodes((Node *) q, old, list_length(rtable), 0);
+		}
+		q->rtable = rtable;
+		q->rteperminfos = perms;
+		q->hasSubLinks = true;
+		return;
+	}
+}
+
 void
 vexec_rewrite_membership(Query *root)
 {
 	List *quals;
 	ListCell *lc;
 
+	if (root->commandType == CMD_SELECT && !root->hasRowSecurity && !root->hasRecursive &&
+		!root->hasModifyingCTE)
+	{
+		rewrite_absent_match(root);
+		foreach(lc, root->cteList)
+		{
+			CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+			if (IsA(cte->ctequery, Query))
+				rewrite_absent_match((Query *) cte->ctequery);
+		}
+	}
 	if (root->hasRowSecurity || root->commandType != CMD_SELECT || !root->hasSubLinks ||
 		root->hasRecursive || !root->jointree)
 		return;
