@@ -54,6 +54,13 @@ vexec_unsafe_merge_predicate(Node *n, void *context)
 		case T_BooleanTest:
 		case T_RelabelType:
 			break;
+		case T_FuncExpr:
+			/* Comparisons against a numeric column coerce integer bounds. */
+			if (((FuncExpr *) n)->funcid != F_NUMERIC_INT4 &&
+				((FuncExpr *) n)->funcid != F_NUMERIC_INT8 &&
+				((FuncExpr *) n)->funcid != F_NUMERIC_INT2)
+				return true;
+			break;
 		case T_OpExpr:
 			{
 				OpExpr *op = (OpExpr *) n;
