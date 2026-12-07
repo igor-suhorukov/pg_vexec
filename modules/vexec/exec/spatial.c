@@ -482,7 +482,10 @@ add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Pa
 								  (1 + ceil(blocks / parts))) +
 			cpu_operator_cost * parts * (build->rows + probe->rows);
 		if (routing + routed_traversal < (blocks - 1) * probe->total_cost + traversal)
+		{
 			traversal = routed_traversal;
+			probes = routed;
+		}
 		else
 		{
 			partition = false;
@@ -496,6 +499,27 @@ add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Pa
 	path->path.total_cost = build->total_cost + (partition ? 1 : blocks) * probe->total_cost + routing + test.startup +
 		packing + traversal +
 		candidates * (cpu_tuple_cost + test.per_tuple);
+	/* Each block or routed partition starts a new run for a probe. Allow
+	 * for the first call and the call that constructs its prepared index. */
+	if (type == JOIN_INNER && list_length(predicate->args) == 2)
+	{
+		double repeats = candidates - 2 * probes;
+		VexecDeclared binding;
+
+		if (repeats > 0 && vexec_declared_find(predicate->funcid, &binding) &&
+			binding.pack->minor >= 9 && VEXEC_KERNEL_PACK_HAS(binding.pack, probe_reuse_discount) &&
+			binding.pack->probe_reuse_discount)
+		{
+			int32 pw = get_attavgwidth(root->simple_rte_array[a->varno]->relid, a->varattno);
+			int32 bw = get_attavgwidth(root->simple_rte_array[b->varno]->relid, b->varattno);
+			double discount = binding.pack->probe_reuse_discount(binding.decl, a->vartypmod,
+																b->vartypmod, pw, bw);
+			QualCost exact;
+
+			cost_qual_eval_node(&exact, (Node *) predicate, root);
+			path->path.total_cost -= repeats * exact.per_tuple * Max(0.0, Min(1.0, discount));
+		}
+	}
 	if (type == JOIN_ANTI)
 		path->path.startup_cost += traversal / blocks +
 			(partition && blocks > 1 ? 0 : probe->total_cost - probe->startup_cost);

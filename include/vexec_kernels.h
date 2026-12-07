@@ -124,7 +124,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			8
+#define VEXEC_KERNELS_MINOR			9
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -231,6 +231,10 @@ typedef struct VexecKernelPack
 											Datum value, Size budget, void **state);
 	/* Minor 8. Optional constant-radius spatial join. */
 	const VexecRadiusJoin *radius_join;
+	/* Minor 9. Estimated fraction of exact predicate CPU saved on repeated
+	 * calls with the same probe. Widths are ANALYZE averages in bytes. */
+	double		(*probe_reuse_discount) (const VexecKernelDecl *decl, int32 probe_typmod,
+										 int32 build_typmod, int32 probe_width, int32 build_width);
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */

@@ -305,3 +305,23 @@ BEGIN
   late := (p->>'Exact Predicate Tests')::int = 19500 AND (p->>'Joined Tuples Formed')::int = 1950;
 END $$;
 SELECT * FROM pg_temp.batched_join();
+-- Reuse the large polygon across consecutive exact line intersections.
+CREATE TEMP TABLE probe_cells(g geometry(Polygon,3857));
+CREATE TEMP TABLE build_lines(g geometry(LineString,3857));
+INSERT INTO probe_cells SELECT ST_Buffer(ST_SetSRID(ST_Point((i%7)*0.05,0),3857),10,64)
+  FROM generate_series(1,512) i;
+INSERT INTO build_lines SELECT ST_SetSRID(ST_MakeLine(ST_Point(x,y),ST_Point(x+0.12,y+0.18)),3857)
+  FROM generate_series(-9,9,2) x, generate_series(-9,9,2) y;
+ALTER TABLE probe_cells ALTER g SET STATISTICS 1;
+ALTER TABLE build_lines ALTER g SET STATISTICS 1;
+ANALYZE probe_cells;
+ANALYZE build_lines;
+CREATE FUNCTION pg_temp.reuses_polygon() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT count(*) FROM build_lines l JOIN probe_cells c
+    ON ST_Intersects(l.g,c.g)' INTO p;
+  RETURN jsonb_path_query_first(p,'$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin")')
+    ->'Plans'->0->>'Relation Name' = 'probe_cells';
+END $$;
+SELECT pg_temp.reuses_polygon() AS polygon_probe;

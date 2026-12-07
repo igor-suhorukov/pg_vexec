@@ -72,7 +72,10 @@ SRID. With an explicit PostGIS `a.geom && b.geom` guard on the same
 columns, it also accepts unconstrained geometry from temporary tables when
 PostgreSQL evaluates the guard first. It retains both SQL predicates. For
 example, `geometry(LineString,4326)` can join to `geometry(Geometry,4326)`.
-The planner costs both input orientations alongside its usual paths. Use
+The planner costs both input orientations alongside its usual paths.
+For typed planar line–polygon intersections, it uses the analyzed geometry
+widths and estimated candidates per probe to price reusing a complex polygon
+across consecutive PostGIS calls. Use
 `EXPLAIN (ANALYZE, BUFFERS)` to see the chosen plan. A spatial join reports
 its build blocks, spilled rows, and exact predicate tests. The tree returns
 candidate positions in batches of up to 64. Only matches form joined tuples.

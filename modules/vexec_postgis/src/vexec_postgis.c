@@ -415,6 +415,23 @@ join_boxes(const VexecKernelDecl *decl, int32 a, int32 b)
 	return NULL;
 }
 
+/* GEOS preparation pays off when consecutive intersections reuse the
+ * more complex polygon. PostGIS ANALYZE reports raw geometry bytes. */
+static double
+probe_reuse_discount(const VexecKernelDecl *decl, int32 probe, int32 build,
+					 int32 probe_width, int32 build_width)
+{
+	int shape = probe & 255;
+
+	if (decl->fn != pf_intersects || !same_srid(probe, build) ||
+		(shape != (GS_POLYGON << 2) && shape != (GS_MULTIPOLYGON << 2)) ||
+		(build & 255) != (GS_LINE << 2) || build_width <= 0 || probe_width <= build_width)
+		return 0;
+	/* Retain at least half the function cost even at very high reuse:
+	 * the other geometry still needs conversion and an exact test. */
+	return 0.5 * (1.0 - (double) build_width / probe_width);
+}
+
 static bool
 read_distance_box(Datum value, VexecBox2D *box)
 {
@@ -517,6 +534,7 @@ static const VexecKernelPack pack = {
 	.estimate_point_extent = estimate_point_extent,
 	.extent_envelope = extent_envelope,
 	.radius_join = &dwithin,
+	.probe_reuse_discount = probe_reuse_discount,
 };
 
 /*
