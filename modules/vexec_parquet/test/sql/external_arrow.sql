@@ -219,6 +219,22 @@ BEGIN
     (TABLE got EXCEPT ALL TABLE wanted) UNION ALL (TABLE wanted EXCEPT ALL TABLE got))
   THEN RAISE EXCEPTION 'dictionary join differs'; END IF;
 END $$;
+-- A unique build, including a probe code absent from it and NULL probe rows.
+DELETE FROM cat_dim WHERE category = 'cat3';
+CREATE UNIQUE INDEX ON cat_dim (category);
+ANALYZE cat_dim;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT c.id,d.n FROM categories c JOIN cat_dim d USING(category)' INTO p;
+  IF NOT jsonb_path_exists(p, '$.**."Dictionary Join Probes" ? (@ >= 5 && @ <= 20)')
+  THEN RAISE EXCEPTION 'expected at most one probe per code and dictionary'; END IF;
+  IF EXISTS (WITH got AS (SELECT c.category, count(*) AS n, sum(c.id) AS ids, min(d.n) AS payload
+        FROM categories c JOIN cat_dim d USING(category) GROUP BY 1),
+      wanted AS (SELECT category, n, ids, n AS payload FROM category_ref WHERE category <> 'cat3')
+    (TABLE got EXCEPT ALL TABLE wanted) UNION ALL (TABLE wanted EXCEPT ALL TABLE got))
+  THEN RAISE EXCEPTION 'cached dictionary matches differ'; END IF;
+END $$;
 RESET enable_mergejoin;
 RESET enable_nestloop;
 RESET vexec.batch_varlena_layout;

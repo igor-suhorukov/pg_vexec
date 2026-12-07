@@ -211,6 +211,7 @@ typedef struct HjBatch
 								 * computes, as they are reached */
 	uint64	   *nullkey;		/* rows with a NULL key: they meet no row */
 	uint32	   *hashes;			/* per row */
+	const VexecVec *probe_dict;	/* outer dictionary for a unique, private build */
 	HjKeyVal   *keys;			/* nkeys a row */
 	uint8	   *matched;		/* an outer batch's: per row, it met a row */
 	MemoryContext keycxt;		/* what the keys point at, beyond the batch */
@@ -394,6 +395,11 @@ typedef struct HjState
 	bool		dense_duplicates;
 	bool		key_only;		/* one entry per distinct key; no inner payload */
 	bool		prefetch_probes;
+	bool		cache_dict_probes;
+	uint64		probe_dict_id;
+	uint32	   *dict_matches;	/* indexed by code: 0 unseen, UINT32_MAX absent, else rid + 1 */
+	int			dict_capacity;
+	uint64		dict_probes;
 	uint32	   *heads;			/* per bucket: its first row, rid + 1 */
 	uint32		mask;
 	bool		built;			/* the table is made: PostgreSQL's
@@ -508,6 +514,7 @@ typedef struct HjState
 } HjState;
 
 static void hj_begin(CustomScanState *css, EState *estate, int eflags);
+static bool prepare_dict_matches(HjState *s, const VexecVec *v);
 static TupleTableSlot *hj_exec(CustomScanState *css);
 static void hj_end(CustomScanState *css);
 static void hj_rescan(CustomScanState *css);
@@ -948,6 +955,7 @@ hjbatch_begin(HjSide *side, HjBatch *hb, VexecBatch *batch, int nrows, bool rese
 		vexec_batch_reset(w);
 	MemoryContextReset(hb->keycxt);
 	hb->batch = batch;
+	hb->probe_dict = NULL;
 	hb->nrows = nrows;
 	hb->rows = vexec_bitmap_alloc(w, Max(nrows, 1), true);
 	if (nrows % 64 != 0)
@@ -1016,6 +1024,22 @@ batch_keys(HjState *s, HjSide *side, HjBatch *hb)
 		if (dict && (dict->shape.layout == VEXEC_VIEW || dict->shape.layout == VEXEC_OFFSETS) &&
 			(Size) dict->nvalues <= s->memlimit / (2 * sizeof(uint32) * s->nkeys))
 			hashes = vexec_dict_key_hashes(&key->dictionaries[sidx], s->node.mcxt, v, n);
+		if (hashes && !side->inner && s->cache_dict_probes && !s->spilled &&
+			!vexec_bits_any(hb->key_dirty, n) &&
+			(!s->built || prepare_dict_matches(s, v)))
+		{
+			hb->probe_dict = v;
+			if (s->built)
+			{
+				/* The dictionary supplies both the bytes and the hash on a cache miss. */
+				for (int r = vexec_bits_next(clean, n, 0); r >= 0; r = vexec_bits_next(clean, n, r + 1))
+					if (vexec_vec_isnull(v, r))
+						vexec_bit_set(hb->nullkey, r);
+				pfree(cols);
+				return;
+			}
+			/* A prefetched outer batch still needs ordinary keys if the build spills. */
+		}
 		ints = (key->kind == HJ_KEY_INT || key->kind == HJ_KEY_BITS) &&
 			v->encoding == VEXEC_FLAT && v->shape.layout == VEXEC_FIXED &&
 			!v->shape.arrow_values && v->shape.width == v->shape.stride &&
@@ -1562,6 +1586,34 @@ table_memory(HjState *s)
 	return m;
 }
 
+static bool
+prepare_dict_matches(HjState *s, const VexecVec *v)
+{
+	int			n = v->dictionary->nvalues;
+	Size		bytes = sizeof(uint32) * n;
+
+	if (n == 0 || bytes > s->memlimit / 8 || s->nrows >= PG_UINT32_MAX)
+		return false;
+	if (v->dict_id && v->dict_id == s->probe_dict_id)
+		return true;
+	if (s->dict_capacity < n)
+	{
+		if (s->dict_matches)
+			pfree(s->dict_matches);
+		s->dict_matches = NULL;
+		s->dict_capacity = 0;
+		s->probe_dict_id = 0;
+		if (table_memory(s) + bytes > s->memlimit)
+			return false;
+		s->dict_matches = MemoryContextAlloc(s->tablecxt, bytes);
+		s->dict_capacity = n;
+		(void) table_memory(s);
+	}
+	memset(s->dict_matches, 0, bytes);
+	s->probe_dict_id = v->dict_id;
+	return true;
+}
+
 /* The buckets of a table of n rows: a power of two, a row a bucket. */
 static uint64
 table_buckets(int64 n)
@@ -1969,6 +2021,9 @@ table_reset(HjState *s)
 	s->maxchunks = 0;
 	s->nrows = 0;
 	s->heads = NULL;
+	s->dict_matches = NULL;
+	s->probe_dict_id = 0;
+	s->dict_capacity = 0;
 	s->dense_width = 0;
 	s->dense_duplicates = false;
 	s->prefetch_probes = false;
@@ -3424,6 +3479,9 @@ build_phase(HjState *s)
 			s->outer_not_empty = true;
 		}
 		build(s);
+		if (s->ob && s->side[0].cur.probe_dict &&
+			(s->spilled || !prepare_dict_matches(s, s->side[0].cur.probe_dict)))
+			s->side[0].cur.probe_dict = NULL;
 	}
 	join_filter_lend(s);
 
@@ -4235,6 +4293,38 @@ probe_ahead(HjState *s, HjBatch *ob, int row)
 	}
 }
 
+/* Resolve a code once against this build, including a code with no match. */
+static uint32
+probe_dict_code(HjState *s, const VexecVec *v, int row)
+{
+	int			code = v->codes[row];
+	uint32	   *entry = &s->dict_matches[code];
+
+	if (*entry == 0)
+	{
+		HjKey	   *key = &s->keys[0];
+		uint32		hash = murmurhash32(key->dictionaries[0].hashes[code]);
+		uint32		head = s->heads[hash & s->mask];
+		HjKeyVal	value;
+		Size		len;
+
+		vexec_vec_value_bytes(v->dictionary, code, &value.u.p, &len);
+		value.len = (int32) len;
+		while (head)
+		{
+			HjChunk    *ch = s->chunks[(head - 1) >> HJ_CHUNK_SHIFT];
+			int			cr = (head - 1) & (HJ_CHUNK_ROWS - 1);
+
+			if (ch->hashes[cr] == hash && key_equal(key, &value, &ch->keys[cr]))
+				break;
+			head = ch->next[cr];
+		}
+		*entry = head ? head : PG_UINT32_MAX;
+		s->dict_probes++;
+	}
+	return *entry == PG_UINT32_MAX ? 0 : *entry;
+}
+
 static bool
 probe_round(HjState *s)
 {
@@ -4348,6 +4438,8 @@ probe_round(HjState *s)
 				s->dev->skip = 0;
 				s->inprog_next = 1;
 			}
+			else if (ob->probe_dict)
+				s->inprog_next = probe_dict_code(s, ob->probe_dict, row);
 			else if (s->dense_width)
 			{
 				uint64 index = (uint64) ob->keys[row].u.i - (uint64) s->dense_min;
@@ -4405,7 +4497,7 @@ probe_round(HjState *s)
 				s->dev->taken++;
 				st = s->nl1 == 0 ? HJ_C_MATCH : HJ_C_EVAL;
 			}
-			else if (s->dense_width)
+			else if (s->dense_width || ob->probe_dict)
 			{
 				rid = s->inprog_next - 1;
 				s->inprog_next = s->dense_duplicates ?
@@ -5131,6 +5223,9 @@ hj_begin(CustomScanState *css, EState *estate, int eflags)
 
 	/* V8c: the device strategy, where the node may take it */
 	dev_setup(s);
+	s->cache_dict_probes = s->jointype == JOIN_INNER && s->plan.inner_unique &&
+		!cscan->scan.plan.parallel_aware && s->dev == NULL && s->simple &&
+		s->nl1 == 0 && s->nkeys == 1 && s->keys[0].kind == HJ_KEY_BYTES;
 	s->key_only = (s->jointype == JOIN_SEMI || s->jointype == JOIN_ANTI) &&
 		!cscan->scan.plan.parallel_aware && s->dev == NULL && s->simple &&
 		s->nl1 == 0 && s->nkeys == 1 && s->keys[0].kind == HJ_KEY_INT &&
@@ -5473,6 +5568,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			hashed += s->keys[k].dictionaries[0].values_hashed + s->keys[k].dictionaries[1].values_hashed;
 		if (hashed)
 			ExplainPropertyUInteger("Dictionary Join Values Hashed", NULL, hashed, es);
+		if (s->dict_probes)
+			ExplainPropertyUInteger("Dictionary Join Probes", NULL, s->dict_probes, es);
 		if (s->nl1 > 0)
 			ExplainPropertyInteger("Rows Removed by Join Filter", NULL, s->join_filtered, es);
 		ExplainPropertyInteger("Inner Rows", NULL, s->inner_rows, es);
