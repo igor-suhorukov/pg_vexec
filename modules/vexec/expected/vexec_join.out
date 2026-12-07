@@ -1163,6 +1163,21 @@ BEGIN
   IF n <> 3 THEN RAISE EXCEPTION 'unexpected membership result'; END IF;
 END $$;
 ROLLBACK;
+-- Correlated membership keeps each non-null witness row, including duplicates.
+INSERT INTO multi_wh VALUES (2,NULL);
+DO $$
+DECLARE
+  q text := 'SELECT array_agg(a.x ORDER BY a.x) FROM multi_wh a WHERE EXISTS
+             (SELECT 1 FROM multi_wh b WHERE b.k=a.k AND a.x<>b.x)';
+  vals int[];
+  p json;
+BEGIN
+  EXECUTE 'EXPLAIN (VERBOSE, FORMAT JSON) ' || q INTO p;
+  EXECUTE q INTO vals;
+  IF vals IS DISTINCT FROM ARRAY[1,2,2] OR p::text NOT LIKE '%min(%' THEN
+    RAISE EXCEPTION 'correlated membership changed null or duplicate semantics';
+  END IF;
+END $$;
 DROP TABLE multi_wh;
 CREATE TEMP TABLE filter_pairs(a int, b int);
 INSERT INTO filter_pairs VALUES (1,1),(2,2),(2,2),(3,NULL),(0,0);

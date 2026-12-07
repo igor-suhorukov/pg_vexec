@@ -2,6 +2,7 @@
 /* A self join on (a.k = b.k AND a.x <> b.x) used only for key membership. */
 #include "postgres.h"
 
+#include "access/transam.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace_d.h"
@@ -47,7 +48,7 @@ comparison(Node *n, bool equal)
 	OpExpr *op = (OpExpr *) n;
 	Oid fn;
 
-	if (!n || !IsA(n, OpExpr) || list_length(op->args) != 2)
+	if (!n || !IsA(n, OpExpr) || op->opno >= FirstNormalObjectId || list_length(op->args) != 2)
 		return false;
 	fn = get_opcode(op->opno);
 	return equal ? (fn == F_INT2EQ || fn == F_INT4EQ || fn == F_INT8EQ) :
@@ -135,6 +136,22 @@ group_permitted(Var *key, Var *value)
 		object_aclcheck(ProcedureRelationId, maxfn, user, ACL_EXECUTE) == ACLCHECK_OK;
 }
 
+static Query *
+warehouse_groups(Var *key, Var *value)
+{
+	/* Let parse analysis construct this server's grouping RTE and Aggrefs. */
+	char *sql = psprintf("SELECT k FROM (SELECT 0::pg_catalog.%s AS k, 0::pg_catalog.%s AS x) src "
+				   "WHERE k IS NOT NULL GROUP BY k HAVING pg_catalog.min(x) "
+				   "OPERATOR(pg_catalog.<>) pg_catalog.max(x)", integer_type(key), integer_type(value));
+	ParseState *state = make_parsestate(NULL);
+	Query *grouped;
+
+	state->p_sourcetext = sql;
+	grouped = transformStmt(state, linitial_node(RawStmt, raw_parser(sql, RAW_PARSE_DEFAULT))->stmt);
+	free_parsestate(state);
+	return grouped;
+}
+
 static void
 group_self_join(CommonTableExpr *cte)
 {
@@ -143,8 +160,6 @@ group_self_join(CommonTableExpr *cte)
 	List *quals;
 	Var *key = NULL, *value = NULL;
 	ListCell *lc;
-	char *sql;
-	ParseState *state;
 	Query *grouped;
 	TargetEntry *first;
 
@@ -195,14 +210,7 @@ group_self_join(CommonTableExpr *cte)
 			return;
 	}
 
-	/* Let parse analysis construct this server's grouping RTE and Aggrefs. */
-	sql = psprintf("SELECT k FROM (SELECT 0::pg_catalog.%s AS k, 0::pg_catalog.%s AS x) src "
-				   "WHERE k IS NOT NULL GROUP BY k HAVING pg_catalog.min(x) "
-				   "OPERATOR(pg_catalog.<>) pg_catalog.max(x)", integer_type(key), integer_type(value));
-	state = make_parsestate(NULL);
-	state->p_sourcetext = sql;
-	grouped = transformStmt(state, linitial_node(RawStmt, raw_parser(sql, RAW_PARSE_DEFAULT))->stmt);
-	free_parsestate(state);
+	grouped = warehouse_groups(key, value);
 	linitial_node(TargetEntry, grouped->targetList)->resname = first->resname;
 	for_each_from(lc, q->targetList, 1)
 	{
@@ -223,13 +231,118 @@ group_self_join(CommonTableExpr *cte)
 	cte->ctequery = (Node *) grouped;
 }
 
+/* A positive WHERE EXISTS can use the same group test when the outer row
+ * belongs to the very table being grouped. Its own NULL value cannot be
+ * an inequality witness, even if its group has two other distinct values. */
+static Node *
+group_correlated_exists(Query *root, Node *qual)
+{
+	SubLink *link;
+	Query *q, *grouped;
+	RangeTblEntry *inner, *outer;
+	Var *key = NULL, *value = NULL, *outerkey = NULL, *outervalue = NULL;
+	OpExpr *eqop = NULL;
+	List *tests;
+	ListCell *lc;
+	NullTest *nonnull;
+	Param *param;
+
+	if (!IsA(qual, SubLink) || ((SubLink *) qual)->subLinkType != EXISTS_SUBLINK)
+		return qual;
+	link = (SubLink *) qual;
+	q = castNode(Query, link->subselect);
+	if (!plain_select(q) || list_length(q->rtable) != 1 ||
+		!IsA(linitial(q->jointree->fromlist), RangeTblRef))
+		return qual;
+	inner = rt_fetch(1, q->rtable);
+	if (!base_table(inner) || !inner->perminfoindex)
+		return qual;
+	tests = make_ands_implicit((Expr *) q->jointree->quals);
+	if (list_length(tests) != 2)
+		return qual;
+	foreach(lc, tests)
+	{
+		OpExpr *op = lfirst(lc);
+		Var *a, *b;
+		bool eq = comparison((Node *) op, true);
+
+		if (!eq && !comparison((Node *) op, false))
+			return qual;
+		a = linitial(op->args);
+		b = lsecond(op->args);
+		if (!IsA(a, Var) || !IsA(b, Var))
+			return qual;
+		if (a->varlevelsup == 1)
+		{
+			Var *tmp = a;
+			a = b;
+			b = tmp;
+		}
+		if (!local_column((Node *) a) || a->varno != 1 || b->varlevelsup != 1 ||
+			b->varnullingrels || a->varattno != b->varattno || a->vartype != b->vartype)
+			return qual;
+		if (eq)
+		{
+			key = a;
+			outerkey = b;
+			eqop = op;
+		}
+		else
+		{
+			value = a;
+			outervalue = b;
+		}
+	}
+	if (!key || !value || key->varattno == value->varattno ||
+		outerkey->varno != outervalue->varno || !group_permitted(key, value))
+		return qual;
+	outer = rt_fetch(outerkey->varno, root->rtable);
+	if (!base_table(outer) || !outer->perminfoindex || outer->relid != inner->relid ||
+		outer->inh != inner->inh ||
+		getRTEPermissionInfo(root->rteperminfos, outer)->checkAsUser !=
+		getRTEPermissionInfo(q->rteperminfos, inner)->checkAsUser)
+		return qual;
+	foreach(lc, q->targetList)
+	{
+		Expr *e = lfirst_node(TargetEntry, lc)->expr;
+
+		if (!local_column((Node *) e) && !IsA(e, Const))
+			return qual;
+	}
+
+	grouped = warehouse_groups(key, value);
+	q->jointree->quals = NULL;
+	q->targetList = list_make2(makeTargetEntry((Expr *) key, 1, pstrdup("k"), false),
+							   makeTargetEntry((Expr *) value, 2, pstrdup("x"), false));
+	rt_fetch(1, grouped->rtable)->subquery = q;
+	outerkey = copyObject(outerkey);
+	outerkey->varlevelsup = 0;
+	outervalue = copyObject(outervalue);
+	outervalue->varlevelsup = 0;
+	nonnull = makeNode(NullTest);
+	nonnull->arg = (Expr *) outervalue;
+	nonnull->nulltesttype = IS_NOT_NULL;
+	nonnull->location = -1;
+	param = makeNode(Param);
+	param->paramkind = PARAM_SUBLINK;
+	param->paramid = 1;
+	param->paramtype = key->vartype;
+	param->paramtypmod = -1;
+	param->location = -1;
+	link->subLinkType = ANY_SUBLINK;
+	link->testexpr = (Node *) make_opclause(eqop->opno, BOOLOID, false,
+										   (Expr *) outerkey, (Expr *) param, InvalidOid, InvalidOid);
+	link->subselect = (Node *) grouped;
+	return make_and_qual((Node *) nonnull, (Node *) link);
+}
+
 void
 vexec_rewrite_membership(Query *root)
 {
 	List *quals;
 	ListCell *lc;
 
-	if (!root->cteList || root->commandType != CMD_SELECT || !root->hasSubLinks ||
+	if (root->hasRowSecurity || root->commandType != CMD_SELECT || !root->hasSubLinks ||
 		root->hasRecursive || !root->jointree)
 		return;
 	quals = make_ands_implicit((Expr *) root->jointree->quals);
@@ -246,5 +359,16 @@ vexec_rewrite_membership(Query *root)
 				uses++;
 		if (uses == cte->cterefcount)
 			group_self_join(cte);
+	}
+	foreach(lc, quals)
+	{
+		Node *old = lfirst(lc);
+		Node *replacement = group_correlated_exists(root, old);
+
+		if (replacement != old)
+		{
+			lfirst(lc) = replacement;
+			root->jointree->quals = (Node *) make_ands_explicit(quals);
+		}
 	}
 }
