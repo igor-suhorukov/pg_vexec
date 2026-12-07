@@ -42,6 +42,7 @@ typedef struct VexecWitness
 } VexecWitness;
 
 extern bool vexec_match_witness(Query *root, Node *qual, bool conditional, VexecWitness *w);
+extern void vexec_merge_counts(Query *q, bool use_filter);
 extern void vexec_split_fact_join(Query *root);
 extern void vexec_rewrite_correlated(Query *root);
 extern void vexec_rewrite_membership(Query *root);

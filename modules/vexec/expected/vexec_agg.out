@@ -3542,3 +3542,29 @@ BEGIN
   END;
 END $$;
 ROLLBACK;
+-- Scalar counts over the same join share its scan and retain independent filters.
+BEGIN;
+CREATE TEMP TABLE merge_sales(k int);
+CREATE TEMP TABLE merge_hours(k int, h int);
+INSERT INTO merge_sales VALUES (1),(1),(2),(3),(NULL);
+INSERT INTO merge_hours VALUES (1,8),(1,8),(2,9),(3,NULL);
+SET LOCAL vexec.mode=auto;
+DO $$
+DECLARE q text := 'SELECT * FROM
+  (SELECT count(*) a FROM merge_sales s JOIN merge_hours h ON h.k=s.k WHERE h.h<=9) a,
+  (SELECT count(*) b FROM merge_sales s JOIN merge_hours h ON h.k=s.k WHERE h.h=8) b,
+  (SELECT count(*) c FROM merge_sales s JOIN merge_hours h ON h.k=s.k WHERE h.h=12) c';
+  p jsonb; r record;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF regexp_count(p::text,'"Relation Name": "merge_sales"') <> 1
+    THEN RAISE EXCEPTION 'expected one fact scan'; END IF;
+  EXECUTE q INTO r;
+  IF (r.a,r.b,r.c) IS DISTINCT FROM (5::bigint,4::bigint,0::bigint)
+    THEN RAISE EXCEPTION 'filtered counts differ'; END IF;
+  TRUNCATE merge_sales;
+  EXECUTE q INTO r;
+  IF (r.a,r.b,r.c) IS DISTINCT FROM (0::bigint,0::bigint,0::bigint)
+    THEN RAISE EXCEPTION 'empty counts differ'; END IF;
+END $$;
+ROLLBACK;
