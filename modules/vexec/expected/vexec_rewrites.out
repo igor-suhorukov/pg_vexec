@@ -70,3 +70,31 @@ BEGIN
     THEN RAISE EXCEPTION 'unequal branch filters were shared'; END IF;
 END $$;
 ROLLBACK;
+-- A NULL in either component prevents a cross-source match. Duplicates
+-- within a source count once, and an empty full join yields NULL sums.
+BEGIN;
+CREATE TEMP TABLE mc_left(c int, i int);
+CREATE TEMP TABLE mc_right(c int, i int);
+INSERT INTO mc_left VALUES (1,1),(1,1),(1,NULL),(NULL,2),(4,1);
+INSERT INTO mc_right VALUES (1,1),(1,NULL),(NULL,2),(NULL,2),(5,1);
+DO $$
+DECLARE q text := 'WITH a AS (SELECT c,i FROM mc_left GROUP BY c,i),
+  b AS (SELECT c,i FROM mc_right GROUP BY c,i)
+  SELECT sum(CASE WHEN a.c IS NOT NULL AND b.c IS NULL THEN 1 ELSE 0 END) l,
+         sum(CASE WHEN a.c IS NULL AND b.c IS NOT NULL THEN 1 ELSE 0 END) r,
+         sum(CASE WHEN a.c IS NOT NULL AND b.c IS NOT NULL THEN 1 ELSE 0 END) both,
+         sum(CASE WHEN a.c IS NULL AND b.c IS NULL THEN 1 ELSE 0 END) neither
+  FROM a FULL JOIN b ON a.c=b.c AND a.i=b.i'; p jsonb; t record;
+BEGIN
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (VERBOSE,FORMAT JSON) '||q INTO p;
+  IF p::text NOT LIKE '%bit_or(%' THEN RAISE EXCEPTION 'missing membership aggregate'; END IF;
+  EXECUTE q INTO t;
+  IF ROW(t.l,t.r,t.both,t.neither) IS DISTINCT FROM ROW(2::bigint,2::bigint,1::bigint,2::bigint)
+    THEN RAISE EXCEPTION 'incorrect source mask'; END IF;
+  TRUNCATE mc_left,mc_right;
+  EXECUTE q INTO t;
+  IF t IS NOT NULL OR t.l IS NOT NULL OR t.r IS NOT NULL OR t.both IS NOT NULL OR t.neither IS NOT NULL
+    THEN RAISE EXCEPTION 'empty membership sum differs'; END IF;
+END $$;
+ROLLBACK;
