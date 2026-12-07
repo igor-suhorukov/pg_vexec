@@ -143,8 +143,16 @@ selective_filter(Query *q, Node *n, int id, double rows)
 	else
 		return false;
 	arg = linitial(args);
-	if (opno >= FirstNormalObjectId || opno != lookup_type_cache(exprType(arg), TYPECACHE_EQ_OPR)->eq_opr)
+	if (opno >= FirstNormalObjectId)
 		return false;
+	if (opno != lookup_type_cache(exprType(arg), TYPECACHE_EQ_OPR)->eq_opr)
+	{
+		/* An integer literal commonly has a narrower type than the column. */
+		Oid fn = get_opcode(opno);
+		if (fn != F_INT84EQ && fn != F_INT48EQ && fn != F_INT82EQ &&
+			fn != F_INT28EQ && fn != F_INT42EQ && fn != F_INT24EQ)
+			return false;
+	}
 	if (IsA(arg, RelabelType))
 		arg = (Node *) ((RelabelType *) arg)->arg;
 	if (!IsA(arg, Var) || ((Var *) arg)->varattno <= 0 ||
