@@ -1478,6 +1478,43 @@ BEGIN
   END LOOP;
 END $$;
 ROLLBACK;
+-- Compare exact frequency and bitmap states, including empty buckets and NaN.
+BEGIN;
+CREATE TEMP TABLE routed_price(k bigint, dense numeric(3,1), sparse numeric(8,2));
+INSERT INTO routed_price
+SELECT i%6, ((i%1999)-999)::numeric/10, ((i%509)-254)::numeric/100
+FROM generate_series(1,24000) g(i);
+INSERT INTO routed_price VALUES (1,'NaN','NaN'),(1,'NaN','NaN'),(5,NULL,NULL),(6,NULL,NULL);
+ANALYZE routed_price;
+DO $$
+DECLARE col text; q text; p jsonb; want record; got record;
+BEGIN
+  FOREACH col IN ARRAY ARRAY['dense','sparse'] LOOP
+    q := format('SELECT * FROM
+      (SELECT avg(%1$I) a, count(%1$I) n, count(DISTINCT %1$I) d FROM routed_price WHERE k BETWEEN 0 AND 1) a,
+      (SELECT avg(%1$I) b, count(%1$I) m, count(DISTINCT %1$I) e FROM routed_price WHERE k BETWEEN 2 AND 4) b,
+      (SELECT avg(%1$I) c, count(%1$I) j, count(DISTINCT %1$I) f FROM routed_price WHERE k BETWEEN 6 AND 9) c,
+      (SELECT avg(%1$I) h, count(%1$I) u, count(DISTINCT %1$I) z FROM routed_price WHERE k BETWEEN 10 AND 11) d', col);
+    SET LOCAL vexec.mode=off;
+    EXECUTE q INTO want;
+    SET LOCAL vexec.mode=auto;
+    EXECUTE 'EXPLAIN (VERBOSE,FORMAT JSON) '||q INTO p;
+    IF regexp_count(p::text,'"Relation Name": "routed_price"') <> 1 OR
+       (col='dense' AND position('bit_or' in p::text)=0) OR
+       (col='sparse' AND position('min(' in p::text)=0)
+      THEN RAISE EXCEPTION 'missing price layout for %',col; END IF;
+    EXECUTE q INTO got;
+    IF got::text IS DISTINCT FROM want::text THEN RAISE EXCEPTION 'price states differ for %',col; END IF;
+  END LOOP;
+  q := 'SELECT * FROM (SELECT count(*) a FROM routed_price WHERE k BETWEEN 0 AND 2) a,
+                       (SELECT count(*) b FROM routed_price WHERE k BETWEEN 2 AND 5) b';
+  SET LOCAL vexec.mode=off;
+  EXECUTE q INTO want;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE q INTO got;
+  IF got IS DISTINCT FROM want THEN RAISE EXCEPTION 'overlapping ranges lost rows'; END IF;
+END $$;
+ROLLBACK;
 -- A qualifying order sum remains weighted by duplicate dimension rows.
 BEGIN;
 CREATE TEMP TABLE reuse_detail(k int, x numeric(8,2));
