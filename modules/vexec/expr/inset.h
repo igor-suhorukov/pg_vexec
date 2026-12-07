@@ -87,8 +87,20 @@ typedef struct VexecInSetBytes
 {
 	uint32		hash;
 	int32		len;			/* -1: empty */
-	const char *bytes;
+	union
+	{
+		char		local[sizeof(char *)];
+		char	   *ptr;
+	} key;
 } VexecInSetBytes;
+
+static inline bool
+vexec_inset_bytes_equal(const VexecInSetBytes *b, uint32 hash, const char *p, int len)
+{
+	return b->hash == hash && b->len == len &&
+		(len == 0 || memcmp(len <= (int) sizeof(b->key.local) ? b->key.local : b->key.ptr,
+							p, len) == 0);
+}
 
 /* A hashed set's slot */
 typedef struct VexecInSetHashed
@@ -207,7 +219,7 @@ vexec_inset_has_bytes(const VexecInSet *s, const char *p, int len)
 	{
 		const VexecInSetBytes *b = &s->bytes[i];
 
-		if (b->hash == hash && b->len == len && memcmp(b->bytes, p, len) == 0)
+		if (vexec_inset_bytes_equal(b, hash, p, len))
 			return true;
 	}
 	return false;

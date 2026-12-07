@@ -77,21 +77,26 @@ vexec_inset_add_bytes(VexecInSet *s, const char *p, int len)
 {
 	uint32		hash = vexec_hash_bytes(p, len);
 	uint32		i;
-	char	   *copy;
+	VexecInSetBytes *slot;
 
 	Assert(s->kind == VEXEC_INSET_BYTES && s->nkeys < s->maxkeys && len >= 0);
 	for (i = vexec_inset_mix32(hash) & s->mask; s->bytes[i].len >= 0; i = (i + 1) & s->mask)
 	{
 		VexecInSetBytes *b = &s->bytes[i];
 
-		if (b->hash == hash && b->len == len && memcmp(b->bytes, p, len) == 0)
+		if (vexec_inset_bytes_equal(b, hash, p, len))
 			return;
 	}
-	copy = MemoryContextAlloc(s->mcxt, Max(len, 1));
-	memcpy(copy, p, len);
-	s->bytes[i].hash = hash;
-	s->bytes[i].len = len;
-	s->bytes[i].bytes = copy;
+	slot = &s->bytes[i];
+	slot->hash = hash;
+	slot->len = len;
+	if (len > (int) sizeof(slot->key.local))
+	{
+		slot->key.ptr = MemoryContextAlloc(s->mcxt, len);
+		memcpy(slot->key.ptr, p, len);
+	}
+	else if (len > 0)
+		memcpy(slot->key.local, p, len);
 	s->lens |= UINT64CONST(1) << Min(len, 63);
 	s->nkeys++;
 }
