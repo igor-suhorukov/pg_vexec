@@ -133,7 +133,8 @@ replace_scan(Query *root, int index, Query *sub, const char *extra)
 	rte->subquery = sub;
 	rte->alias = old->alias;
 	rte->eref = copyObject(old->eref);
-	rte->eref->colnames = lappend(rte->eref->colnames, makeString(pstrdup(extra)));
+	if (extra)
+		rte->eref->colnames = lappend(rte->eref->colnames, makeString(pstrdup(extra)));
 	rte->inFromCl = true;
 	lfirst(list_nth_cell(root->rtable, index - 1)) = rte;
 }
@@ -512,6 +513,147 @@ count_witnesses(Query *root, List *quals)
 	root->hasSubLinks = checkExprHasSubLink((Node *) root);
 }
 
+typedef struct GroupedSumUse
+{
+	int fact;
+	AttrNumber key;
+	AttrNumber value;
+	SubLink *membership;
+	List *arguments;
+} GroupedSumUse;
+
+static bool
+uses_detail_rows(Node *n, GroupedSumUse *use)
+{
+	if (!n || n == (Node *) use->membership)
+		return false;
+	if (IsA(n, Query) || IsA(n, SubLink))
+		return true;
+	if (IsA(n, Aggref))
+	{
+		Aggref *a = (Aggref *) n;
+		if (a->aggfnoid == F_SUM_NUMERIC && !a->aggfilter && !a->aggorder &&
+			!a->aggdistinct && !a->agglevelsup && list_length(a->args) == 1)
+		{
+			Var *v = (Var *) linitial_node(TargetEntry, a->args)->expr;
+			if (column((Node *) v, 0) && v->varno == use->fact && v->varattno == use->value)
+			{
+				use->arguments = lappend(use->arguments, v);
+				return false;
+			}
+		}
+		/* Every upper aggregate must consume exactly one whole group state. */
+		return true;
+	}
+	if (IsA(n, Var))
+	{
+		Var *v = (Var *) n;
+		return v->varlevelsup || (v->varno == use->fact && v->varattno != use->key);
+	}
+	return expression_tree_walker(n, uses_detail_rows, use);
+}
+
+static bool
+reuse_grouped_sum(Query *q, List *quals, SubLink *link)
+{
+	Query *sub;
+	RangeTblEntry *input, *fact;
+	TargetEntry *key, *payload;
+	Var *innerkey, *value, *probe;
+	Aggref *sum;
+	OpExpr *having;
+	RTEPermissionInfo *perm;
+	ListCell *lc;
+	Relation rel;
+	List *targets;
+	GroupedSumUse use = {0};
+
+	if (link->subLinkType != ANY_SUBLINK || !integer_equality(link->testexpr) ||
+		!column(linitial(((OpExpr *) link->testexpr)->args), 0) ||
+		!IsA(lsecond(((OpExpr *) link->testexpr)->args), Param) ||
+		!q->groupClause || q->groupingSets || q->constraintDeps || q->hasTargetSRFs ||
+		contain_volatile_functions((Node *) q))
+		return false;
+	probe = linitial(((OpExpr *) link->testexpr)->args);
+	sub = castNode(Query, link->subselect);
+	if (!sub->hasAggs || !sub->hasGroupRTE || sub->hasRowSecurity || sub->hasSubLinks ||
+		sub->hasTargetSRFs || sub->windowClause || sub->groupingSets || sub->distinctClause ||
+		sub->cteList || sub->setOperations || sub->rowMarks || sub->limitCount || sub->limitOffset ||
+		sub->sortClause || list_length(sub->groupClause) != 1 || list_length(sub->targetList) != 1 ||
+		list_length(sub->rtable) != 2 || !sub->jointree || sub->jointree->quals ||
+		list_length(sub->jointree->fromlist) != 1 || !IsA(sub->havingQual, OpExpr))
+		return false;
+	input = rt_fetch(1, sub->rtable);
+	if (!plain_table(input) || rt_fetch(2, sub->rtable)->rtekind != RTE_GROUP ||
+		list_length(rt_fetch(2, sub->rtable)->groupexprs) != 1)
+		return false;
+	key = linitial_node(TargetEntry, sub->targetList);
+	innerkey = linitial(rt_fetch(2, sub->rtable)->groupexprs);
+	if (!column((Node *) innerkey, 0) || innerkey->varno != 1 ||
+		!column((Node *) key->expr, 0) || ((Var *) key->expr)->varno != 2 ||
+		((Var *) key->expr)->varattno != 1 || !key->ressortgroupref)
+		return false;
+	having = (OpExpr *) sub->havingQual;
+	if (having->opno >= FirstNormalObjectId || list_length(having->args) != 2 ||
+		!IsA(linitial(having->args), Aggref) ||
+		!IsA(strip_implicit_coercions(lsecond(having->args)), Const))
+		return false;
+	sum = linitial_node(Aggref, having->args);
+	if (sum->aggfnoid != F_SUM_NUMERIC || sum->aggfilter || sum->aggdistinct ||
+		sum->aggorder || sum->agglevelsup || list_length(sum->args) != 1)
+		return false;
+	value = (Var *) linitial_node(TargetEntry, sum->args)->expr;
+	if (!column((Node *) value, 0) || value->varno != 1 || value->vartypmod < VARHDRSZ)
+		return false;
+	foreach(lc, quals)
+	{
+		OpExpr *op = lfirst(lc);
+		Var *a, *b, *v;
+		if (!integer_equality((Node *) op) || op->opno != ((OpExpr *) link->testexpr)->opno)
+			continue;
+		a = linitial(op->args);
+		b = lsecond(op->args);
+		v = equal(a, probe) ? b : equal(b, probe) ? a : NULL;
+		if (!column((Node *) v, 0) || v->varno == probe->varno || v->varattno != innerkey->varattno)
+			continue;
+		fact = rt_fetch(v->varno, q->rtable);
+		if (plain_table(fact) && fact->relid == input->relid && fact->inh == input->inh)
+		{
+			use.fact = v->varno;
+			break;
+		}
+	}
+	if (!use.fact)
+		return false;
+	fact = rt_fetch(use.fact, q->rtable);
+	perm = getRTEPermissionInfo(q->rteperminfos, fact);
+	if (perm->checkAsUser != getRTEPermissionInfo(sub->rteperminfos, input)->checkAsUser)
+		return false;
+	use.key = innerkey->varattno;
+	use.value = value->varattno;
+	use.membership = link;
+	if (use.key == use.value || query_tree_walker(q, uses_detail_rows, &use, 0) || !use.arguments)
+		return false;
+	rel = table_open(fact->relid, NoLock);
+	targets = scan_targets(rel, NULL);
+	table_close(rel, NoLock);
+	payload = makeTargetEntry((Expr *) copyObject(sum), use.value, pstrdup("group_sum"), false);
+	key->resno = use.key;
+	lfirst(list_nth_cell(targets, use.key - 1)) = key;
+	lfirst(list_nth_cell(targets, use.value - 1)) = payload;
+	sub->targetList = targets;
+	{
+		RTEPermissionInfo *required = getRTEPermissionInfo(sub->rteperminfos, input);
+		required->selectedCols = bms_union(required->selectedCols, perm->selectedCols);
+	}
+	replace_scan(q, use.fact, sub, NULL);
+	foreach(lc, use.arguments)
+		lfirst_node(Var, lc)->vartypmod = -1;
+	q->jointree->quals = (Node *) make_ands_explicit(list_delete_ptr(quals, link));
+	q->hasSubLinks = checkExprHasSubLink((Node *) q);
+	return true;
+}
+
 void
 vexec_rewrite_correlated(Query *root)
 {
@@ -525,6 +667,9 @@ vexec_rewrite_correlated(Query *root)
 		if (!IsA(lfirst(lc), RangeTblRef))
 			return;
 	quals = make_ands_implicit((Expr *) root->jointree->quals);
+	foreach(lc, quals)
+		if (IsA(lfirst(lc), SubLink) && reuse_grouped_sum(root, quals, lfirst(lc)))
+			return;
 	if (root->groupClause)
 		count_witnesses(root, quals);
 	if (list_length(root->rtable) != 2 || list_length(root->jointree->fromlist) != 2)
