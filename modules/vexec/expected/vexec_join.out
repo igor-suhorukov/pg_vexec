@@ -1335,3 +1335,53 @@ BEGIN
   END LOOP;
 END $$;
 ROLLBACK;
+-- Membership bits span zero, ignore duplicates and preserve a NULL anti probe.
+BEGIN;
+SET LOCAL max_parallel_workers_per_gather=0;
+SET LOCAL enable_hashagg=off;
+SET LOCAL enable_mergejoin=off;
+SET LOCAL enable_nestloop=off;
+SET LOCAL vexec.mode=force;
+CREATE TEMP TABLE member_probe(k bigint) USING vexec_test_am;
+CREATE TEMP TABLE member_build(k bigint) USING vexec_test_am;
+INSERT INTO member_probe VALUES (NULL),(-66),(-65),(0),(0),(8126),(8127),(9223372036854775807),('-9223372036854775808');
+INSERT INTO member_build SELECT i%8192-65 FROM generate_series(0,32767) i;
+INSERT INTO member_build VALUES (NULL);
+ANALYZE member_probe, member_build;
+DO $$
+DECLARE p jsonb; op text; q text;
+BEGIN
+  FOR op IN SELECT unnest(ARRAY['EXISTS','NOT EXISTS']) LOOP
+    q := 'SELECT k FROM member_probe p WHERE '||op||' (SELECT FROM member_build b WHERE b.k=p.k)';
+    EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) '||q INTO p;
+    IF NOT jsonb_path_exists(p, '$.**."Membership Bitmap Bytes" ? (@ > 0)') THEN
+      RAISE EXCEPTION 'expected bitmap for %',op; END IF;
+    SET LOCAL vexec.mode=off;
+    EXECUTE 'CREATE TEMP TABLE member_ref AS '||q;
+    SET LOCAL vexec.mode=force;
+    EXECUTE 'CREATE TEMP TABLE member_got AS '||q;
+    IF EXISTS ((TABLE member_ref EXCEPT ALL TABLE member_got) UNION ALL (TABLE member_got EXCEPT ALL TABLE member_ref))
+      THEN RAISE EXCEPTION 'membership differs for %', op; END IF;
+    DROP TABLE member_ref, member_got;
+  END LOOP;
+END $$;
+-- A late outlier must preserve the resident bits in both the hash and spill paths.
+INSERT INTO member_build VALUES (9223372036854775807),('-9223372036854775808');
+DO $$
+DECLARE p jsonb; budget text;
+  q text := 'SELECT k FROM member_probe p WHERE NOT EXISTS (SELECT FROM member_build b WHERE b.k=p.k)';
+BEGIN
+  FOREACH budget IN ARRAY ARRAY['8MB','64kB'] LOOP
+    PERFORM set_config('work_mem',budget,true);
+    SET LOCAL hash_mem_multiplier=1;
+    EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) '||q INTO p;
+    IF p::text LIKE '%Membership Bitmap Bytes%' OR
+       (budget = '64kB') <> jsonb_path_exists(p,'$.**."Spilled Partitions" ? (@ > 0)') THEN
+      RAISE EXCEPTION 'unexpected sparse representation at %',budget; END IF;
+    IF EXISTS (WITH got AS (SELECT k FROM member_probe p WHERE NOT EXISTS (SELECT FROM member_build b WHERE b.k=p.k)),
+        wanted(k) AS (VALUES (NULL::bigint),(-66),(8127))
+      (TABLE got EXCEPT ALL TABLE wanted) UNION ALL (TABLE wanted EXCEPT ALL TABLE got))
+      THEN RAISE EXCEPTION 'lost members at %',budget; END IF;
+  END LOOP;
+END $$;
+ROLLBACK;

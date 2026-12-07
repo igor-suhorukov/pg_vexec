@@ -396,6 +396,9 @@ typedef struct HjState
 	uint64		dense_width;	/* nonzero for a direct-address table */
 	bool		dense_duplicates;
 	AttrNumber	unequal_col[2]; /* outer and inner residual columns, from 1 */
+	uint64	   *member_bits;	/* exact key-only build, one bit per integer */
+	int64		member_first;	/* signed word number of bit zero */
+	int			member_words;
 	bool		key_only;		/* one entry per distinct key; no inner payload */
 	bool		prefetch_probes;
 	bool		cache_dict_probes;
@@ -984,6 +987,7 @@ batch_keys(HjState *s, HjSide *side, HjBatch *hb)
 	VexecNode  *ev = side->eval;
 	int			n = hb->nrows;
 	int			sidx = side->sidx;
+	bool		need_hash = !s->dense_width && (side->inner || !s->member_bits);
 	VexecVec  **cols = palloc0(sizeof(VexecVec *) * Max(s->nkeys, 1));
 	VexecEval	e;
 	uint64	   *active;
@@ -1106,11 +1110,11 @@ batch_keys(HjState *s, HjSide *side, HjBatch *hb)
 
 				key_from_datum(key, sidx, d, kv, hb->keycxt, false);
 			}
-			if (!s->dense_width)
+			if (need_hash)
 				hb->hashes[r] = pg_rotate_left32(hb->hashes[r], 1) ^ key_hash(key, sidx, kv);
 		}
 	}
-	if (!s->dense_width)
+	if (need_hash)
 		for (int r = vexec_bits_next(clean, n, 0); r >= 0; r = vexec_bits_next(clean, n, r + 1))
 			if (!vexec_bit(hb->nullkey, r))
 				hb->hashes[r] = murmurhash32(hb->hashes[r]);
@@ -1148,7 +1152,7 @@ row_keys(HjState *s, HjSide *side, HjKeyVal *kv, uint32 *hash, MemoryContext cxt
 			return false;
 		}
 		key_from_datum(&s->keys[k], side->sidx, d, &kv[k], cxt, true);
-		if (!s->dense_width)
+		if (!s->dense_width && (side->inner || !s->member_bits))
 			h = pg_rotate_left32(h, 1) ^ key_hash(&s->keys[k], side->sidx, &kv[k]);
 	}
 	ResetExprContext(econtext);
@@ -1877,6 +1881,69 @@ unequal_value(HjBatch *hb, int row, AttrNumber attno, int64 *value)
 	return true;
 }
 
+/* Signed word numbers keep the entire int8 domain ordered. Their difference
+ * fits in int64 even when the input reaches both integer limits. */
+static bool
+bitmap_add_keys(HjState *s, HjBatch *hb, const int *rows, int n)
+{
+	int64		first = hb->keys[rows[0]].u.i >> 6;
+	int64		last = first;
+	int64		width;
+
+	for (int i = 1; i < n; i++)
+	{
+		int64		word = hb->keys[rows[i]].u.i >> 6;
+
+		first = Min(first, word);
+		last = Max(last, word);
+	}
+	if (s->member_bits)
+	{
+		first = Min(first, s->member_first);
+		last = Max(last, s->member_first + s->member_words - 1);
+	}
+	width = last - first + 1;
+	if (width > s->member_words)
+	{
+		/* Allow an 8 KiB starting range. Larger sets grow geometrically,
+		 * within the hash budget and proportional to observed keys. */
+		int64		maxwords = Min(s->memlimit / (4 * sizeof(uint64)),
+								   (Size) Max(INT64CONST(1024), 2 * (s->nrows + n)));
+		int64		cap;
+		uint64	   *bits;
+
+		if (width > maxwords || width > MaxAllocSize / sizeof(uint64))
+			return false;
+		cap = Max(width, Min(2 * (int64) s->member_words, maxwords));
+		cap = Min(cap, (int64) (MaxAllocSize / sizeof(uint64)));
+		if (table_memory(s) + cap * sizeof(uint64) > s->memlimit)
+			return false;
+		if (s->member_bits && first < s->member_first)
+			first = Max((PG_INT64_MIN >> 6), last - cap + 1);
+		else
+			first = Min(first, (PG_INT64_MAX >> 6) - cap + 1);
+		bits = MemoryContextAllocZero(s->tablecxt, cap * sizeof(uint64));
+		if (s->member_bits)
+		{
+			memcpy(bits + (s->member_first - first), s->member_bits, s->member_words * sizeof(uint64));
+			pfree(s->member_bits);
+		}
+		s->member_bits = bits;
+		s->member_first = first;
+		s->member_words = (int) cap;
+	}
+	for (int i = 0; i < n; i++)
+	{
+		int64		v = hb->keys[rows[i]].u.i;
+		uint64	   *word = &s->member_bits[(v >> 6) - s->member_first];
+		uint64		mask = UINT64CONST(1) << (v & 63);
+
+		s->nrows += (*word & mask) == 0;
+		*word |= mask;
+	}
+	return true;
+}
+
 /* Insert each distinct integer once, retaining its bucket link for probing. */
 static void
 table_add_keys(HjState *s, HjBatch *hb, const int *rows, int n)
@@ -2040,9 +2107,9 @@ prefetch_join_probes(HjState *s)
 static void
 table_link(HjState *s)
 {
-	if (s->heads == NULL && !table_link_dense(s))
+	if (s->member_bits == NULL && s->heads == NULL && !table_link_dense(s))
 		table_rebucket(s, table_buckets(s->nrows));
-	s->prefetch_probes = !s->dense_width && prefetch_join_probes(s);
+	s->prefetch_probes = !s->member_bits && !s->dense_width && prefetch_join_probes(s);
 	(void) table_memory(s);
 }
 
@@ -2056,6 +2123,8 @@ table_reset(HjState *s)
 	s->maxchunks = 0;
 	s->nrows = 0;
 	s->heads = NULL;
+	s->member_bits = NULL;
+	s->member_words = 0;
 	s->dict_matches = NULL;
 	s->probe_dict_id = 0;
 	s->dict_capacity = 0;
@@ -2630,12 +2699,52 @@ file_batch(HjState *s, HjSide *side, BufFile *file, HjBatch *hb, VexecBatch *b)
 	return n;
 }
 
+/* A late sparse key can change the representation. Replay each resident
+ * member exactly once, straight to the spill files if hashing would not fit. */
+static void
+replay_members(HjState *s, bool spill)
+{
+	HjSide	   *in = &s->side[1];
+	HjKeyVal	key = {0};
+	uint32		hash;
+	HjBatch		one = {.keys = &key, .hashes = &hash};
+	int			row = 0;
+
+	if (spill)
+		ExecStoreAllNullTuple(in->rowslot);
+	else
+		table_rebucket(s, table_buckets(s->nrows));
+	s->nrows = 0;
+	for (int i = 0; i < s->member_words; i++)
+	{
+		uint64		word = s->member_bits[i];
+
+		CHECK_FOR_INTERRUPTS();
+		while (word)
+		{
+			key.u.i = (s->member_first + i) * INT64CONST(64) + pg_rightmost_one_pos64(word);
+			hash = murmurhash32(key_hash(&s->keys[0], 1, &key));
+			if (spill)
+				spill_write(s, in, in->rowslot, &key, hash);
+			else
+				table_add_keys(s, &one, &row, 1);
+			word &= word - 1;
+		}
+	}
+	pfree(s->member_bits);
+	s->member_bits = NULL;
+	s->member_words = 0;
+}
+
 /* The table's rows to the level's inner files, and the table emptied. */
 static void
 spill_table(HjState *s)
 {
 	HjSide	   *in = &s->side[1];
 	TupleTableSlot *rs = in->rowslot;
+
+	if (s->member_bits)
+		replay_members(s, true);
 
 	for (int c = 0; c < s->nchunks; c++)
 	{
@@ -2943,6 +3052,22 @@ inner_keep(HjState *s, HjBatch *hb, const int *rows, int n)
 		return;
 	if (s->key_only)
 		s->inner_rows += n;
+	if (s->key_only && s->nl1 == 0 && !s->spilled && !s->heads)
+	{
+		if (bitmap_add_keys(s, hb, rows, n))
+			return;
+		if (s->member_bits)
+		{
+			if (table_memory(s) + vexec_hash_build_bytes(s->nrows, 0, 0, 1) > s->memlimit)
+			{
+				s->spilled = true;
+				s->level = 1;
+				spill_table(s);
+			}
+			else
+				replay_members(s, false);
+		}
+	}
 	if (!s->spilled)
 	{
 		table_add(s, hb, rows, n);
@@ -3464,6 +3589,39 @@ join_filter_lend(HjState *s)
 	}
 	if (s->spilled || s->nrows == 0)
 		return;
+	if (s->member_bits)
+	{
+		/* The scan keeps its filter across table resets. Give it its own copy. */
+		int			first = 0;
+		int			last = s->member_words - 1;
+		int			shift;
+		int			words;
+
+		while (!s->member_bits[first])
+			first++;
+		while (!s->member_bits[last])
+			last--;
+		shift = pg_rightmost_one_pos64(s->member_bits[first]);
+		f->min = (s->member_first + first) * INT64CONST(64) + shift;
+		f->max = (s->member_first + last) * INT64CONST(64) + pg_leftmost_one_pos64(s->member_bits[last]);
+		words = VEXEC_WORDS(f->max - f->min + 1);
+		if (f->bits)
+			pfree(f->bits);
+		if (f->bloom)
+			pfree(f->bloom);
+		f->bloom = NULL;
+		f->bits = MemoryContextAlloc(s->node.mcxt, words * sizeof(uint64));
+		for (int i = 0; i < words; i++)
+		{
+			f->bits[i] = s->member_bits[first + i] >> shift;
+			if (shift && first + i < last)
+				f->bits[i] |= s->member_bits[first + i + 1] << (64 - shift);
+		}
+		if (s->jf_source)
+			join_filter_values(s, f);
+		join_filter_publish(s, f);
+		return;
+	}
 	for (int c = 0; c < s->nchunks; c++)
 	{
 		HjChunk    *ch = s->chunks[c];
@@ -4549,6 +4707,15 @@ probe_round(HjState *s)
 				s->dev->skip = 0;
 				s->inprog_next = 1;
 			}
+			else if (s->member_bits)
+			{
+				int64		v = ob->keys[row].u.i;
+				uint64		index = (uint64) ((v >> 6) - s->member_first);
+
+				/* A key-only candidate needs no build-row payload. */
+				s->inprog_next = index < (uint64) s->member_words &&
+					(s->member_bits[index] & (UINT64CONST(1) << (v & 63)));
+			}
 			else if (ob->probe_dict)
 				s->inprog_next = probe_dict_code(s, ob->probe_dict, row);
 			else if (s->dense_width)
@@ -4608,7 +4775,7 @@ probe_round(HjState *s)
 				s->dev->taken++;
 				st = s->nl1 == 0 ? HJ_C_MATCH : HJ_C_EVAL;
 			}
-			else if (s->dense_width || ob->probe_dict)
+			else if (s->member_bits || s->dense_width || ob->probe_dict)
 			{
 				rid = s->inprog_next - 1;
 				s->inprog_next = s->dense_duplicates ?
@@ -5736,6 +5903,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyInteger("Inner Rows", NULL, s->inner_rows, es);
 		if (s->unequal_col[1])
 			ExplainPropertyBool("Build Key Extrema", true, es);
+		if (s->member_bits)
+			ExplainPropertyInteger("Membership Bitmap Bytes", NULL, (int64) s->member_words * sizeof(uint64), es);
 		if (s->key_only && !s->spilled)
 			ExplainPropertyInteger("Distinct Build Keys", NULL, s->nrows, es);
 		if (s->dense_width)
