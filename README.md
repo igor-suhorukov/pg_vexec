@@ -115,6 +115,51 @@ The images include the pg_vexec integrations for pgvector and PostGIS.
 Install the corresponding pgvector or PostGIS extension separately to use its
 types and functions.
 
+## Stream embeddings to ML frameworks
+
+Use SQL to select features and stream the results to a training or inference
+process over Arrow Flight SQL. The model runs in the client process. To
+store predictions in PostgreSQL, send an Arrow table of IDs and scores with
+the Flight SQL ADBC driver's `adbc_ingest()` method.
+
+On the server, preload `vexec` and `vexec_flight`, set
+`vexec_flight.listen_addresses`, and use `vexec.mode = auto` or `force`.
+Numeric embedding output is enabled by default. [Flight SQL setup](modules/vexec_flight/README.md#settings)
+
+| PostgreSQL column | Arrow result |
+| --- | --- |
+| `vector(N)` or `halfvec(N)` | A fixed-shape tensor with `N` elements per row, in `float32` or `float16` respectively. |
+| `vector` or `halfvec` without a declared dimension | A list of numbers per row. Lengths can vary. |
+| `real[]` | A struct containing the numeric values, dimensions, and lower bounds. It preserves empty arrays and NULL elements. |
+
+The example below uses a Flight SQL ADBC connection `conn`, an
+`items.embedding` column of type `vector(768)`, and a trained PyTorch model
+on the CPU. With PyArrow 26, each batch becomes a tensor of shape
+`(batch_rows, 768)` that shares the Arrow values buffer.
+
+```python
+import torch
+
+model.eval()
+with conn.cursor() as cur, torch.inference_mode():
+    cur.execute("SELECT id, embedding FROM items WHERE embedding IS NOT NULL")
+    for batch in cur.fetch_record_batch():
+        ids = batch.column(0)
+        features = torch.from_dlpack(batch.column(1))
+        scores = model(features)  # One score for each ID in this batch.
+```
+
+The PyTorch path has been tested end to end. TensorFlow and XGBoost can
+consume the data through their Python APIs.
+
+- **TensorFlow / Keras** can consume the fixed-shape column via
+  `tf.convert_to_tensor(batch.column(1).to_numpy_ndarray())`. [TensorFlow tensor conversion](https://www.tensorflow.org/api_docs/python/tf/convert_to_tensor)
+- **XGBoost** accepts a `pyarrow.Table` as input to `xgboost.DMatrix`.
+  Select one numeric SQL column per feature for tabular training or scoring. [XGBoost input types](https://xgboost.readthedocs.io/en/release_3.0.0/python/python_intro.html#supported-data-structures-for-various-xgboost-functions)
+
+Clients that expect text can select `embedding::text` or set
+`vexec.arrow_embeddings = off` before preparing a query. [Embedding formats and compatibility](modules/vexec_flight/README.md#embeddings-and-real-arrays)
+
 ## Use an existing PostgreSQL 19 server
 
 To install the core extension from a checkout, you need a C compiler, GNU
