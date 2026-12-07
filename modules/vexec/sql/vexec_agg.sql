@@ -1515,3 +1515,28 @@ BEGIN
   IF got IS DISTINCT FROM want THEN RAISE EXCEPTION 'overlapping ranges lost rows'; END IF;
 END $$;
 ROLLBACK;
+-- A qualifying order sum remains weighted by duplicate dimension rows.
+BEGIN;
+CREATE TEMP TABLE reuse_detail(k int, x numeric(8,2));
+CREATE TEMP TABLE reuse_dimension(k int);
+INSERT INTO reuse_detail VALUES (1,3.10),(1,2.25),(1,NULL),(2,-3),(3,'NaN'),(NULL,4);
+INSERT INTO reuse_dimension VALUES (1),(1),(2),(3),(NULL);
+DO $$
+DECLARE q text := 'SELECT d.k,sum(f.x) s FROM reuse_dimension d,reuse_detail f
+  WHERE d.k IN (SELECT k FROM reuse_detail GROUP BY k HAVING sum(x)>0)
+  AND d.k=f.k GROUP BY d.k'; p jsonb;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE 'CREATE TEMP TABLE reuse_ref AS '||q;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF regexp_count(p::text,'"Relation Name": "reuse_detail"') <> 1
+    THEN RAISE EXCEPTION 'expected a single detail scan'; END IF;
+  EXECUTE 'CREATE TEMP TABLE reuse_got AS '||q;
+  IF EXISTS ((TABLE reuse_ref EXCEPT ALL TABLE reuse_got) UNION ALL
+             (TABLE reuse_got EXCEPT ALL TABLE reuse_ref)) THEN RAISE EXCEPTION 'group reuse differs'; END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||replace(q,'AND d.k=f.k','AND random()<1 AND d.k=f.k') INTO p;
+  IF regexp_count(p::text,'"Relation Name": "reuse_detail"') < 2
+    THEN RAISE EXCEPTION 'volatile detail filtering was moved'; END IF;
+END $$;
+ROLLBACK;

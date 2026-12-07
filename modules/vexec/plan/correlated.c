@@ -571,7 +571,8 @@ reuse_grouped_sum(Query *q, List *quals, SubLink *link)
 	if (link->subLinkType != ANY_SUBLINK || !integer_equality(link->testexpr) ||
 		!column(linitial(((OpExpr *) link->testexpr)->args), 0) ||
 		!IsA(lsecond(((OpExpr *) link->testexpr)->args), Param) ||
-		!q->groupClause || q->groupingSets || q->constraintDeps || q->hasTargetSRFs)
+		!q->groupClause || q->groupingSets || q->constraintDeps || q->hasTargetSRFs ||
+		contain_volatile_functions((Node *) q))
 		return false;
 	probe = linitial(((OpExpr *) link->testexpr)->args);
 	sub = castNode(Query, link->subselect);
@@ -594,8 +595,8 @@ reuse_grouped_sum(Query *q, List *quals, SubLink *link)
 		return false;
 	having = (OpExpr *) sub->havingQual;
 	if (having->opno >= FirstNormalObjectId || list_length(having->args) != 2 ||
-		!IsA(linitial(having->args), Aggref) || contain_mutable_functions(lsecond(having->args)) ||
-		contain_var_clause(lsecond(having->args)) || contain_aggs_of_level(lsecond(having->args), 0))
+		!IsA(linitial(having->args), Aggref) ||
+		!IsA(strip_implicit_coercions(lsecond(having->args)), Const))
 		return false;
 	sum = linitial_node(Aggref, having->args);
 	if (sum->aggfnoid != F_SUM_NUMERIC || sum->aggfilter || sum->aggdistinct ||
