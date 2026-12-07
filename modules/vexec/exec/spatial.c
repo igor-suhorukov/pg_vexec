@@ -47,6 +47,7 @@
 
 #define LEAF_ROWS 8
 #define HIT_BATCH 64
+#define PREPARE_AFTER_VISITS 2
 
 typedef struct SpatialRow
 {
@@ -57,6 +58,7 @@ typedef struct SpatialRow
 	int			fileno;
 	uint32		len;
 	bool		matched;
+	uint8		visits_to_prepare;
 	VexecPreparedPredicate test;
 	void	   *prepared;
 } SpatialRow;
@@ -77,6 +79,8 @@ typedef struct SpatialState
 	int			build_arg;
 	int32		probe_typmod;
 	uint64		prepared_tests;
+	uint64		prepared_rows, prepared_bytes;
+	Size		prepare_budget;
 	bool		strict, anti, emitting;
 	int			next_unmatched, remaining;
 	AttrNumber	probe_key,
@@ -915,32 +919,27 @@ done:
 }
 
 /* Keep retained geometry and edge indexes for this build block only. */
-static Size
-prepare_build_row(SpatialState *s, SpatialRow *row, TupleTableSlot *slot, Size budget)
+static void
+prepare_build_row(SpatialState *s, SpatialRow *row, Datum value)
 {
 	MemoryContext ctx, old;
-	bool		isnull;
-	Datum		value;
 	Size		used;
 	const VexecKernelPack *pack = s->binding.pack;
 
-	row->test = NULL;
-	if (!pack || budget <= ALLOCSET_SMALL_INITSIZE)
-		return 0;
-	value = slot_getattr(slot, s->build_key, &isnull);
-	if (isnull || !pack->estimate_prepared(s->binding.decl, s->build_arg, value, s->probe_typmod))
-		return 0;
-
 	ctx = AllocSetContextCreate(s->tuples, "prepared spatial join row", ALLOCSET_SMALL_SIZES);
 	old = MemoryContextSwitchTo(ctx);
-	row->test = pack->prepare_join(s->binding.decl, s->build_arg, value, budget, &row->prepared);
+	row->test = pack->prepare_join(s->binding.decl, s->build_arg, value, s->prepare_budget, &row->prepared);
 	MemoryContextSwitchTo(old);
 	used = MemoryContextMemAllocated(ctx, true);
-	if (row->test && used <= budget)
-		return used;
+	if (row->test && used <= s->prepare_budget)
+	{
+		s->prepare_budget -= used;
+		s->prepared_rows++;
+		s->prepared_bytes += used;
+		return;
+	}
 	MemoryContextDelete(ctx);
 	row->test = NULL;
-	return 0;
 }
 
 static void load_build_tuple(SpatialState *s, SpatialRow *row);
@@ -1152,6 +1151,7 @@ load_block(SpatialState *s)
 	int64		index_bytes = (int64) s->capacity * sizeof(SpatialRow) +
 		2 * pg_nextpower2_32((s->capacity + LEAF_ROWS - 1) / LEAF_ROWS) * sizeof(VexecBox2D);
 	int64		budget;
+	int64		payload_budget;
 	int64		bytes;
 
 
@@ -1159,6 +1159,7 @@ next_partition:
 	budget = Max((int64) 0, (int64) work_mem * 1024 -
 				 index_bytes - (int64) 2 * (s->nparts - s->part) * (BLCKSZ + 256));
 	bytes = 0;
+	payload_budget = budget;
 
 	ExecClearTuple(s->build);
 	if (s->spill)
@@ -1192,6 +1193,21 @@ next_partition:
 		ResetExprContext(ec);
 		old = MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
 		matchable = s->nparts ? row->box.xmin <= row->box.xmax : slot_box(s, slot, s->build_key, &row->box);
+		row->test = NULL;
+		row->visits_to_prepare = 0;
+		if (matchable && s->binding.pack && budget - bytes > ALLOCSET_SMALL_INITSIZE)
+		{
+			bool isnull;
+			Datum key_value = slot_getattr(slot, s->build_key, &isnull);
+
+			if (!isnull && s->binding.pack->estimate_prepared(s->binding.decl, s->build_arg,
+															 key_value, s->probe_typmod))
+			{
+				row->visits_to_prepare = PREPARE_AFTER_VISITS;
+				/* Leave some space for hot keys even if later projected rows spill. */
+				payload_budget = Max(bytes, budget - budget / 4);
+			}
+		}
 		MemoryContextSwitchTo(old);
 		if (!matchable)
 		{
@@ -1208,7 +1224,7 @@ next_partition:
 		/* When the projected rows would exhaust this block, leave room
 		 * for small geometry keys from subsequent spilled rows. Use the
 		 * stored size, including an on-disk TOAST pointer where present. */
-		if (varlen_key && matchable && MAXALIGN(row->len) + 16 > (budget - bytes) / left)
+		if (varlen_key && matchable && MAXALIGN(row->len) + 16 > (payload_budget - bytes) / left)
 		{
 			bool isnull;
 			Datum value = slot_getattr(slot, s->build_key, &isnull);
@@ -1220,10 +1236,10 @@ next_partition:
 					key_bytes = MAXALIGN(VARSIZE_ANY(key)) + 16;
 				if (key_bytes > row->len / 2)
 					key_bytes = 0;
-				reserve = Min(budget / 2, (int64) key_bytes * (left - 1));
+				reserve = Min(payload_budget / 2, (int64) key_bytes * (left - 1));
 			}
 		}
-		if (bytes + MAXALIGN(row->len) + 16 <= budget - reserve)
+		if (bytes + MAXALIGN(row->len) + 16 <= payload_budget - reserve)
 			bytes += MAXALIGN(row->len) + 16;
 		else
 		{
@@ -1234,15 +1250,13 @@ next_partition:
 			pfree(row->tuple);
 			row->tuple = NULL;
 			s->spilled_rows++;
-			if (key_bytes && bytes + key_bytes <= budget)
+			if (key_bytes && bytes + key_bytes <= payload_budget)
 			{
 				row->spill_key = palloc(VARSIZE_ANY(key));
 				memcpy(row->spill_key, key, VARSIZE_ANY(key));
 				bytes += key_bytes;
 			}
 		}
-		MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
-		bytes += prepare_build_row(s, row, slot, Max(budget - bytes - reserve, 0));
 		MemoryContextSwitchTo(old);
 		s->nrows++;
 	}
@@ -1270,6 +1284,7 @@ next_partition:
 		}
 		s->build_done = true;
 	}
+	s->prepare_budget = budget - bytes;
 	pack_tree(s);
 	s->blocks_built++;
 	if (s->nparts)
@@ -1373,6 +1388,24 @@ spatial_tuple(SpatialState *s, TupleTableSlot *probe)
 	return scan;
 }
 
+static void
+load_build_key(SpatialState *s, SpatialRow *row)
+{
+	TupleTableSlot *keys = s->keys;
+	int k = s->build_key_index;
+
+	if (row->spill_key)
+	{
+		keys->tts_values[k] = PointerGetDatum(row->spill_key);
+		keys->tts_isnull[k] = false;
+	}
+	else
+	{
+		load_build_tuple(s, row);
+		keys->tts_values[k] = slot_getattr(s->build, s->build_key, &keys->tts_isnull[k]);
+	}
+}
+
 static TupleTableSlot *
 spatial_exec(CustomScanState *css)
 {
@@ -1394,9 +1427,17 @@ spatial_exec(CustomScanState *css)
 
 			bool decided = false;
 			bool match = false;
+			bool key_loaded = false;
 
 			if (s->anti && row->matched)
 				continue;
+			if (row->visits_to_prepare && --row->visits_to_prepare == 0 &&
+				s->prepare_budget > ALLOCSET_SMALL_INITSIZE)
+			{
+				load_build_key(s, row);
+				key_loaded = true;
+				prepare_build_row(s, row, s->keys->tts_values[s->build_key_index]);
+			}
 			if (row->test)
 			{
 				bool isnull;
@@ -1414,21 +1455,12 @@ spatial_exec(CustomScanState *css)
 			}
 			if (!decided)
 			{
-				TupleTableSlot *keys = s->keys;
-				int k = s->build_key_index;
-
+				if (!key_loaded)
+					load_build_key(s, row);
+				key_loaded = true;
 				if (row->spill_key)
-				{
-					keys->tts_values[k] = PointerGetDatum(row->spill_key);
-					keys->tts_isnull[k] = false;
 					s->spill_key_tests++;
-				}
-				else
-				{
-					load_build_tuple(s, row);
-					keys->tts_values[k] = slot_getattr(s->build, s->build_key, &keys->tts_isnull[k]);
-				}
-				ec->ecxt_scantuple = keys;
+				ec->ecxt_scantuple = s->keys;
 				s->exact_tests++;
 				match = ExecQual(css->ss.ps.qual, ec);
 			}
@@ -1441,7 +1473,7 @@ spatial_exec(CustomScanState *css)
 				}
 				else
 				{
-					if (decided || row->spill_key)
+					if (!key_loaded || row->spill_key)
 						load_build_tuple(s, row);
 					scan = spatial_tuple(s, s->probe);
 					return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo) : scan;
@@ -1551,6 +1583,11 @@ spatial_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		}
 		if (s->prepared_tests)
 			ExplainPropertyUInteger("Prepared Predicate Tests", NULL, s->prepared_tests, es);
+		if (s->prepared_rows)
+		{
+			ExplainPropertyUInteger("Prepared Build Rows", NULL, s->prepared_rows, es);
+			ExplainPropertyUInteger("Prepared Bytes", NULL, s->prepared_bytes, es);
+		}
 		ExplainPropertyUInteger("Exact Predicate Tests", NULL, s->exact_tests, es);
 	}
 }

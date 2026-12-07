@@ -356,3 +356,19 @@ SELECT tree,agrees FROM pg_temp.check_pairs(
   'SELECT a.id FROM islands a WHERE NOT EXISTS (SELECT FROM samples p WHERE ST_Within(p.g,a.g))');
 SELECT pg_temp.spatial_plan('SELECT FROM samples p JOIN untyped a ON ST_CoveredBy(p.g,a.g)') AS unconstrained,
        pg_temp.spatial_plan('SELECT FROM samples p JOIN other_srid a ON ST_Within(p.g,a.g)') AS mixed;
+-- One hit on every rectangle, followed by many hits on one polygon.
+SET work_mem='4MB';
+CREATE TEMP TABLE prep_points(g geometry(Point,4326));
+INSERT INTO prep_points SELECT ST_SetSRID(ST_Point(i*20+1,1),4326) FROM generate_series(0,64) i;
+INSERT INTO prep_points SELECT 'SRID=4326;POINT(1 1)' FROM generate_series(1,640);
+ANALYZE prep_points;
+CREATE FUNCTION pg_temp.hot_polygon() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+    SELECT a.id FROM areas a JOIN prep_points p ON ST_Covers(a.g,p.g)' INTO p;
+  p := jsonb_path_query_first(p,'$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin")');
+  RETURN (p->>'Prepared Build Rows')::int = 1 AND (p->>'Prepared Bytes')::bigint > 0
+    AND (p->>'Prepared Predicate Tests')::int = 640 AND (p->>'Exact Predicate Tests')::int = 65;
+END $$;
+SELECT pg_temp.hot_polygon() AS prepares_reused_polygon;
