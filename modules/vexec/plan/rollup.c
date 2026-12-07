@@ -140,16 +140,16 @@ unavailable(Oid func, void *context)
 	return object_aclcheck(ProcedureRelationId, func, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK;
 }
 
-static bool
-missing_execute(Node *n, void *context)
+bool
+vexec_missing_execute(Node *n, void *context)
 {
 	if (!n)
 		return false;
 	if (IsA(n, Query))
-		return query_tree_walker((Query *) n, missing_execute, context, 0);
+		return query_tree_walker((Query *) n, vexec_missing_execute, context, 0);
 	if (check_functions_in_node(n, unavailable, NULL))
 		return true;
-	return expression_tree_walker(n, missing_execute, context);
+	return expression_tree_walker(n, vexec_missing_execute, context);
 }
 
 static void
@@ -286,7 +286,7 @@ cascade_rollup(Query *q)
 	state->p_sourcetext = sql.data;
 	rolled = transformStmt(state, linitial_node(RawStmt, raw_parser(sql.data, RAW_PARSE_DEFAULT))->stmt);
 	free_parsestate(state);
-	if (missing_execute((Node *) rolled, NULL))
+	if (vexec_missing_execute((Node *) rolled, NULL))
 		return;
 
 	finest = castNode(Query, linitial_node(CommonTableExpr, rolled->cteList)->ctequery);
