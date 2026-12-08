@@ -72,6 +72,7 @@
 #include "vexec.h"
 #include "expr/expr.h"
 #include "expr/inset.h"
+#include "expr/kernel.h"
 #include "source/source.h"
 
 #define DATETIME_BTREE_FAM_OID	434		/* datetime_ops, which has no symbol */
@@ -211,6 +212,21 @@ check_opexpr(OpExpr *op, Index scanrelid, Relation rel, VexecHeapCheck *k)
 	Const	   *c;
 	Oid			opno = op->opno;
 	Form_pg_attribute att;
+	Expr *integer;
+	void *prefix;
+
+	/* Use the compiler's exact matcher, including C collation, built-in
+	 * type IO functions, permissions and decimal range overflow rules. */
+	if (vexec_integer_prefix((Expr *) op, &integer, &prefix) &&
+		(var = column_of((Node *) integer, scanrelid, rel)) != NULL)
+	{
+		att = TupleDescAttr(RelationGetDescr(rel), var->varattno-1);
+		k->kind = VEXEC_CHECK_INT_PREFIX;
+		k->attnum = var->varattno;
+		k->attlen = att->attlen;
+		k->int_prefix = prefix;
+		return true;
+	}
 
 	if (list_length(op->args) != 2)
 		return false;

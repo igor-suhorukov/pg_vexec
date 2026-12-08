@@ -44,7 +44,8 @@ typedef enum VexecHeapCheckKind
 	VEXEC_CHECK_LIKE,			/* text LIKE a literal pattern */
 	VEXEC_CHECK_NULL,			/* IS NULL */
 	VEXEC_CHECK_INT_SET,		/* INT's equal to one of many: in `set` */
-	VEXEC_CHECK_BYTES_SET		/* BYTES' of many: in `set` */
+	VEXEC_CHECK_BYTES_SET,		/* BYTES' of many: in `set` */
+	VEXEC_CHECK_INT_PREFIX		/* integer -> text LIKE a decimal prefix */
 } VexecHeapCheckKind;
 
 typedef struct VexecHeapCheck
@@ -62,6 +63,7 @@ typedef struct VexecHeapCheck
 	int		   *lens;
 	struct VexecInSet *set;		/* INT_SET's and BYTES_SET's values, the set of
 								 * them (expr/inset.h), else NULL */
+	const struct VexecIntegerPrefix *int_prefix;
 } VexecHeapCheck;
 
 extern VexecHeapCheck *vexec_heap_checks(Relation rel, Index scanrelid, List *quals,

@@ -11,17 +11,12 @@
 #include "varatt.h"
 #include "expr/kernel.h"
 
-typedef struct IntegerPrefix
-{
-	bool negative, negate;
-	int nranges;
-	uint64 low[20], high[20];
-} IntegerPrefix;
+#include "expr/intprefix.h"
 
 static void
 prefix_kernel(VexecKernelCall *kc)
 {
-	const IntegerPrefix *p = kc->call->extra;
+	const VexecIntegerPrefix *p = kc->call->extra;
 	const VexecVec *v = kc->args[0];
 
 	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
@@ -29,21 +24,7 @@ prefix_kernel(VexecKernelCall *kc)
 		int r = vexec_arg_row(v, i);
 		int64 value = v->shape.width == 2 ? ((const int16 *) v->values)[r] :
 			v->shape.width == 4 ? ((const int32 *) v->values)[r] : ((const int64 *) v->values)[r];
-		uint64 magnitude = value < 0 ? (uint64) (-(value + 1)) + 1 : (uint64) value;
-		bool match = false;
-
-		if ((value < 0) == p->negative)
-			for (int k = 0; k < p->nranges; k++)
-			{
-				if (magnitude < p->low[k])
-					break;
-				if (magnitude <= p->high[k])
-				{
-					match = true;
-					break;
-				}
-			}
-		vexec_result_bit(kc->result, i, match != p->negate);
+		vexec_result_bit(kc->result, i, vexec_integer_prefix_matches(p, value));
 	}
 }
 
@@ -84,7 +65,7 @@ vexec_integer_prefix(Expr *expr, Expr **arg, void **extra)
 	const char *bytes;
 	int len, start;
 	uint64 prefix = 0, limit, low, high;
-	IntegerPrefix *p;
+	VexecIntegerPrefix *p;
 
 	if (!IsA(expr, OpExpr))
 		return NULL;

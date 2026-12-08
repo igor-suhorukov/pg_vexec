@@ -17,7 +17,7 @@ BEGIN
   RETURN r;
 END $$;
 DO $$
-DECLARE pattern text; op text; q text; ref text; f text; p jsonb;
+DECLARE pattern text; op text; q text; ref text; f text; p jsonb; col text;
 BEGIN
   SET LOCAL max_parallel_workers_per_gather=0;
   FOREACH pattern IN ARRAY ARRAY['0%','00%','-0%','1%','10%','100000%','-1%',
@@ -32,6 +32,16 @@ BEGIN
           RAISE EXCEPTION 'integer prefix mismatch for % in %',q,f;
         END IF;
       END LOOP;
+      -- The same matcher now filters heap tuples before later attributes.
+      FOREACH col IN ARRAY ARRAY['i2','i4','i8'] LOOP
+        q := format('SELECT i8 FROM prefix_input WHERE %I::text COLLATE "C" %s %L',col,op,pattern);
+        ref := prefix_answer(q,'off','postgres');
+        FOREACH f IN ARRAY ARRAY['postgres','arrow'] LOOP
+          IF ref IS DISTINCT FROM prefix_answer(q,'force',f) THEN
+            RAISE EXCEPTION 'heap integer prefix mismatch: %, %',q,f;
+          END IF;
+        END LOOP;
+      END LOOP;
     END LOOP;
   END LOOP;
   SET LOCAL vexec.mode=force;
@@ -39,6 +49,11 @@ BEGIN
   IF (p->0->'Plan'->>'Kernel Steps')::int IS DISTINCT FROM 1 OR
      p::text LIKE '%Row-by-Row Targets%' THEN
     RAISE EXCEPTION 'prefix was not fused: %',p;
+  END IF;
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,TIMING OFF,FORMAT JSON) SELECT i8 FROM prefix_input WHERE i8::text COLLATE "C" LIKE ''100000%''' INTO p;
+  IF p->0->'Plan'->>'Prefilter' IS DISTINCT FROM '1 of 1 quals' OR
+     (p->0->'Plan'->>'Rows Prefiltered')::int<4000 THEN
+    RAISE EXCEPTION 'integer prefix did not reach heap: %',p;
   END IF;
   -- Overflowing integer arguments and unvisited CASE arms keep ordered redo.
   q := 'SELECT CASE WHEN i8<>''9223372036854775807''::bigint THEN (i8+1)::text LIKE ''1%'' END FROM prefix_input';
