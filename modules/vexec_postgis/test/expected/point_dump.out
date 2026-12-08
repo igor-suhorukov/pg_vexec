@@ -20,10 +20,12 @@ BEGIN
  FOREACH g IN ARRAY ARRAY[
   'ST_GeneratePoints(ST_MakeEnvelope(0,0,1000,1000),12001,654321)',
   quote_literal('SRID=4326;MULTIPOINT ZM ((0.123456789 1.987654321 3.123456789 4.987654321),(-0.0000005 0.0000005 0 0),(1000000.1234567 0 0 0))')||'::geometry',
+  quote_literal('SRID=3857;MULTIPOINT M ((-0 1e-300 2),(-1e15 1e15 -1e-300),(0.9999999999999999 0.0000004999999999999999 123.999999999995))')||'::geometry',
+  quote_literal('MULTIPOINT Z ((-0 -0 -0),(5e-324 -5e-324 0),(1.23456789012345 -999999999999999.9 3))')||'::geometry',
   quote_literal('MULTIPOINT EMPTY')||'::geometry',
   quote_literal('MULTIPOINT(EMPTY,(1 2))')||'::geometry',
   quote_literal('GEOMETRYCOLLECTION(POINT(1 2),LINESTRING(3 4,5 6))')||'::geometry'] LOOP
-  FOREACH digits IN ARRAY ARRAY[0,6,15] LOOP
+  FOR digits IN 0..15 LOOP
    TRUNCATE dump_native;
    PERFORM dump_load('dump_native',g,digits,'off','postgres');
    FOREACH f IN ARRAY ARRAY['postgres','arrow'] LOOP
