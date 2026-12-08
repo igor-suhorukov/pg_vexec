@@ -219,6 +219,7 @@ typedef struct VexecCompileContext
 	int			attno_max;
 	VexecType **col_types;		/* the input columns' */
 	MemoryContext mcxt;			/* the node's */
+	bool		estimate;		/* compile capabilities only, without executor state */
 	int			nkernels;		/* compiled: kernel steps */
 	int			nfallbacks;		/* fallback steps */
 	int			nhashed;		/* VE_SAOPs that look their rows up in a set */
@@ -251,6 +252,7 @@ typedef struct VexecEval
 /* compile.c */
 extern const char *vexec_expr_impurity(Node *expr, bool kernels);
 extern VexecExpr *vexec_compile_expr(VexecCompileContext *cc, Expr *expr);
+extern VexecExpr *vexec_compile_estimate(Expr *expr);
 extern void vexec_compile_top(VexecCompileContext *cc, Expr *expr, bool is_qual,
 							  VexecTop *top);
 extern Oid	vexec_collation_class(Oid collation);

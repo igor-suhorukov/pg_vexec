@@ -374,7 +374,7 @@ EXPLAIN (VEXEC, COSTS OFF) SELECT a FROM vt WHERE b < (SELECT max(e) FROM vu WHE
    VecAgg on aggregates (expr_1): not chosen (explain mode)
      plain, 0 grouping columns, 1 aggregate, 1 with vector transitions (max)
    VecScan on vt: not chosen (explain mode)
-     source: heap's pages; quals: 3 kernel steps, 2 fallback steps; target: 0 kernel steps, 0 fallback steps
+     source: heap's pages; quals: 0 kernel steps, 0 fallback steps; target: 0 kernel steps, 0 fallback steps
 (17 rows)
 
 -- each query level numbers its relations from 1: a CTE's join and the

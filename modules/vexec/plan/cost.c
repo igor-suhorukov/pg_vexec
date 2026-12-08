@@ -115,9 +115,13 @@ vexec_cost_scan(PlannerInfo *root, RelOptInfo *rel, Path *rowpath,
 		disk = spc_seq_page_cost * ceil(source_bytes / BLCKSZ);
 	}
 
-	cpu = (cpu_tuple_cost * vexec_cpu_tuple_factor +
+	/* A lazy filter still loads and evaluates each input row through the
+	 * row executor. Batching its transport does not save that tuple work. */
+	cpu = (cpu_tuple_cost * (quals->lazy ? 1.0 : vexec_cpu_tuple_factor) +
 		   qual_kernel * vexec_cpu_operator_factor + (qual_total - qual_kernel)) * tuples / divisor +
 		(target_kernel * vexec_cpu_operator_factor + (target_total - target_kernel)) * rows;
+	if (quals->lazy)
+		cpu += cpu_operator_cost * quals->lazy * tuples / divisor;
 
 	/* the slot path and heap: each needed column of each row, transposed */
 	cost->convert_in = source_bytes >= 0 ? 0 : vexec_convert_cost * ncols_in * tuples / divisor;
@@ -183,7 +187,7 @@ vexec_cost_bitmapscan(PlannerInfo *root, RelOptInfo *rel, Path *rowpath,
 	cost->row_startup = rowpath->startup_cost;
 	cost->row_total = rowpath->total_cost;
 	cost->rows = rows;
-	save = ((1.0 - vexec_cpu_tuple_factor) * cpu_tuple_cost +
+	save = ((quals->lazy ? 0 : 1.0 - vexec_cpu_tuple_factor) * cpu_tuple_cost +
 			(1.0 - vexec_cpu_operator_factor) * qual_kernel +
 			(1.0 - vexec_cpu_operator_factor) * target_kernel) * rows;
 	cost->convert_in = vexec_convert_cost * Max(list_length(rel->reltarget->exprs), 1) * rows;
@@ -191,6 +195,8 @@ vexec_cost_bitmapscan(PlannerInfo *root, RelOptInfo *rel, Path *rowpath,
 	cost->startup = rowpath->startup_cost + vexec_batch_setup_cost;
 	cost->total = Max(rowpath->total_cost - save, rowpath->startup_cost) +
 		vexec_batch_setup_cost + cost->convert_in + cost->rowout;
+	if (quals->lazy)
+		cost->total += cpu_operator_cost * quals->lazy * rows;
 }
 
 /* Columns a path hands its parent. */

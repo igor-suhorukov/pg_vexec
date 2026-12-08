@@ -75,6 +75,7 @@ typedef struct VexecSteps
 	int			kernel;
 	int			fallback;
 	int			declared;
+	int			lazy;			/* whole expressions evaluated in row order */
 	Cost		kernel_cost;
 	Cost		fallback_cost;
 	Cost		startup;

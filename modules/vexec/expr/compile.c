@@ -295,8 +295,9 @@ new_expr(VexecCompileContext *cc, VexecExprKind kind, Expr *expr, int nargs)
 
 	e->kind = kind;
 	e->expr = expr;
-	e->type = vexec_type_make(exprType((Node *) expr), exprTypmod((Node *) expr),
-							  exprCollation((Node *) expr));
+	if (!cc->estimate)
+		e->type = vexec_type_make(exprType((Node *) expr), exprTypmod((Node *) expr),
+								  exprCollation((Node *) expr));
 	e->nargs = nargs;
 	if (nargs > 0)
 		e->args = palloc0(sizeof(VexecExpr *) * nargs);
@@ -339,6 +340,14 @@ compile_var(VexecCompileContext *cc, Var *var)
 	int			idx;
 	VexecExpr  *e;
 
+	if (cc->estimate)
+	{
+		if (var->varlevelsup != 0)
+			return NULL;
+		e = new_expr(cc, VE_VAR, (Expr *) var, 0);
+		e->col = var->varattno;
+		return e;
+	}
 	if (var->varno != cc->input_varno || var->varlevelsup != 0)
 		return NULL;
 	idx = var->varattno + cc->attno_base;
@@ -665,7 +674,8 @@ compile_call(VexecCompileContext *cc, Expr *expr, VexecExprKind kind, Oid funcid
 	if (IsA(expr, ScalarArrayOpExpr) && !any_list)
 	{
 		e->useOr = ((ScalarArrayOpExpr *) expr)->useOr;
-		e->saop = compile_saop_array(cc, lsecond_node(Const, args), funcid, e->useOr,
+		if (!cc->estimate)
+			e->saop = compile_saop_array(cc, lsecond_node(Const, args), funcid, e->useOr,
 									 inputcollid);
 	}
 	foreach(lc, args)
@@ -675,6 +685,8 @@ compile_call(VexecCompileContext *cc, Expr *expr, VexecExprKind kind, Oid funcid
 			return NULL;
 		i++;
 	}
+	if (cc->estimate)
+		return e;
 	{
 		MemoryContext old = MemoryContextSwitchTo(cc->mcxt);
 
@@ -730,7 +742,8 @@ compile_fallback(VexecCompileContext *cc, Expr *expr)
 	}
 	e = new_expr(cc, VE_FALLBACK, expr, 0);
 	old = MemoryContextSwitchTo(cc->mcxt);
-	e->state = ExecInitExpr(expr, cc->parent);
+	if (!cc->estimate)
+		e->state = ExecInitExpr(expr, cc->parent);
 	MemoryContextSwitchTo(old);
 	cc->nfallbacks++;
 	return e;
@@ -850,7 +863,8 @@ compile_vector(VexecCompileContext *cc, Expr *expr)
 			return compile_var(cc, (Var *) expr);
 		case T_Const:
 			e = new_expr(cc, VE_CONST, expr, 0);
-			e->constvec = const_vec(cc, (Const *) expr, e->type);
+			if (!cc->estimate)
+				e->constvec = const_vec(cc, (Const *) expr, e->type);
 			return e;
 		case T_Param:
 			{
@@ -861,7 +875,8 @@ compile_vector(VexecCompileContext *cc, Expr *expr)
 					return NULL;
 				e = new_expr(cc, VE_PARAM, expr, 0);
 				old = MemoryContextSwitchTo(cc->mcxt);
-				e->param_state = ExecInitExpr(expr, cc->parent);
+				if (!cc->estimate)
+					e->param_state = ExecInitExpr(expr, cc->parent);
 				MemoryContextSwitchTo(old);
 				if (p->paramkind == PARAM_EXEC)
 					e->paramid = p->paramid;
@@ -1034,6 +1049,20 @@ vexec_compile_expr(VexecCompileContext *cc, Expr *expr)
 	cc->nhashed = nhashed;
 	cc->declared = list_truncate(cc->declared, ndeclared);
 	return dict_input(compile_fallback(cc, expr));
+}
+
+/* Use the executor's compiler for costing too. In particular, a kernel
+ * above an uncompileable argument is not a kernel in the actual program.
+ * The caller owns the scratch context; no fmgr/ExprState, prepared state,
+ * constant batches or type layouts are initialized here. */
+VexecExpr *
+vexec_compile_estimate(Expr *expr)
+{
+	VexecCompileContext cc = {0};
+
+	cc.mcxt = CurrentMemoryContext;
+	cc.estimate = true;
+	return vexec_compile_expr(&cc, expr);
 }
 
 /*

@@ -45,6 +45,7 @@
 
 #include "vexec.h"
 #include "batch/batch.h"
+#include "expr/expr.h"
 #include "plan/plan.h"
 #include "expr/kernel.h"
 
@@ -242,6 +243,42 @@ oracle_walker(Node *node, void *context)
 	return expression_tree_walker(node, oracle_walker, context);
 }
 
+/* Only steps that survived the executor's compilation earn a discount.
+ * Do not descend into a scalar fallback: kernels in its Expr tree are
+ * executed by PostgreSQL there, not by the vector evaluator. */
+static void
+oracle_program(OracleContext *ctx, VexecExpr *e)
+{
+	if (e->kind == VE_FALLBACK)
+	{
+		ctx->steps->fallback++;
+		return;
+	}
+	if (e->kind == VE_CALL || e->kind == VE_DISTINCT || e->kind == VE_SAOP)
+	{
+		if (e->decl)
+		{
+			List *args = IsA(e->expr, FuncExpr) ? ((FuncExpr *) e->expr)->args :
+				((OpExpr *) e->expr)->args;
+
+			oracle_call(ctx, e->funcid, (Node *) e->expr, args, e->collation);
+		}
+		else
+		{
+			QualCost qc = {0, 0};
+
+			ctx->steps->kernel++;
+			if (ctx->root)
+				add_function_cost(ctx->root, e->funcid, (Node *) e->expr, &qc);
+			ctx->steps->kernel_cost += qc.per_tuple;
+			if (ctx->root && IsA(e->expr, ScalarArrayOpExpr))
+				oracle_saop(ctx, (ScalarArrayOpExpr *) e->expr);
+		}
+	}
+	for (int i = 0; i < e->nargs; i++)
+		oracle_program(ctx, e->args[i]);
+}
+
 /*
  * An expression's steps.  Its costs are PostgreSQL's per-row cost of it,
  * split between the kernels' share and the fallback's.
@@ -252,11 +289,28 @@ vexec_oracle_expr(PlannerInfo *root, Node *expr, VexecSteps *steps)
 	OracleContext ctx;
 	QualCost	qc;
 	VexecSteps	one;
+	MemoryContext scratch;
+	MemoryContext old;
+	VexecExpr *program;
 
 	memset(&one, 0, sizeof(one));
 	ctx.root = root;
 	ctx.steps = &one;
 	(void) oracle_walker(expr, &ctx);
+	/* The raw walk above retains statement-shape refusals. Compile in a
+	 * temporary context so costing leaves no kernel bind state behind. */
+	scratch = AllocSetContextCreate(CurrentMemoryContext, "vexec cost program", ALLOCSET_SMALL_SIZES);
+	old = MemoryContextSwitchTo(scratch);
+	program = vexec_compile_estimate(IsA(expr, TargetEntry) ?
+									 ((TargetEntry *) expr)->expr : (Expr *) expr);
+	one.kernel = one.fallback = one.declared = 0;
+	one.kernel_cost = 0;
+	if (program)
+		oracle_program(&ctx, program);
+	else
+		one.lazy = 1;
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
 
 	if (root != NULL)
 	{
@@ -268,6 +322,7 @@ vexec_oracle_expr(PlannerInfo *root, Node *expr, VexecSteps *steps)
 	steps->kernel += one.kernel;
 	steps->fallback += one.fallback;
 	steps->declared += one.declared;
+	steps->lazy += one.lazy;
 	steps->kernel_cost += one.kernel_cost;
 	steps->fallback_cost += one.fallback_cost;
 	steps->startup += one.startup;
