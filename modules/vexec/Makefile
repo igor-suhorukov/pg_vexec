@@ -117,7 +117,7 @@ DATA = vexec--1.0.sql
 HEADERS = ../../include/vexec_source.h ../../include/vexec_kernels.h ../../include/vexec_egress.h \
 	../../include/vexec_sink.h ../../include/vexec_device.h ../../include/vexec_device_format.h
 
-REGRESS = vexec_settings vexec_oracle vexec_explain vexec_layouts vexec_ipc vexec_egress vexec_ingest vexec_insert vexec_frames vexec_scan vexec_agg vexec_join vexec_heap vexec_sort vexec_packs vexec_source vexec_regex vexec_otel vexec_rewrites vexec_invariants vexec_indexpaths vexec_costs vexec_prefix vexec_short_queries
+REGRESS = vexec_settings vexec_oracle vexec_explain vexec_layouts vexec_ipc vexec_egress vexec_ingest vexec_insert vexec_frames vexec_scan vexec_agg vexec_join vexec_heap vexec_sort vexec_packs vexec_source vexec_regex vexec_otel vexec_rewrites vexec_invariants vexec_indexpaths vexec_costs vexec_prefix vexec_short_queries vexec_limits
 
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 

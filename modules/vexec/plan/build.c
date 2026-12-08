@@ -42,6 +42,25 @@
 #include "exec/exec.h"
 #include "plan/plan.h"
 
+/* A streaming single-relation SELECT can ask for a small input batch.
+ * This is a batch size, not an input row bound: rejected rows cause more
+ * batches to be fetched until Limit has enough output. Blocking upper
+ * stages and unknown runtime bounds retain the normal batch size. */
+static List *
+scan_batch_limit(PlannerInfo *root)
+{
+	Query *q = root->parse;
+
+	if (root->limit_tuples > 0 && root->limit_tuples < vexec_batch_rows &&
+		q->limitCount && !q->hasAggs && !q->hasWindowFuncs && !q->hasTargetSRFs &&
+		!q->setOperations && q->groupClause == NIL && q->groupingSets == NIL &&
+		q->sortClause == NIL && q->distinctClause == NIL && !q->havingQual &&
+		q->jointree && list_length(q->jointree->fromlist) == 1 &&
+		IsA(linitial(q->jointree->fromlist), RangeTblRef))
+		return list_make2(makeInteger(0), makeInteger((int) root->limit_tuples));
+	return NIL;
+}
+
 static Plan *plan_vecscan(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 						  List *tlist, List *clauses, List *custom_plans);
 
@@ -187,7 +206,7 @@ plan_vecscan(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 	cscan->flags = best_path->flags;
 	cscan->custom_plans = NIL;
 	cscan->custom_exprs = NIL;
-	cscan->custom_private = NIL;
+	cscan->custom_private = scan_batch_limit(root);
 	cscan->custom_scan_tlist = NIL;
 	cscan->methods = vexec_scan_methods();
 	return &cscan->scan.plan;
@@ -275,7 +294,7 @@ plan_vecbitmapscan(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 	cscan->flags = best_path->flags;
 	cscan->custom_plans = NIL;
 	cscan->custom_exprs = bhs->bitmapqualorig;
-	cscan->custom_private = NIL;
+	cscan->custom_private = scan_batch_limit(root);
 	cscan->custom_scan_tlist = NIL;
 	cscan->methods = vexec_bitmapscan_methods();
 	return &cscan->scan.plan;

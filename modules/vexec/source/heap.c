@@ -1296,7 +1296,7 @@ past_bound(VexecHeapReader *hr, HeapTupleHeader tup, uint32 len)
  * pages as they take.  False at the end.
  */
 bool
-vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in)
+vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 {
 	HeapScanDesc scan = hr->scan;
 	bool		deforms = hr->ncols > 0 || hr->need_tid;
@@ -1313,9 +1313,9 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in)
 	if (hr->done)
 		return false;
 	if (deforms)
-		vexec_batch_begin_rows(in);
+		vexec_batch_begin_rows_limit(in, max_rows);
 	/* F24: the batch's room, or the setting's rows where no column is made */
-	limit = deforms ? in->room : vexec_batch_rows;
+	limit = deforms ? in->room : max_rows;
 
 	/* X6: the join's keys this batch, unless its switch has them off */
 	hr->jf_now = false;

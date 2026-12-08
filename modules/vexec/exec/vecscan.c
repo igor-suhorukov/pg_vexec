@@ -193,6 +193,9 @@ typedef struct VexecScanState
 	AttrNumber *attrs;			/* their attnos */
 	bool		need_tid;		/* the last input column is ctid */
 	bool		count_quals;	/* F36: begin the source with VEXEC_SRC_COUNT_QUALS */
+	int			batch_rows;		/* LIMIT's demand on this streaming scan */
+	int			initial_batch_rows;
+	bool		batch_started;
 
 	/*
 	 * F35 and F37: per output column, a VecAgg above reads it only for its
@@ -479,6 +482,12 @@ scan_begin(CustomScanState *css, EState *estate, int eflags)
 	const char *how;
 
 	vexec_node_begin(node, estate);
+	s->batch_rows = vexec_batch_rows;
+	if (list_length(cscan->custom_private) == 2 &&
+		IsA(linitial(cscan->custom_private), Integer) &&
+		intVal(linitial(cscan->custom_private)) == 0)
+		s->batch_rows = Max(1, Min(s->batch_rows, intVal(lsecond(cscan->custom_private))));
+	s->initial_batch_rows = s->batch_rows;
 	node->fetch = scan_fetch;
 	s->rel = css->ss.ss_currentRelation;
 	desc = RelationGetDescr(s->rel);
@@ -532,6 +541,11 @@ scan_begin(CustomScanState *css, EState *estate, int eflags)
 	}
 	s->heap_pages = s->src == NULL && vexec_heap_page_reader &&
 		vexec_heap_reader_possible(s->rel);
+	/* A source can copy max_rows at begin; this interface cannot enlarge
+	 * it after batches containing filtered/deleted rows. Leave its native
+	 * chunk size intact. Heap and slot readers can grow on each request. */
+	if (s->src != NULL)
+		s->batch_rows = s->initial_batch_rows = vexec_batch_rows;
 
 	if (s->bitmap)
 	{
@@ -1321,7 +1335,7 @@ begin_scan(VexecScanState *s)
 		spec->attnums = s->spec_attnums;
 		spec->layouts = layouts;
 		spec->quals = pruning_quals((CustomScan *) s->node.css.ss.ps.plan);
-		spec->max_rows = vexec_batch_rows;
+		spec->max_rows = s->batch_rows;
 		spec->flags = s->need_tid ? VEXEC_SRC_TIDS : 0;
 		if (s->want_order)
 			spec->flags |= VEXEC_SRC_ORDERED;
@@ -1415,7 +1429,7 @@ fetch_bitmap_slots(VexecScanState *s)
 	int			i;
 
 	vexec_batch_reset(in);
-	vexec_batch_begin_rows(in);
+	vexec_batch_begin_rows_limit(in, s->batch_rows);
 	while (in->nrows < in->room)
 	{
 		if (!table_scan_bitmap_next_tuple(s->scan, s->bmslot, &recheck,
@@ -1450,7 +1464,7 @@ static bool
 fetch_heap(VexecScanState *s)
 {
 	VexecBatch *in = s->node.in;
-	bool		ok = vexec_heap_reader_next(s->heap, in);
+	bool		ok = vexec_heap_reader_next(s->heap, in, s->batch_rows);
 
 	/* the rows the reader's checks dropped, which the quals remove (X3) */
 	if (s->nchecks > 0)
@@ -1479,7 +1493,7 @@ fetch_slots(VexecScanState *s)
 	int			i;
 
 	vexec_batch_reset(in);
-	vexec_batch_begin_rows(in);
+	vexec_batch_begin_rows_limit(in, s->batch_rows);
 	while (in->nrows < in->room)
 	{
 		if (!table_scan_getnextslot(s->scan, ForwardScanDirection, s->amslot))
@@ -1854,6 +1868,13 @@ static bool
 scan_fetch(VexecNode *node)
 {
 	VexecScanState *s = (VexecScanState *) node;
+
+	/* The first output may require many inputs. A small initial demand
+	 * must not turn a rare filter into one-row evaluation forever. Grow
+	 * only when the consumer asks for another batch, up to the usual size. */
+	if (s->batch_started && s->batch_rows < vexec_batch_rows)
+		s->batch_rows = Min(vexec_batch_rows, s->batch_rows * 2);
+	s->batch_started = true;
 
 	if (s->scan == NULL && s->dev_planned && s->dev == NULL && s->dev_why == NULL)
 		dev_scan_setup(s);
@@ -3669,6 +3690,9 @@ scan_rescan(CustomScanState *css)
 {
 	VexecScanState *s = (VexecScanState *) css;
 
+	s->batch_rows = s->initial_batch_rows;
+	s->batch_started = false;
+
 	s->bound_given = 0;			/* a source forgets the running bound's keys */
 	s->jkeys_given = 0;			/* and the join's (VC3) */
 	if (s->bitmap)
@@ -3793,6 +3817,9 @@ scan_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	if (es->verbose)
 	{
 		const char *how;
+
+		if (s->initial_batch_rows < vexec_batch_rows)
+			ExplainPropertyInteger("Initial Batch Rows", NULL, s->initial_batch_rows, es);
 
 		(void) vexec_source_for(s->rel, &how);
 		ExplainPropertyText("Source", s->src != NULL ? how :
