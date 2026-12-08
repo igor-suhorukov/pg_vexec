@@ -55,7 +55,7 @@ SELECT declared(:'query');
 SELECT count(*) AS bound FROM vexec.declared_calls() WHERE extension = 'postgis';
  bound 
 -------
-    34
+    36
 (1 row)
 
 -- another session updates PostGIS to a version the pack does not name
@@ -100,7 +100,7 @@ SELECT declared(:'query');
 SELECT count(*) AS bound FROM vexec.declared_calls() WHERE extension = 'postgis';
  bound 
 -------
-    34
+    36
 (1 row)
 
 SELECT answer(:'query', 'force') = answer(:'query', 'off') AS same_answer;

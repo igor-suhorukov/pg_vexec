@@ -9635,6 +9635,11 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	agg_explain_device(s, es);
 	if (es->analyze && node->ran)
 	{
+		if (es->verbose && node->stats.decoded_rows > 0)
+		{
+			ExplainPropertyInteger("Values Decoded", NULL, node->stats.decoded_rows, es);
+			ExplainPropertyInteger("Decoded Values Reused", NULL, node->stats.decoded_reuses, es);
+		}
 		if (s->strategy == AGG_HASHED)
 		{
 			ExplainPropertyInteger("Groups", NULL, s->total_groups, es);

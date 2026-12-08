@@ -1104,6 +1104,7 @@ typedef struct VexecDecodedCache
 	const VexecDecodedOps *ops;
 	int nrows;
 	uint64 *ready;
+	uint64 *fields;
 	VexecDecodedView view;
 	uint64 *packed_ready;
 	void *packed;
@@ -1111,10 +1112,11 @@ typedef struct VexecDecodedCache
 } VexecDecodedCache;
 
 static VexecDecodedView
-decoded_view(VexecEval *ev, const VexecDecodedOps *ops, VexecVec *input,
+decoded_view(VexecEval *ev, VexecExpr *e, VexecVec *input,
 			 const uint64 *compute, const VexecDecodedBatchOps *batch_ops,
-			 VexecDecodedBatchView *packed)
+			 VexecDecodedBatchView *packed, FunctionCallInfo native)
 {
+	const VexecDecodedOps *ops = e->decoded;
 	VexecDecodedCache *cache;
 	int n = input->encoding == VEXEC_CONST ? 1 : ev->nrows;
 	uint64 *pack_rows = NULL;
@@ -1129,11 +1131,14 @@ decoded_view(VexecEval *ev, const VexecDecodedOps *ops, VexecVec *input,
 		cache->ops = ops;
 		cache->nrows = ev->nrows;
 		cache->ready = vexec_bitmap_alloc(ev->work, n, false);
+		if (e->decoded_required) cache->fields = vexec_batch_alloc0(ev->work, n * sizeof(uint64));
 		cache->view.values = vexec_batch_alloc0(ev->work, ops->value_size * n);
 		cache->view.stride = n == 1 ? 0 : ops->value_size;
 		cache->next = ev->work->decoded;
 		ev->work->decoded = cache;
 	}
+	if (e->decoded_required && !cache->fields)
+		cache->fields = vexec_batch_alloc0(ev->work, n * sizeof(uint64));
 	if (packed)
 	{
 		if (!cache->packed || cache->packed_ops != batch_ops)
@@ -1150,14 +1155,25 @@ decoded_view(VexecEval *ev, const VexecDecodedOps *ops, VexecVec *input,
 	{
 		int at = input->encoding == VEXEC_CONST ? 0 : r;
 
-		if (!vexec_bit(cache->ready, at))
+		if (!vexec_bit(cache->ready, at) ||
+			(e->decoded_required && (cache->fields[at] & e->decoded_required) != e->decoded_required))
 		{
 			bool isnull;
 			Datum value = vexec_vec_datum(ev->work, input, r, &isnull);
 			void *dest = (char *) cache->view.values + at * ops->value_size;
 
 			Assert(!isnull);
-			if (!batch_ops || !batch_ops->decode_inline || !batch_ops->decode_inline(value, dest))
+			if (e->decoded_required)
+			{
+				MemoryContext old = MemoryContextSwitchTo(ev->econtext->ecxt_per_tuple_memory);
+				native->args[0] = (NullableDatum) {value, false};
+				native->isnull = false;
+				native->flinfo->fn_extra = NULL;
+				cache->fields[at] |= e->decoded_fields->decode(e->decl, value, dest, e->decoded_required, native);
+				MemoryContextSwitchTo(old);
+				ResetExprContext(ev->econtext);
+			}
+			else if (!batch_ops || !batch_ops->decode_inline || !batch_ops->decode_inline(value, dest))
 			{
 				MemoryContext old = MemoryContextSwitchTo(ev->econtext->ecxt_per_tuple_memory);
 
@@ -1189,6 +1205,8 @@ call_decoded(VexecEval *ev, VexecExpr *e, VexecVec **args,
 	NullableDatum *results;
 	uint64 *decided = vexec_bitmap_alloc(ev->work, ev->nrows, false);
 	int done = 0;
+	LOCAL_FCINFO(native, VEXEC_KERNEL_MAXARGS);
+	InitFunctionCallInfoData(*native, e->finfo, e->nargs, e->collation, NULL, NULL);
 
 	if (e->decoded_batch && e->type->typid == BOOLOID && e->decoded_batch->supports(e->decl))
 	{
@@ -1198,7 +1216,7 @@ call_decoded(VexecEval *ev, VexecExpr *e, VexecVec **args,
 			vexec_bitmap_alloc(ev->work, ev->nrows, true);
 
 		for (int i = 0; i < e->nargs; i++)
-			decoded_view(ev, e->decoded, args[i], compute, e->decoded_batch, &packed[i]);
+			decoded_view(ev, e, args[i], compute, e->decoded_batch, &packed[i], native);
 		e->decoded_batch->evaluate_mask(e->decl, ev->nrows, packed, compute, truth, decided);
 		for (int w = 0; w < VEXEC_WORDS(ev->nrows); w++)
 		{
@@ -1215,7 +1233,7 @@ call_decoded(VexecEval *ev, VexecExpr *e, VexecVec **args,
 	}
 	results = vexec_batch_alloc0(ev->work, sizeof(*results) * ev->nrows);
 	for (int i = 0; i < e->nargs; i++)
-		views[i] = decoded_view(ev, e->decoded, args[i], compute, e->decoded_batch, NULL);
+		views[i] = decoded_view(ev, e, args[i], compute, e->decoded_batch, NULL, native);
 	e->decoded->evaluate(e->decl, ev->nrows, views, compute, results, decided);
 	for (int r = vexec_bits_next(compute, ev->nrows, 0); r >= 0;
 		 r = vexec_bits_next(compute, ev->nrows, r + 1))

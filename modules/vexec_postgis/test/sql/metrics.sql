@@ -1,0 +1,68 @@
+-- SPDX-License-Identifier: Apache-2.0
+\set ON_ERROR_STOP 1
+SET client_min_messages=warning;
+CREATE EXTENSION IF NOT EXISTS postgis;
+CREATE EXTENSION IF NOT EXISTS vexec;
+RESET client_min_messages;
+SET vexec.mode=off;
+CREATE TABLE metric_geoms(i int,g geometry);
+INSERT INTO metric_geoms SELECT ordinality,g::geometry FROM unnest(ARRAY[
+ 'POINT EMPTY','LINESTRING EMPTY','POLYGON EMPTY','MULTIPOLYGON EMPTY',
+ 'POINT ZM(1 2 3 4)','LINESTRING(0 0,10 10,20 0)',
+ 'POLYGON((0 0,10 0,10 10,0 10,0 0),(1 1,2 1,2 2,1 1))',
+ 'POLYGON((0 0,1e308 0,1e308 1e308,0 1e308,0 0))',
+ 'POLYGON((0 0,1e-150 0,1e-150 1e-150,0 1e-150,0 0))',
+ 'POLYGON((0 0,NaN 0,10 10,0 10,0 0))',
+ 'CIRCULARSTRING(0 0,1 1,2 0)',
+ 'CURVEPOLYGON(CIRCULARSTRING(0 0,1 1,2 0,1 -1,0 0))',
+ 'GEOMETRYCOLLECTION(POINT(1 2),POLYGON((0 0,10 0,0 10,0 0)))',
+ 'TRIANGLE((0 0,10 0,0 10,0 0))',
+ 'TIN(((0 0,10 0,0 10,0 0)))',
+ 'POLYHEDRALSURFACE(((0 0 0,10 0 0,0 10 0,0 0 0)))'
+]) WITH ORDINALITY t(g,ordinality);
+INSERT INTO metric_geoms VALUES(99,NULL);
+INSERT INTO metric_geoms SELECT 98,ST_MakePoint('Infinity'::float8,'-Infinity'::float8);
+-- Large, toasted values and nonintegral rings exercise shared detoast/count.
+INSERT INTO metric_geoms SELECT i+100,ST_Buffer(ST_Point(i,i),500,256) FROM generate_series(1,40) i;
+INSERT INTO metric_geoms SELECT 200,ST_Collect(ST_Point(i,i)) FROM generate_series(1,10000) i;
+CREATE FUNCTION metric_result(q text,m text,f text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text;
+BEGIN
+ PERFORM set_config('vexec.mode',m,true);
+ PERFORM set_config('vexec.batch_format',f,true);
+ EXECUTE 'SELECT string_agg(t::text,'','' ORDER BY t::text COLLATE "C") FROM ('||q||') t' INTO r;
+ RETURN r;
+EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE||':'||SQLERRM;
+END $$;
+DO $$
+DECLARE q text;f text;m text;p jsonb;
+BEGIN
+ IF (SELECT count(*) FROM metric_geoms)<>59 THEN RAISE EXCEPTION 'incomplete metrics corpus'; END IF;
+ FOREACH q IN ARRAY ARRAY[
+  'SELECT i,encode(float8send(ST_Area(g)),''hex'') a,ST_NPoints(g) n FROM metric_geoms',
+  'SELECT i,ST_NPoints(g) n,encode(float8send(ST_Area(g)),''hex'') a FROM metric_geoms',
+  'WITH m AS MATERIALIZED (SELECT i,ST_Area(g) a,ST_NPoints(g) n FROM metric_geoms) SELECT i,encode(float8send(a),''hex'') a,n FROM m',
+  'WITH m AS MATERIALIZED (SELECT i,ST_Area(g) a,ST_NPoints(g) n FROM metric_geoms WHERE i>=100) SELECT i,encode(float8send(a),''hex'') a,n FROM m',
+  'SELECT i,ST_NPoints(g) FROM metric_geoms',
+  'SELECT i,ST_Area(g) FROM metric_geoms WHERE ST_NPoints(g)>10 LIMIT 3',
+  'SELECT sum(ST_Area(g)),max(ST_NPoints(g)) FROM metric_geoms WHERE i>=100',
+  'SELECT i,CASE WHEN ST_NPoints(g)>0 THEN ST_Area(g) END FROM metric_geoms',
+  'SELECT i,CASE WHEN i%2=0 THEN ST_Area(g) END,CASE WHEN i%3=0 THEN ST_NPoints(g) END,ST_Area(g),ST_NPoints(g) FROM metric_geoms'] LOOP
+  FOREACH f IN ARRAY ARRAY['postgres','arrow'] LOOP
+   FOREACH m IN ARRAY ARRAY['auto','force'] LOOP
+    IF metric_result(q,'off',f) IS DISTINCT FROM metric_result(q,m,f) THEN
+     RAISE EXCEPTION 'metrics mismatch: %, %, %',q,m,f;
+    END IF;
+   END LOOP;
+  END LOOP;
+ END LOOP;
+ SET LOCAL vexec.mode=force;
+ EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,TIMING OFF,FORMAT JSON) SELECT sum(ST_Area(g)),max(ST_NPoints(g)) FROM metric_geoms WHERE i>=100' INTO p;
+ IF coalesce((p->0->'Plan'->>'Values Decoded')::int,0)<>41 OR
+    coalesce((p->0->'Plan'->>'Decoded Values Reused')::int,0)<>41 OR
+    p::text NOT LIKE '%st_area%' THEN RAISE EXCEPTION 'missing shared metrics: %',p; END IF;
+END $$;
+DROP FUNCTION metric_result(text,text,text);
+DROP TABLE metric_geoms;
+RESET vexec.mode;
+RESET vexec.batch_format;

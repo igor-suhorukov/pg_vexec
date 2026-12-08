@@ -125,7 +125,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			14
+#define VEXEC_KERNELS_MINOR			15
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -181,6 +181,19 @@ typedef struct VexecDecodedOps
 					  const VexecDecodedView *args, const uint64 *active,
 					  NullableDatum *results, uint64 *decided);
 } VexecDecodedOps;
+
+/* Minor 15. Demand-driven fields of a unary decoded value. A callback may
+ * settle several fields in one pass; returned bits include exact answers and
+ * undecided answers that must use ordered redo. The native frame belongs to
+ * this declaration, has its one non-NULL argument set, and may be invoked only
+ * after the pack proves the call cannot raise on this value. Retain no pointer
+ * into that frame or transient input. Existing decoded layouts are unchanged. */
+typedef struct VexecDecodedFieldOps
+{
+	uint64 (*fields) (const VexecKernelDecl *decl);
+	uint64 (*decode) (const VexecKernelDecl *decl, Datum value, void *decoded,
+					  uint64 requested, FunctionCallInfo native);
+} VexecDecodedFieldOps;
 
 /* Minor 12. Optional packed (for example SoA) view of the same decoded
  * values. pack updates only selected rows, retaining no input pointers;
@@ -323,6 +336,7 @@ typedef struct VexecKernelPack
 	VexecDecodedPairs (*guarded_count_pairs) (const VexecKernelDecl *decl);
 	bool (*pair_safe) (const VexecKernelDecl *decl, const void *decoded);
 	const VexecSetProjection *set_projection;
+	const VexecDecodedFieldOps *decoded_fields;
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */
@@ -414,6 +428,11 @@ vexec_register_kernel_pack(const VexecKernelPack *pack)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("incomplete decoded operations in vexec kernel pack \"%s\"", pack->name)));
+	if (pack->minor >= 15 && VEXEC_KERNEL_PACK_HAS(pack, decoded_fields) && pack->decoded_fields &&
+		(!pack->decoded_fields->fields || !pack->decoded_fields->decode))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("incomplete decoded field operations in vexec kernel pack \"%s\"", pack->name)));
 	for (i = 0; i < pack->ndecls; i++)
 	{
 		const VexecKernelDecl *d = &pack->decls[i];

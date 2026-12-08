@@ -673,6 +673,12 @@ compile_call(VexecCompileContext *cc, Expr *expr, VexecExprKind kind, Oid funcid
 		if (ops && ops->supports(e->decl))
 			e->decoded = ops;
 	}
+	if (e->decoded && e->nargs == 1 && e->pack->minor >= 15 &&
+		VEXEC_KERNEL_PACK_HAS(e->pack, decoded_fields) && e->pack->decoded_fields)
+	{
+		e->decoded_fields = e->pack->decoded_fields;
+		e->decoded_required = e->decoded_fields->fields(e->decl);
+	}
 	if (e->decoded && e->pack->minor >= 12 && VEXEC_KERNEL_PACK_HAS(e->pack, decoded_batch))
 	{
 		const VexecDecodedBatchOps *ops = e->pack->decoded_batch;
