@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Constant MultiPoint -> dump path[1], AsText(precision) -> geometry.
- * Emit final typed columns in batches, retaining the native WKT formatter
- * and input function: their rounding and text round trip are SQL semantics. */
+ * Emit final typed columns in batches. Retain the native WKT formatter for
+ * exact decimal rounding; parse its finite POINT output directly. Other
+ * output keeps the native input function as execution-time fallback. */
 #include "postgres.h"
 #include <math.h>
 #include "access/htup_details.h"
@@ -220,22 +221,75 @@ begin(List *recipe,MemoryContext context)
  return s;
 }
 
+static bool
+point_from_wkt(PointDump *s,Datum wkt,Datum *result)
+{
+ struct varlena *text_value=(struct varlena *)DatumGetPointer(wkt);
+ const char *at=VARDATA_ANY(text_value),*end=at+VARSIZE_ANY_EXHDR(text_value);
+ double coordinates[4];
+ int dimensions=2+!!(s->flags&1)+!!(s->flags&2),flags=0;
+ struct varlena *out;
+ unsigned char *p;
+ uint32 type=1,count=1;
+ if (end-at<7 || memcmp(at,"POINT",5)) return false;
+ at+=5;
+ while (at<end && *at==' ') at++;
+ if (at<end && *at=='Z') { flags|=1; at++; }
+ if (at<end && *at=='M') { flags|=2; at++; }
+ if (flags!=(s->flags&3)) return false;
+ while (at<end && *at==' ') at++;
+ if (at==end || *at++!='(') return false;
+ for (int i=0;i<dimensions;i++)
+ {
+  const char *start;
+  char number[96],*parsed;
+  Size length;
+  while (at<end && *at==' ') at++;
+  start=at;
+  while (at<end && *at!=' ' && *at!=')') at++;
+  length=at-start;
+  if (!length || length>=sizeof(number)) return false;
+  memcpy(number,start,length); number[length]='\0';
+  /* PostGIS 3.7's WKT lexer uses atof on this same numeric token.
+   * strtod has the same conversion, with an end pointer for validation;
+   * underflow, signed zero and the current numeric locale are retained. */
+  coordinates[i]=strtod(number,&parsed);
+  if (parsed!=number+length || !isfinite(coordinates[i])) return false;
+  if (i+1<dimensions && (at==end || *at!=' ')) return false;
+ }
+ while (at<end && *at==' ') at++;
+ if (at==end || *at++!=')' || at!=end) return false;
+ out=palloc0(16+dimensions*sizeof(double));
+ SET_VARSIZE(out,16+dimensions*sizeof(double));
+ p=(unsigned char *)VARDATA(out);
+ /* WKT deliberately has no SRID. Normal v2 points have no cached box. */
+ p[3]=0x40|flags;
+ memcpy(p+4,&type,4); memcpy(p+8,&count,4);
+ memcpy(p+12,coordinates,dimensions*sizeof(double));
+ *result=PointerGetDatum(out);
+ return true;
+}
+
 static int
 next(void *state,int capacity,Datum *values,bool *nulls)
 {
  PointDump *s=state;
  int n=Min((uint32)capacity,s->count-s->position);
+ struct varlena *point;
+ unsigned char *p;
+ if (!n) return 0;
+ point=palloc(8+s->stride);
+ SET_VARSIZE(point,8+s->stride);
+ p=(unsigned char *)VARDATA(point);
+ memcpy(p,s->srid,3); p[3]=s->flags;
  for (int i=0;i<n;i++)
  {
-  struct varlena *point=palloc(4+4+s->stride);
-  unsigned char *p=(unsigned char *)VARDATA(point);
   Datum wkt_value,geometry;
   CHECK_FOR_INTERRUPTS();
-  SET_VARSIZE(point,4+4+s->stride);
-  memcpy(p,s->srid,3); p[3]=s->flags;
   memcpy(p+4,s->data+s->at+(Size)s->position*s->stride,s->stride);
   wkt_value=FunctionCall2Coll(&s->text,InvalidOid,PointerGetDatum(point),Int32GetDatum(s->precision));
-  geometry=FunctionCall1Coll(&s->input,InvalidOid,wkt_value);
+  if (!point_from_wkt(s,wkt_value,&geometry))
+   geometry=FunctionCall1Coll(&s->input,InvalidOid,wkt_value);
   values[2*i]=s->idtype==INT8OID ? Int64GetDatum((int64)s->position+1) : Int32GetDatum(s->position+1);
   values[2*i+1]=geometry;
   s->position++;
