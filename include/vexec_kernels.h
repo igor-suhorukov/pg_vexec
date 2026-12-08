@@ -124,7 +124,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			10
+#define VEXEC_KERNELS_MINOR			11
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -180,6 +180,17 @@ typedef struct VexecDecodedOps
 					  const VexecDecodedView *args, const uint64 *active,
 					  NullableDatum *results, uint64 *decided);
 } VexecDecodedOps;
+
+/* Minor 11. Compare one decoded probe with at most 64 contiguous decoded
+ * build values. Set known for exact answers and matches for true answers.
+ * A pack offering this capability certifies that its original strict binary
+ * Boolean predicate on two varlenas raises no errors on valid stored values,
+ * so unknown pairs may be rechecked in any order. probe_is_right preserves
+ * argument order when the smaller build input is the SQL left operand.
+ * NULLs are excluded by the caller. */
+typedef void (*VexecDecodedPairs) (const VexecKernelDecl *decl, const void *probe,
+								  const void *build, int nrows, bool probe_is_right,
+								  uint64 *matches, uint64 *known);
 
 /* False from the reader means unknown: recheck with the predicate.
  * An inverted box means the value cannot match any row of this join. */
@@ -258,6 +269,8 @@ typedef struct VexecKernelPack
 										 int32 build_typmod, int32 probe_width, int32 build_width);
 	/* Minor 10. Shared decoding and evaluation of strict declared calls. */
 	const VexecDecodedOps *decoded;
+	/* Minor 11. NULL declines fusion of this predicate with COUNT(*). */
+	VexecDecodedPairs (*count_pairs) (const VexecKernelDecl *decl);
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */

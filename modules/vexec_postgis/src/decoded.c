@@ -206,3 +206,33 @@ const VexecDecodedOps gs_decoded_ops = {
 	.value_size = sizeof(GsInfo), .decode = decode,
 	.supports = supports, .evaluate = evaluate
 };
+
+static void
+nd_pairs(const VexecKernelDecl *decl, const void *probe, const void *build, int nrows, bool reverse,
+		 uint64 *matches, uint64 *known)
+{
+	const GsInfo *values = build;
+	int op = operation(decl) - ND_OVERLAP;
+
+	*matches = *known = 0;
+	for (int i = 0; i < nrows; i++)
+	{
+		bool answer;
+
+		if (reverse ? gs_nd_test(&values[i], probe, op, &answer) :
+			gs_nd_test(probe, &values[i], op, &answer))
+		{
+			*known |= UINT64CONST(1) << i;
+			if (answer)
+				*matches |= UINT64CONST(1) << i;
+		}
+	}
+}
+
+VexecDecodedPairs
+gs_count_pairs(const VexecKernelDecl *decl)
+{
+	GsOp op = operation(decl);
+
+	return op >= ND_OVERLAP && op <= ND_SAME ? nd_pairs : NULL;
+}
