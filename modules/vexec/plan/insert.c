@@ -291,6 +291,10 @@ vexec_consider_insert(PlannerInfo *root, RelOptInfo *final_rel, VexecPlanState *
 		refusal = "a WITH CHECK option: row-level security's, or a view's";
 	else if (vexec_on_coordinator())
 		refusal = "a cluster's coordinator, where ORCA's translation builds it on the segments";
+	else if (ps->mode != VEXEC_MODE_FORCE &&
+			 ((ModifyTablePath *) linitial(mtps))->subpath->rows < vexec_min_rows)
+		refusal = psprintf("%.0f rows, fewer than vexec.min_rows",
+						   ((ModifyTablePath *) linitial(mtps))->subpath->rows);
 	else
 	{
 		Relation	rel = table_open(rte->relid, NoLock);
@@ -306,10 +310,6 @@ vexec_consider_insert(PlannerInfo *root, RelOptInfo *final_rel, VexecPlanState *
 		}
 		table_close(rel, NoLock);
 	}
-	if (refusal == NULL && ps->mode != VEXEC_MODE_FORCE &&
-		((ModifyTablePath *) linitial(mtps))->subpath->rows < vexec_min_rows)
-		refusal = psprintf("%.0f rows, fewer than vexec.min_rows",
-						   ((ModifyTablePath *) linitial(mtps))->subpath->rows);
 	if (refusal != NULL)
 	{
 		vexec_alt_refuse(ps, alt, refusal);

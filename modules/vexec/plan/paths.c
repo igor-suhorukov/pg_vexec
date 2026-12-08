@@ -232,9 +232,13 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 	if (vexec_mode != VEXEC_MODE_OFF)
 	{
 		VexecPlanState *ps = palloc0(sizeof(VexecPlanState));
+		bool single_insert = parse->commandType == CMD_INSERT &&
+			!parse->hasSubLinks && !parse->hasTargetSRFs && parse->cteList == NIL &&
+			parse->jointree && parse->jointree->fromlist == NIL;
 
 		ps->mcxt = CurrentMemoryContext;
 		ps->mode = vexec_mode;
+		ps->record = vexec_mode == VEXEC_MODE_EXPLAIN || vexec_explain_requested(es);
 		if (ps->mode == VEXEC_MODE_FORCE && parse->commandType == CMD_SELECT)
 		{
 			bool seen = false;
@@ -243,8 +247,17 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 				ps->mode = VEXEC_MODE_AUTO;
 		}
 		ps->gate_reason = vexec_statement_gate(parse, cursorOptions);
+		/* SPI often plans thousands of INSERT ... VALUES statements. No
+		 * rewrite can improve this single input row. Auto cannot offer an
+		 * insert below min_rows either: avoid opening its target and walking
+		 * its indexes/partitions just to rediscover that. EXPLAIN retains
+		 * the detailed alternative, and force retains its test coverage. */
+		if (!ps->gate_reason && single_insert && !ps->record &&
+			ps->mode == VEXEC_MODE_AUTO && vexec_min_rows > 1)
+			ps->gate_reason = "a single-row INSERT below vexec.min_rows";
 		ps->gate_open = ps->gate_reason == NULL;
-		if (ps->gate_open && (vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE))
+		if (ps->gate_open && !single_insert &&
+			(vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE))
 		{
 			vexec_pivot_groups(parse);
 			vexec_adjacent_ranks(parse);
@@ -260,7 +273,6 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			vexec_transfer_predicates(parse);
 			vexec_hoist_invariants(parse);
 		}
-		ps->record = vexec_mode == VEXEC_MODE_EXPLAIN || vexec_explain_requested(es);
 		ps->layout = vexec_layout_config();
 		ps->statement = vexec_device_asked_token();
 		vexec_planning_mark(ps);

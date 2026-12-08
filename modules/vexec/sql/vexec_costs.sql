@@ -19,3 +19,25 @@ BEGIN
   IF n<>0 THEN RAISE EXCEPTION 'wrong forced result'; END IF;
 END $$;
 DROP TABLE cost_input;
+-- The cheap planning gate must keep single-row writes, RETURNING,
+-- defaults and their errors; low min_rows/force still exercise VecInsert.
+CREATE TEMP TABLE short_insert(i int PRIMARY KEY, v int DEFAULT 7 CHECK(v>0));
+DO $$
+DECLARE m text; n int; p jsonb;
+BEGIN
+  FOREACH m IN ARRAY ARRAY['off','auto','force'] LOOP
+    PERFORM set_config('vexec.mode',m,true);
+    EXECUTE 'INSERT INTO short_insert(i) VALUES (1) RETURNING v' INTO n;
+    IF n<>7 THEN RAISE EXCEPTION 'lost default in %',m; END IF;
+    BEGIN
+      EXECUTE 'INSERT INTO short_insert VALUES (2,-1)';
+      RAISE EXCEPTION 'lost CHECK in %',m;
+    EXCEPTION WHEN check_violation THEN NULL; END;
+    EXECUTE 'DELETE FROM short_insert';
+  END LOOP;
+  SET LOCAL vexec.mode=auto;
+  SET LOCAL vexec.min_rows=0;
+  EXECUTE 'EXPLAIN (FORMAT JSON,VEXEC) INSERT INTO short_insert VALUES (3,1)' INTO p;
+  IF p::text NOT LIKE '%VecInsert%' THEN RAISE EXCEPTION 'skipped eligible insert: %',p; END IF;
+END $$;
+DROP TABLE short_insert;
