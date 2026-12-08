@@ -575,6 +575,7 @@ static const VexecKernelPack pack = {
 	.probe_reuse_discount = probe_reuse_discount,
 	.decoded = &gs_decoded_ops,
 	.count_pairs = gs_count_pairs,
+	.decoded_batch = &gs_decoded_batch_ops,
 };
 
 /*

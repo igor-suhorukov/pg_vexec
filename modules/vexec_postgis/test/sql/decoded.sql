@@ -62,6 +62,37 @@ BEGIN
          (p->0->'Plan'->>'Decoded Values Reused')::int = 2050;
 END $$;
 SELECT decoded_reuse() AS decoded_once;
+-- SIMD tails, column/column and broadcast operands, and incremental masks.
+CREATE TABLE box_batches AS
+SELECT i, CASE WHEN i%19=0 THEN NULL WHEN i%23=0 THEN 'POINT Z EMPTY'::geometry
+ WHEN i%29=0 THEN 'POINT(NaN 0)'::geometry
+ WHEN i%3=0 THEN ST_MakePointM(i%31,i%17,i%7)
+ ELSE ST_MakePoint(i%31,i%17,i%5,i%7) END g,
+ ST_MakeEnvelope(i%13,i%11,i%13+2,i%11+3) h
+FROM generate_series(1,8197) i;
+DO $$
+DECLARE op text; q text; fmt text; expected text;
+BEGIN
+  FOREACH op IN ARRAY ARRAY['&&','~=','~','@','<<','&<','<<|','&<|','&>','>>','|&>','|>>','&&&','~~','@@','~~='] LOOP
+    FOREACH q IN ARRAY ARRAY[
+      format('SELECT i,g %s h FROM box_batches',op),
+      format('SELECT i,g %s ''LINESTRING ZM(0 0 0 0,10 10 2 3)''::geometry FROM box_batches',op),
+      format('SELECT i,''LINESTRING ZM(0 0 0 0,10 10 2 3)''::geometry %s g FROM box_batches',op)]
+    LOOP
+      expected := decoded_answer(q,'off','postgres');
+      FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+        IF expected IS DISTINCT FROM decoded_answer(q,'force',fmt) THEN
+          RAISE EXCEPTION 'packed box mismatch for % in %',q,fmt;
+        END IF;
+      END LOOP;
+    END LOOP;
+  END LOOP;
+  q := 'SELECT i,CASE WHEN i%3=0 THEN g && h END,CASE WHEN i%3=1 THEN g &&& h END,g << h,g &&& h FROM box_batches';
+  IF decoded_answer(q,'off','postgres') IS DISTINCT FROM decoded_answer(q,'force','arrow') THEN
+    RAISE EXCEPTION 'packed mask reuse mismatch';
+  END IF;
+END $$;
+DROP TABLE box_batches;
 DROP FUNCTION decoded_reuse();
 DROP TABLE decoded_points, decoded_geoms;
 DROP FUNCTION decoded_answer(text,text,text);

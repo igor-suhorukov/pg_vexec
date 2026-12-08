@@ -42,6 +42,7 @@ typedef struct PairCountState
 	VexecDeclared binding;
 	VexecDecodedPairs pairs;
 	const VexecDecodedOps *decoded;
+	const VexecDecodedBatchOps *batch_ops;
 	FmgrInfo original;
 	AttrNumber probe_key, build_key;
 	int probe_arg;
@@ -84,6 +85,26 @@ pair_count_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path,
 static const CustomPathMethods pair_count_path = {
 	.CustomName = "SpatialPairCount", .PlanCustomPath = pair_count_plan
 };
+
+static const VexecDecodedBatchOps *
+packed_ops(const VexecDeclared *binding)
+{
+	const VexecKernelPack *pack = binding->pack;
+
+	if (pack->minor >= 12 && VEXEC_KERNEL_PACK_HAS(pack, decoded_batch) &&
+		pack->decoded_batch && pack->decoded_batch->supports(binding->decl))
+		return pack->decoded_batch;
+	return NULL;
+}
+
+static Size
+decoded_row_size(const VexecDeclared *binding)
+{
+	const VexecDecodedBatchOps *batch = packed_ops(binding);
+
+	return binding->pack->decoded->value_size + sizeof(Datum) +
+		(batch ? (batch->size(64) + 63) / 64 : 0);
+}
 
 /* Both children are plain, unparameterized base relations. Materializing
  * keys ahead of a pair test must not move an error or a side effect. */
@@ -210,7 +231,7 @@ vexec_consider_pair_count(PlannerInfo *root, RelOptInfo *input, RelOptInfo *outp
 		if (ps->mode == VEXEC_MODE_AUTO && probe->rows * build->rows < vexec_min_rows)
 			continue;
 		blocks = Max(1, ceil(build->rows / Max(1, Min(vexec_batch_rows,
-			(double) work_mem * 256 / (bound.pack->decoded->value_size + sizeof(Datum))))));
+			(double) work_mem * 256 / decoded_row_size(&bound)))));
 		pages = Max(0, probe->rows * (probe->pathtarget->width + 32) - work_mem * 512.0) / BLCKSZ;
 		path = makeNode(CustomPath);
 		path->path.pathtype = T_CustomScan;
@@ -250,6 +271,7 @@ pair_count_begin(CustomScanState *css, EState *estate, int flags)
 		!(s->pairs = s->binding.pack->count_pairs(s->binding.decl)))
 		elog(ERROR, "pair count lost its kernel pack binding");
 	s->decoded = s->binding.pack->decoded;
+	s->batch_ops = packed_ops(&s->binding);
 	fmgr_info(fn, &s->original);
 	outerPlanState(css) = ExecInitNode(outerPlan(css->ss.ps.plan), estate, flags);
 	innerPlanState(css) = ExecInitNode(innerPlan(css->ss.ps.plan), estate, flags);
@@ -260,7 +282,7 @@ pair_count_begin(CustomScanState *css, EState *estate, int flags)
 	TupleDescFinalize(desc);
 	s->probe_slot = ExecInitExtraTupleSlot(estate, desc, &TTSOpsMinimalTuple);
 	s->capacity = Max(1, Min(vexec_batch_rows,
-		(int64) work_mem * 256 / (s->decoded->value_size + sizeof(Datum))));
+		(int64) work_mem * 256 / decoded_row_size(&s->binding)));
 	s->budget = (Size) work_mem * 256;
 	s->block = AllocSetContextCreate(estate->es_query_cxt, "pair count block", ALLOCSET_DEFAULT_SIZES);
 }
@@ -268,7 +290,14 @@ pair_count_begin(CustomScanState *css, EState *estate, int flags)
 static void
 decode_key(PairCountState *s, Datum value, void *out)
 {
-	MemoryContext old = MemoryContextSwitchTo(s->css.ss.ps.ps_ExprContext->ecxt_per_tuple_memory);
+	MemoryContext old;
+
+	if (s->batch_ops && s->batch_ops->decode_inline && s->batch_ops->decode_inline(value, out))
+	{
+		s->decoded_values++;
+		return;
+	}
+	old = MemoryContextSwitchTo(s->css.ss.ps.ps_ExprContext->ecxt_per_tuple_memory);
 
 	s->decoded->decode(value, out);
 	MemoryContextSwitchTo(old);
@@ -300,6 +329,20 @@ static void
 count_block(PairCountState *s, const void *decoded, const Datum *raw, int n)
 {
 	void *probe = palloc(s->decoded->value_size);
+	void *packed = NULL, *packed_probe = NULL;
+	uint64 one = 1;
+
+	if (s->batch_ops)
+	{
+		uint64 *active = palloc0(sizeof(uint64) * ((n + 63) / 64));
+
+		for (int i = 0; i < n; i++)
+			active[i >> 6] |= UINT64CONST(1) << (i & 63);
+		packed = palloc0(s->batch_ops->size(n));
+		packed_probe = palloc0(s->batch_ops->size(1));
+		s->batch_ops->pack(n, decoded, active, packed);
+		pfree(active);
+	}
 
 	tuplestore_rescan(s->probes);
 	while (tuplestore_gettupleslot(s->probes, true, false, s->probe_slot))
@@ -310,6 +353,8 @@ count_block(PairCountState *s, const void *decoded, const Datum *raw, int n)
 		CHECK_FOR_INTERRUPTS();
 		Assert(!isnull);
 		decode_key(s, value, probe);
+		if (packed_probe)
+			s->batch_ops->pack(1, probe, &one, packed_probe);
 		for (int at = 0; at < n; at += 64)
 		{
 			int len = Min(64, n - at);
@@ -317,9 +362,19 @@ count_block(PairCountState *s, const void *decoded, const Datum *raw, int n)
 			uint64 all = len == 64 ? UINT64_MAX : (UINT64CONST(1) << len) - 1;
 			uint64 redo;
 
-			s->pairs(s->binding.decl, probe,
-				(const char *) decoded + at * s->decoded->value_size, len,
-				s->probe_arg == 1, &matches, &known);
+			if (packed)
+			{
+				VexecDecodedBatchView args[2];
+
+				args[s->probe_arg] = (VexecDecodedBatchView) {packed_probe, 0, true};
+				args[1-s->probe_arg] = (VexecDecodedBatchView) {packed, at, false};
+				matches = known = 0;
+				s->batch_ops->evaluate_mask(s->binding.decl, len, args, &all, &matches, &known);
+			}
+			else
+				s->pairs(s->binding.decl, probe,
+					(const char *) decoded + at * s->decoded->value_size, len,
+					s->probe_arg == 1, &matches, &known);
 			if (unlikely(s->total > PG_INT64_MAX - pg_popcount64(matches & known & all)))
 				ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE), errmsg("bigint out of range")));
 			s->total += pg_popcount64(matches & known & all);
@@ -341,6 +396,11 @@ count_block(PairCountState *s, const void *decoded, const Datum *raw, int n)
 		ExecClearTuple(s->probe_slot);
 	}
 	pfree(probe);
+	if (packed)
+	{
+		pfree(packed);
+		pfree(packed_probe);
+	}
 	s->blocks++;
 }
 
@@ -466,6 +526,7 @@ pair_count_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	PairCountState *s = (PairCountState *) css;
 
 	ExplainPropertyText("Predicate", get_func_name(s->original.fn_oid), es);
+	ExplainPropertyText("Pair Evaluation", s->batch_ops ? "packed masks" : "decoded pairs", es);
 	if (es->analyze)
 	{
 		ExplainPropertyInteger("Build Blocks", NULL, s->blocks, es);

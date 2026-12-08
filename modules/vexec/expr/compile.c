@@ -670,6 +670,8 @@ compile_call(VexecCompileContext *cc, Expr *expr, VexecExprKind kind, Oid funcid
 		VEXEC_KERNEL_PACK_HAS(e->pack, decoded) && e->pack->decoded &&
 		e->pack->decoded->supports(e->decl))
 		e->decoded = e->pack->decoded;
+	if (e->decoded && e->pack->minor >= 12 && VEXEC_KERNEL_PACK_HAS(e->pack, decoded_batch))
+		e->decoded_batch = e->pack->decoded_batch;
 	e->extra = extra;
 	if (IsA(expr, ScalarArrayOpExpr) && !any_list)
 	{

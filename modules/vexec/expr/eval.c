@@ -1105,14 +1105,19 @@ typedef struct VexecDecodedCache
 	int nrows;
 	uint64 *ready;
 	VexecDecodedView view;
+	uint64 *packed_ready;
+	void *packed;
+	const VexecDecodedBatchOps *packed_ops;
 } VexecDecodedCache;
 
 static VexecDecodedView
 decoded_view(VexecEval *ev, const VexecDecodedOps *ops, VexecVec *input,
-			 const uint64 *compute)
+			 const uint64 *compute, const VexecDecodedBatchOps *batch_ops,
+			 VexecDecodedBatchView *packed)
 {
 	VexecDecodedCache *cache;
 	int n = input->encoding == VEXEC_CONST ? 1 : ev->nrows;
+	uint64 *pack_rows = NULL;
 
 	for (cache = ev->work->decoded; cache; cache = cache->next)
 		if (cache->input == input && cache->ops == ops && cache->nrows == ev->nrows)
@@ -1129,6 +1134,17 @@ decoded_view(VexecEval *ev, const VexecDecodedOps *ops, VexecVec *input,
 		cache->next = ev->work->decoded;
 		ev->work->decoded = cache;
 	}
+	if (packed)
+	{
+		if (!cache->packed || cache->packed_ops != batch_ops)
+		{
+			cache->packed = vexec_batch_alloc0(ev->work, batch_ops->size(n));
+			cache->packed_ready = vexec_bitmap_alloc(ev->work, n, false);
+			cache->packed_ops = batch_ops;
+		}
+		pack_rows = vexec_bitmap_alloc(ev->work, n, false);
+		*packed = (VexecDecodedBatchView) {cache->packed, 0, n == 1};
+	}
 	for (int r = vexec_bits_next(compute, ev->nrows, 0); r >= 0;
 		 r = vexec_bits_next(compute, ev->nrows, r + 1))
 	{
@@ -1138,18 +1154,30 @@ decoded_view(VexecEval *ev, const VexecDecodedOps *ops, VexecVec *input,
 		{
 			bool isnull;
 			Datum value = vexec_vec_datum(ev->work, input, r, &isnull);
-			MemoryContext old = MemoryContextSwitchTo(ev->econtext->ecxt_per_tuple_memory);
+			void *dest = (char *) cache->view.values + at * ops->value_size;
 
 			Assert(!isnull);
-			ops->decode(value, (char *) cache->view.values + at * ops->value_size);
-			MemoryContextSwitchTo(old);
-			ResetExprContext(ev->econtext);
+			if (!batch_ops || !batch_ops->decode_inline || !batch_ops->decode_inline(value, dest))
+			{
+				MemoryContext old = MemoryContextSwitchTo(ev->econtext->ecxt_per_tuple_memory);
+
+				ops->decode(value, dest);
+				MemoryContextSwitchTo(old);
+				ResetExprContext(ev->econtext);
+			}
 			vexec_bit_set(cache->ready, at);
 			ev->node->stats.decoded_rows++;
 		}
 		else
 			ev->node->stats.decoded_reuses++;
+		if (packed && !vexec_bit(cache->packed_ready, at))
+		{
+			vexec_bit_set(pack_rows, at);
+			vexec_bit_set(cache->packed_ready, at);
+		}
 	}
+	if (packed && vexec_bits_any(pack_rows, n))
+		batch_ops->pack(n, cache->view.values, pack_rows, cache->packed);
 	return cache->view;
 }
 
@@ -1158,12 +1186,36 @@ call_decoded(VexecEval *ev, VexecExpr *e, VexecVec **args,
 			 const uint64 *compute, VexecVec *out)
 {
 	VexecDecodedView views[VEXEC_KERNEL_MAXARGS];
-	NullableDatum *results = vexec_batch_alloc0(ev->work, sizeof(*results) * ev->nrows);
+	NullableDatum *results;
 	uint64 *decided = vexec_bitmap_alloc(ev->work, ev->nrows, false);
 	int done = 0;
 
+	if (e->decoded_batch && e->type->typid == BOOLOID && e->decoded_batch->supports(e->decl))
+	{
+		VexecDecodedBatchView packed[VEXEC_KERNEL_MAXARGS];
+		uint64 *truth = vexec_bitmap_alloc(ev->work, ev->nrows, false);
+		uint64 *valid = out->validity ? vexec_bits_copy(ev->work, out->validity, ev->nrows) :
+			vexec_bitmap_alloc(ev->work, ev->nrows, true);
+
+		for (int i = 0; i < e->nargs; i++)
+			decoded_view(ev, e->decoded, args[i], compute, e->decoded_batch, &packed[i]);
+		e->decoded_batch->evaluate_mask(e->decl, ev->nrows, packed, compute, truth, decided);
+		for (int w = 0; w < VEXEC_WORDS(ev->nrows); w++)
+		{
+			uint64 redo = compute[w] & ~decided[w];
+
+			ev->redo[w] |= redo;
+			valid[w] &= ~redo;
+			truth[w] &= compute[w] & decided[w];
+			done += pg_popcount64(compute[w] & decided[w]);
+		}
+		*out = *bool_register(ev, truth, valid);
+		vexec_node_count_declared(ev->node, done);
+		return;
+	}
+	results = vexec_batch_alloc0(ev->work, sizeof(*results) * ev->nrows);
 	for (int i = 0; i < e->nargs; i++)
-		views[i] = decoded_view(ev, e->decoded, args[i], compute);
+		views[i] = decoded_view(ev, e->decoded, args[i], compute, e->decoded_batch, NULL);
 	e->decoded->evaluate(e->decl, ev->nrows, views, compute, results, decided);
 	for (int r = vexec_bits_next(compute, ev->nrows, 0); r >= 0;
 		 r = vexec_bits_next(compute, ev->nrows, r + 1))

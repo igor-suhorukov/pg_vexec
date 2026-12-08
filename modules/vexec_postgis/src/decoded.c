@@ -6,17 +6,9 @@
 #include "utils/float.h"
 #include "decoded.h"
 
-typedef enum GsOp
-{
-	UNKNOWN, OVERLAP, SAME, CONTAINS, WITHIN, LEFT, OVERLEFT, BELOW,
-	OVERBELOW, OVERRIGHT, RIGHT, OVERABOVE, ABOVE, SRID, X, Y,
-	ND_OVERLAP, ND_CONTAINS, ND_WITHIN, ND_SAME,
-	INTERSECTS, TOUCHES, OVERLAPS, CROSSES, DISJOINT,
-	ST_CONTAINS, CONTAINSPROPERLY, COVERS, ST_WITHIN, COVEREDBY, EQUALS
-} GsOp;
 
-static GsOp
-operation(const VexecKernelDecl *decl)
+GsOp
+gs_operation(const VexecKernelDecl *decl)
 {
 	static const char *const names[] = {
 		"", "geometry_overlaps", "geometry_same", "geometry_contains", "geometry_within",
@@ -92,7 +84,7 @@ decode(Datum value, void *out)
 static bool
 supports(const VexecKernelDecl *decl)
 {
-	return operation(decl) != UNKNOWN;
+	return gs_operation(decl) != UNKNOWN;
 }
 
 static bool
@@ -157,7 +149,7 @@ static void
 evaluate(const VexecKernelDecl *decl, int nrows, const VexecDecodedView *args,
 		 const uint64 *active, NullableDatum *results, uint64 *decided)
 {
-	GsOp op = operation(decl);
+	GsOp op = gs_operation(decl);
 
 	for (int r = 0; r < nrows; r++)
 	{
@@ -212,7 +204,7 @@ nd_pairs(const VexecKernelDecl *decl, const void *probe, const void *build, int 
 		 uint64 *matches, uint64 *known)
 {
 	const GsInfo *values = build;
-	int op = operation(decl) - ND_OVERLAP;
+	int op = gs_operation(decl) - ND_OVERLAP;
 
 	*matches = *known = 0;
 	for (int i = 0; i < nrows; i++)
@@ -232,7 +224,7 @@ nd_pairs(const VexecKernelDecl *decl, const void *probe, const void *build, int 
 VexecDecodedPairs
 gs_count_pairs(const VexecKernelDecl *decl)
 {
-	GsOp op = operation(decl);
+	GsOp op = gs_operation(decl);
 
 	return op >= ND_OVERLAP && op <= ND_SAME ? nd_pairs : NULL;
 }

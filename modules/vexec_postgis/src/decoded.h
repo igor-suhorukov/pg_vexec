@@ -3,6 +3,17 @@
 #define VEXEC_POSTGIS_DECODED_H
 #include "vexec_kernels.h"
 #include "reader.h"
+typedef enum GsOp
+{
+	UNKNOWN, OVERLAP, SAME, CONTAINS, WITHIN, LEFT, OVERLEFT, BELOW,
+	OVERBELOW, OVERRIGHT, RIGHT, OVERABOVE, ABOVE, SRID, X, Y,
+	ND_OVERLAP, ND_CONTAINS, ND_WITHIN, ND_SAME,
+	INTERSECTS, TOUCHES, OVERLAPS, CROSSES, DISJOINT,
+	ST_CONTAINS, CONTAINSPROPERLY, COVERS, ST_WITHIN, COVEREDBY, EQUALS
+} GsOp;
+
+extern GsOp gs_operation(const VexecKernelDecl *decl);
+extern const VexecDecodedBatchOps gs_decoded_batch_ops;
 extern const VexecDecodedOps gs_decoded_ops;
 extern VexecDecodedPairs gs_count_pairs(const VexecKernelDecl *decl);
 extern bool gs_nd_test(const GsInfo *a, const GsInfo *b, int op, bool *result);

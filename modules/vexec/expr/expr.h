@@ -160,6 +160,7 @@ typedef struct VexecExpr
 	const struct VexecKernelPack *pack;
 	const struct VexecKernelDecl *decl;
 	const VexecDecodedOps *decoded;
+	const VexecDecodedBatchOps *decoded_batch;
 	VexecPreparedPredicate prepared_predicate;
 	int			predicate_input;
 	bool		useOr;			/* VE_SAOP: ANY */

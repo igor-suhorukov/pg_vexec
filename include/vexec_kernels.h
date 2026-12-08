@@ -124,7 +124,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			11
+#define VEXEC_KERNELS_MINOR			12
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -180,6 +180,31 @@ typedef struct VexecDecodedOps
 					  const VexecDecodedView *args, const uint64 *active,
 					  NullableDatum *results, uint64 *decided);
 } VexecDecodedOps;
+
+/* Minor 12. Optional packed (for example SoA) view of the same decoded
+ * values. pack updates only selected rows, retaining no input pointers;
+ * size includes all packed storage. Views may select a subrange, or a
+ * single constant row. evaluate_mask handles strict non-NULL Boolean
+ * calls, returning true/known masks without per-row Datum results.
+ * decode_inline may avoid scratch contexts only when it allocates nothing;
+ * false leaves decoding to the ordinary bounded-scratch callback. */
+typedef struct VexecDecodedBatchView
+{
+	const void *values;
+	int offset;
+	bool constant;
+} VexecDecodedBatchView;
+
+typedef struct VexecDecodedBatchOps
+{
+	bool (*decode_inline) (Datum value, void *decoded);
+	bool (*supports) (const VexecKernelDecl *decl);
+	Size (*size) (int nrows);
+	void (*pack) (int nrows, const void *decoded, const uint64 *active, void *packed);
+	void (*evaluate_mask) (const VexecKernelDecl *decl, int nrows,
+						   const VexecDecodedBatchView *args, const uint64 *active,
+						   uint64 *matches, uint64 *known);
+} VexecDecodedBatchOps;
 
 /* Minor 11. Compare one decoded probe with at most 64 contiguous decoded
  * build values. Set known for exact answers and matches for true answers.
@@ -271,6 +296,8 @@ typedef struct VexecKernelPack
 	const VexecDecodedOps *decoded;
 	/* Minor 11. NULL declines fusion of this predicate with COUNT(*). */
 	VexecDecodedPairs (*count_pairs) (const VexecKernelDecl *decl);
+	/* Minor 12. Packed decoded views and Boolean mask evaluation. */
+	const VexecDecodedBatchOps *decoded_batch;
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */
