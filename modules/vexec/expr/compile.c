@@ -657,6 +657,10 @@ compile_call(VexecCompileContext *cc, Expr *expr, VexecExprKind kind, Oid funcid
 	e->funcid = funcid;
 	e->collation = inputcollid;
 	e->strict = any_list ? false : func_strict(funcid);
+	if (e->decl && e->strict && e->pack->minor >= 10 &&
+		VEXEC_KERNEL_PACK_HAS(e->pack, decoded) && e->pack->decoded &&
+		e->pack->decoded->supports(e->decl))
+		e->decoded = e->pack->decoded;
 	e->extra = extra;
 	if (IsA(expr, ScalarArrayOpExpr) && !any_list)
 	{

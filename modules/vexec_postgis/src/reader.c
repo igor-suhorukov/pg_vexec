@@ -93,6 +93,7 @@ typedef struct Bytes
 	const uint8 *p;
 	Size		len;
 	int			ndims;
+	bool has_z, has_m;
 } Bytes;
 
 static bool
@@ -248,6 +249,11 @@ points_box(const Bytes *b, Size off, uint32 npoints, GsInfo *info)
 				ymin = 0,
 				ymax = 0;
 	uint32		i;
+	bool nd_ok = true;
+
+	info->ndims = b->has_m ? 4 : b->ndims;
+	info->min[2] = -FLT_MAX;
+	info->max[2] = FLT_MAX;
 
 	for (i = 0; i < npoints; i++)
 	{
@@ -265,11 +271,32 @@ points_box(const Bytes *b, Size off, uint32 npoints, GsInfo *info)
 			ymin = y;
 		if (i == 0 || y > ymax)
 			ymax = y;
+		for (int j = 0; j < b->ndims; j++)
+		{
+			double c;
+			int dim = j == 2 && !b->has_z && b->has_m ? 3 : j;
+
+			if (!rd_f64(b, at + j * sizeof(double), &c) || !isfinite(c))
+			{
+				nd_ok = false;
+				continue;
+			}
+			if (i == 0 || c < info->min[dim])
+				info->min[dim] = c;
+			if (i == 0 || c > info->max[dim])
+				info->max[dim] = c;
+		}
 	}
 	info->xmin = round_down(xmin);
 	info->xmax = round_up(xmax);
 	info->ymin = round_down(ymin);
 	info->ymax = round_up(ymax);
+	for (int j = 0; j < info->ndims; j++)
+	{
+		info->min[j] = round_down(info->min[j]);
+		info->max[j] = round_up(info->max[j]);
+	}
+	info->nd_known = nd_ok;
 	return true;
 }
 
@@ -335,14 +362,16 @@ gs_read(Datum d, GsInfo *info)
 		off += sizeof(uint64);
 	}
 	b.ndims = 2 + ((flags & GF_Z) ? 1 : 0) + ((flags & GF_M) ? 1 : 0);
+	b.has_z = (flags & GF_Z) != 0;
+	b.has_m = (flags & GF_M) != 0;
 	if (flags & GF_BBOX)
 	{
-		float		box[4];
+		float		box[8];
 		Size		size = 2 * b.ndims * sizeof(float);
 
 		if (off > b.len || b.len - off < size)
 			return;
-		memcpy(box, b.p + off, sizeof(box));
+		memcpy(box, b.p + off, size);
 		if (isnan(box[0]) || isnan(box[1]) || isnan(box[2]) || isnan(box[3]))
 			return;
 		info->xmin = box[0];
@@ -350,6 +379,19 @@ gs_read(Datum d, GsInfo *info)
 		info->ymin = box[2];
 		info->ymax = box[3];
 		info->has_box = true;
+		info->nd_known = true;
+		info->ndims = b.has_m ? 4 : b.ndims;
+		info->min[2] = -FLT_MAX;
+		info->max[2] = FLT_MAX;
+		for (int j = 0; j < b.ndims; j++)
+		{
+			int dim = j == 2 && !b.has_z && b.has_m ? 3 : j;
+
+			info->min[dim] = box[2 * j];
+			info->max[dim] = box[2 * j + 1];
+			if (!isfinite(box[2 * j]) || !isfinite(box[2 * j + 1]))
+				info->nd_known = false;
+		}
 		off += size;
 	}
 	if (!rd_u32(&b, off, &type) || !rd_u32(&b, off + 4, &count) || !is_described(type))
@@ -359,6 +401,11 @@ gs_read(Datum d, GsInfo *info)
 		return;
 	info->type = type;
 	info->empty = empty == 1;
+	if (type == GS_POINT && count == 1)
+		info->point_xy = rd_f64(&b, off + 8, &info->x) &&
+			rd_f64(&b, off + 16, &info->y);
+	if (info->empty)
+		info->nd_known = true;
 	if (!info->empty && !info->has_box)
 		info->has_box = computed_box(&b, off, type, count, info);
 	info->known = true;

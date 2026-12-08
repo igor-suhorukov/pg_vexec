@@ -13,39 +13,43 @@ RESET client_min_messages;
 SELECT pack, extension, versions, declarations FROM vexec.kernel_packs();
      pack      | extension |     versions     | declarations 
 ---------------+-----------+------------------+--------------
- vexec_postgis | postgis   | {3.7.0rc2,3.7.0} |           26
+ vexec_postgis | postgis   | {3.7.0rc2,3.7.0} |           30
 (1 row)
 
 SELECT function, declaration FROM vexec.declared_calls() ORDER BY function COLLATE "C";
-                function                | declaration  
-----------------------------------------+--------------
- geometry_above(geometry,geometry)      | never raises
- geometry_below(geometry,geometry)      | never raises
- geometry_contains(geometry,geometry)   | never raises
- geometry_left(geometry,geometry)       | never raises
- geometry_overabove(geometry,geometry)  | never raises
- geometry_overbelow(geometry,geometry)  | never raises
- geometry_overlaps(geometry,geometry)   | never raises
- geometry_overleft(geometry,geometry)   | never raises
- geometry_overright(geometry,geometry)  | never raises
- geometry_right(geometry,geometry)      | never raises
- geometry_same(geometry,geometry)       | never raises
- geometry_within(geometry,geometry)     | never raises
- st_contains(geometry,geometry)         | prefilter
- st_containsproperly(geometry,geometry) | prefilter
- st_coveredby(geometry,geometry)        | prefilter
- st_covers(geometry,geometry)           | prefilter
- st_crosses(geometry,geometry)          | prefilter
- st_disjoint(geometry,geometry)         | prefilter
- st_equals(geometry,geometry)           | prefilter
- st_intersects(geometry,geometry)       | prefilter
- st_overlaps(geometry,geometry)         | prefilter
- st_srid(geometry)                      | never raises
- st_touches(geometry,geometry)          | prefilter
- st_within(geometry,geometry)           | prefilter
- st_x(geometry)                         | check
- st_y(geometry)                         | check
-(26 rows)
+                function                 | declaration  
+-----------------------------------------+--------------
+ geometry_above(geometry,geometry)       | never raises
+ geometry_below(geometry,geometry)       | never raises
+ geometry_contains(geometry,geometry)    | never raises
+ geometry_contains_nd(geometry,geometry) | prefilter
+ geometry_left(geometry,geometry)        | never raises
+ geometry_overabove(geometry,geometry)   | never raises
+ geometry_overbelow(geometry,geometry)   | never raises
+ geometry_overlaps(geometry,geometry)    | never raises
+ geometry_overlaps_nd(geometry,geometry) | prefilter
+ geometry_overleft(geometry,geometry)    | never raises
+ geometry_overright(geometry,geometry)   | never raises
+ geometry_right(geometry,geometry)       | never raises
+ geometry_same(geometry,geometry)        | never raises
+ geometry_same_nd(geometry,geometry)     | prefilter
+ geometry_within(geometry,geometry)      | never raises
+ geometry_within_nd(geometry,geometry)   | prefilter
+ st_contains(geometry,geometry)          | prefilter
+ st_containsproperly(geometry,geometry)  | prefilter
+ st_coveredby(geometry,geometry)         | prefilter
+ st_covers(geometry,geometry)            | prefilter
+ st_crosses(geometry,geometry)           | prefilter
+ st_disjoint(geometry,geometry)          | prefilter
+ st_equals(geometry,geometry)            | prefilter
+ st_intersects(geometry,geometry)        | prefilter
+ st_overlaps(geometry,geometry)          | prefilter
+ st_srid(geometry)                       | never raises
+ st_touches(geometry,geometry)           | prefilter
+ st_within(geometry,geometry)            | prefilter
+ st_x(geometry)                          | check
+ st_y(geometry)                          | check
+(30 rows)
 
 -- how force mode's vector nodes run a query
 CREATE FUNCTION vexec_how(q text, with_analyze bool DEFAULT false) RETURNS SETOF text

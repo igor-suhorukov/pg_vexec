@@ -34,20 +34,24 @@ END
 $$;
 SELECT name, (prefilter_outcome(name)).*
 FROM vexec_postgis.declarations() WHERE declaration LIKE 'prefilter%' ORDER BY name;
-        name         | pairs | decided | decided_true | differ 
----------------------+-------+---------+--------------+--------
- st_contains         | 11664 |    4451 |            0 |      0
- st_containsproperly | 11664 |    4451 |            0 |      0
- st_coveredby        | 11664 |    4451 |            0 |      0
- st_covers           | 11664 |    4451 |            0 |      0
- st_crosses          | 11664 |    3512 |            0 |      0
- st_disjoint         | 11664 |    3512 |         3512 |      0
- st_equals           | 11664 |    4792 |            0 |      0
- st_intersects       | 11664 |    3512 |            0 |      0
- st_overlaps         | 11664 |    3512 |            0 |      0
- st_touches          | 11664 |    3512 |            0 |      0
- st_within           | 11664 |    4451 |            0 |      0
-(11 rows)
+         name         | pairs | decided | decided_true | differ 
+----------------------+-------+---------+--------------+--------
+ geometry_contains_nd | 11664 |   11025 |          780 |      0
+ geometry_overlaps_nd | 11664 |   11025 |         2190 |      0
+ geometry_same_nd     | 11664 |   11025 |          294 |      0
+ geometry_within_nd   | 11664 |   11025 |          780 |      0
+ st_contains          | 11664 |    4451 |            0 |      0
+ st_containsproperly  | 11664 |    4451 |            0 |      0
+ st_coveredby         | 11664 |    4451 |            0 |      0
+ st_covers            | 11664 |    4451 |            0 |      0
+ st_crosses           | 11664 |    3512 |            0 |      0
+ st_disjoint          | 11664 |    3512 |         3512 |      0
+ st_equals            | 11664 |    4792 |            0 |      0
+ st_intersects        | 11664 |    3512 |            0 |      0
+ st_overlaps          | 11664 |    3512 |            0 |      0
+ st_touches           | 11664 |    3512 |            0 |      0
+ st_within            | 11664 |    4451 |            0 |      0
+(15 rows)
 
 -- what decides, and what does not: by the kinds of the two values
 CREATE TABLE decided AS

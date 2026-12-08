@@ -85,6 +85,7 @@
 #include "vexec_kernels.h"
 
 #include "reader.h"
+#include "decoded.h"
 #include "pip.h"
 
 PG_MODULE_MAGIC_EXT(
@@ -226,6 +227,10 @@ static const VexecKernelDecl decls[] = {
 	BOXOP("geometry_right", "gserialized_right_2d"),	/* >> */
 	BOXOP("geometry_overabove", "gserialized_overabove_2d"),	/* |&> */
 	BOXOP("geometry_above", "gserialized_above_2d"),	/* |>> */
+	PREDICATE("geometry_overlaps_nd", "gserialized_overlaps", gs_nd_overlaps),
+	PREDICATE("geometry_contains_nd", "gserialized_contains", gs_nd_contains),
+	PREDICATE("geometry_within_nd", "gserialized_within", gs_nd_within),
+	PREDICATE("geometry_same_nd", "gserialized_same", gs_nd_same),
 	{"st_srid", 1, geom, "LWGEOM_get_srid", LIB, VEXEC_DECL_NEVER_RAISES, NULL},
 	{"st_x", 1, geom, "LWGEOM_x_point", LIB, VEXEC_DECL_CHECK, vexec_postgis_is_point},
 	{"st_y", 1, geom, "LWGEOM_y_point", LIB, VEXEC_DECL_CHECK, vexec_postgis_is_point},
@@ -540,6 +545,7 @@ static const VexecKernelPack pack = {
 	.extent_envelope = extent_envelope,
 	.radius_join = &dwithin,
 	.probe_reuse_discount = probe_reuse_discount,
+	.decoded = &gs_decoded_ops,
 };
 
 /*

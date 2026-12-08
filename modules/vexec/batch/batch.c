@@ -167,6 +167,7 @@ vexec_batch_reset(VexecBatch *batch)
 
 	MemoryContextReset(batch->mcxt);
 	batch->generation++;
+	batch->decoded = NULL;
 	batch->nrows = 0;
 	batch->selection = NULL;
 	batch->filling = false;

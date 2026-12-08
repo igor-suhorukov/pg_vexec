@@ -48,6 +48,14 @@ typedef struct GsInfo
 	double		xmax;
 	double		ymin;
 	double		ymax;
+	/* Exact point coordinates, independent of the outward float box. */
+	bool point_xy;
+	double x, y;
+	/* ND index boxes: M is dimension four; missing Z is padded. Unknown
+	 * and nonfinite inputs fall back, independently of the XY reader. */
+	bool nd_known;
+	int ndims;
+	double min[4], max[4];
 } GsInfo;
 
 /*

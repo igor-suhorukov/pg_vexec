@@ -38,9 +38,9 @@
  * it.  So every result vexec does not take from a prefilter is the
  * extension's own function's, and exact by construction.
  *
- * No kernel ABI.  The boundary between vexec and a pack is PostgreSQL's
- * own: C functions of fmgr's version-1 convention, and PostgreSQL's soft
- * errors.  A pack includes PostgreSQL's headers and this one; it never sees
+ * No module link dependency. Scalar checks use PostgreSQL's fmgr convention
+ * and soft errors; optional decoded operations exchange owned values and
+ * bitmaps. A pack includes PostgreSQL's headers and this one; it never sees
  * vexec's batches, and never calls into vexec by symbol -- there is no order
  * between the modules in "shared_preload_libraries".
  *
@@ -124,7 +124,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			9
+#define VEXEC_KERNELS_MINOR			10
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -159,6 +159,27 @@ typedef struct VexecKernelDecl
 /* Prepared evaluation of a strict binary Boolean prefilter with a SQL
  * literal on either side. Return false when the row needs ordered redo. */
 typedef bool (*VexecPreparedPredicate) (void *state, Datum value, bool *result);
+
+/* Minor 10. Pack-owned, fixed-size decoded values. decode must never raise
+ * and must retain no pointers into its transient input or scratch context.
+ * A view's stride is zero for a constant, value_size otherwise. evaluate
+ * touches only active rows, setting decided for exact answers (including
+ * SQL NULL); all other rows go to PostgreSQL's ordered evaluator. */
+typedef struct VexecDecodedView
+{
+	const void *values;
+	Size stride;
+} VexecDecodedView;
+
+typedef struct VexecDecodedOps
+{
+	Size value_size;
+	void (*decode) (Datum value, void *decoded);
+	bool (*supports) (const VexecKernelDecl *decl);
+	void (*evaluate) (const VexecKernelDecl *decl, int nrows,
+					  const VexecDecodedView *args, const uint64 *active,
+					  NullableDatum *results, uint64 *decided);
+} VexecDecodedOps;
 
 /* False from the reader means unknown: recheck with the predicate.
  * An inverted box means the value cannot match any row of this join. */
@@ -235,6 +256,8 @@ typedef struct VexecKernelPack
 	 * calls with the same probe. Widths are ANALYZE averages in bytes. */
 	double		(*probe_reuse_discount) (const VexecKernelDecl *decl, int32 probe_typmod,
 										 int32 build_typmod, int32 probe_width, int32 build_width);
+	/* Minor 10. Shared decoding and evaluation of strict declared calls. */
+	const VexecDecodedOps *decoded;
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */
@@ -312,6 +335,12 @@ vexec_register_kernel_pack(const VexecKernelPack *pack)
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("incomplete radius join declaration in vexec kernel pack \"%s\"", pack->name)));
 	}
+	if (pack->minor >= 10 && VEXEC_KERNEL_PACK_HAS(pack, decoded) && pack->decoded &&
+		(!pack->decoded->value_size || !pack->decoded->decode ||
+		 !pack->decoded->supports || !pack->decoded->evaluate))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("incomplete decoded operations in vexec kernel pack \"%s\"", pack->name)));
 	for (i = 0; i < pack->ndecls; i++)
 	{
 		const VexecKernelDecl *d = &pack->decls[i];

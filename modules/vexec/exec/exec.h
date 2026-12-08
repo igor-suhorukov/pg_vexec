@@ -369,6 +369,7 @@ typedef struct VexecNodeStats
 	int64		memo_rows;		/* row-by-row targets' results reused */
 	int64		redo_rows;		/* rows a kernel sent to it */
 	int64		declared_rows;	/* rows declared calls answered */
+	int64		decoded_rows, decoded_reuses;
 	int64		batches_out;	/* handed to a vector parent */
 	int64		drained_motions;	/* Motions read to their end, unread */
 	int64		drained_rows;

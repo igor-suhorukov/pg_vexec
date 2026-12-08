@@ -1094,6 +1094,94 @@ declared_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 
 const VexecKernelDef vexec_declared_kernel = {"declared", false, NULL, declared_variant};
 
+/* Decoded values belong to the work batch, shared by every expression
+ * reading this vector. Decode lazily: a later CASE arm may request rows
+ * that an earlier expression did not reach. No transient Datum survives. */
+typedef struct VexecDecodedCache
+{
+	struct VexecDecodedCache *next;
+	const VexecVec *input;
+	const VexecDecodedOps *ops;
+	int nrows;
+	uint64 *ready;
+	VexecDecodedView view;
+} VexecDecodedCache;
+
+static VexecDecodedView
+decoded_view(VexecEval *ev, const VexecDecodedOps *ops, VexecVec *input,
+			 const uint64 *compute)
+{
+	VexecDecodedCache *cache;
+	int n = input->encoding == VEXEC_CONST ? 1 : ev->nrows;
+
+	for (cache = ev->work->decoded; cache; cache = cache->next)
+		if (cache->input == input && cache->ops == ops && cache->nrows == ev->nrows)
+			break;
+	if (!cache)
+	{
+		cache = vexec_batch_alloc0(ev->work, sizeof(*cache));
+		cache->input = input;
+		cache->ops = ops;
+		cache->nrows = ev->nrows;
+		cache->ready = vexec_bitmap_alloc(ev->work, n, false);
+		cache->view.values = vexec_batch_alloc0(ev->work, ops->value_size * n);
+		cache->view.stride = n == 1 ? 0 : ops->value_size;
+		cache->next = ev->work->decoded;
+		ev->work->decoded = cache;
+	}
+	for (int r = vexec_bits_next(compute, ev->nrows, 0); r >= 0;
+		 r = vexec_bits_next(compute, ev->nrows, r + 1))
+	{
+		int at = input->encoding == VEXEC_CONST ? 0 : r;
+
+		if (!vexec_bit(cache->ready, at))
+		{
+			bool isnull;
+			Datum value = vexec_vec_datum(ev->work, input, r, &isnull);
+			MemoryContext old = MemoryContextSwitchTo(ev->econtext->ecxt_per_tuple_memory);
+
+			Assert(!isnull);
+			ops->decode(value, (char *) cache->view.values + at * ops->value_size);
+			MemoryContextSwitchTo(old);
+			ResetExprContext(ev->econtext);
+			vexec_bit_set(cache->ready, at);
+			ev->node->stats.decoded_rows++;
+		}
+		else
+			ev->node->stats.decoded_reuses++;
+	}
+	return cache->view;
+}
+
+static void
+call_decoded(VexecEval *ev, VexecExpr *e, VexecVec **args,
+			 const uint64 *compute, VexecVec *out)
+{
+	VexecDecodedView views[VEXEC_KERNEL_MAXARGS];
+	NullableDatum *results = vexec_batch_alloc0(ev->work, sizeof(*results) * ev->nrows);
+	uint64 *decided = vexec_bitmap_alloc(ev->work, ev->nrows, false);
+	int done = 0;
+
+	for (int i = 0; i < e->nargs; i++)
+		views[i] = decoded_view(ev, e->decoded, args[i], compute);
+	e->decoded->evaluate(e->decl, ev->nrows, views, compute, results, decided);
+	for (int r = vexec_bits_next(compute, ev->nrows, 0); r >= 0;
+		 r = vexec_bits_next(compute, ev->nrows, r + 1))
+	{
+		if (vexec_bit(decided, r))
+		{
+			register_store(ev, out, r, results[r].value, results[r].isnull);
+			done++;
+		}
+		else
+		{
+			vexec_bit_set(ev->redo, r);
+			register_store(ev, out, r, (Datum) 0, true);
+		}
+	}
+	vexec_node_count_declared(ev->node, done);
+}
+
 /* Evaluate only rows surviving the filter. Bound detoasted input memory
  * to one small block and leave dimension errors to the ordered redo path. */
 static void
@@ -1205,6 +1293,11 @@ call_declared(VexecEval *ev, VexecExpr *e, VexecVec **args, const uint64 *comput
 		MemoryContextSwitchTo(old);
 		ResetExprContext(ev->econtext);
 		vexec_node_count_declared(ev->node, computed);
+		return v;
+	}
+	if (e->decoded)
+	{
+		call_decoded(ev, e, args, compute, v);
 		return v;
 	}
 	InitFunctionCallInfoData(*fcinfo, e->finfo, e->nargs, e->collation, NULL, NULL);

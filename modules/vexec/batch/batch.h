@@ -251,6 +251,7 @@ typedef struct VexecBatch
 	VexecArena	arena;
 	uint64		generation;		/* its resets: what was computed into it
 								 * since is of its rows (X10) */
+	struct VexecDecodedCache *decoded;	/* expression scratch, reset with mcxt */
 } VexecBatch;
 
 /* An Arrow view (Columnar.rst:492-524): 16 bytes. */

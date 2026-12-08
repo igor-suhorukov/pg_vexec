@@ -127,6 +127,8 @@ explain_deposit(PlanState *ps, int content, const char *data, int len)
 	node->segment_stats.lazy_rows += b.stats.lazy_rows;
 	node->segment_stats.redo_rows += b.stats.redo_rows;
 	node->segment_stats.declared_rows += b.stats.declared_rows;
+	node->segment_stats.decoded_rows += b.stats.decoded_rows;
+	node->segment_stats.decoded_reuses += b.stats.decoded_reuses;
 	node->segment_stats.batches_out += b.stats.batches_out;
 	node->segment_stats.drained_motions += b.stats.drained_motions;
 	node->segment_stats.drained_rows += b.stats.drained_rows;

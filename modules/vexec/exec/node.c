@@ -1611,6 +1611,11 @@ vexec_node_explain_properties(VexecNode *node, List *ancestors, ExplainState *es
 		if (st->declared_rows > 0)
 			ExplainPropertyInteger("Rows Through Declared Calls", NULL,
 								   st->declared_rows, es);
+		if (st->decoded_rows > 0)
+		{
+			ExplainPropertyInteger("Values Decoded", NULL, st->decoded_rows, es);
+			ExplainPropertyInteger("Decoded Values Reused", NULL, st->decoded_reuses, es);
+		}
 		if (st->text_converted > 0)
 			ExplainPropertyInteger("Text Rows Converted", NULL, st->text_converted, es);
 		if (st->dict_rows > 0)
@@ -1704,6 +1709,11 @@ vexec_node_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
 		attrs->add_int(attrs, "vexec.redo_rows", st->redo_rows);
 	if (st->declared_rows > 0)
 		attrs->add_int(attrs, "vexec.declared_rows", st->declared_rows);
+	if (st->decoded_rows > 0)
+	{
+		attrs->add_int(attrs, "vexec.decoded_rows", st->decoded_rows);
+		attrs->add_int(attrs, "vexec.decoded_reuses", st->decoded_reuses);
+	}
 	if (st->batches_out > 0)
 		attrs->add_int(attrs, "vexec.batches_out", st->batches_out);
 	if (node->ran && node->nquals > 0 && ps->instrument != NULL && st->rows_in > 0)

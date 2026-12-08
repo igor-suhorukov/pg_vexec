@@ -159,6 +159,7 @@ typedef struct VexecExpr
 	/* VE_CALL bound to a kernel pack's declaration (packs.c), else NULL */
 	const struct VexecKernelPack *pack;
 	const struct VexecKernelDecl *decl;
+	const VexecDecodedOps *decoded;
 	VexecPreparedPredicate prepared_predicate;
 	int			predicate_input;
 	bool		useOr;			/* VE_SAOP: ANY */
