@@ -52,6 +52,12 @@ extern VEXEC_API int64 vexec_egress_vector_batches(DestReceiver *dest);
 
 /* run.c */
 extern void vexec_egress_run_install(void);
+extern void vexec_ctas_install(void);
+extern bool vexec_ctas_pending(QueryDesc *query);
+extern void *vexec_ctas_begin(DestReceiver *dest, TupleDesc desc);
+extern int64 vexec_ctas_send(void *state, DestReceiver *dest, VexecNode *node,
+							  VexecBatch *batch, const int *map);
+extern void vexec_ctas_end(void *state);
 
 /* params.c */
 extern void *vexec_egress_params_begin(const char *metadata, size_t len, int nparams,

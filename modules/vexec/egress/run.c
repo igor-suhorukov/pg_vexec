@@ -78,7 +78,7 @@ runs_batches(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
 	PlanState  *ps = queryDesc->planstate;
 
-	return vexec_egress_is_receiver(queryDesc->dest) &&
+	return (vexec_egress_is_receiver(queryDesc->dest) || vexec_ctas_pending(queryDesc)) &&
 		queryDesc->operation == CMD_SELECT &&
 		ScanDirectionIsForward(direction) && count == 0 &&
 		!queryDesc->already_executed &&
@@ -96,6 +96,8 @@ vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 	bool		parallel;
 	int		   *colmap;
 	VexecBatch *batch;
+	bool ctas;
+	void *sink = NULL;
 
 	if (!runs_batches(queryDesc, direction, count))
 	{
@@ -109,13 +111,15 @@ vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 	estate = queryDesc->estate;
 	ps = queryDesc->planstate;
 	dest = queryDesc->dest;
+	ctas = vexec_ctas_pending(queryDesc);
 	Assert(!(estate->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY));
 
 	old = MemoryContextSwitchTo(estate->es_query_cxt);
 	if (queryDesc->query_instr)
 		InstrStart(queryDesc->query_instr);
 	estate->es_processed = 0;
-	dest->rStartup(dest, CMD_SELECT, queryDesc->tupDesc);
+	if (ctas) sink = vexec_ctas_begin(dest, queryDesc->tupDesc);
+	else dest->rStartup(dest, CMD_SELECT, queryDesc->tupDesc);
 	colmap = result_columns(ps->plan, queryDesc->tupDesc->natts);
 
 	estate->es_direction = direction;
@@ -131,7 +135,9 @@ vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 		batch = vexec_next_batch(ps);
 		if (batch == NULL)
 			break;
-		estate->es_processed += vexec_egress_send_batch(dest, (VexecNode *) ps, batch, colmap);
+		estate->es_processed += ctas ?
+			vexec_ctas_send(sink, dest, (VexecNode *) ps, batch, colmap) :
+			vexec_egress_send_batch(dest, (VexecNode *) ps, batch, colmap);
 	}
 
 	if (!(estate->es_top_eflags & EXEC_FLAG_BACKWARD))
@@ -140,6 +146,7 @@ vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 		ExitParallelMode();
 
 	estate->es_total_processed += estate->es_processed;
+	if (ctas) vexec_ctas_end(sink);
 	dest->rShutdown(dest);
 	if (queryDesc->query_instr)
 		InstrStop(queryDesc->query_instr);
@@ -151,4 +158,5 @@ vexec_egress_run_install(void)
 {
 	prev_executor_run = ExecutorRun_hook;
 	ExecutorRun_hook = vexec_executor_run;
+	vexec_ctas_install();
 }

@@ -28,6 +28,7 @@ OBJS = \
 	egress/receiver.o \
 	egress/routine.o \
 	egress/run.o \
+	egress/ctas.o \
 	exec/aggsizes.o \
 	exec/condcache.o \
 	exec/devasked.o \
@@ -51,6 +52,7 @@ OBJS = \
 	exec/spatial.o \
 	exec/paircount.o \
 	exec/setproject.o \
+	exec/series.o \
 	exec/interval.o \
 	exec/indexreuse.o \
 	exec/vecwindow.o \
@@ -119,6 +121,7 @@ HEADERS = ../../include/vexec_source.h ../../include/vexec_kernels.h ../../inclu
 	../../include/vexec_sink.h ../../include/vexec_device.h ../../include/vexec_device_format.h
 
 REGRESS = vexec_settings vexec_oracle vexec_explain vexec_layouts vexec_ipc vexec_egress vexec_ingest vexec_insert vexec_frames vexec_scan vexec_agg vexec_join vexec_heap vexec_sort vexec_packs vexec_source vexec_regex vexec_otel vexec_rewrites vexec_invariants vexec_indexpaths vexec_costs vexec_prefix vexec_short_queries vexec_limits
+REGRESS += vexec_series
 
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 

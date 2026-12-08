@@ -199,11 +199,12 @@ is_vector_node(CustomScan *cscan)
 			list_length(cscan->custom_scan_tlist) != list_length(child->targetlist))
 			elog(ERROR, "vexec plan check: a VecInsert not in its canonical form");
 	}
-	else if (cscan->methods == vexec_ingest_methods())
+	else if (cscan->methods == vexec_ingest_methods() || cscan->methods == vexec_series_methods())
 	{
 		if (cscan->scan.scanrelid != 0 || cscan->scan.plan.lefttree != NULL ||
 			cscan->custom_plans != NIL || cscan->custom_scan_tlist == NIL ||
-			list_length(cscan->custom_exprs) != 1)
+			(cscan->methods == vexec_ingest_methods() ? list_length(cscan->custom_exprs) != 1 :
+			 (list_length(cscan->custom_exprs) < 2 || list_length(cscan->custom_exprs) > 3)))
 			elog(ERROR, "vexec plan check: a VecIngest not in its canonical form");
 	}
 	else if (cscan->scan.scanrelid != 0 || cscan->scan.plan.lefttree == NULL)

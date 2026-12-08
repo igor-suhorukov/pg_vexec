@@ -1348,7 +1348,10 @@ vexec_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEn
 	VexecPlanState *ps = vexec_plan_state(root);
 
 	if (ps != NULL && rte->rtekind == RTE_FUNCTION)
+	{
 		vexec_consider_ingest(root, rel, rte, ps);
+		vexec_consider_series(root, rel, rte, ps);
+	}
 	else if (ps != NULL)
 	{
 		List *reuse_paths = NIL;

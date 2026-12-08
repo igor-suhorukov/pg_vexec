@@ -710,12 +710,11 @@ SELECT join_check('SELECT g, ji.id FROM generate_series(-5, 3000) g LEFT JOIN ji
 (1 row)
 
 SELECT join_explain('SELECT g, ji.id FROM generate_series(1, 3000) g JOIN ji ON g = ji.id', 'Input|One at a Time');
-            join_explain            
-------------------------------------
-   Outer Input: rows, one at a time
+      join_explain      
+------------------------
+   Outer Input: batches
    Inner Input: batches
-   Outer Rows One at a Time: N
-(3 rows)
+(2 rows)
 
 SELECT join_error('SELECT g FROM (SELECT g, 100 / (3000 - g) AS z FROM generate_series(1, 3000) g) q JOIN ji ON q.g = ji.id LIMIT 3');
     join_error    

@@ -179,14 +179,15 @@ EXPLAIN (COSTS OFF) INSERT INTO ins_vec SELECT * FROM corpus ORDER BY id LIMIT 1
 INSERT INTO ins_vec (id, tx) VALUES (-1, 'one'), (-2, 'two');
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
   INSERT INTO ins_vec (id, i4) SELECT g, g FROM generate_series(1, 2500) g;
-                               QUERY PLAN                               
-------------------------------------------------------------------------
+                         QUERY PLAN                          
+-------------------------------------------------------------
  Vec Insert on ins_vec (actual rows=0.00 loops=1)
    Write: table_multi_insert
    Rows Inserted: 2500
    Batches Through table_multi_insert: 1
-   ->  Function Scan on generate_series g (actual rows=2500.00 loops=1)
-(5 rows)
+   ->  Custom Scan (VecSeries) (actual rows=2500.00 loops=1)
+         Source: streaming integer generate_series
+(6 rows)
 
 -- what the target computes: defaults, identity, generated columns, domains
 CREATE DOMAIN ins_pos AS int4 CHECK (VALUE > 0);
@@ -316,66 +317,73 @@ EXPLAIN (COSTS OFF, VEXEC) INSERT INTO ins_trg SELECT g FROM generate_series(1, 
                                              QUERY PLAN                                             
 ----------------------------------------------------------------------------------------------------
  Insert on ins_trg
-   ->  Function Scan on generate_series g
+   ->  Custom Scan (VecSeries)
+         Source: streaming integer generate_series
  Vexec: mode force, format postgres
    VecInsert on INSERT INTO ins_trg: not possible (a trigger on INSERT, a foreign key's among them)
-(4 rows)
+(5 rows)
 
 EXPLAIN (COSTS OFF, VEXEC) INSERT INTO ins_fk SELECT g FROM generate_series(1, 10) g;
                                             QUERY PLAN                                             
 ---------------------------------------------------------------------------------------------------
  Insert on ins_fk
-   ->  Function Scan on generate_series g
+   ->  Custom Scan (VecSeries)
+         Source: streaming integer generate_series
  Vexec: mode force, format postgres
    VecInsert on INSERT INTO ins_fk: not possible (a trigger on INSERT, a foreign key's among them)
-(4 rows)
+(5 rows)
 
 EXPLAIN (COSTS OFF, VEXEC) INSERT INTO ins_def SELECT g FROM generate_series(1, 10) g;
                                              QUERY PLAN                                             
 ----------------------------------------------------------------------------------------------------
  Insert on ins_def
-   ->  Function Scan on generate_series g
+   ->  Custom Scan (VecSeries)
+         Source: streaming integer generate_series
  Vexec: mode force, format postgres
    VecInsert on INSERT INTO ins_def: not possible (a trigger on INSERT, a foreign key's among them)
-(4 rows)
+(5 rows)
 
 EXPLAIN (COSTS OFF, VEXEC) INSERT INTO ins_ref SELECT g FROM generate_series(1, 10) g RETURNING a;
                           QUERY PLAN                          
 --------------------------------------------------------------
  Insert on ins_ref
-   ->  Function Scan on generate_series g
+   ->  Custom Scan (VecSeries)
+         Source: streaming integer generate_series
  Vexec: mode force, format postgres
    VecInsert on INSERT INTO ins_ref: not possible (RETURNING)
-(4 rows)
+(5 rows)
 
 EXPLAIN (COSTS OFF, VEXEC) INSERT INTO ins_ref SELECT g FROM generate_series(1, 10) g ON CONFLICT DO NOTHING;
                            QUERY PLAN                           
 ----------------------------------------------------------------
  Insert on ins_ref
    Conflict Resolution: NOTHING
-   ->  Function Scan on generate_series g
+   ->  Custom Scan (VecSeries)
+         Source: streaming integer generate_series
  Vexec: mode force, format postgres
    VecInsert on INSERT INTO ins_ref: not possible (ON CONFLICT)
-(5 rows)
+(6 rows)
 
 EXPLAIN (COSTS OFF, VEXEC) INSERT INTO ins_view SELECT g FROM generate_series(1, 10) g;
                                                 QUERY PLAN                                                 
 -----------------------------------------------------------------------------------------------------------
  Insert on ins_ref
-   ->  Function Scan on generate_series g
+   ->  Custom Scan (VecSeries)
+         Source: streaming integer generate_series
  Vexec: mode force, format postgres
    VecInsert on INSERT INTO ins_ref: not possible (a WITH CHECK option: row-level security's, or a view's)
-(4 rows)
+(5 rows)
 
 SET vexec.enable_insert = off;
 EXPLAIN (COSTS OFF, VEXEC) INSERT INTO ins_ref SELECT g FROM generate_series(1, 10) g;
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
  Insert on ins_ref
-   ->  Function Scan on generate_series g
+   ->  Custom Scan (VecSeries)
+         Source: streaming integer generate_series
  Vexec: mode force, format postgres
    VecInsert on INSERT INTO ins_ref: not possible (vexec.enable_insert is off)
-(4 rows)
+(5 rows)
 
 RESET vexec.enable_insert;
 SET vexec.mode = auto;
@@ -528,16 +536,17 @@ CREATE TABLE ins_ph_38 PARTITION OF ins_ph FOR VALUES WITH (MODULUS 40, REMAINDE
 CREATE TABLE ins_ph_39 PARTITION OF ins_ph FOR VALUES WITH (MODULUS 40, REMAINDER 39)
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
   INSERT INTO ins_ph (id) SELECT g FROM generate_series(1, 10000) g;
-                               QUERY PLAN                                
--------------------------------------------------------------------------
+                          QUERY PLAN                          
+--------------------------------------------------------------
  Vec Insert on ins_ph (actual rows=0.00 loops=1)
    Write: each partition's
    Rows Inserted: 10000
    Partitions Written: 40
    Batches Through table_multi_insert: 120
    Rows Checked Row by Row: 10000
-   ->  Function Scan on generate_series g (actual rows=10000.00 loops=1)
-(7 rows)
+   ->  Custom Scan (VecSeries) (actual rows=10000.00 loops=1)
+         Source: streaming integer generate_series
+(8 rows)
 
 SELECT count(*), sum(g), count(DISTINCT tableoid) FROM ins_ph;
  count |    sum    | count 

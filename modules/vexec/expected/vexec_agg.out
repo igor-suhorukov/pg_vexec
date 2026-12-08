@@ -1095,7 +1095,8 @@ SELECT o.i, count(x.k), sum(x.s) FROM o LEFT JOIN (SELECT k, count(*) c, sum(n) 
  Vec HashAggregate
    Group Key: i
    CTE o
-     ->  Function Scan on generate_series i
+     ->  Custom Scan (VecSeries)
+           Source: streaming integer generate_series
    ->  Nested Loop Left Join
          Join Filter: (x.c >= (o.i + 2))
          ->  CTE Scan on o
@@ -1109,7 +1110,7 @@ SELECT o.i, count(x.k), sum(x.s) FROM o LEFT JOIN (SELECT k, count(*) c, sum(n) 
                                  ->  Vec Partial HashAggregate
                                        Group Key: k
                                        ->  Parallel Vec Seq Scan on ah
-(17 rows)
+(18 rows)
 
 SELECT agg_check($$WITH o AS MATERIALIZED (SELECT i FROM generate_series(0, 3) i)
 SELECT o.i, count(x.k), sum(x.s) FROM o LEFT JOIN (SELECT k, count(*) c, sum(n) s FROM ah GROUP BY k) x
