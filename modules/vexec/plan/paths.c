@@ -989,7 +989,8 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 		 * (plan/sort.c): a segment planning the search gp_core sends it keeps
 		 * its HNSW, IVFFlat or GiST index.  Where one stays the plan may hold
 		 * no vector node, and the vector scan is not counted possible
-		 * (vexec.debug_require_vector).
+		 * (vexec.debug_require_vector). Parameterized index probes also stay:
+		 * replacing them by full scans repeats both rows and computed keys.
 		 */
 		if (ps->mode == VEXEC_MODE_FORCE)
 		{
@@ -997,7 +998,8 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 
 			foreach(lc, rel->pathlist)
 				if (IsA(lfirst(lc), IndexPath) &&
-					((IndexPath *) lfirst(lc))->indexorderbys != NIL)
+					(((IndexPath *) lfirst(lc))->indexorderbys != NIL ||
+					 PATH_REQ_OUTER((Path *) lfirst(lc)) != NULL))
 					keep = lappend(keep, lfirst(lc));
 			rel->pathlist = keep;
 			index_kept = keep != NIL;
@@ -1164,10 +1166,27 @@ vexec_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEn
 		vexec_consider_ingest(root, rel, rte, ps);
 	else if (ps != NULL)
 	{
+		List *reuse_paths = NIL;
+		ListCell *lc;
+
 		if ((ps->mode == VEXEC_MODE_AUTO || ps->mode == VEXEC_MODE_FORCE) &&
 			rte->rtekind == RTE_RELATION && !rte->inh && rel->reloptkind == RELOPT_BASEREL)
+		{
 			cost_gist_fetches(root, rel);
+			/* Runtime keys already exist even below the batch-size gate.
+			 * Save alternatives before force prunes ordinary access paths. */
+			foreach(lc, rel->pathlist)
+			{
+				Path *reuse;
+
+				if (IsA(lfirst(lc), IndexPath) &&
+					(reuse = vexec_index_reuse_path(root, rel, lfirst(lc))) != NULL)
+					reuse_paths = lappend(reuse_paths, reuse);
+			}
+		}
 		consider_scan(root, rel, rti, rte, ps);
+		foreach(lc, reuse_paths)
+			add_path(rel, lfirst(lc));
 	}
 
 	if (prev_set_rel_pathlist)

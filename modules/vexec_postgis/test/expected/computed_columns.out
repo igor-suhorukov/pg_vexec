@@ -1,0 +1,125 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A computed geometry is evaluated as a native index runtime key already.
+-- Its use in the residual exact predicate can borrow that same value.
+SET client_min_messages=warning;
+CREATE EXTENSION IF NOT EXISTS vexec;
+CREATE EXTENSION IF NOT EXISTS postgis;
+RESET client_min_messages;
+CREATE TABLE cc_points(id int,g geometry);
+CREATE TABLE cc_lines(id int,g geometry);
+INSERT INTO cc_points SELECT i,ST_Point(i%50,i/50) FROM generate_series(1,500) i;
+INSERT INTO cc_points VALUES (501,NULL),(502,'POINT EMPTY');
+INSERT INTO cc_lines SELECT i,ST_MakeLine(ST_Point(i%50,i/50),ST_Point(i%50+0.25,i/50+0.5))
+FROM generate_series(1,1000) i;
+INSERT INTO cc_lines VALUES (1001,NULL),(1002,'LINESTRING EMPTY');
+ALTER TABLE cc_points ADD buffered geometry(Polygon) GENERATED ALWAYS AS (ST_Buffer(g,2)) STORED;
+CREATE INDEX cc_lines_idx ON cc_lines USING gist(g);
+ANALYZE cc_points; ANALYZE cc_lines;
+CREATE FUNCTION cc_answer(q text,mode text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE result text;
+BEGIN
+  PERFORM set_config('vexec.mode',mode,true);
+  BEGIN
+    EXECUTE format('SELECT md5(coalesce(string_agg(x::text, '','' ORDER BY x::text COLLATE "C"),'''')) FROM (%s) x',q) INTO result;
+  EXCEPTION WHEN OTHERS THEN result:=SQLSTATE||': '||SQLERRM;
+  END;
+  RETURN result;
+END $$;
+CREATE FUNCTION cc_plan(q text,mode text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  PERFORM set_config('vexec.mode',mode,true);
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,TIMING OFF,FORMAT JSON) '||q INTO p;
+  RETURN p;
+END $$;
+WITH queries(q) AS (VALUES
+ ('SELECT p.id,s.id FROM cc_points p JOIN cc_lines s ON ST_Contains(ST_Buffer(p.g,2),s.g)'),
+ ('SELECT p.id,s.id FROM cc_points p JOIN cc_lines s ON ST_Contains(p.buffered,s.g)'))
+SELECT bool_and(cc_answer(q,'off')=cc_answer(q,'auto')) AS auto_same,
+       bool_and(cc_answer(q,'off')=cc_answer(q,'force')) AS force_same FROM queries;
+ auto_same | force_same 
+-----------+------------
+ t         | t
+(1 row)
+
+WITH query(q) AS (VALUES ('SELECT count(*) FROM cc_points p JOIN cc_lines s ON ST_Contains(ST_Buffer(p.g,2),s.g)'))
+SELECT cc_plan(q,'auto')::text LIKE '%IndexRuntimeKeyReuse%' AS runtime_key,
+       jsonb_path_exists(cc_plan(q,'force'),'$.**."Runtime Key Reuses" ? (@ > 0)') AS reused FROM query;
+ runtime_key | reused 
+-------------+--------
+ t           | t
+(1 row)
+
+-- Runtime keys are refreshed on each rescan and generic execution.
+SET plan_cache_mode=force_generic_plan;
+PREPARE cc_query(float8) AS SELECT count(*) FROM cc_points p JOIN cc_lines s ON ST_Contains(ST_Buffer(p.g,$1),s.g);
+SET vexec.mode=force;
+EXECUTE cc_query(0);
+ count 
+-------
+     0
+(1 row)
+
+EXECUTE cc_query(NULL);
+ count 
+-------
+     0
+(1 row)
+
+EXECUTE cc_query(1);
+ count 
+-------
+  1439
+(1 row)
+
+EXECUTE cc_query(2);
+ count 
+-------
+  5170
+(1 row)
+
+DEALLOCATE cc_query;
+RESET plan_cache_mode;
+RESET vexec.mode;
+WITH query(q) AS (VALUES ('SELECT p.id,s.id FROM cc_points p JOIN cc_lines s ON ST_Contains(ST_Buffer(p.g,2),s.g) LIMIT 11'))
+SELECT cc_answer(q,'off')=cc_answer(q,'force') AS limit_same FROM query;
+ limit_same 
+------------
+ t
+(1 row)
+
+-- Errors remain at the original runtime-key evaluation; LIMIT 0 does not
+-- evaluate an invalid buffer parameter. Compare SQLSTATE and message too.
+WITH queries(q) AS (VALUES
+ ('SELECT count(*) FROM cc_points p JOIN cc_lines s ON ST_Contains(ST_Buffer(p.g,2,''endcap=invalid''),s.g)'),
+ ('SELECT count(*) FROM cc_points p JOIN cc_lines s ON ST_Contains(ST_Buffer(p.g,2,''endcap=invalid''),s.g) LIMIT 0'))
+SELECT bool_and(cc_answer(q,'off') IS NOT DISTINCT FROM cc_answer(q,'force')) AS errors_same FROM queries;
+ errors_same 
+-------------
+ t
+(1 row)
+
+DO $$
+DECLARE c SCROLL CURSOR FOR SELECT count(*) FROM cc_points p JOIN cc_lines s ON ST_Contains(ST_Buffer(p.g,2),s.g);
+        first_count bigint; last_count bigint;
+BEGIN
+  SET LOCAL vexec.mode=force;
+  OPEN c;
+  FETCH FIRST FROM c INTO first_count;
+  FETCH LAST FROM c INTO last_count;
+  IF first_count IS DISTINCT FROM last_count THEN RAISE EXCEPTION 'scroll changed result'; END IF;
+  CLOSE c;
+END $$;
+SET jit=on;
+SET jit_above_cost=0;
+WITH query(q) AS (VALUES ('SELECT count(*) FROM cc_points p JOIN cc_lines s ON ST_Contains(ST_Buffer(p.g,2),s.g)'))
+SELECT cc_answer(q,'off')=cc_answer(q,'force') AS jit_same FROM query;
+ jit_same 
+----------
+ t
+(1 row)
+
+RESET jit;
+RESET jit_above_cost;
+DROP TABLE cc_points,cc_lines;
+DROP FUNCTION cc_answer(text,text),cc_plan(text,text);

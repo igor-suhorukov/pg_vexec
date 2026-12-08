@@ -51,6 +51,7 @@ OBJS = \
 	exec/spatial.o \
 	exec/paircount.o \
 	exec/interval.o \
+	exec/indexreuse.o \
 	exec/vecwindow.o \
 	expr/compile.o \
 	expr/eval.o \
