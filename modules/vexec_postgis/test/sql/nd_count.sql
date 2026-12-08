@@ -101,6 +101,46 @@ WITH queries(q) AS (VALUES
  ('SELECT count(*) FROM nd_small a,nd_large b WHERE a.g &&& b.g AND b.id < 0'))
 SELECT bool_and(nd_answer(q,'off') = nd_answer(q,'force')) AS empty_same FROM queries;
 
+-- Only independent read-only counts cross the UPDATE statement gate.
+CREATE TABLE nd_update_result(id int,n bigint,g geometry);
+INSERT INTO nd_update_result VALUES (1,0,'POINT(1 1)');
+DO $$
+DECLARE m text; p jsonb; expected bigint; got bigint; q text;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  SELECT count(*) INTO expected FROM nd_small a,nd_large b WHERE a.g &&& b.g;
+  q := 'UPDATE nd_update_result SET n=(SELECT count(*) FROM nd_small a,nd_large b WHERE a.g &&& b.g) WHERE id=1';
+  FOREACH m IN ARRAY ARRAY['off','auto','force'] LOOP
+    PERFORM set_config('vexec.mode',m,true);
+    EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+    IF (p::text LIKE '%SpatialPairCount%')<>(m<>'off') OR
+       p->0->'Plan'->>'Node Type'<>'ModifyTable' THEN
+      RAISE EXCEPTION 'wrong UPDATE count plan in %: %',m,p;
+    END IF;
+    EXECUTE q;
+    SELECT n INTO got FROM nd_update_result WHERE id=1;
+    IF got IS DISTINCT FROM expected THEN RAISE EXCEPTION 'wrong UPDATE count in %',m; END IF;
+  END LOOP;
+  SET LOCAL vexec.mode=force;
+  FOREACH q IN ARRAY ARRAY[
+    'UPDATE nd_update_result r SET n=(SELECT count(*) FROM nd_small a,nd_large b WHERE a.g &&& b.g AND a.id=r.id)',
+    'UPDATE nd_update_result SET n=(SELECT count(*) FROM nd_update_result a,nd_large b WHERE a.g &&& b.g)',
+    'WITH d AS (DELETE FROM nd_empty RETURNING g) UPDATE nd_update_result SET n=(SELECT count(*) FROM nd_small a,nd_large b WHERE a.g &&& b.g)']
+  LOOP
+    EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+    IF p::text LIKE '%SpatialPairCount%' THEN RAISE EXCEPTION 'unsafe UPDATE count: %',p; END IF;
+  END LOOP;
+END $$;
+SET vexec.mode=force;
+SET plan_cache_mode=force_generic_plan;
+PREPARE nd_update_param(int) AS UPDATE nd_update_result SET n=(SELECT count(*) FROM nd_small a,nd_large b WHERE a.g &&& b.g AND a.id>$1);
+EXECUTE nd_update_param(3000);
+EXECUTE nd_update_param(99999);
+DEALLOCATE nd_update_param;
+RESET plan_cache_mode;
+RESET vexec.mode;
+DROP TABLE nd_update_result;
+
 -- A parameterized LIMIT rescans the fused aggregate three times.
 WITH query(q) AS (VALUES ('SELECT i,c.n FROM generate_series(1,3) i CROSS JOIN LATERAL (SELECT count(*) AS n FROM nd_small a,nd_large b WHERE a.g &&& b.g OFFSET i%1) c'))
 SELECT nd_answer(q,'off') = nd_answer(q,'force') AS rescans_same,

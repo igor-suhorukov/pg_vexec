@@ -131,6 +131,7 @@ typedef struct VexecPlanState
 	int			mode;			/* vexec.mode when planning began */
 	bool		gate_open;		/* the statement's gates (§3.3.3) */
 	const char *gate_reason;
+	Oid			count_update_target; /* only independent read-only count InitPlans */
 	bool		record;			/* keep the alternatives for EXPLAIN */
 	VexecLayoutConfig layout;	/* the format the conversions are priced in */
 	List	   *alts;			/* VexecAlt */

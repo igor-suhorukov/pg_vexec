@@ -50,6 +50,7 @@
 #include "access/table.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace_d.h"
 #include "commands/explain_state.h"
 #include "nodes/makefuncs.h"
@@ -256,6 +257,18 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			ps->mode == VEXEC_MODE_AUTO && vexec_min_rows > 1)
 			ps->gate_reason = "a single-row INSERT below vexec.min_rows";
 		ps->gate_open = ps->gate_reason == NULL;
+		/* The UPDATE itself remains behind the EPQ gate. A standalone
+		 * target permits only independent pair-count InitPlans below it.
+		 * Inheritance/partition targets need a broader dependency audit. */
+		if (parse->commandType == CMD_UPDATE && ps->gate_reason &&
+			strcmp(ps->gate_reason, "UPDATE") == 0 && parse->resultRelation > 0)
+		{
+			RangeTblEntry *target = rt_fetch(parse->resultRelation, parse->rtable);
+
+			if (target->rtekind == RTE_RELATION && target->relkind == RELKIND_RELATION &&
+				!has_subclass(target->relid) && !has_superclass(target->relid))
+				ps->count_update_target = target->relid;
+		}
 		if (ps->gate_open && !single_insert &&
 			(vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE))
 		{
@@ -1269,12 +1282,55 @@ upper_target(PlannerInfo *root, const char *stage)
 	return root->plan_name ? psprintf("%s (%s)", stage, root->plan_name) : stage;
 }
 
+static bool
+dependent_count_walker(Node *node, void *context)
+{
+	if (!node)
+		return false;
+	if ((IsA(node, Param) && ((Param *) node)->paramkind != PARAM_EXTERN) ||
+		(IsA(node, Var) && ((Var *) node)->varlevelsup != 0) ||
+		IsA(node, SubPlan) || IsA(node, AlternativeSubPlan) || IsA(node, SubLink))
+		return true;
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, dependent_count_walker, context, 0);
+	return expression_tree_walker(node, dependent_count_walker, context);
+}
+
+static bool
+independent_update_count(PlannerInfo *root, VexecPlanState *ps)
+{
+	Query *query = root->parse;
+	ListCell *lc;
+
+	if (!ps || !OidIsValid(ps->count_update_target) || !root->parent_root ||
+		query->commandType != CMD_SELECT || query->rowMarks || query->hasModifyingCTE ||
+		query->cteList || dependent_count_walker((Node *) query, NULL) ||
+		contain_volatile_functions((Node *) query))
+		return false;
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind != RTE_RELATION || rte->relid == ps->count_update_target)
+			return false;
+	}
+	return true;
+}
+
 static void
 vexec_create_upper_paths(PlannerInfo *root, UpperRelationKind stage,
 						 RelOptInfo *input_rel, RelOptInfo *output_rel, void *extra)
 {
 	VexecPlanState *ps = vexec_plan_state(root);
 
+	if (!ps && stage == UPPERREL_GROUP_AGG && planner_id >= 0)
+	{
+		VexecPlanState *statement = GetPlannerGlobalExtensionState(root->glob, planner_id);
+
+		if (independent_update_count(root, statement))
+			vexec_consider_pair_count(root, input_rel, output_rel,
+								 (GroupPathExtraData *) extra, statement);
+	}
 	if (ps != NULL && stage == UPPERREL_GROUP_AGG)
 	{
 		vexec_consider_agg(root, input_rel, output_rel, (GroupPathExtraData *) extra, ps,
