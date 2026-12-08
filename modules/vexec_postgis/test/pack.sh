@@ -61,7 +61,7 @@ suite() {					# suite <name> <preload> <tests>
 case "$CMD" in
 	test)
 		rc=0
-		suite with-pack "vexec_postgis,vexec" "reader declarations answers plans decoded nd_count computed_columns spatial_join versions" || rc=1
+		suite with-pack "vexec_postgis,vexec" "reader declarations answers plans decoded nd_count computed_columns prepared_points spatial_join versions" || rc=1
 		suite without-pack "vexec" "reader declarations answers" || rc=1
 		exit $rc
 		;;

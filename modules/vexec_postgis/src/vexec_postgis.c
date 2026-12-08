@@ -52,9 +52,11 @@
  * for the box operators, ST_SRID, and ST_X and ST_Y where the check passes;
  * by PostgreSQL's evaluator for the rows the prefilters leave undecided.
  *
- * For a polygon literal, the prepared prefilter also tests finite planar
- * points using the edge index in pip.c. Boundary and ambiguous rows use
- * the original predicate in the ordered evaluator.
+ * For a polygon literal, the prepared prefilter also tests finite XY
+ * coordinates of points and multipoints, ignoring optional Z/M ordinates,
+ * using the edge index in pip.c. In 3.7.0 it also handles point-only
+ * collections, as that version's native PIP path does. Boundary and
+ * ambiguous rows use the original predicate in the ordered evaluator.
  *
  * The serialized geometry format, the declared functions and their box
  * short-circuits on PostgreSQL 19 are the same in 3.7.0rc2 and 3.7.0.
@@ -70,6 +72,7 @@
 #include "catalog/pg_type.h"
 #include "catalog/dependency.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_extension.h"
 #include "parser/parse_func.h"
 #include "utils/acl.h"
 #include "utils/lsyscache.h"
@@ -81,6 +84,7 @@
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/tuplestore.h"
+#include "utils/syscache.h"
 
 #include "vexec_kernels.h"
 
@@ -256,6 +260,8 @@ typedef struct PreparedPolygon
 	double		xlo, xhi, ylo, yhi;
 	bool		disjoint;
 	PGFunction	predicate;
+	GsPointPredicate point_predicate;
+	bool point_collections;
 } PreparedPolygon;
 
 static bool
@@ -286,18 +292,20 @@ polygon_predicate(void *state, Datum value, bool *answer)
 		}
 	}
 	gs_read(value, &other);
-	if (!other.known || other.empty || !other.has_box ||
-		memcmp(other.srid, box->srid, sizeof(other.srid)) != 0)
-		return false;
-	if (s->predicate == pf_intersects || s->disjoint)
+	if (other.known && !other.empty && other.has_box &&
+		memcmp(other.srid, box->srid, sizeof(other.srid)) == 0)
 	{
-		if (boxes_overlap(box, &other))
-			return false;
+		bool undecided = s->predicate == pf_intersects || s->disjoint ?
+			boxes_overlap(box, &other) : box_inside(&other, box);
+
+		if (!undecided)
+		{
+			*answer = s->disjoint;
+			return true;
+		}
 	}
-	else if (box_inside(&other, box))
-		return false;
-	*answer = s->disjoint;
-	return true;
+	return gs_points_predicate(value, box->srid, s->polygon, s->point_predicate,
+							   s->point_collections, answer);
 }
 
 static bool
@@ -315,7 +323,8 @@ estimate_prepared(const VexecKernelDecl *decl, int literal_arg,
 	GsInfo		box;
 
 	/* The low byte encodes the geometry type followed by the Z/M bits. */
-	if (column_typmod < 0 || (column_typmod & 255) != (GS_POINT << 2) ||
+	if (column_typmod < 0 ||
+		(((column_typmod >> 2) & 63) != GS_POINT && ((column_typmod >> 2) & 63) != GS_MULTIPOINT) ||
 		!pip_predicate(decl->fn, literal_arg) || toast_raw_datum_size(literal) > GS_PREPARED_LIMIT)
 		return false;
 	gs_read(literal, &box);
@@ -330,6 +339,7 @@ prepare_predicate(const VexecKernelDecl *decl, int literal_arg, Datum literal, v
 	GsInfo		box;
 	GsPolygon  *polygon;
 	PreparedPolygon *s;
+	HeapTuple extension;
 
 	if (!pip_predicate(fn, literal_arg))
 		return NULL;
@@ -342,6 +352,22 @@ prepare_predicate(const VexecKernelDecl *decl, int literal_arg, Datum literal, v
 	s->polygon = polygon;
 	s->disjoint = fn == pf_disjoint;
 	s->predicate = fn;
+	s->point_predicate = fn == pf_disjoint ? GS_PIP_DISJOINT :
+		fn == pf_intersects ? GS_PIP_INTERSECTS :
+		(fn == pf_contains || fn == pf_within) ? GS_PIP_CONTAINS : GS_PIP_COVERS;
+	/* The point-only collection shortcut was audited in 3.7.0. Keep the
+	 * older pack version's collection inputs on its original evaluator. */
+	s->point_collections = false;
+	extension = SearchSysCache1(EXTENSIONOID, ObjectIdGetDatum(get_extension_oid("postgis", true)));
+	if (HeapTupleIsValid(extension))
+	{
+		char *version = TextDatumGetCString(SysCacheGetAttrNotNull(EXTENSIONOID, extension,
+															 Anum_pg_extension_extversion));
+
+		s->point_collections = strcmp(version, "3.7.0") == 0;
+		pfree(version);
+		ReleaseSysCache(extension);
+	}
 	s->xlo = nextafterf(box.xmin, -INFINITY);
 	s->xhi = nextafterf(box.xmax, INFINITY);
 	s->ylo = nextafterf(box.ymin, -INFINITY);
@@ -415,11 +441,13 @@ join_boxes(const VexecKernelDecl *decl, int32 a, int32 b)
 		decl->fn == pf_within || decl->fn == pf_coveredby)
 	{
 		/* The tree is symmetric; the exact and prepared predicates retain
-		 * their SQL argument order. Only planar XY point/polygon pairs. */
-		int poly = left == (GS_POINT << 2) ? right : left;
+		 * their SQL argument order. Point/MultiPoint versus polygonal inputs;
+		 * these predicates use XY even when either value also has Z or M. */
+		int lt = left >> 2, rt = right >> 2;
+		int poly = lt == GS_POINT || lt == GS_MULTIPOINT ? rt : lt;
 
-		if ((left == (GS_POINT << 2) || right == (GS_POINT << 2)) &&
-			(poly == (GS_POLYGON << 2) || poly == (GS_MULTIPOLYGON << 2)))
+		if ((lt == GS_POINT || lt == GS_MULTIPOINT || rt == GS_POINT || rt == GS_MULTIPOINT) &&
+			(poly == GS_POLYGON || poly == GS_MULTIPOLYGON))
 			return read_join_box;
 	}
 	return NULL;

@@ -8,9 +8,21 @@
 
 typedef struct GsPolygon GsPolygon;
 
-/* Prepare bounded, planar 2-D polygons with finite, closed rings. */
+/* Prepare bounded polygons with finite, closed XY rings. Z/M are ignored
+ * by these planar predicates, as PostGIS's point-in-polygon path does. */
 extern GsPolygon *gs_prepare_polygon(Datum literal, const GsInfo *info);
 extern bool gs_point_xy(Datum value, const uint8 srid[3], double *x, double *y);
 extern bool gs_point_inside(const GsPolygon *poly, double x, double y, bool *inside);
+
+typedef enum GsPointPredicate
+{
+	GS_PIP_INTERSECTS, GS_PIP_DISJOINT, GS_PIP_CONTAINS, GS_PIP_COVERS
+} GsPointPredicate;
+
+/* Point/MultiPoint and recursively point-only GeometryCollections. Empty
+ * sets, nonfinite XY and mixed collections decline. Uncertain memberships
+ * remain undecided unless another member proves the predicate's answer. */
+extern bool gs_points_predicate(Datum value, const uint8 srid[3], const GsPolygon *poly,
+								GsPointPredicate predicate, bool collections, bool *answer);
 
 #endif

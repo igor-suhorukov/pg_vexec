@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* A query-local Y interval index over the edges of a constant polygon.
- * Holes and components keep their serialized order. Any uncertain sign
- * goes to PostGIS, including a point on an edge. */
+ * Holes and components keep their serialized order. Uncertain signs stay
+ * undecided; another point-set member may still prove a predicate's answer. */
 #include "postgres.h"
 
 #include <float.h>
@@ -27,6 +27,7 @@ typedef struct Ring
 {
 	const char *points;
 	int root;
+	int stride;
 	bool exterior;
 } Ring;
 
@@ -36,6 +37,9 @@ struct GsPolygon
 	EdgeRange *ranges;
 	int nrings, nranges;
 };
+
+static const char *point_body(struct varlena *v, const uint8 srid[3],
+							  const char **end, int *stride);
 
 static uint32
 read_count(const char *at)
@@ -47,12 +51,32 @@ read_count(const char *at)
 }
 
 static XY
-vertex(const char *points, int i)
+vertex(const char *points, int i, int stride)
 {
 	XY p;
 
-	memcpy(&p, points + i * sizeof(XY), sizeof(p));
+	memcpy(&p, points + (Size) i * stride, sizeof(p));
 	return p;
+}
+
+/* Keep dimensional header parsing out of the hot XY point path. */
+static pg_noinline bool
+general_point_xy(Datum value, const uint8 srid[3], double *x, double *y)
+{
+	struct varlena *v = (struct varlena *) DatumGetPointer(value);
+	const char *p, *end;
+	int stride;
+	XY point;
+
+	if (VARATT_IS_EXTERNAL(v) || VARATT_IS_COMPRESSED(v))
+		v = PG_DETOAST_DATUM_SLICE(value, 0, 128);
+	p = point_body(v, srid, &end, &stride);
+	if (!p || read_count(p) != GS_POINT || read_count(p + 4) != 1 || end - p < 8 + stride)
+		return false;
+	point = vertex(p + 8, 0, stride);
+	*x = point.x;
+	*y = point.y;
+	return isfinite(*x) && isfinite(*y);
 }
 
 /* Inline values, including short varlenas, need no detoasting. */
@@ -65,20 +89,22 @@ gs_point_xy(Datum value, const uint8 srid[3], double *x, double *y)
 
 	if (VARATT_IS_EXTERNAL(v) || VARATT_IS_COMPRESSED(v) ||
 		VARSIZE_ANY_EXHDR(v) != 12 + sizeof(XY))
-		return false;
+		goto general;
 	p = VARDATA_ANY(v);
 	if (p[3] != 0x40 || memcmp(p, srid, 3) ||
 		read_count(p + 4) != GS_POINT || read_count(p + 8) != 1)
-		return false;
-	point = vertex(p + 12, 0);
+		goto general;
+	point = vertex(p + 12, 0, sizeof(XY));
 	*x = point.x;
 	*y = point.y;
 	return isfinite(*x) && isfinite(*y);
+general:
+	return general_point_xy(value, srid, x, y);
 }
 
 /* A leaf indexes up to 16 successive edges. The left child is adjacent. */
 static int
-index_edges(GsPolygon *poly, const char *points, int first, int last)
+index_edges(GsPolygon *poly, const char *points, int stride, int first, int last)
 {
 	int id = poly->nranges++;
 	EdgeRange *node = &poly->ranges[id];
@@ -87,10 +113,10 @@ index_edges(GsPolygon *poly, const char *points, int first, int last)
 	node->last = last;
 	if (last - first <= 16)
 	{
-		node->ymin = node->ymax = vertex(points, first).y;
+		node->ymin = node->ymax = vertex(points, first, stride).y;
 		for (int i = first + 1; i <= last; i++)
 		{
-			double y = vertex(points, i).y;
+			double y = vertex(points, i, stride).y;
 			node->ymin = Min(node->ymin, y);
 			node->ymax = Max(node->ymax, y);
 		}
@@ -98,8 +124,8 @@ index_edges(GsPolygon *poly, const char *points, int first, int last)
 	else
 	{
 		int mid = first + (last - first) / 2;
-		int left = index_edges(poly, points, first, mid);
-		int right = index_edges(poly, points, mid, last);
+		int left = index_edges(poly, points, stride, first, mid);
+		int right = index_edges(poly, points, stride, mid, last);
 
 		node->right = right;
 		node->ymin = Min(poly->ranges[left].ymin, poly->ranges[right].ymin);
@@ -118,6 +144,8 @@ gs_prepare_polygon(Datum literal, const GsInfo *info)
 	uint32 npolys = 1;
 	GsPolygon *poly;
 	Size size;
+	int stride;
+	uint8 flags;
 
 	if (!info->known || !info->has_box || info->empty ||
 		(info->type != GS_POLYGON && info->type != GS_MULTIPOLYGON) ||
@@ -127,9 +155,15 @@ gs_prepare_polygon(Datum literal, const GsInfo *info)
 	size = VARSIZE(v);
 	p = (const char *) v;
 	end = p + size;
-	if (size < 32 || (uint8) p[7] != 0x44)
+	if (size < 32)
 		return NULL;
-	p += 24; /* varlena header, SRID, flags, and four cached floats */
+	flags = (uint8) p[7];
+	stride = (2 + !!(flags & 1) + !!(flags & 2)) * sizeof(double);
+	/* gs_read validated the version, planar flags and optional solid bit.
+	 * Z/M coordinates occupy bytes but do not affect these XY predicates. */
+	p += 8 + ((flags & 0x20) ? 8 : 0) + 2 * (stride / sizeof(double)) * sizeof(float);
+	if (end - p < 8)
+		return NULL;
 	if (info->type == GS_MULTIPOLYGON)
 	{
 		npolys = read_count(p + 4);
@@ -160,23 +194,24 @@ gs_prepare_polygon(Datum literal, const GsInfo *info)
 			Ring *ring;
 			XY start, finish;
 
-			if (n < 4 || n > (Size) (end - p) / sizeof(XY))
+			if (n < 4 || n > (Size) (end - p) / stride)
 				return NULL;
-			start = vertex(p, 0);
-			finish = vertex(p, n - 1);
+			start = vertex(p, 0, stride);
+			finish = vertex(p, n - 1, stride);
 			if (start.x != finish.x || start.y != finish.y)
 				return NULL;
 			for (uint32 i = 0; i < n; i++)
 			{
-				XY pt = vertex(p, i);
+				XY pt = vertex(p, i, stride);
 				if (!isfinite(pt.x) || !isfinite(pt.y))
 					return NULL;
 			}
 			ring = &poly->rings[poly->nrings++];
 			ring->points = p;
+			ring->stride = stride;
 			ring->exterior = r == 0;
-			ring->root = index_edges(poly, p, 0, n - 1);
-			p += n * sizeof(XY);
+			ring->root = index_edges(poly, p, stride, 0, n - 1);
+			p += (Size) n * stride;
 		}
 	}
 	return p == end && poly->nrings ? poly : NULL;
@@ -186,7 +221,7 @@ gs_prepare_polygon(Datum literal, const GsInfo *info)
  * triples so differences in floating-point contraction cannot change
  * a result across builds. Subnormal products and overflow also redo. */
 static bool
-crossings(const EdgeRange *ranges, int id, const char *points, double x,
+crossings(const EdgeRange *ranges, int id, const char *points, int stride, double x,
 		  double y, int *winding)
 {
 	const EdgeRange *range = &ranges[id];
@@ -195,12 +230,12 @@ crossings(const EdgeRange *ranges, int id, const char *points, double x,
 	if (y < range->ymin || y > range->ymax)
 		return true;
 	if (range->right)
-		return crossings(ranges, id + 1, points, x, y, winding) &&
-			crossings(ranges, range->right, points, x, y, winding);
-	a = vertex(points, range->first);
+		return crossings(ranges, id + 1, points, stride, x, y, winding) &&
+			crossings(ranges, range->right, points, stride, x, y, winding);
+	a = vertex(points, range->first, stride);
 	for (int i = range->first + 1; i <= range->last; i++)
 	{
-		XY b = vertex(points, i);
+		XY b = vertex(points, i, stride);
 		if (y >= Min(a.y, b.y) && y <= Max(a.y, b.y))
 		{
 			double u = (b.x - a.x) * (y - a.y);
@@ -234,10 +269,159 @@ gs_point_inside(const GsPolygon *poly, double x, double y, bool *inside)
 			break;
 		if (!ring->exterior && !in_part)
 			continue;
-		if (!crossings(poly->ranges, ring->root, ring->points, x, y, &winding))
+		if (!crossings(poly->ranges, ring->root, ring->points, ring->stride, x, y, &winding))
 			return false;
 		in_part = ring->exterior ? winding != 0 : winding == 0;
 	}
 	*inside = in_part;
+	return true;
+}
+
+/* Only point-like bodies reach the full detoast below. A prefix suffices
+ * for this gate, including all supported dimensional and solid headers. */
+static const char *
+point_body(struct varlena *v, const uint8 srid[3], const char **end, int *stride)
+{
+	const char *p = VARDATA_ANY(v);
+	Size len = VARSIZE_ANY_EXHDR(v);
+	uint8 flags;
+	int dims;
+
+	if (len < 4 || memcmp(p, srid, 3))
+		return NULL;
+	flags = (uint8) p[3];
+	if ((flags & 0xc0) != 0x40 || (flags & 0x18))
+		return NULL;
+	*end = p + len;
+	p += 4;
+	if (flags & 0x20)
+	{
+		uint64 extended;
+
+		if (*end - p < 8)
+			return NULL;
+		memcpy(&extended, p, sizeof(extended));
+		if (extended & ~UINT64CONST(1))
+			return NULL;
+		p += 8;
+	}
+	dims = 2 + !!(flags & 1) + !!(flags & 2);
+	*stride = dims * sizeof(double);
+	if (flags & 4)
+	{
+		float box[4];
+
+		if (*end - p < 2 * dims * sizeof(float))
+			return NULL;
+		memcpy(box, p, sizeof(box));
+		for (int i = 0; i < lengthof(box); i++)
+			if (!isfinite(box[i]))
+				return NULL;
+		p += 2 * dims * sizeof(float);
+	}
+	if (*end - p < 8 || (read_count(p) != GS_POINT &&
+		read_count(p) != GS_MULTIPOINT && read_count(p) != GS_COLLECTION))
+		return NULL;
+	return p;
+}
+
+typedef struct PointAnswers
+{
+	const GsPolygon *polygon;
+	int stride;
+	int points;
+	bool inside, outside, uncertain;
+	bool collections;
+} PointAnswers;
+
+/* Validate the entire point set before using any partial answer. A mixed
+ * collection must still reach PostGIS, even if one point alone intersects. */
+static bool
+point_members(const char **cursor, const char *end, int depth, PointAnswers *state)
+{
+	const char *p = *cursor;
+	uint32 type, count;
+
+	if (depth > 64 || end - p < 8)
+		return false;
+	type = read_count(p);
+	count = read_count(p + 4);
+	p += 8;
+	if (type == GS_POINT)
+	{
+		if (count > 1 || (count && end - p < state->stride))
+			return false;
+		if (count)
+		{
+			XY point = vertex(p, 0, state->stride);
+			bool inside;
+
+			if (!isfinite(point.x) || !isfinite(point.y))
+				return false;
+			state->points++;
+			if (!gs_point_inside(state->polygon, point.x, point.y, &inside))
+				state->uncertain = true;
+			else if (inside)
+				state->inside = true;
+			else
+				state->outside = true;
+			p += state->stride;
+		}
+	}
+	else if (type == GS_MULTIPOINT || type == GS_COLLECTION)
+	{
+		/* PostGIS's point-like collection gate rejects an empty collection,
+		 * even when it is nested among otherwise point-only members. */
+		if (type == GS_COLLECTION && (!state->collections || count == 0))
+			return false;
+		if (count > (Size) (end - p) / 8)
+			return false;
+		for (uint32 i = 0; i < count; i++)
+			if (!point_members(&p, end, depth + 1, state))
+				return false;
+	}
+	else
+		return false;
+	*cursor = p;
+	return true;
+}
+
+bool
+gs_points_predicate(Datum value, const uint8 srid[3], const GsPolygon *poly,
+					GsPointPredicate predicate, bool collections, bool *answer)
+{
+	struct varlena *v = (struct varlena *) DatumGetPointer(value);
+	const char *p, *end;
+	PointAnswers state = {.polygon = poly, .collections = collections};
+	bool detoast = VARATT_IS_EXTERNAL(v) || VARATT_IS_COMPRESSED(v);
+
+	if (toast_raw_datum_size(value) > GS_PREPARED_LIMIT)
+		return false;
+	if (detoast)
+		v = PG_DETOAST_DATUM_SLICE(value, 0, 128);
+	p = point_body(v, srid, &end, &state.stride);
+	if (!p)
+		return false;
+	if (detoast)
+	{
+		v = PG_DETOAST_DATUM(value);
+		p = point_body(v, srid, &end, &state.stride);
+	}
+	if (!p || !point_members(&p, end, 0, &state) || p != end || state.points == 0)
+		return false;
+	if (predicate == GS_PIP_INTERSECTS || predicate == GS_PIP_DISJOINT)
+	{
+		if (!state.inside && state.uncertain)
+			return false;
+		*answer = predicate == GS_PIP_INTERSECTS ? state.inside : !state.inside;
+	}
+	else
+	{
+		if (!state.outside && state.uncertain)
+			return false;
+		/* With no boundary ambiguity, contains and covers agree. Boundary
+		 * + interior multipoints retain PostGIS's distinct contains rule. */
+		*answer = !state.outside;
+	}
 	return true;
 }
