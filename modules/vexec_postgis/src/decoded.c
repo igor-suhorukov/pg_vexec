@@ -200,19 +200,21 @@ const VexecDecodedOps gs_decoded_ops = {
 };
 
 static void
-nd_pairs(const VexecKernelDecl *decl, const void *probe, const void *build, int nrows, bool reverse,
+box_pairs(const VexecKernelDecl *decl, const void *probe, const void *build, int nrows, bool reverse,
 		 uint64 *matches, uint64 *known)
 {
 	const GsInfo *values = build;
-	int op = gs_operation(decl) - ND_OVERLAP;
+	GsOp op = gs_operation(decl);
 
 	*matches = *known = 0;
 	for (int i = 0; i < nrows; i++)
 	{
 		bool answer;
+		const GsInfo *a = reverse ? &values[i] : probe;
+		const GsInfo *b = reverse ? probe : &values[i];
 
-		if (reverse ? gs_nd_test(&values[i], probe, op, &answer) :
-			gs_nd_test(probe, &values[i], op, &answer))
+		if (op >= ND_OVERLAP ? gs_nd_test(a, b, op-ND_OVERLAP, &answer) :
+			xy_test(a, b, op, &answer))
 		{
 			*known |= UINT64CONST(1) << i;
 			if (answer)
@@ -226,5 +228,6 @@ gs_count_pairs(const VexecKernelDecl *decl)
 {
 	GsOp op = gs_operation(decl);
 
-	return op >= ND_OVERLAP && op <= ND_SAME ? nd_pairs : NULL;
+	return ((op >= OVERLAP && op <= ABOVE) || (op >= ND_OVERLAP && op <= ND_SAME)) ?
+		box_pairs : NULL;
 }
