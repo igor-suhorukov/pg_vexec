@@ -15,6 +15,7 @@
 #include "miscadmin.h"
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
@@ -63,11 +64,15 @@ pair_count_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path,
 	List *info = path->custom_private;
 	TargetEntry *probe = tlist_member(linitial(info), ((Plan *) linitial(children))->targetlist);
 	TargetEntry *build = tlist_member(lsecond(info), ((Plan *) lsecond(children))->targetlist);
+	Aggref *count = list_nth(info, 4);
 
 	if (!probe || !build)
 		elog(ERROR, "pair count key missing from input");
 	scan->scan.plan.targetlist = target;
-	scan->custom_scan_tlist = copyObject(target);
+	/* The scan produces only the count. Core rewrites its Aggref in the
+	 * final projection to INDEX_VAR; constants, volatile calls and other
+	 * aggregate-result expressions execute once, after all pairs. */
+	scan->custom_scan_tlist = list_make1(makeTargetEntry((Expr *) copyObject(count), 1, NULL, false));
 	scan->custom_private = list_make4(makeInteger(probe->resno), makeInteger(build->resno),
 									copyObject(lthird(info)), copyObject(lfourth(info)));
 	scan->scan.plan.lefttree = linitial(children);
@@ -110,22 +115,44 @@ safe_input(PlannerInfo *root, Path *path)
 	return true;
 }
 
+/* One plain count, possibly referenced more than once or surrounded by
+ * scalar expressions. No input Vars or other aggregates may escape it. */
+static bool
+count_target_walker(Node *node, Aggref **count)
+{
+	if (!node)
+		return false;
+	if (IsA(node, Aggref))
+	{
+		Aggref *a = (Aggref *) node;
+
+		if (a->aggfnoid != F_COUNT_ || !a->aggstar || a->aggfilter || a->aggorder ||
+			a->aggdistinct || a->agglevelsup || a->aggsplit != AGGSPLIT_SIMPLE ||
+			(*count && !equal(*count, a)))
+			return true;
+		*count = a;
+		return false;
+	}
+	if (IsA(node, Var) || IsA(node, GroupingFunc) || IsA(node, WindowFunc) ||
+		IsA(node, SubLink) || IsA(node, SubPlan) || IsA(node, AlternativeSubPlan) ||
+		(IsA(node, FuncExpr) && ((FuncExpr *) node)->funcretset))
+		return true;
+	return expression_tree_walker(node, count_target_walker, count);
+}
+
 void
 vexec_consider_pair_count(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output,
 						 GroupPathExtraData *extra, VexecPlanState *ps)
 {
-	Aggref *count;
+	Aggref *count = NULL;
 	ListCell *lc;
 
 	if ((ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE) ||
 		root->parse->groupClause || root->parse->groupingSets || extra->havingQual ||
 		root->parse->hasRowSecurity || root->join_info_list || input->lateral_relids ||
-		bms_num_members(input->relids) != 2 || list_length(output->reltarget->exprs) != 1)
+		bms_num_members(input->relids) != 2)
 		return;
-	count = linitial(output->reltarget->exprs);
-	if (!IsA(count, Aggref) || count->aggfnoid != F_COUNT_ || !count->aggstar ||
-		count->aggfilter || count->aggorder || count->aggdistinct || count->agglevelsup ||
-		count->aggsplit != AGGSPLIT_SIMPLE)
+	if (count_target_walker((Node *) output->reltarget->exprs, &count) || !count)
 		return;
 	foreach(lc, input->pathlist)
 	{
@@ -196,9 +223,10 @@ vexec_consider_pair_count(PlannerInfo *root, RelOptInfo *input, RelOptInfo *outp
 			cpu_operator_cost * 10 * (probe->rows * blocks + build->rows) +
 			cpu_operator_cost * 0.5 * probe->rows * build->rows +
 			seq_page_cost * pages * (1 + blocks);
+		path->path.total_cost += output->reltarget->cost.startup + output->reltarget->cost.per_tuple;
 		path->path.startup_cost = path->path.total_cost;
 		path->custom_paths = list_make2(probe, build);
-		path->custom_private = list_make4(a, b, makeInteger(fn), makeInteger(probe_arg));
+		path->custom_private = list_make5(a, b, makeInteger(fn), makeInteger(probe_arg), count);
 		path->methods = &pair_count_path;
 		add_path(output, &path->path);
 		return;

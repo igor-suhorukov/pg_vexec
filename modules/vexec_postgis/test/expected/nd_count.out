@@ -61,6 +61,42 @@ SELECT nd_answer(q,'off') = nd_answer(q,'force') AS spill_same,
 (1 row)
 
 RESET work_mem;
+-- Project constants and volatile expressions exactly once after counting.
+CREATE SEQUENCE nd_projection_calls;
+CREATE TEMP TABLE nd_projection_result(op text,n bigint,call_no bigint);
+DO $$
+DECLARE m text; p jsonb; got bigint; expected bigint; q text;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  SELECT count(*) INTO expected FROM nd_small a,nd_large b WHERE a.g &&& b.g;
+  q := 'INSERT INTO nd_projection_result SELECT ''&&&'',count(*),nextval(''nd_projection_calls'') FROM nd_small a,nd_large b WHERE a.g &&& b.g';
+  FOREACH m IN ARRAY ARRAY['off','auto','force'] LOOP
+    PERFORM set_config('vexec.mode',m,true);
+    ALTER SEQUENCE nd_projection_calls RESTART WITH 1;
+    EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+    IF (p::text LIKE '%SpatialPairCount%')<>(m<>'off') THEN
+      RAISE EXCEPTION 'wrong projection plan in %: %',m,p;
+    END IF;
+    EXECUTE q;
+    SELECT n INTO got FROM nd_projection_result WHERE call_no=1;
+    IF got IS DISTINCT FROM expected OR currval('nd_projection_calls')<>1 THEN
+      RAISE EXCEPTION 'wrong projected count/call count in %',m;
+    END IF;
+    DELETE FROM nd_projection_result;
+  END LOOP;
+  SET LOCAL vexec.mode=force;
+  q := 'SELECT count(*)+1,count(*) FROM nd_small a,nd_large b WHERE a.g &&& b.g';
+  IF nd_answer(q,'off') IS DISTINCT FROM nd_answer(q,'force') OR
+     nd_plan(q,'force')::text NOT LIKE '%SpatialPairCount%' THEN
+    RAISE EXCEPTION 'failed repeated aggregate projection';
+  END IF;
+  q := 'SELECT count(*),nextval(''nd_projection_calls'') FROM nd_small a,nd_large b WHERE a.g &&& b.g AND a.id<0';
+  ALTER SEQUENCE nd_projection_calls RESTART WITH 1;
+  EXECUTE q INTO got;
+  IF got<>0 OR currval('nd_projection_calls')<>1 THEN RAISE EXCEPTION 'empty projection'; END IF;
+END $$;
+DROP TABLE nd_projection_result;
+DROP SEQUENCE nd_projection_calls;
 -- Empty inputs still produce one row containing zero.
 CREATE TABLE nd_empty (g geometry);
 WITH queries(q) AS (VALUES
