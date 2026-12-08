@@ -9,6 +9,10 @@ In `auto` mode, PostgreSQL compares the estimated cost of its usual operations
 with the batch operations that pg_vexec offers for scans, filters, joins,
 aggregates, and sorts. A single query can use both.
 
+`force` mode exercises vector alternatives for testing. Queries that read
+only system catalogs, including expanded metadata views, retain cost-based
+selection in this mode so that selective index probes remain available.
+
 ## Quick start with Docker
 
 Choose a prebuilt image from GitHub Container Registry. Both tags support

@@ -50,6 +50,7 @@
 #include "access/table.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_namespace_d.h"
 #include "commands/explain_state.h"
 #include "nodes/makefuncs.h"
 #include "catalog/pg_am_d.h"
@@ -192,6 +193,38 @@ vexec_statement_gate(Query *parse, int cursorOptions)
 	return NULL;
 }
 
+/* Metadata views expand into catalog relations. Forcing their scans and
+ * joins can remove selective index probes and put a selective type lookup
+ * after several wide joins. Retain cost-based selection at every query
+ * level of a catalog-only SELECT, including SQL planned through SPI. */
+static bool
+noncatalog_walker(Node *node, bool *seen)
+{
+	if (!node)
+		return false;
+	if (IsA(node, Query))
+	{
+		Query *query = (Query *) node;
+		ListCell *lc;
+
+		foreach(lc, query->rtable)
+		{
+			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+			/* A rewritten view's retained RTE describes permissions, not
+			 * a table read; its expanded subquery supplies the inputs. */
+			if (rte->rtekind == RTE_RELATION && rte->relkind != RELKIND_VIEW)
+			{
+				if (get_rel_namespace(rte->relid) != PG_CATALOG_NAMESPACE)
+					return true;
+				*seen = true;
+			}
+		}
+		return query_tree_walker(query, noncatalog_walker, seen, 0);
+	}
+	return expression_tree_walker(node, noncatalog_walker, seen);
+}
+
 static void
 vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 					int cursorOptions, double *tuple_fraction, ExplainState *es)
@@ -202,6 +235,13 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 
 		ps->mcxt = CurrentMemoryContext;
 		ps->mode = vexec_mode;
+		if (ps->mode == VEXEC_MODE_FORCE && parse->commandType == CMD_SELECT)
+		{
+			bool seen = false;
+
+			if (!noncatalog_walker((Node *) parse, &seen) && seen)
+				ps->mode = VEXEC_MODE_AUTO;
+		}
 		ps->gate_reason = vexec_statement_gate(parse, cursorOptions);
 		ps->gate_open = ps->gate_reason == NULL;
 		if (ps->gate_open && (vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE))
