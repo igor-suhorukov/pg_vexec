@@ -218,6 +218,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			vexec_rewrite_correlated(parse);
 			vexec_rewrite_membership(parse);
 			vexec_transfer_predicates(parse);
+			vexec_hoist_invariants(parse);
 		}
 		ps->record = vexec_mode == VEXEC_MODE_EXPLAIN || vexec_explain_requested(es);
 		ps->layout = vexec_layout_config();
