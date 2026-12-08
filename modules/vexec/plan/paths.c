@@ -891,10 +891,30 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 		foreach(lc, rel->pathlist)
 		{
 			Path	   *bp = lfirst(lc);
+			BitmapHeapPath *bitmap = NULL;
 
 			if (IsA(bp, BitmapHeapPath) && !bp->parallel_aware)
+				bitmap = (BitmapHeapPath *) bp;
+			else if (IsA(bp, IndexPath) && !bp->parallel_aware &&
+					 PATH_REQ_OUTER(bp) == NULL && (rel->pgs_mask & PGS_BITMAPSCAN))
+			{
+				IndexPath *ip = (IndexPath *) bp;
+
+				/* A selective IndexScan can dominate core's BitmapHeapPath
+				 * before this hook. Keep its indexed access as a vector bitmap
+				 * alternative before force removes ordinary scans. Ordering-only
+				 * and nearest-neighbour paths are not bitmap restrictions. New
+				 * paths are unparameterized (one scan); parameterized bitmap
+				 * paths retain core's loop-count costing through the case above.
+				 * IndexPaths remain alive when add_path prunes their row paths,
+				 * precisely because bitmap paths can reference them. */
+				if (ip->indexinfo->amhasgetbitmap && ip->indexclauses != NIL &&
+					ip->indexorderbys == NIL)
+					bitmap = create_bitmap_heap_path(root, rel, bp, NULL, 1.0, 0);
+			}
+			if (bitmap != NULL)
 				bitmap_paths = lappend(bitmap_paths,
-									   vexec_bitmapscan_path(root, rel, (BitmapHeapPath *) bp,
+									   vexec_bitmapscan_path(root, rel, bitmap,
 															 &quals, &target));
 		}
 	}
