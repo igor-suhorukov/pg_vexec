@@ -853,6 +853,29 @@ compile_nullif(VexecCompileContext *cc, NullIfExpr *n)
 	return e;
 }
 
+static VexecExpr *
+compile_integer_prefix(VexecCompileContext *cc, Expr *expr)
+{
+	Expr *arg;
+	void *extra;
+	const VexecKernelDef *kernel = vexec_integer_prefix(expr, &arg, &extra);
+	VexecExpr *e;
+
+	if (!kernel)
+		return NULL;
+	e = new_expr(cc, VE_CALL, expr, 1);
+	e->kernel = kernel;
+	e->funcid = ((OpExpr *) expr)->opfuncid;
+	e->collation = ((OpExpr *) expr)->inputcollid;
+	e->strict = e->fused = true;
+	e->extra = extra;
+	e->args[0] = vexec_compile_expr(cc, arg);
+	if (!e->args[0])
+		return NULL;
+	cc->nkernels++;
+	return e;
+}
+
 /* The vector forms; NULL for an expression that has none. */
 static VexecExpr *
 compile_vector(VexecCompileContext *cc, Expr *expr)
@@ -951,6 +974,9 @@ compile_vector(VexecCompileContext *cc, Expr *expr)
 				set_opfuncid(op);
 				if (op->opretset)
 					return NULL;
+				e = compile_integer_prefix(cc, expr);
+				if (e)
+					return e;
 				return compile_call(cc, expr, VE_CALL, op->opfuncid, op->args, op->inputcollid);
 			}
 		case T_DistinctExpr:

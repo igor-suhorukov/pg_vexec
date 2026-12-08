@@ -133,6 +133,7 @@ extern const VexecKernelDef vexec_declared_kernel;
 extern void vexec_kernels_compare(void (*add) (Oid, const VexecKernelDef *, const void *));
 extern void vexec_kernels_arith(void (*add) (Oid, const VexecKernelDef *, const void *));
 extern void vexec_kernels_text(void (*add) (Oid, const VexecKernelDef *, const void *));
+extern const VexecKernelDef *vexec_integer_prefix(Expr *expr, Expr **arg, void **extra);
 extern void vexec_kernels_numeric(void (*add) (Oid, const VexecKernelDef *, const void *));
 extern void vexec_kernels_datetime(void (*add) (Oid, const VexecKernelDef *, const void *));
 /* W43 (pg_vector_executor.md §3.35): whether the session's time zone is UTC's fixed offset (k_datetime.c) */

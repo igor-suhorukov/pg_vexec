@@ -155,6 +155,7 @@ typedef struct VexecExpr
 	Oid			collation;		/* the call's input collation */
 	void	   *extra;			/* the kernel's own data for this call */
 	bool		strict;
+	bool		fused;			/* original expression includes eliminated calls */
 	FmgrInfo   *finfo;			/* for the row-by-row variant */
 	/* VE_CALL bound to a kernel pack's declaration (packs.c), else NULL */
 	const struct VexecKernelPack *pack;

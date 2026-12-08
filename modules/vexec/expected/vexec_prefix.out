@@ -1,0 +1,79 @@
+-- Fused decimal integer prefixes preserve integer output and LIKE semantics.
+CREATE TABLE prefix_input AS
+SELECT n AS i8, CASE WHEN n BETWEEN -2147483648 AND 2147483647 THEN n::int END i4,
+ CASE WHEN n BETWEEN -32768 AND 32767 THEN n::smallint END i2
+FROM (SELECT generate_series(-2048::bigint,2048) n UNION ALL
+ SELECT * FROM (VALUES (NULL::bigint),(-32768), (32767),(-2147483648),(2147483647),
+ ('-9223372036854775808'::bigint),('9223372036854775807'::bigint),(100000),(1000000),(1000009)) v) t;
+ANALYZE prefix_input;
+CREATE FUNCTION prefix_answer(q text,m text,f text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text;
+BEGIN
+  PERFORM set_config('vexec.mode',m,true);
+  PERFORM set_config('vexec.batch_format',f,true);
+  BEGIN
+    EXECUTE format('SELECT md5(coalesce(string_agg(x::text,'','' ORDER BY x::text COLLATE "C"),'''')) FROM (%s) x',q) INTO r;
+  EXCEPTION WHEN OTHERS THEN r := SQLSTATE||': '||SQLERRM; END;
+  RETURN r;
+END $$;
+DO $$
+DECLARE pattern text; op text; q text; ref text; f text; p jsonb;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather=0;
+  FOREACH pattern IN ARRAY ARRAY['0%','00%','-0%','1%','10%','100000%','-1%',
+    '32768%','-32768%','2147483648%','-2147483648%',
+    '9223372036854775807%','9223372036854775808%','-9223372036854775808%',
+    '9999999999999999999999999999999999999%','12_3%','%10%','1%%','+1%','',NULL] LOOP
+    FOREACH op IN ARRAY ARRAY['LIKE','NOT LIKE'] LOOP
+      q := format('SELECT i8,i2::text COLLATE "C" %s %L,i4::text COLLATE "C" %s %L,i8::text COLLATE "C" %s %L FROM prefix_input',op,pattern,op,pattern,op,pattern);
+      ref := prefix_answer(q,'off','postgres');
+      FOREACH f IN ARRAY ARRAY['postgres','arrow'] LOOP
+        IF ref IS DISTINCT FROM prefix_answer(q,'force',f) THEN
+          RAISE EXCEPTION 'integer prefix mismatch for % in %',q,f;
+        END IF;
+      END LOOP;
+    END LOOP;
+  END LOOP;
+  SET LOCAL vexec.mode=force;
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,TIMING OFF,FORMAT JSON) SELECT i8::text COLLATE "C" LIKE ''100000%'' FROM prefix_input' INTO p;
+  IF (p->0->'Plan'->>'Kernel Steps')::int IS DISTINCT FROM 1 OR
+     p::text LIKE '%Row-by-Row Targets%' THEN
+    RAISE EXCEPTION 'prefix was not fused: %',p;
+  END IF;
+  -- Overflowing integer arguments and unvisited CASE arms keep ordered redo.
+  q := 'SELECT CASE WHEN i8<>''9223372036854775807''::bigint THEN (i8+1)::text LIKE ''1%'' END FROM prefix_input';
+  IF prefix_answer(q,'off','postgres') IS DISTINCT FROM prefix_answer(q,'force','arrow') THEN
+    RAISE EXCEPTION 'prefix CASE/redo mismatch';
+  END IF;
+  q := 'SELECT (i8+1)::text LIKE ''1%'' FROM prefix_input';
+  IF prefix_answer(q,'off','postgres') IS DISTINCT FROM prefix_answer(q,'force','arrow') THEN
+    RAISE EXCEPTION 'prefix error mismatch';
+  END IF;
+END $$;
+-- A nonliteral pattern is evaluated by the original expression on each run.
+SET vexec.mode=force;
+SET plan_cache_mode=force_generic_plan;
+PREPARE prefix_param(text) AS SELECT count(*) FROM prefix_input WHERE i8::text LIKE $1;
+EXECUTE prefix_param('100000%');
+ count 
+-------
+     3
+(1 row)
+
+EXECUTE prefix_param('-9223372036854775808%');
+ count 
+-------
+     1
+(1 row)
+
+EXECUTE prefix_param(NULL);
+ count 
+-------
+     0
+(1 row)
+
+DEALLOCATE prefix_param;
+RESET plan_cache_mode;
+RESET vexec.mode;
+DROP FUNCTION prefix_answer(text,text,text);
+DROP TABLE prefix_input;

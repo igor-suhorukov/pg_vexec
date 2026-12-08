@@ -268,7 +268,19 @@ oracle_program(OracleContext *ctx, VexecExpr *e)
 			QualCost qc = {0, 0};
 
 			ctx->steps->kernel++;
-			if (ctx->root)
+			if (ctx->root && e->fused)
+			{
+				QualCost arg_cost;
+
+				cost_qual_eval_node(&qc, (Node *) e->expr, ctx->root);
+				for (int i = 0; i < e->nargs; i++)
+				{
+					cost_qual_eval_node(&arg_cost, (Node *) e->args[i]->expr, ctx->root);
+					qc.per_tuple -= arg_cost.per_tuple;
+				}
+				qc.per_tuple = Max(qc.per_tuple, 0);
+			}
+			else if (ctx->root)
 				add_function_cost(ctx->root, e->funcid, (Node *) e->expr, &qc);
 			ctx->steps->kernel_cost += qc.per_tuple;
 			if (ctx->root && IsA(e->expr, ScalarArrayOpExpr))
