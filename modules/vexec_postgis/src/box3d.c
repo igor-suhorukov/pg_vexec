@@ -165,7 +165,7 @@ const VexecDecodedOps gs_box3d_ops={.value_size=sizeof(ExactBox),.decode=decode_
 
 const VexecDecodedOps *gs_decoded_for(const VexecKernelDecl *d)
 {
- return supports(d) ? &gs_box3d_ops : &gs_decoded_ops;
+ return gs_metrics_ops.supports(d) ? &gs_metrics_ops : supports(d) ? &gs_box3d_ops : &gs_decoded_ops;
 }
 
 bool gs_box3d_safe(const VexecKernelDecl *d,const void *value) { return ((const ExactBox *)value)->valid; }

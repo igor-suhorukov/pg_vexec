@@ -161,6 +161,8 @@ typedef struct VexecExpr
 	const struct VexecKernelPack *pack;
 	const struct VexecKernelDecl *decl;
 	const VexecDecodedOps *decoded;
+	const VexecDecodedFieldOps *decoded_fields;
+	uint64 decoded_required;
 	const VexecDecodedBatchOps *decoded_batch;
 	VexecPreparedPredicate prepared_predicate;
 	int			predicate_input;

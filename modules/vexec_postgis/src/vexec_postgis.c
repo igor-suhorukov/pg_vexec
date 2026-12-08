@@ -242,6 +242,8 @@ static const VexecKernelDecl decls[] = {
 	{"st_srid", 1, geom, "LWGEOM_get_srid", LIB, VEXEC_DECL_NEVER_RAISES, NULL},
 	{"st_x", 1, geom, "LWGEOM_x_point", LIB, VEXEC_DECL_CHECK, vexec_postgis_is_point},
 	{"st_y", 1, geom, "LWGEOM_y_point", LIB, VEXEC_DECL_CHECK, vexec_postgis_is_point},
+	{"st_area", 1, geom, "ST_Area", LIB, VEXEC_DECL_CHECK, gs_metrics_safe},
+	{"st_npoints", 1, geom, "LWGEOM_npoints", LIB, VEXEC_DECL_CHECK, gs_metrics_safe},
 	PREDICATE("st_intersects", "ST_Intersects", pf_intersects),
 	PREDICATE("st_touches", "touches", pf_touches),
 	PREDICATE("st_overlaps", "overlaps", pf_overlaps),
@@ -584,6 +586,7 @@ static const VexecKernelPack pack = {
 	.guarded_count_pairs = gs_box3d_pairs,
 	.pair_safe = gs_box3d_safe,
 	.set_projection = &gs_point_dump,
+	.decoded_fields = &gs_metrics_fields,
 };
 
 /*
@@ -714,7 +717,8 @@ vexec_postgis_declarations(PG_FUNCTION_ARGS)
 		values[1] = PointerGetDatum(construct_array_builtin(args, decls[i].nargs, TEXTOID));
 		values[2] = CStringGetTextDatum(decls[i].symbol);
 		values[3] = CStringGetTextDatum(decls[i].kind == VEXEC_DECL_NEVER_RAISES ? "never raises" :
-										decls[i].kind == VEXEC_DECL_CHECK ? "check: a point" :
+										decls[i].kind == VEXEC_DECL_CHECK ?
+										(decls[i].fn == gs_metrics_safe ? "check: linear geometry" : "check: a point") :
 										"prefilter: the boxes' short-circuit");
 		values[4] = PointerGetDatum(construct_array_builtin(vers, nvers, TEXTOID));
 		values[5] = BoolGetDatum(registered);
