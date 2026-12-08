@@ -48,6 +48,9 @@ typedef struct PairCountState
 	int probe_arg;
 	MemoryContext block;
 	Tuplestorestate *probes;
+	Tuplestorestate *builds;
+	TupleTableSlot *build_slot;
+	bool guarded, inputs_safe;
 	TupleTableSlot *probe_slot;
 	TupleTableSlot *pending_slot;
 	int capacity;
@@ -56,6 +59,24 @@ typedef struct PairCountState
 	uint64 blocks, pairs_tested, rechecks, decoded_values;
 	int64 total;
 } PairCountState;
+
+static VexecDecodedPairs
+bound_pairs(const VexecDeclared *binding, bool *guarded)
+{
+	const VexecKernelPack *pack = binding->pack;
+	VexecDecodedPairs pairs = NULL;
+
+	*guarded = false;
+	if (pack->minor >= 11 && VEXEC_KERNEL_PACK_HAS(pack, count_pairs) && pack->count_pairs)
+		pairs = pack->count_pairs(binding->decl);
+	if (!pairs && pack->minor >= 13 && VEXEC_KERNEL_PACK_HAS(pack, pair_safe) &&
+		pack->guarded_count_pairs && pack->pair_safe)
+	{
+		pairs = pack->guarded_count_pairs(binding->decl);
+		*guarded = pairs != NULL;
+	}
+	return pairs;
+}
 
 static Plan *
 pair_count_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path,
@@ -102,7 +123,7 @@ decoded_row_size(const VexecDeclared *binding)
 {
 	const VexecDecodedBatchOps *batch = packed_ops(binding);
 
-	return binding->pack->decoded->value_size + sizeof(Datum) +
+	return vexec_pack_decoded(binding->pack, binding->decl)->value_size + sizeof(Datum) +
 		(batch ? (batch->size(64) + 63) / 64 : 0);
 }
 
@@ -186,6 +207,8 @@ vexec_consider_pair_count(PlannerInfo *root, RelOptInfo *input, RelOptInfo *outp
 		CustomPath *path;
 		Oid fn;
 		int probe_arg = 0;
+		bool guarded;
+		const VexecDecodedOps *decoded;
 		double blocks, pages;
 
 		if (!IsA(join, NestPath) || join->jpath.jointype != JOIN_INNER ||
@@ -206,10 +229,9 @@ vexec_consider_pair_count(PlannerInfo *root, RelOptInfo *input, RelOptInfo *outp
 			continue;
 		fn = get_opcode(op->opno);
 		if (!func_strict(fn) || func_volatile(fn) != PROVOLATILE_IMMUTABLE ||
-			!vexec_declared_find(fn, &bound) || bound.pack->minor < 11 ||
-			!VEXEC_KERNEL_PACK_HAS(bound.pack, count_pairs) || !bound.pack->count_pairs ||
-			!bound.pack->count_pairs(bound.decl) || !bound.pack->decoded ||
-			!bound.pack->decoded->supports(bound.decl))
+			!vexec_declared_find(fn, &bound) || !bound_pairs(&bound, &guarded) ||
+			!(decoded = vexec_pack_decoded(bound.pack, bound.decl)) ||
+			!decoded->supports(bound.decl))
 			continue;
 		/* Use base paths, not a Material path belonging to the native loop. */
 		probe = root->simple_rel_array[a->varno]->cheapest_total_path;
@@ -219,7 +241,8 @@ vexec_consider_pair_count(PlannerInfo *root, RelOptInfo *input, RelOptInfo *outp
 			!safe_input(root, probe) || !safe_input(root, build) ||
 			!list_member(probe->pathtarget->exprs, a) || !list_member(build->pathtarget->exprs, b))
 			continue;
-		if (build->rows > probe->rows)
+		if ((guarded && bms_is_member(b->varno, join->jpath.outerjoinpath->parent->relids)) ||
+			(!guarded && build->rows > probe->rows))
 		{
 			Path *tmp = probe;
 			Var *v = a;
@@ -266,11 +289,10 @@ pair_count_begin(CustomScanState *css, EState *estate, int flags)
 	s->probe_key = intVal(linitial(info));
 	s->build_key = intVal(lsecond(info));
 	s->probe_arg = intVal(lfourth(info));
-	if (!vexec_declared_find(fn, &s->binding) || s->binding.pack->minor < 11 ||
-		!VEXEC_KERNEL_PACK_HAS(s->binding.pack, count_pairs) || !s->binding.pack->count_pairs ||
-		!(s->pairs = s->binding.pack->count_pairs(s->binding.decl)))
+	if (!vexec_declared_find(fn, &s->binding) ||
+		!(s->pairs = bound_pairs(&s->binding, &s->guarded)))
 		elog(ERROR, "pair count lost its kernel pack binding");
-	s->decoded = s->binding.pack->decoded;
+	s->decoded = vexec_pack_decoded(s->binding.pack, s->binding.decl);
 	s->batch_ops = packed_ops(&s->binding);
 	fmgr_info(fn, &s->original);
 	outerPlanState(css) = ExecInitNode(outerPlan(css->ss.ps.plan), estate, flags);
@@ -281,6 +303,15 @@ pair_count_begin(CustomScanState *css, EState *estate, int flags)
 					   TupleDescAttr(input, s->probe_key - 1)->atttypmod, 0);
 	TupleDescFinalize(desc);
 	s->probe_slot = ExecInitExtraTupleSlot(estate, desc, &TTSOpsMinimalTuple);
+	if (s->guarded)
+	{
+		input = ExecGetResultType(innerPlanState(css));
+		desc = CreateTemplateTupleDesc(1);
+		TupleDescInitEntry(desc, 1, NULL, TupleDescAttr(input, s->build_key-1)->atttypid,
+						   TupleDescAttr(input, s->build_key-1)->atttypmod, 0);
+		TupleDescFinalize(desc);
+		s->build_slot = ExecInitExtraTupleSlot(estate, desc, &TTSOpsMinimalTuple);
+	}
 	s->capacity = Max(1, Min(vexec_batch_rows,
 		(int64) work_mem * 256 / decoded_row_size(&s->binding)));
 	s->budget = (Size) work_mem * 256;
@@ -413,6 +444,7 @@ pair_count_exec(CustomScanState *css)
 
 	if (s->done)
 		return NULL;
+	s->inputs_safe = true;
 	s->probes = tuplestore_begin_heap(true, false, Max(1, work_mem / 2));
 	for (;;)
 	{
@@ -424,7 +456,70 @@ pair_count_exec(CustomScanState *css)
 			break;
 		value = slot_getattr(child, s->probe_key, &isnull);
 		if (!isnull)
+		{
+			if (s->guarded)
+			{
+				void *decoded = palloc(s->decoded->value_size);
+
+				decode_key(s, value, decoded);
+				s->inputs_safe &= s->binding.pack->pair_safe(s->binding.decl, decoded);
+				pfree(decoded);
+			}
 			tuplestore_putvalues(s->probes, s->probe_slot->tts_tupleDescriptor, &value, &isnull);
+		}
+	}
+	/* Validate before the first pair. Input evaluation is certified safe by
+	 * the planner; spools bound memory and retain raw values for native redo.
+	 * On a failed guard, visit every pair in the original nested-loop order,
+	 * rather than rechecking a reordered series of build blocks. */
+	if (s->guarded)
+	{
+		void *decoded = palloc(s->decoded->value_size);
+
+		s->builds = tuplestore_begin_heap(true, false, Max(1, work_mem / 2));
+		for (;;)
+		{
+			bool isnull;
+			Datum value;
+
+			child = ExecProcNode(innerPlanState(css));
+			if (TupIsNull(child))
+				break;
+			value = slot_getattr(child, s->build_key, &isnull);
+
+			if (isnull)
+				continue;
+			decode_key(s, value, decoded);
+			s->inputs_safe &= s->binding.pack->pair_safe(s->binding.decl, decoded);
+			tuplestore_putvalues(s->builds, s->build_slot->tts_tupleDescriptor, &value, &isnull);
+		}
+		pfree(decoded);
+		tuplestore_rescan(s->builds);
+		if (!s->inputs_safe)
+		{
+			tuplestore_rescan(s->probes);
+			while (tuplestore_gettupleslot(s->probes, true, false, s->probe_slot))
+			{
+				bool isnull;
+				Datum probe = slot_getattr(s->probe_slot, 1, &isnull);
+
+				tuplestore_rescan(s->builds);
+				while (tuplestore_gettupleslot(s->builds, true, false, s->build_slot))
+				{
+					Datum build = slot_getattr(s->build_slot, 1, &isnull);
+
+					CHECK_FOR_INTERRUPTS();
+					if (recheck_pair(s, probe, build))
+					{
+						if (unlikely(s->total == PG_INT64_MAX))
+							ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE), errmsg("bigint out of range")));
+						s->total++;
+					}
+					s->pairs_tested++;
+				}
+			}
+			goto finished;
+		}
 	}
 	for (;;)
 	{
@@ -447,12 +542,15 @@ pair_count_exec(CustomScanState *css)
 
 			if (s->pending)
 				child = s->pending_slot;
+			else if (s->builds)
+				child = tuplestore_gettupleslot(s->builds, true, false, s->build_slot) ?
+					s->build_slot : NULL;
 			else
 				child = ExecProcNode(innerPlanState(css));
 			s->pending = false;
 			if (TupIsNull(child))
 				break;
-			value = slot_getattr(child, s->build_key, &isnull);
+			value = slot_getattr(child, s->builds ? 1 : s->build_key, &isnull);
 			if (isnull)
 				continue;
 			size = VARSIZE_ANY(DatumGetPointer(value));
@@ -477,6 +575,10 @@ pair_count_exec(CustomScanState *css)
 			break;
 		count_block(s, decoded, raw, n);
 	}
+finished:
+	if (s->builds)
+		tuplestore_end(s->builds);
+	s->builds = NULL;
 	tuplestore_end(s->probes);
 	s->probes = NULL;
 	MemoryContextReset(s->block);
@@ -496,6 +598,9 @@ pair_count_rescan(CustomScanState *css)
 
 	if (s->probes)
 		tuplestore_end(s->probes);
+	if (s->builds)
+		tuplestore_end(s->builds);
+	s->builds = NULL;
 	s->probes = NULL;
 	ExecClearTuple(s->probe_slot);
 	MemoryContextReset(s->block);
@@ -514,6 +619,8 @@ pair_count_end(CustomScanState *css)
 
 	if (s->probes)
 		tuplestore_end(s->probes);
+	if (s->builds)
+		tuplestore_end(s->builds);
 	ExecClearTuple(s->probe_slot);
 	MemoryContextDelete(s->block);
 	ExecEndNode(outerPlanState(css));
@@ -527,6 +634,8 @@ pair_count_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 
 	ExplainPropertyText("Predicate", get_func_name(s->original.fn_oid), es);
 	ExplainPropertyText("Pair Evaluation", s->batch_ops ? "packed masks" : "decoded pairs", es);
+	if (s->guarded)
+		ExplainPropertyBool("Guarded Inputs", true, es);
 	if (es->analyze)
 	{
 		ExplainPropertyInteger("Build Blocks", NULL, s->blocks, es);

@@ -235,6 +235,10 @@ static const VexecKernelDecl decls[] = {
 	PREDICATE("geometry_contains_nd", "gserialized_contains", gs_nd_contains),
 	PREDICATE("geometry_within_nd", "gserialized_within", gs_nd_within),
 	PREDICATE("geometry_same_nd", "gserialized_same", gs_nd_same),
+	PREDICATE("geometry_overlaps_3d", "gserialized_overlaps_3d", gs_box3d_overlap),
+	PREDICATE("geometry_contains_3d", "gserialized_contains_3d", gs_box3d_contains),
+	PREDICATE("geometry_contained_3d", "gserialized_contained_3d", gs_box3d_within),
+	PREDICATE("geometry_same_3d", "gserialized_same_3d", gs_box3d_same),
 	{"st_srid", 1, geom, "LWGEOM_get_srid", LIB, VEXEC_DECL_NEVER_RAISES, NULL},
 	{"st_x", 1, geom, "LWGEOM_x_point", LIB, VEXEC_DECL_CHECK, vexec_postgis_is_point},
 	{"st_y", 1, geom, "LWGEOM_y_point", LIB, VEXEC_DECL_CHECK, vexec_postgis_is_point},
@@ -576,6 +580,9 @@ static const VexecKernelPack pack = {
 	.decoded = &gs_decoded_ops,
 	.count_pairs = gs_count_pairs,
 	.decoded_batch = &gs_decoded_batch_ops,
+	.decoded_for = gs_decoded_for,
+	.guarded_count_pairs = gs_box3d_pairs,
+	.pair_safe = gs_box3d_safe,
 };
 
 /*

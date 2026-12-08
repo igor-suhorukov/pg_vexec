@@ -666,12 +666,20 @@ compile_call(VexecCompileContext *cc, Expr *expr, VexecExprKind kind, Oid funcid
 	e->funcid = funcid;
 	e->collation = inputcollid;
 	e->strict = any_list ? false : func_strict(funcid);
-	if (e->decl && e->strict && e->pack->minor >= 10 &&
-		VEXEC_KERNEL_PACK_HAS(e->pack, decoded) && e->pack->decoded &&
-		e->pack->decoded->supports(e->decl))
-		e->decoded = e->pack->decoded;
+	if (e->decl && e->strict)
+	{
+		const VexecDecodedOps *ops = vexec_pack_decoded(e->pack, e->decl);
+
+		if (ops && ops->supports(e->decl))
+			e->decoded = ops;
+	}
 	if (e->decoded && e->pack->minor >= 12 && VEXEC_KERNEL_PACK_HAS(e->pack, decoded_batch))
-		e->decoded_batch = e->pack->decoded_batch;
+	{
+		const VexecDecodedBatchOps *ops = e->pack->decoded_batch;
+
+		if (ops && (e->decoded == e->pack->decoded || ops->supports(e->decl)))
+			e->decoded_batch = ops;
+	}
 	e->extra = extra;
 	if (IsA(expr, ScalarArrayOpExpr) && !any_list)
 	{

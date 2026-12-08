@@ -124,7 +124,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			12
+#define VEXEC_KERNELS_MINOR			13
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -298,11 +298,27 @@ typedef struct VexecKernelPack
 	VexecDecodedPairs (*count_pairs) (const VexecKernelDecl *decl);
 	/* Minor 12. Packed decoded views and Boolean mask evaluation. */
 	const VexecDecodedBatchOps *decoded_batch;
+	/* Minor 13. A declaration may use a different owned decoded format.
+	 * Guarded pair fusion validates every non-NULL input first. If any is
+	 * unsafe, the executor replays the native predicate in nested-loop order
+	 * over spillable input spools. Unlike count_pairs, this does not certify
+	 * that the predicate never raises for all stored values. */
+	const VexecDecodedOps *(*decoded_for) (const VexecKernelDecl *decl);
+	VexecDecodedPairs (*guarded_count_pairs) (const VexecKernelDecl *decl);
+	bool (*pair_safe) (const VexecKernelDecl *decl, const void *decoded);
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */
 #define VEXEC_KERNEL_PACK_HAS(pack, member) \
 	((pack)->size >= offsetof(VexecKernelPack, member) + sizeof((pack)->member))
+
+static inline const VexecDecodedOps *
+vexec_pack_decoded(const VexecKernelPack *pack, const VexecKernelDecl *decl)
+{
+	if (pack->minor >= 13 && VEXEC_KERNEL_PACK_HAS(pack, decoded_for) && pack->decoded_for)
+		return pack->decoded_for(decl);
+	return pack->minor >= 10 && VEXEC_KERNEL_PACK_HAS(pack, decoded) ? pack->decoded : NULL;
+}
 
 /*
  * The registry the rendezvous variable points at.  Whichever module comes

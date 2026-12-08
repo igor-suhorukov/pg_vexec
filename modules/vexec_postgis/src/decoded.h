@@ -15,6 +15,14 @@ typedef enum GsOp
 extern GsOp gs_operation(const VexecKernelDecl *decl);
 extern const VexecDecodedBatchOps gs_decoded_batch_ops;
 extern const VexecDecodedOps gs_decoded_ops;
+extern const VexecDecodedOps gs_box3d_ops;
+extern const VexecDecodedOps *gs_decoded_for(const VexecKernelDecl *decl);
+extern VexecDecodedPairs gs_box3d_pairs(const VexecKernelDecl *decl);
+extern bool gs_box3d_safe(const VexecKernelDecl *decl, const void *value);
+extern Datum gs_box3d_overlap(PG_FUNCTION_ARGS);
+extern Datum gs_box3d_contains(PG_FUNCTION_ARGS);
+extern Datum gs_box3d_within(PG_FUNCTION_ARGS);
+extern Datum gs_box3d_same(PG_FUNCTION_ARGS);
 extern VexecDecodedPairs gs_count_pairs(const VexecKernelDecl *decl);
 extern bool gs_nd_test(const GsInfo *a, const GsInfo *b, int op, bool *result);
 extern Datum gs_nd_overlaps(PG_FUNCTION_ARGS);
