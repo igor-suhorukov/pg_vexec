@@ -1,5 +1,5 @@
 -- An ordinary selective IndexScan can have pruned the bitmap heap path
--- before vexec's hook. Force still needs an indexed vector alternative.
+-- before vexec's hook. Force keeps point probes and indexed vector ranges.
 CREATE TEMP TABLE ip_input(id int,payload text);
 INSERT INTO ip_input SELECT i,'v'||i FROM generate_series(1,20000) i;
 INSERT INTO ip_input VALUES (NULL,'null'),(NULL,'null');
@@ -14,7 +14,7 @@ BEGIN
   IF p::text NOT LIKE '%Index Scan%' THEN RAISE EXCEPTION 'expected selective row index: %',p; END IF;
   SET LOCAL vexec.mode=force;
   EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
-  IF p::text NOT LIKE '%VecBitmapHeapScan%' OR p::text NOT LIKE '%Bitmap Index Scan%' THEN
+  IF p::text NOT LIKE '%Index Scan%' THEN
     RAISE EXCEPTION 'lost selective index: %',p;
   END IF;
   EXECUTE 'SELECT payload FROM ip_input WHERE id=137' INTO got;

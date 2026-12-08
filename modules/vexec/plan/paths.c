@@ -52,6 +52,7 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace_d.h"
+#include "utils/fmgroids.h"
 #include "commands/explain_state.h"
 #include "nodes/makefuncs.h"
 #include "catalog/pg_am_d.h"
@@ -226,6 +227,21 @@ noncatalog_walker(Node *node, bool *seen)
 	return expression_tree_walker(node, noncatalog_walker, seen);
 }
 
+/* LIMIT's parser-inserted int4 -> int8 coercion has not been folded at
+ * planner setup. Inspect only that built-in cast, without evaluating SQL. */
+static bool
+limit_one(Node *node)
+{
+	if (node && IsA(node, FuncExpr) && ((FuncExpr *) node)->funcid == F_INT8_INT4)
+		node = linitial(((FuncExpr *) node)->args);
+	if (!node || !IsA(node, Const) || ((Const *) node)->constisnull)
+		return false;
+	return (((Const *) node)->consttype == INT8OID &&
+			DatumGetInt64(((Const *) node)->constvalue) == 1) ||
+		(((Const *) node)->consttype == INT4OID &&
+			DatumGetInt32(((Const *) node)->constvalue) == 1);
+}
+
 static void
 vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 					int cursorOptions, double *tuple_fraction, ExplainState *es)
@@ -236,6 +252,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 		bool single_insert = parse->commandType == CMD_INSERT &&
 			!parse->hasSubLinks && !parse->hasTargetSRFs && parse->cteList == NIL &&
 			parse->jointree && parse->jointree->fromlist == NIL;
+		bool single_probe = false;
 
 		ps->mcxt = CurrentMemoryContext;
 		ps->mode = vexec_mode;
@@ -243,11 +260,28 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 		if (ps->mode == VEXEC_MODE_FORCE && parse->commandType == CMD_SELECT)
 		{
 			bool seen = false;
+			bool existence = limit_one(parse->limitCount) &&
+				!parse->limitOffset && !parse->hasAggs && !parse->hasWindowFuncs &&
+				!parse->hasRowSecurity &&
+				!parse->hasTargetSRFs && !parse->hasSubLinks && !parse->setOperations &&
+				parse->cteList == NIL && parse->sortClause == NIL &&
+				parse->distinctClause == NIL && parse->groupClause == NIL &&
+				!parse->havingQual && parse->jointree && !parse->jointree->quals &&
+				list_length(parse->jointree->fromlist) == 1 &&
+				IsA(linitial(parse->jointree->fromlist), RangeTblRef) &&
+				rt_fetch(linitial_node(RangeTblRef, parse->jointree->fromlist)->rtindex,
+						 parse->rtable)->rtekind == RTE_RELATION;
 
-			if (!noncatalog_walker((Node *) parse, &seen) && seen)
+			/* A bare LIMIT 1 probe needs the first tuple, not the first
+			 * batch. Retain startup-cost selection also for extension tables
+			 * queried through SPI. Filtered scans still compete as usual. */
+			if (existence || (!noncatalog_walker((Node *) parse, &seen) && seen))
 				ps->mode = VEXEC_MODE_AUTO;
+			single_probe = existence;
 		}
 		ps->gate_reason = vexec_statement_gate(parse, cursorOptions);
+		if (!ps->gate_reason && single_probe)
+			ps->gate_reason = "an unfiltered single-row probe";
 		/* SPI often plans thousands of INSERT ... VALUES statements. No
 		 * rewrite can improve this single input row. Auto cannot offer an
 		 * insert below min_rows either: avoid opening its target and walking
@@ -1056,6 +1090,9 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 		 * no vector node, and the vector scan is not counted possible
 		 * (vexec.debug_require_vector). Parameterized index probes also stay:
 		 * replacing them by full scans repeats both rows and computed keys.
+		 * Unparameterized point probes also stay: building a bitmap and
+		 * a batch for an estimated single tuple has no amortization. This
+		 * is a costing exception, not a claim of uniqueness or an input bound.
 		 */
 		if (ps->mode == VEXEC_MODE_FORCE)
 		{
@@ -1064,7 +1101,9 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 			foreach(lc, rel->pathlist)
 				if (IsA(lfirst(lc), IndexPath) &&
 					(((IndexPath *) lfirst(lc))->indexorderbys != NIL ||
-					 PATH_REQ_OUTER((Path *) lfirst(lc)) != NULL))
+					 PATH_REQ_OUTER((Path *) lfirst(lc)) != NULL ||
+					 (((IndexPath *) lfirst(lc))->indexclauses != NIL &&
+					  ((Path *) lfirst(lc))->rows <= 1)))
 					keep = lappend(keep, lfirst(lc));
 			rel->pathlist = keep;
 			index_kept = keep != NIL;
