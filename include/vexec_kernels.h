@@ -120,11 +120,12 @@
 #include "access/attnum.h"
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "nodes/parsenodes.h"
 #include "utils/memutils.h"
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			13
+#define VEXEC_KERNELS_MINOR			14
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -217,6 +218,21 @@ typedef void (*VexecDecodedPairs) (const VexecKernelDecl *decl, const void *prob
 								  const void *build, int nrows, bool probe_is_right,
 								  uint64 *matches, uint64 *known);
 
+/* Minor 14. A certified nonraising, literal set plus projection, used as
+ * an INSERT source. plan returns a serializable recipe and exact row count;
+ * row_cost prices its actual scalar work in PostgreSQL cost units;
+ * begin revalidates bindings and permissions, or declines to the retained
+ * native plan. next writes row-major output Datums in the supplied scratch
+ * context; the executor copies them into its bounded batch. */
+typedef struct VexecSetProjection
+{
+	const char *name;
+	bool (*plan) (Query *query, List *targetlist, Expr *setcall, List **recipe, double *rows, double *row_cost);
+	void *(*begin) (List *recipe, MemoryContext context);
+	int (*next) (void *state, int capacity, Datum *values, bool *nulls);
+	void (*rescan) (void *state);
+} VexecSetProjection;
+
 /* False from the reader means unknown: recheck with the predicate.
  * An inverted box means the value cannot match any row of this join. */
 typedef struct VexecBox2D
@@ -306,6 +322,7 @@ typedef struct VexecKernelPack
 	const VexecDecodedOps *(*decoded_for) (const VexecKernelDecl *decl);
 	VexecDecodedPairs (*guarded_count_pairs) (const VexecKernelDecl *decl);
 	bool (*pair_safe) (const VexecKernelDecl *decl, const void *decoded);
+	const VexecSetProjection *set_projection;
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */

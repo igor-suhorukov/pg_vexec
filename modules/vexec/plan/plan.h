@@ -175,6 +175,8 @@ typedef struct VexecPlanState
 	VexecPlanningMark *marks;
 } VexecPlanState;
 
+extern Path *vexec_set_project_path(PlannerInfo *root, Path *input, VexecPlanState *ps);
+
 /* The most alternatives one statement records. */
 #define VEXEC_MAX_ALTS		256
 

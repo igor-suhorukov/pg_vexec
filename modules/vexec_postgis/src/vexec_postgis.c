@@ -583,6 +583,7 @@ static const VexecKernelPack pack = {
 	.decoded_for = gs_decoded_for,
 	.guarded_count_pairs = gs_box3d_pairs,
 	.pair_safe = gs_box3d_safe,
+	.set_projection = &gs_point_dump,
 };
 
 /*

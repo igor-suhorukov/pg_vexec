@@ -23,6 +23,7 @@ extern Datum gs_box3d_overlap(PG_FUNCTION_ARGS);
 extern Datum gs_box3d_contains(PG_FUNCTION_ARGS);
 extern Datum gs_box3d_within(PG_FUNCTION_ARGS);
 extern Datum gs_box3d_same(PG_FUNCTION_ARGS);
+extern const VexecSetProjection gs_point_dump;
 extern VexecDecodedPairs gs_count_pairs(const VexecKernelDecl *decl);
 extern bool gs_nd_test(const GsInfo *a, const GsInfo *b, int op, bool *result);
 extern Datum gs_nd_overlaps(PG_FUNCTION_ARGS);

@@ -211,11 +211,16 @@ cost_insert(ModifyTablePath *mtp, int ncols, VexecCost *cost)
 	cost->row_startup = mtp->path.startup_cost;
 	cost->row_total = mtp->path.total_cost;
 	cost->convert_in = vector_in ? 0 : vexec_convert_cost * ncols * rows;
-	cost->startup = mtp->path.startup_cost + vexec_batch_setup_cost;
+	cost->startup = sub->startup_cost + vexec_batch_setup_cost;
 	cost->total = mtp->path.total_cost - cpu_tuple_cost * (1.0 - vexec_cpu_tuple_factor) * rows +
 		cost->convert_in + vexec_batch_setup_cost;
 	if (cost->total < cost->startup)
 		cost->total = cost->startup;
+	/* No RETURNING: neither INSERT can hand a row up before consuming its
+	 * whole input. Comparing input startup prices lets add_path's fuzzy
+	 * equality discard the cheaper batched writer for expensive projections. */
+	if (vector_in)
+		cost->startup = cost->total;
 }
 
 static Path *
@@ -271,6 +276,21 @@ vexec_consider_insert(PlannerInfo *root, RelOptInfo *final_rel, VexecPlanState *
 			mtps = lappend(mtps, lfirst(lc));
 	if (mtps == NIL)
 		return;
+	if (add && vexec_enable_insert)
+		foreach(lc, mtps)
+		{
+			ModifyTablePath *mtp = lfirst(lc);
+			Path *source = vexec_set_project_path(root, mtp->subpath, ps);
+
+			if (source)
+			{
+				mtp->subpath = source;
+				mtp->path.startup_cost = source->startup_cost;
+				mtp->path.total_cost = source->total_cost;
+				if (parse->returningList == NIL)
+					mtp->path.startup_cost = mtp->path.total_cost;
+			}
+		}
 
 	rte = rt_fetch(parse->resultRelation, parse->rtable);
 	relname = get_rel_name(rte->relid);

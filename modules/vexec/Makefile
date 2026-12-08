@@ -50,6 +50,7 @@ OBJS = \
 	exec/streamwindow.o \
 	exec/spatial.o \
 	exec/paircount.o \
+	exec/setproject.o \
 	exec/interval.o \
 	exec/indexreuse.o \
 	exec/vecwindow.o \
