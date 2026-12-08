@@ -297,6 +297,7 @@ extern void vexec_consider_ingest(PlannerInfo *root, RelOptInfo *rel, RangeTblEn
 								  VexecPlanState *ps);
 extern void vexec_consider_series(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte,
 								 VexecPlanState *ps);
+extern void vexec_share_filter_expressions(Query *query);
 
 /* insert.c */
 extern void vexec_consider_insert(PlannerInfo *root, RelOptInfo *final_rel,

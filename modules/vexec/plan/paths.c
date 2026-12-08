@@ -384,6 +384,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			vexec_rewrite_membership(parse);
 			vexec_transfer_predicates(parse);
 			vexec_hoist_invariants(parse);
+			vexec_share_filter_expressions(parse);
 		}
 		ps->layout = vexec_layout_config();
 		ps->statement = vexec_device_asked_token();
