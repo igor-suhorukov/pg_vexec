@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
+SET client_min_messages=warning;
 CREATE EXTENSION IF NOT EXISTS vexec;
+RESET client_min_messages;
 SET vexec.mode=off;
 CREATE TABLE limit_input AS SELECT i id,repeat('x',1000) payload FROM generate_series(1,12000) i;
 ANALYZE limit_input;

@@ -242,6 +242,71 @@ limit_one(Node *node)
 			DatumGetInt32(((Const *) node)->constvalue) == 1);
 }
 
+static bool
+plain_operand(Node *n)
+{
+	while (n && (IsA(n, RelabelType) || IsA(n, CollateExpr)))
+		n = IsA(n, RelabelType) ? (Node *) ((RelabelType *) n)->arg :
+			(Node *) ((CollateExpr *) n)->arg;
+	return n && (IsA(n, Var) || IsA(n, Const) || IsA(n, Param));
+}
+
+static bool
+plain_filter(Node *n)
+{
+	ListCell *lc;
+
+	if (!n || plain_operand(n))
+		return true;
+	if (IsA(n, BoolExpr))
+	{
+		foreach(lc, ((BoolExpr *) n)->args)
+			if (!plain_filter(lfirst(lc)))
+				return false;
+		return true;
+	}
+	if (IsA(n, NullTest))
+		return plain_operand((Node *) ((NullTest *) n)->arg);
+	if (IsA(n, OpExpr) || IsA(n, ScalarArrayOpExpr))
+	{
+		List *args = IsA(n, OpExpr) ? ((OpExpr *) n)->args : ((ScalarArrayOpExpr *) n)->args;
+		bool var = false;
+
+		foreach(lc, args)
+		{
+			Node *arg = lfirst(lc);
+
+			if (!plain_operand(arg))
+				return false;
+			/* A wholly constant STABLE operator is an invariant candidate. */
+			var |= IsA(arg, Var) || IsA(arg, RelabelType) || IsA(arg, CollateExpr);
+		}
+		return var;
+	}
+	return false;
+}
+
+/* Flat projections and elementary filters have no join, aggregate, window
+ * or invariant rewrite candidate. Decide this once, before the independent
+ * rewrite passes walk/copy the same tree. Scan/path costing still runs. */
+static bool
+plain_select(Query *q)
+{
+	ListCell *lc;
+
+	if (q->commandType != CMD_SELECT || q->hasAggs || q->hasWindowFuncs ||
+		q->hasTargetSRFs || q->hasSubLinks || q->hasRowSecurity || q->cteList ||
+		q->setOperations || q->groupClause || q->groupingSets || q->havingQual ||
+		q->windowClause || !q->jointree || list_length(q->jointree->fromlist) != 1 ||
+		!IsA(linitial(q->jointree->fromlist), RangeTblRef) || list_length(q->rtable) != 1 ||
+		linitial_node(RangeTblEntry, q->rtable)->rtekind != RTE_RELATION)
+		return false;
+	foreach(lc, q->targetList)
+		if (!plain_operand((Node *) lfirst_node(TargetEntry, lc)->expr))
+			return false;
+	return plain_filter(q->jointree->quals);
+}
+
 static void
 vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 					int cursorOptions, double *tuple_fraction, ExplainState *es)
@@ -303,7 +368,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 				!has_subclass(target->relid) && !has_superclass(target->relid))
 				ps->count_update_target = target->relid;
 		}
-		if (ps->gate_open && !single_insert &&
+		if (ps->gate_open && !single_insert && !plain_select(parse) &&
 			(vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE))
 		{
 			vexec_pivot_groups(parse);
@@ -926,13 +991,25 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 		return;
 	if (IS_DUMMY_REL(rel))
 		return;					/* proved empty: nothing to scan */
+	/* Point reads already retain their native index in force. For a plain
+	 * SELECT there is no batch work to recover: do not open its table and
+	 * compile/cost sequential and bitmap alternatives on every SPI probe.
+	 * EXPLAIN (VEXEC) still records the complete alternatives. */
+	if (ps->mode == VEXEC_MODE_FORCE && !ps->record && plain_select(root->parse))
+		foreach(lc, rel->pathlist)
+		{
+			Path *path = lfirst(lc);
+
+			if (IsA(path, IndexPath) && path->rows <= 1 &&
+				((IndexPath *) path)->indexclauses != NIL)
+				return;
+		}
 
 	if (ps->record)
 		alt = vexec_alt_record(ps, "VecScan", vexec_relids_names(root, rel->relids), root, NULL);
 	if (alt == NULL && !add)
 		return;
 
-	attrs = needed_attrs(rel);
 	if (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_MATVIEW)
 		refusal = rte->relkind == RELKIND_FOREIGN_TABLE ? "a foreign table" : "not a table";
 	else if (rte->tablesample != NULL)
@@ -941,11 +1018,15 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 		refusal = "row marks at its query level: FOR UPDATE or FOR SHARE";
 	else if (ps->mode != VEXEC_MODE_FORCE && rel->tuples < vexec_min_rows)
 		refusal = psprintf("%.0f rows, fewer than vexec.min_rows", rel->tuples);
-	else if (reads_other_system_column(attrs))
-		refusal = "a system column other than ctid and tableoid";
 	if (refusal != NULL)
 	{
 		vexec_alt_refuse(ps, alt, refusal);
+		return;
+	}
+	attrs = needed_attrs(rel);
+	if (reads_other_system_column(attrs))
+	{
+		vexec_alt_refuse(ps, alt, "a system column other than ctid and tableoid");
 		return;
 	}
 

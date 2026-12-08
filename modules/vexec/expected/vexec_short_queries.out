@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
+SET client_min_messages=warning;
 CREATE EXTENSION IF NOT EXISTS vexec;
+RESET client_min_messages;
 SET vexec.mode=off;
 CREATE TABLE short_probe(id int PRIMARY KEY, payload text);
 INSERT INTO short_probe SELECT i,repeat('x',1000) FROM generate_series(1,12000) i;
