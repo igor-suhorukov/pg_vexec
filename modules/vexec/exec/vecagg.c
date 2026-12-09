@@ -34,8 +34,8 @@
  * any other type through its hash and equality functions.  The keys are
  * plain columns of the input, as an Agg's are (grpColIdx).
  *
- * The table is held to get_hash_memory_limit(), measured with
- * MemoryContextMemAllocated() each time a group is made.  Past it, a row
+ * The table is held to get_hash_memory_limit(), measured with the contexts'
+ * exact allocation counters each time a group is made.  Past it, a row
  * whose group is not in the table goes to the partition on disk that bits
  * of its hash choose -- the input row itself, its arguments evaluated again
  * when it is read back, as nodeAgg.c's spill does (nodeAgg.c:3029-3077) --
@@ -1270,12 +1270,24 @@ probe_from_slot(VexecAggState *s, TupleTableSlot *slot)
 	}
 }
 
+/* MemoryContextMemAllocated(context, true), without a call or tree walk for
+ * the usual leaf contexts. A transition may create child contexts; count
+ * those recursively every time, including children created since the last
+ * group. No cached estimate may delay spilling past the memory limit. */
+static inline Size
+context_memory(MemoryContext context)
+{
+	if (context->firstchild == NULL)
+		return context->mem_allocated;
+	return MemoryContextMemAllocated(context, true);
+}
+
 static Size
 table_memory(VexecAggState *s)
 {
-	Size		m = MemoryContextMemAllocated(s->aggcontext->ecxt_per_tuple_memory, true) +
-		MemoryContextMemAllocated(s->groupcxt, true) +
-		MemoryContextMemAllocated(s->hashcxt, true);
+	Size		m = context_memory(s->aggcontext->ecxt_per_tuple_memory) +
+		context_memory(s->groupcxt) +
+		context_memory(s->hashcxt);
 
 	s->peak_memory = Max(s->peak_memory, m);
 	return m;
@@ -2584,8 +2596,8 @@ sorted_round_end(VexecAggState *s)
 	Size		mem = 0;
 
 	for (int g = 0; g < 2; g++)
-		mem += MemoryContextMemAllocated(s->sgroupcxt[g], true) +
-			MemoryContextMemAllocated(s->saggcontext[g]->ecxt_per_tuple_memory, true);
+		mem += context_memory(s->sgroupcxt[g]) +
+			context_memory(s->saggcontext[g]->ecxt_per_tuple_memory);
 	s->peak_memory = Max(s->peak_memory, mem);
 	for (int g = 0; g < 2; g++)
 		if (g != keep)
@@ -2864,8 +2876,8 @@ group_made(VexecAggState *s)
 	}
 	else if (s->may_freeze && s->depth == 0 &&
 			 (s->ngroups >= (int64) vexec_partial_agg_limit * growth ||
-			  MemoryContextMemAllocated(s->groupcxt, true) +
-			  MemoryContextMemAllocated(s->aggcontext->ecxt_per_tuple_memory, true) >=
+			  context_memory(s->groupcxt) +
+			  context_memory(s->aggcontext->ecxt_per_tuple_memory) >=
 			  VEXEC_AGG_FREEZE_BYTES * growth))
 	{
 		/* F16: a thawed table, at VEXEC_AGG_THAW_GROWTH times the bounds it froze at, for good */

@@ -32,6 +32,7 @@ QUERIES = {
     "float4": "SELECT sum((f4+0.125::real)*(f4-0.5::real)) FROM vexec_bench_input",
     "float8": "SELECT sum((f8+0.125::float8)*(f8-0.5::float8)) FROM vexec_bench_input",
     "group": "SELECT g,sum(id),count(*) FROM vexec_bench_input GROUP BY g",
+    "group_int": "SELECT id%{groups} AS k,sum(id) FROM vexec_bench_input GROUP BY 1",
     "wide": "SELECT min(payload),max(payload) FROM vexec_bench_input",
     "fallback": "SELECT sum(length(reverse(payload))) FROM vexec_bench_input WHERE id%7=0",
     "lazy": "SELECT sum(id) FROM vexec_bench_input WHERE id::text LIKE '%7%'",
@@ -48,15 +49,19 @@ def main():
     parser.add_argument("--reps", type=int, default=9)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--groups", type=int, default=128)
+    parser.add_argument("--work-mem", help="PostgreSQL work_mem for each measured query, e.g. 256MB")
     parser.add_argument("--prepared", action="store_true")
     parser.add_argument("--label", default="")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if min(args.sizes) < 1 or args.reps < 1 or args.warmup < 0 or args.workers < 0:
-        parser.error("sizes/reps must be positive; warmup/workers must be nonnegative")
+    if min(args.sizes) < 1 or args.reps < 1 or args.groups < 1 or args.warmup < 0 or args.workers < 0:
+        parser.error("sizes/reps/groups must be positive; warmup/workers must be nonnegative")
 
     sql = ["SET jit=off;", f"SET max_parallel_workers_per_gather={args.workers};",
            "SET plan_cache_mode=force_generic_plan;"]
+    if args.work_mem is not None:
+        sql.append("SET work_mem='" + args.work_mem.replace("'", "''") + "';")
 
     def explain(rows, name, mode, repetition, warmup, query):
         sql.append(f"SET vexec.mode={mode};")
@@ -76,7 +81,7 @@ def main():
             "ANALYZE vexec_bench_input;",
         ])
         for name in args.queries:
-            query = QUERIES[name].format(point=max(rows // 2, 1), rows=rows)
+            query = QUERIES[name].format(point=max(rows // 2, 1), rows=rows, groups=args.groups)
             for mode in args.modes:
                 if args.prepared:
                     sql.append(f"PREPARE vexec_bench_{mode} AS {query};")

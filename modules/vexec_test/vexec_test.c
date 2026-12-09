@@ -50,6 +50,7 @@
 #include "utils/datum.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/numeric.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
@@ -82,6 +83,41 @@ PG_FUNCTION_INFO_V1(vexec_test_roundtrip);
 PG_FUNCTION_INFO_V1(vexec_test_export);
 PG_FUNCTION_INFO_V1(vexec_test_scaled);
 PG_FUNCTION_INFO_V1(vexec_test_scaled_key);
+PG_FUNCTION_INFO_V1(vexec_test_agg_child_trans);
+PG_FUNCTION_INFO_V1(vexec_test_agg_child_final);
+
+/* A transition whose state deliberately lives in a child of the aggregate
+ * context. Tests must include that child's allocation in VecAgg's limit. */
+Datum
+vexec_test_agg_child_trans(PG_FUNCTION_ARGS)
+{
+	MemoryContext context;
+	uint64	   *sum;
+
+	if (!AggCheckCallContext(fcinfo, &context))
+		elog(ERROR, "vexec_test_agg_child_trans called outside aggregation");
+	if (PG_ARGISNULL(0))
+	{
+		MemoryContext child;
+
+		if (PG_ARGISNULL(1))
+			PG_RETURN_NULL();
+		child = AllocSetContextCreate(context, "vexec_test aggregate child",
+									 ALLOCSET_SMALL_SIZES);
+		sum = MemoryContextAllocZero(child, sizeof(*sum));
+	}
+	else
+		sum = (uint64 *) PG_GETARG_POINTER(0);
+	if (!PG_ARGISNULL(1))
+		*sum += (uint64) (int64) PG_GETARG_INT32(1);
+	PG_RETURN_POINTER(sum);
+}
+
+Datum
+vexec_test_agg_child_final(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_INT64((int64) *((uint64 *) PG_GETARG_POINTER(0)));
+}
 
 /* A query's rows, a batch at a time, through an SPI cursor (vexec_test.h). */
 void
