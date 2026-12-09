@@ -323,9 +323,9 @@ plain_aggregate_expr(Node *n)
 	check_stack_depth();
 	if (!n)
 		return 0;
-	if (IsA(n, Var) || IsA(n, Param))
+	if (IsA(n, Var))
 		return 1;
-	if (IsA(n, Const))
+	if (IsA(n, Const) || IsA(n, Param))
 		return 0;
 	if (IsA(n, TargetEntry))
 		return plain_aggregate_expr((Node *) ((TargetEntry *) n)->expr);

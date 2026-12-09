@@ -72,6 +72,33 @@ EXECUTE iv_prepared(4);
 DEALLOCATE iv_prepared;
 RESET plan_cache_mode;
 
+-- A stable operator over external parameters is invariant even when it is
+-- an aggregate argument. The simple-aggregate planning gate must retain its
+-- InitPlan, and a cached plan must read each execution's parameter value.
+DO $$
+DECLARE mode text; p jsonb; answer timestamptz[];
+BEGIN
+  SET LOCAL plan_cache_mode=force_generic_plan;
+  FOREACH mode IN ARRAY ARRAY['off','auto','force'] LOOP
+    PERFORM set_config('vexec.mode',mode,true);
+    EXECUTE 'PREPARE iv_clock(timestamptz) AS
+      SELECT array_agg($1+interval ''1 day'') FROM iv_input';
+    EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE iv_clock(''2020-01-01 00:00+00'')' INTO p;
+    IF (p::text LIKE '%InitPlan%') <> (mode<>'off') THEN
+      RAISE EXCEPTION 'incorrect parameter invariant plan in %: %',mode,p;
+    END IF;
+    EXECUTE 'EXECUTE iv_clock(''2020-01-01 00:00+00'')' INTO answer;
+    IF answer IS DISTINCT FROM array_fill('2020-01-02 00:00+00'::timestamptz,ARRAY[8]) THEN
+      RAISE EXCEPTION 'wrong first invariant parameter in %',mode;
+    END IF;
+    EXECUTE 'EXECUTE iv_clock(''2020-02-01 00:00+00'')' INTO answer;
+    IF answer IS DISTINCT FROM array_fill('2020-02-02 00:00+00'::timestamptz,ARRAY[8]) THEN
+      RAISE EXCEPTION 'stale invariant parameter in %',mode;
+    END IF;
+    EXECUTE 'DEALLOCATE iv_clock';
+  END LOOP;
+END $$;
+
 -- Outer Vars remain correlated. A volatile sibling can change session state
 -- read by a STABLE call, and a security barrier keeps its evaluation scope.
 SELECT a.i,(SELECT pg_temp.iv_bound(a.i)) AS correlated
