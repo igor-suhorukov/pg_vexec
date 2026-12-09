@@ -421,6 +421,9 @@ struct VexecAggState
 	bool		floats_ok;		/* a float's transition may take a batch at
 								 * once: nothing else here can raise */
 	bool	   *batched;		/* per transition, for the current batch */
+	VexecAggSumExpr sum_expr;
+	bool		sum_expr_taken;
+	int64		sum_expr_batches;
 	Datum	   *argvals;
 	bool	   *argnulls;
 
@@ -3809,6 +3812,25 @@ count_array_batch(VexecAggState *s, int nlist, bool any_redo)
 	ResetExprContext(s->tmpcontext);
 }
 
+/* A sole plain integer sum may reduce a checked affine expression directly
+ * over its input. Declining leaves the ordinary evaluator and its error
+ * ordering untouched. No other transition or lazy child can be bypassed. */
+static bool
+agg_sum_expr_targets(VexecNode *node, const uint64 *active, const uint64 *redo)
+{
+	VexecAggState *s = (VexecAggState *) node;
+	int n = node->in->nrows;
+
+	s->sum_expr_taken = false;
+	if (!vexec_enable_fused_agg || s->plaingroup == NULL || vexec_bits_any(redo, n) ||
+		(node->child_redo != NULL && vexec_bits_any(node->child_redo, n)))
+		return false;
+	s->sum_expr_taken = vexec_agg_sum_expr_batch(&s->sum_expr,
+			&node->in->cols[s->sum_expr.col], active, n,
+			group_state(s, s->plaingroup, &s->trans[0]));
+	return s->sum_expr_taken;
+}
+
 static void
 agg_batch(VexecAggState *s)
 {
@@ -3826,6 +3848,13 @@ agg_batch(VexecAggState *s)
 	int			row;
 	int			i,
 				j;
+
+	if (s->sum_expr_taken)
+	{
+		s->rows_batched += vexec_bits_count(node->candidates, n);
+		s->sum_expr_batches++;
+		return;
+	}
 
 	/*
 	 * C2: the rows whose group is the batch table's, once the table froze;
@@ -9283,6 +9312,13 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 
 	/* V8b: the device strategy, where the node may take it */
 	device_setup(s);
+	if (vexec_enable_fused_agg && s->strategy == AGG_PLAIN && s->split == AGGSPLIT_SIMPLE &&
+		s->dev == NULL && s->nstats < 0 && s->ntrans == 1 && s->ninputs == 1 &&
+		s->trans[0].kind == VEXEC_AGG_SUM_INT && s->trans[0].width == 4 &&
+		s->trans[0].filter < 0 &&
+		vexec_agg_sum_expr_bind(node->targets[0].eager, &s->sum_expr) &&
+		s->sum_expr.nsteps > 0)
+		node->consume_targets = agg_sum_expr_targets;
 	s->packed_int4 = s->strategy == AGG_HASHED && s->split == AGGSPLIT_SIMPLE &&
 		s->dev == NULL && !s->hashes_from_child && !s->sorted_planned && s->topk == 0 &&
 		s->nkeys == 2 && s->keys[0].eq.fn_oid == F_INT4EQ && s->keys[1].eq.fn_oid == F_INT4EQ &&
@@ -9305,6 +9341,7 @@ agg_rescan(CustomScanState *css)
 	s->child_done = false;
 	s->sink = NULL;
 	s->unpacking = false;
+	s->sum_expr_taken = false;
 	/* F23: the sub-buffers' records, every run's read or not; F29's chunks and copies */
 	sub_let_go(s);
 	if (s->subcxt != NULL)
@@ -9635,6 +9672,8 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	agg_explain_device(s, es);
 	if (es->analyze && node->ran)
 	{
+		if (s->sum_expr_batches > 0)
+			ExplainPropertyInteger("Fused Expression Batches", NULL, s->sum_expr_batches, es);
 		if (es->verbose && node->stats.decoded_rows > 0)
 		{
 			ExplainPropertyInteger("Values Decoded", NULL, node->stats.decoded_rows, es);

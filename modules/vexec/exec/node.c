@@ -872,6 +872,7 @@ eval_batch(VexecNode *node)
 	int			rechecked;
 	int			nrecheck = Min(node->nrecheck, node->first_lazy);
 	int			bounded = 0;
+	bool		targets_consumed;
 
 	memset(&ev, 0, sizeof(ev));
 	ev.node = node;
@@ -976,11 +977,12 @@ eval_batch(VexecNode *node)
 	 * The eager targets, over the rows past the eager quals; none where no
 	 * row is, so that nothing of them is evaluated for none.
 	 */
+	targets_consumed = node->consume_targets && node->consume_targets(node, active, ev.redo);
 	for (i = 0; i < node->ntargets; i++)
 	{
 		ev.exact = node->first_lazy == node->nquals &&
 			!(node->target_inexact != NULL && node->target_inexact[i]);
-		node->outputs[i] = node->targets[i].eager && vexec_bits_any(active, n) ?
+		node->outputs[i] = !targets_consumed && node->targets[i].eager && vexec_bits_any(active, n) ?
 			vexec_eval(&ev, node->targets[i].eager, active) : NULL;
 	}
 

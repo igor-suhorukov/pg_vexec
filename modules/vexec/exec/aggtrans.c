@@ -262,6 +262,158 @@ typedef struct SumIntState
 	bool		any;			/* a value came: else the state is NULL */
 } SumIntState;
 
+enum
+{
+	SUM_EXPR_ADD,
+	SUM_EXPR_SUB,
+	SUM_EXPR_MUL,
+	SUM_EXPR_RSUB
+};
+
+/* Only built-in, checked int4 arithmetic with one variable leaf and plain
+ * non-NULL constants. No calls, parameters, casts, FILTERs or other effects
+ * may be moved into the reduction. The normal compiled target stays intact
+ * for layouts we cannot read or a batch whose expression would overflow. */
+bool
+vexec_agg_sum_expr_bind(VexecExpr *expr, VexecAggSumExpr *program)
+{
+	VexecExpr *literal;
+	VexecExpr *input;
+	bool left;
+	int op;
+
+	check_stack_depth();
+	if (expr == NULL || expr->type->typid != INT4OID)
+		return false;
+	if (expr->kind == VE_VAR)
+	{
+		program->col = expr->col;
+		return true;
+	}
+	if (expr->kind != VE_CALL || !expr->kernel || expr->pack || expr->fused || expr->nargs != 2)
+		return false;
+	left = expr->args[0]->kind == VE_CONST;
+	literal = expr->args[left ? 0 : 1];
+	input = expr->args[left ? 1 : 0];
+	if (literal->kind != VE_CONST || !IsA(literal->expr, Const) ||
+		((Const *) literal->expr)->constisnull || literal->type->typid != INT4OID)
+		return false;
+	switch (expr->funcid)
+	{
+		case F_INT4PL: op = SUM_EXPR_ADD; break;
+		case F_INT4MI: op = left ? SUM_EXPR_RSUB : SUM_EXPR_SUB; break;
+		case F_INT4MUL: op = SUM_EXPR_MUL; break;
+		default: return false;
+	}
+	if (!vexec_agg_sum_expr_bind(input, program) || program->nsteps >= VEXEC_SUM_EXPR_STEPS)
+		return false;
+	program->steps[program->nsteps].op = op;
+	program->steps[program->nsteps++].constant = DatumGetInt32(((Const *) literal->expr)->constvalue);
+	return true;
+}
+
+/* Reduce the original column once, then apply its affine transformation to
+ * SUM/COUNT. The extrema prove EVERY intermediate int4 operation fits, in
+ * expression order. On overflow decline without touching the aggregate's
+ * state: the ordinary program then finds/raises the original error in row
+ * order. Unsigned arithmetic keeps int4_sum's wrapping int64 semantics. */
+bool
+vexec_agg_sum_expr_batch(const VexecAggSumExpr *program, const VexecVec *input,
+					   const uint64 *rows, int nrows, void *state)
+{
+	SumIntState *s = state;
+	const int32 *values = input->values;
+	uint64 sum = 0;
+	uint64 factor = 1;
+	uint64 offset = 0;
+	int64 count = 0;
+	int32 minimum = PG_INT32_MAX;
+	int32 maximum = PG_INT32_MIN;
+	int64 low;
+	int64 high;
+
+	if (input->shape.layout != VEXEC_FIXED || input->shape.width != 4 ||
+		(input->encoding == VEXEC_FLAT && input->shape.stride != sizeof(int32)) ||
+		(input->encoding != VEXEC_FLAT && input->encoding != VEXEC_CONST))
+		return false;
+	if (input->encoding == VEXEC_CONST)
+	{
+		if (input->validity == NULL || vexec_bit(input->validity, 0))
+		{
+			count = vexec_bits_count(rows, nrows);
+			minimum = maximum = values[0];
+			sum = (uint64) (int64) minimum * (uint64) count;
+		}
+	}
+	else
+		for (int w = 0; w < VEXEC_WORDS(nrows); w++)
+		{
+			uint64 word = rows[w] & (input->validity ? input->validity[w] : ~UINT64CONST(0));
+			int base = w * 64;
+
+			if (word == ~UINT64CONST(0) && base + 64 <= nrows)
+			{
+				for (int j = 0; j < 64; j++)
+				{
+					int32 value = values[base + j];
+
+					sum += (uint64) (int64) value;
+					minimum = Min(minimum, value);
+					maximum = Max(maximum, value);
+				}
+				count += 64;
+			}
+			else
+				for (; word; word &= word - 1)
+				{
+					int32 value = values[base + pg_rightmost_one_pos64(word)];
+
+					sum += (uint64) (int64) value;
+					minimum = Min(minimum, value);
+					maximum = Max(maximum, value);
+					count++;
+				}
+		}
+	if (count == 0)
+		return true;
+	low = minimum;
+	high = maximum;
+	for (int i = 0; i < program->nsteps; i++)
+	{
+		int64 constant = program->steps[i].constant;
+		int64 a, b;
+
+		switch (program->steps[i].op)
+		{
+			case SUM_EXPR_ADD:
+				a = low + constant; b = high + constant;
+				offset += (uint64) constant;
+				break;
+			case SUM_EXPR_SUB:
+				a = low - constant; b = high - constant;
+				offset -= (uint64) constant;
+				break;
+			case SUM_EXPR_MUL:
+				a = low * constant; b = high * constant;
+				factor *= (uint64) constant;
+				offset *= (uint64) constant;
+				break;
+			default: /* constant - input */
+				a = constant - high; b = constant - low;
+				factor = 0 - factor;
+				offset = (uint64) constant - offset;
+				break;
+		}
+		low = Min(a, b);
+		high = Max(a, b);
+		if (low < PG_INT32_MIN || high > PG_INT32_MAX)
+			return false;
+	}
+	s->sum = (int64) ((uint64) (s->any ? s->sum : 0) + sum * factor + offset * (uint64) count);
+	s->any = true;
+	return true;
+}
+
 typedef struct AvgIntState
 {
 	int64		count;

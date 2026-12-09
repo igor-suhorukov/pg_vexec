@@ -23,6 +23,8 @@ import subprocess
 QUERIES = {
     "point": "SELECT payload FROM vexec_bench_input WHERE id={point}",
     "scalar": "SELECT sum(id+7) FROM vexec_bench_input",
+    "affine": "SELECT sum((id+7)*3) FROM vexec_bench_input",
+    "series_affine": "SELECT sum((i+7)*3) FROM generate_series(1,{rows}) i",
     "integer": "SELECT sum((id+7)*(b::int+3)/(b::int+1)) FROM vexec_bench_input",
     "int8": "SELECT sum((id::bigint+7)*(b::bigint+3)/(b::bigint+1)) FROM vexec_bench_input",
     "divide": "SELECT sum(id/b::int) FROM vexec_bench_input",
@@ -74,7 +76,7 @@ def main():
             "ANALYZE vexec_bench_input;",
         ])
         for name in args.queries:
-            query = QUERIES[name].format(point=max(rows // 2, 1))
+            query = QUERIES[name].format(point=max(rows // 2, 1), rows=rows)
             for mode in args.modes:
                 if args.prepared:
                     sql.append(f"PREPARE vexec_bench_{mode} AS {query};")

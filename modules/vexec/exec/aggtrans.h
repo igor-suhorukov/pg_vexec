@@ -38,6 +38,25 @@
 
 #include "batch/batch.h"
 
+struct VexecExpr;
+
+/* A checked affine int4 expression over one input column. */
+#define VEXEC_SUM_EXPR_STEPS 4
+typedef struct VexecAggSumExpr
+{
+	int col;
+	int nsteps;
+	struct
+	{
+		uint8 op;
+		int32 constant;
+	} steps[VEXEC_SUM_EXPR_STEPS];
+} VexecAggSumExpr;
+
+extern bool vexec_agg_sum_expr_bind(struct VexecExpr *expr, VexecAggSumExpr *program);
+extern bool vexec_agg_sum_expr_batch(const VexecAggSumExpr *program, const VexecVec *input,
+								   const uint64 *rows, int nrows, void *state);
+
 /*
  * The vectorized transitions, by the transition function they compute
  * (pg_aggregate.dat).  A stage that combines states has its own kinds, by

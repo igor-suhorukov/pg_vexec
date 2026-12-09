@@ -535,6 +535,11 @@ struct VexecNode
 	 */
 	void		(*after_eval) (VexecNode *node);
 
+	/* A blocking consumer may consume all eager targets without registers.
+	 * False leaves the ordinary evaluator, including its redo handling, in
+	 * charge. The callback must leave its state unchanged when declining. */
+	bool		(*consume_targets) (VexecNode *node, const uint64 *active, const uint64 *redo);
+
 	/*
 	 * The node read its input in this process.  On a cluster the node a
 	 * segment ran is, on the coordinator, a node that never ran: gp_core

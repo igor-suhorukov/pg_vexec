@@ -120,6 +120,7 @@ extern PGDLLIMPORT bool vexec_enable_source_steps;
 extern PGDLLIMPORT bool vexec_enable_source_join_keys;
 extern PGDLLIMPORT bool vexec_enable_bitmapscan;
 extern PGDLLIMPORT bool vexec_enable_agg;
+extern PGDLLIMPORT bool vexec_enable_fused_agg;
 extern PGDLLIMPORT bool vexec_enable_agg_below_min_rows;
 extern PGDLLIMPORT bool vexec_enable_repartition;
 extern PGDLLIMPORT bool vexec_enable_packed_groups;

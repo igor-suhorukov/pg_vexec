@@ -67,6 +67,7 @@ bool		vexec_enable_source_steps = true;
 bool		vexec_enable_source_join_keys = true;
 bool		vexec_enable_bitmapscan = true;
 bool		vexec_enable_agg = true;
+bool		vexec_enable_fused_agg = true;
 bool		vexec_enable_agg_below_min_rows = true;
 bool		vexec_enable_repartition = true;
 bool		vexec_enable_packed_groups = true;
@@ -432,6 +433,10 @@ define_settings(void)
 	DefineCustomBoolVariable("vexec.enable_agg",
 							 "Enables vector aggregation.",
 							 NULL, &vexec_enable_agg, true,
+							 PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec.enable_fused_agg",
+							 "Combines checked int4 arithmetic with a plain sum without intermediate columns.",
+							 NULL, &vexec_enable_fused_agg, true,
 							 PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.enable_agg_below_min_rows",
 							 "Plans a vector aggregation over a vector scan whatever vexec.min_rows says.",

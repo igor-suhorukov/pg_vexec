@@ -125,6 +125,7 @@ REGRESS = vexec_settings vexec_oracle vexec_explain vexec_layouts vexec_ipc vexe
 REGRESS += vexec_series
 REGRESS += vexec_lazyexprs
 REGRESS += vexec_arithmetic
+REGRESS += vexec_fused_agg
 
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 
