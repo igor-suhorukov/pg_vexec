@@ -25,6 +25,8 @@ QUERIES = {
     "scalar": "SELECT sum(id+7) FROM vexec_bench_input",
     "integer": "SELECT sum((id+7)*(b::int+3)/(b::int+1)) FROM vexec_bench_input",
     "int8": "SELECT sum((id::bigint+7)*(b::bigint+3)/(b::bigint+1)) FROM vexec_bench_input",
+    "divide": "SELECT sum(id/b::int) FROM vexec_bench_input",
+    "modulo": "SELECT sum(id%b::int) FROM vexec_bench_input",
     "float4": "SELECT sum((f4+0.125::real)*(f4-0.5::real)) FROM vexec_bench_input",
     "float8": "SELECT sum((f8+0.125::float8)*(f8-0.5::float8)) FROM vexec_bench_input",
     "group": "SELECT g,sum(id),count(*) FROM vexec_bench_input GROUP BY g",

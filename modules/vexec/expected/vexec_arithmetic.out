@@ -139,5 +139,31 @@ BEGIN
     END LOOP;
   END LOOP;
 END $$;
+-- Native division must guard the CPU trap even when operand widths differ.
+DO $$
+DECLARE q text; mode text; expected text; actual text;
+BEGIN
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT a8/(-1)::smallint FROM arith_edges',
+    'SELECT a8/(-1)::integer FROM arith_edges',
+    'SELECT a8%(-1)::bigint FROM arith_edges',
+    'SELECT a2/(-1)::smallint FROM arith_edges',
+    'SELECT a4/(-1)::integer FROM arith_edges',
+    'SELECT (-32768)::smallint/a8 FROM arith_edges',
+    'SELECT (-2147483648)::integer/a8 FROM arith_edges'
+  ] LOOP
+    FOREACH mode IN ARRAY ARRAY['off','force'] LOOP
+      PERFORM set_config('vexec.mode',mode,true);
+      BEGIN
+        EXECUTE 'SELECT array_agg(v)::text FROM ('||q||') s(v)' INTO actual;
+      EXCEPTION WHEN OTHERS THEN actual := SQLSTATE||':'||SQLERRM;
+      END;
+      IF mode='off' THEN expected := actual;
+      ELSIF actual IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION 'native division mismatch for %: % <> %',q,expected,actual;
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;
 DROP TABLE arith_edges,arith_input;
 RESET vexec.mode;

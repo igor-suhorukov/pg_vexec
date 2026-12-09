@@ -9,8 +9,9 @@
  * / and % give the exact result -- C's truncating division and its
  * remainder -- and raise where the divisor is zero or the result does not
  * fit the function's result type, INT_MIN / -1 among them
- * (PG19:src/backend/utils/adt/int.c, int8.c).  The kernels compute the
- * exact result in 128 bits and mark the rows PostgreSQL would raise on;
+ * (PG19:src/backend/utils/adt/int.c, int8.c).  The kernels compute sums and
+ * products in 128 bits and divide in 64 bits after guarding INT64_MIN/-1,
+ * and mark the rows PostgreSQL would raise on;
  * unary minus and abs likewise.  The casts that narrow mark the values that
  * do not fit, as int84() and its kind raise "out of range".
  *
@@ -130,19 +131,24 @@ NAME(VexecKernelCall *kc) \
 		case AO_DIV: \
 			for (int i = 0; i < n; i++) \
 			{ \
-				if (b[i & bmask] == 0) \
+				int64 x = a[i & amask]; \
+				int64 y = b[i & bmask]; \
+				if (y == 0 || (x == PG_INT64_MIN && y == -1)) \
 					vexec_fail(kc, i); \
 				else \
-					store_int(kc, i, (int128) a[i & amask] / b[i & bmask], width); \
+					store_int(kc, i, x / y, width); \
 			} \
 			break; \
 		case AO_MOD: \
 			for (int i = 0; i < n; i++) \
 			{ \
-				if (b[i & bmask] == 0) \
+				int64 x = a[i & amask]; \
+				int64 y = b[i & bmask]; \
+				if (y == 0) \
 					vexec_fail(kc, i); \
 				else \
-					store_int(kc, i, (int128) a[i & amask] % b[i & bmask], width); \
+					/* PostgreSQL returns zero for INT64_MIN % -1. */ \
+					store_int(kc, i, y == -1 ? 0 : x % y, width); \
 			} \
 			break; \
 		case AO_NEG: \
