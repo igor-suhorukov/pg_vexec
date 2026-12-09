@@ -54,6 +54,7 @@
 #include "catalog/pg_namespace_d.h"
 #include "utils/fmgroids.h"
 #include "commands/explain_state.h"
+#include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "catalog/pg_am_d.h"
 #include "nodes/nodeFuncs.h"
@@ -307,6 +308,77 @@ plain_select(Query *q)
 	return plain_filter(q->jointree->quals);
 }
 
+/* A scalar aggregate over elementary arithmetic has none of the structural
+ * rewrite candidates either. Return -1 for an expression needing a rewrite
+ * inspection, 0 for a literal and 1 for a row-dependent expression. A wholly
+ * constant operator is deliberately not plain: it may be a costly STABLE
+ * invariant. Functions, CASE, subqueries and aggregate FILTERs with complex
+ * expressions retain the full passes. */
+static int
+plain_aggregate_expr(Node *n)
+{
+	ListCell *lc;
+	bool row = false;
+
+	check_stack_depth();
+	if (!n)
+		return 0;
+	if (IsA(n, Var) || IsA(n, Param))
+		return 1;
+	if (IsA(n, Const))
+		return 0;
+	if (IsA(n, TargetEntry))
+		return plain_aggregate_expr((Node *) ((TargetEntry *) n)->expr);
+	if (IsA(n, RelabelType))
+		return plain_aggregate_expr((Node *) ((RelabelType *) n)->arg);
+	if (IsA(n, CollateExpr))
+		return plain_aggregate_expr((Node *) ((CollateExpr *) n)->arg);
+	if (IsA(n, Aggref))
+	{
+		Aggref *agg = (Aggref *) n;
+
+		if (!plain_filter((Node *) agg->aggfilter))
+			return -1;
+		foreach(lc, agg->args)
+			if (plain_aggregate_expr(lfirst(lc)) < 0)
+				return -1;
+		foreach(lc, agg->aggdirectargs)
+			if (plain_aggregate_expr(lfirst(lc)) < 0)
+				return -1;
+		return 1;
+	}
+	if (!IsA(n, OpExpr))
+		return -1;
+	foreach(lc, ((OpExpr *) n)->args)
+	{
+		int kind = plain_aggregate_expr(lfirst(lc));
+
+		if (kind < 0)
+			return -1;
+		row |= kind > 0;
+	}
+	return row ? 1 : -1;
+}
+
+static bool
+plain_aggregate(Query *q)
+{
+	ListCell *lc;
+
+	if (q->commandType != CMD_SELECT || !q->hasAggs || q->hasWindowFuncs ||
+		q->hasTargetSRFs || q->hasSubLinks || q->hasRowSecurity || q->cteList ||
+		q->setOperations || q->groupClause || q->groupingSets || q->havingQual ||
+		q->windowClause || !q->jointree || list_length(q->jointree->fromlist) != 1 ||
+		!IsA(linitial(q->jointree->fromlist), RangeTblRef) || list_length(q->rtable) != 1 ||
+		linitial_node(RangeTblEntry, q->rtable)->rtekind != RTE_RELATION ||
+		!plain_filter(q->jointree->quals))
+		return false;
+	foreach(lc, q->targetList)
+		if (plain_aggregate_expr(lfirst(lc)) < 0)
+			return false;
+	return true;
+}
+
 static void
 vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 					int cursorOptions, double *tuple_fraction, ExplainState *es)
@@ -322,7 +394,8 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 		ps->mcxt = CurrentMemoryContext;
 		ps->mode = vexec_mode;
 		ps->record = vexec_mode == VEXEC_MODE_EXPLAIN || vexec_explain_requested(es);
-		if (ps->mode == VEXEC_MODE_FORCE && parse->commandType == CMD_SELECT)
+		if ((ps->mode == VEXEC_MODE_AUTO || ps->mode == VEXEC_MODE_FORCE) &&
+			parse->commandType == CMD_SELECT)
 		{
 			bool seen = false;
 			bool existence = limit_one(parse->limitCount) &&
@@ -340,12 +413,14 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			/* A bare LIMIT 1 probe needs the first tuple, not the first
 			 * batch. Retain startup-cost selection also for extension tables
 			 * queried through SPI. Filtered scans still compete as usual. */
-			if (existence || (!noncatalog_walker((Node *) parse, &seen) && seen))
+			if (ps->mode == VEXEC_MODE_FORCE &&
+				(existence || (!noncatalog_walker((Node *) parse, &seen) && seen)))
 				ps->mode = VEXEC_MODE_AUTO;
 			single_probe = existence;
 		}
 		ps->gate_reason = vexec_statement_gate(parse, cursorOptions);
-		if (!ps->gate_reason && single_probe)
+		if (!ps->gate_reason && single_probe &&
+			(!ps->record || vexec_mode == VEXEC_MODE_FORCE))
 			ps->gate_reason = "an unfiltered single-row probe";
 		/* SPI often plans thousands of INSERT ... VALUES statements. No
 		 * rewrite can improve this single input row. Auto cannot offer an
@@ -368,7 +443,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 				!has_subclass(target->relid) && !has_superclass(target->relid))
 				ps->count_update_target = target->relid;
 		}
-		if (ps->gate_open && !single_insert && !plain_select(parse) &&
+		if (ps->gate_open && !single_insert && !plain_select(parse) && !plain_aggregate(parse) &&
 			(vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE))
 		{
 			vexec_pivot_groups(parse);
@@ -992,11 +1067,12 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 		return;
 	if (IS_DUMMY_REL(rel))
 		return;					/* proved empty: nothing to scan */
-	/* Point reads already retain their native index in force. For a plain
+	/* Point reads retain their native index in auto and force. For a plain
 	 * SELECT there is no batch work to recover: do not open its table and
 	 * compile/cost sequential and bitmap alternatives on every SPI probe.
 	 * EXPLAIN (VEXEC) still records the complete alternatives. */
-	if (ps->mode == VEXEC_MODE_FORCE && !ps->record && plain_select(root->parse))
+	if ((ps->mode == VEXEC_MODE_AUTO || ps->mode == VEXEC_MODE_FORCE) &&
+		!ps->record && plain_select(root->parse))
 		foreach(lc, rel->pathlist)
 		{
 			Path *path = lfirst(lc);
