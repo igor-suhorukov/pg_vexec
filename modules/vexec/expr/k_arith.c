@@ -71,12 +71,10 @@ typedef struct ArithInfo
 
 /* Bind flat/constant inputs once per batch. Typed variants read the source
  * columns directly: no widening buffers, copies or repeated-constant arrays.
- * A zero mask broadcasts a constant without a branch in each lane. */
+ * A zero mask broadcasts a constant in generic mixed-width loops. */
 #define ARITH_INPUTS(atype, btype) \
 	const atype *a = kc->args[0]->values; \
 	const btype *b = kc->nargs > 1 ? kc->args[1]->values : NULL; \
-	const int amask = kc->args[0]->encoding == VEXEC_CONST ? 0 : -1; \
-	const int bmask = kc->nargs > 1 && kc->args[1]->encoding != VEXEC_CONST ? -1 : 0; \
 	const int n = kc->nrows
 
 /* Store an exact integer result in the result's width, or mark it. */
@@ -107,14 +105,12 @@ store_int(VexecKernelCall *kc, int i, int128 r, int width)
 }
 
 #define DEFINE_INT_ARITH(NAME, ATYPE, BTYPE) \
-static void \
-NAME(VexecKernelCall *kc) \
+static pg_always_inline void \
+NAME##_loop(VexecKernelCall *kc, int op, int width, int amask, int bmask) \
 { \
-	const ArithInfo *info = kc->call->extra; \
 	ARITH_INPUTS(ATYPE, BTYPE); \
-	int width = info->outwidth; \
  \
-	switch (info->op) \
+	switch (op) \
 	{ \
 		case AO_ADD: \
 			for (int i = 0; i < n; i++) \
@@ -167,7 +163,16 @@ NAME(VexecKernelCall *kc) \
 				store_int(kc, i, (int128) a[i & amask], width); \
 			break; \
 	} \
+} \
+static void \
+NAME(VexecKernelCall *kc) \
+{ \
+	const ArithInfo *info = kc->call->extra; \
+	NAME##_loop(kc, info->op, info->outwidth, \
+		kc->args[0]->encoding == VEXEC_CONST ? 0 : -1, \
+		kc->nargs > 1 && kc->args[1]->encoding != VEXEC_CONST ? -1 : 0); \
 }
+
 
 DEFINE_INT_ARITH(int2_int2_arith, int16, int16)
 DEFINE_INT_ARITH(int2_int4_arith, int16, int32)
@@ -187,21 +192,21 @@ static const VexecKernelFn int_arith_fns[3][3] = {
 
 /* PostgreSQL's float overflow/underflow checks, in the result precision. */
 #define DEFINE_FLOAT_ARITH(NAME, ATYPE, BTYPE, RTYPE) \
-static void \
-NAME(VexecKernelCall *kc) \
+static pg_always_inline void \
+NAME##_loop(VexecKernelCall *kc, int op, int width, int amask, int bmask) \
 { \
-	const ArithInfo *info = kc->call->extra; \
 	ARITH_INPUTS(ATYPE, BTYPE); \
 	RTYPE *out = kc->result->values; \
 	int			i; \
  \
+	(void) width; \
 	for (i = 0; i < n; i++) \
 	{ \
 		RTYPE		x = a[i & amask]; \
 		RTYPE		y = b ? b[i & bmask] : 0; \
 		RTYPE		r; \
  \
-		switch (info->op) \
+		switch (op) \
 		{ \
 			case AO_ADD: \
 				r = x + y; \
@@ -237,7 +242,16 @@ NAME(VexecKernelCall *kc) \
 		} \
 		out[i] = r; \
 	} \
+} \
+static void \
+NAME(VexecKernelCall *kc) \
+{ \
+	const ArithInfo *info = kc->call->extra; \
+	NAME##_loop(kc, info->op, info->outwidth, \
+		kc->args[0]->encoding == VEXEC_CONST ? 0 : -1, \
+		kc->nargs > 1 && kc->args[1]->encoding != VEXEC_CONST ? -1 : 0); \
 }
+
 
 DEFINE_FLOAT_ARITH(float4_arith, float4, float4, float4)
 DEFINE_FLOAT_ARITH(float4_float4_arith, float4, float4, float8)
@@ -248,6 +262,50 @@ DEFINE_FLOAT_ARITH(float8_float8_arith, float8, float8, float8)
 static const VexecKernelFn float8_arith_fns[2][2] = {
 	{float4_float4_arith, float4_float8_arith},
 	{float8_float4_arith, float8_float8_arith},
+};
+
+/* Common same-width operations bind both encodings and the operation once
+ * per batch. Each index is i or zero; operator/result-width branches fold at
+ * compile time. Two constant inputs are valid for any requested row count. */
+#define ARITH_SPECIAL(NAME, LOOP, OP, WIDTH, AMASK, BMASK) \
+static void NAME(VexecKernelCall *kc) \
+{ \
+	LOOP(kc, OP, WIDTH, AMASK, BMASK); \
+}
+
+#define ARITH_ENCODINGS(PREFIX, LOOP, OP, WIDTH) \
+ARITH_SPECIAL(PREFIX##_ff, LOOP, OP, WIDTH, -1, -1) \
+ARITH_SPECIAL(PREFIX##_fc, LOOP, OP, WIDTH, -1, 0) \
+ARITH_SPECIAL(PREFIX##_cf, LOOP, OP, WIDTH, 0, -1) \
+ARITH_SPECIAL(PREFIX##_cc, LOOP, OP, WIDTH, 0, 0)
+
+#define ARITH_BASIC(PREFIX, LOOP, WIDTH) \
+ARITH_ENCODINGS(PREFIX##_add, LOOP, AO_ADD, WIDTH) \
+ARITH_ENCODINGS(PREFIX##_sub, LOOP, AO_SUB, WIDTH) \
+ARITH_ENCODINGS(PREFIX##_mul, LOOP, AO_MUL, WIDTH) \
+ARITH_ENCODINGS(PREFIX##_div, LOOP, AO_DIV, WIDTH)
+
+ARITH_BASIC(i2_fast, int2_int2_arith_loop, 2)
+ARITH_ENCODINGS(i2_fast_mod, int2_int2_arith_loop, AO_MOD, 2)
+ARITH_BASIC(i4_fast, int4_int4_arith_loop, 4)
+ARITH_ENCODINGS(i4_fast_mod, int4_int4_arith_loop, AO_MOD, 4)
+ARITH_BASIC(i8_fast, int8_int8_arith_loop, 8)
+ARITH_ENCODINGS(i8_fast_mod, int8_int8_arith_loop, AO_MOD, 8)
+ARITH_BASIC(f4_fast, float4_arith_loop, 4)
+ARITH_BASIC(f8_fast, float8_float8_arith_loop, 8)
+
+#define ARITH_ROW(PREFIX) {PREFIX##_ff, PREFIX##_fc, PREFIX##_cf, PREFIX##_cc}
+#define ARITH_BASIC_ROWS(PREFIX) \
+ARITH_ROW(PREFIX##_add), ARITH_ROW(PREFIX##_sub), \
+ARITH_ROW(PREFIX##_mul), ARITH_ROW(PREFIX##_div)
+
+static const VexecKernelFn int_special_fns[3][5][4] = {
+	{ARITH_BASIC_ROWS(i2_fast), ARITH_ROW(i2_fast_mod)},
+	{ARITH_BASIC_ROWS(i4_fast), ARITH_ROW(i4_fast_mod)},
+	{ARITH_BASIC_ROWS(i8_fast), ARITH_ROW(i8_fast_mod)},
+};
+static const VexecKernelFn float_special_fns[2][4][4] = {
+	{ARITH_BASIC_ROWS(f4_fast)}, {ARITH_BASIC_ROWS(f8_fast)},
 };
 
 /* Integer-to-float casts read each original width directly too. */
@@ -355,6 +413,25 @@ arith_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 	v->result.layout = VEXEC_FIXED;
 	v->result.width = info->outwidth;
 	v->result.stride = info->outwidth;
+	if (kc->nargs == 2 && args[0]->shape.width == args[1]->shape.width &&
+		args[0]->shape.width == info->outwidth)
+	{
+		int encoding = (args[0]->encoding == VEXEC_CONST ? 2 : 0) |
+			(args[1]->encoding == VEXEC_CONST ? 1 : 0);
+
+		if (info->kind == AK_INT && info->op <= AO_MOD)
+		{
+			int width = info->outwidth == 2 ? 0 : info->outwidth == 4 ? 1 : 2;
+
+			v->fn = int_special_fns[width][info->op][encoding];
+			return true;
+		}
+		if ((info->kind == AK_FLOAT4 || info->kind == AK_FLOAT8) && info->op <= AO_DIV)
+		{
+			v->fn = float_special_fns[info->outwidth == 4 ? 0 : 1][info->op][encoding];
+			return true;
+		}
+	}
 	switch (info->kind)
 	{
 		case AK_INT:

@@ -165,5 +165,34 @@ BEGIN
     END LOOP;
   END LOOP;
 END $$;
+-- Two broadcast inputs in a generic plan must read each execution's values.
+DO $$
+DECLARE q text; mode text; actual text; call text; expected text[]; n int;
+BEGIN
+  FOREACH q IN ARRAY ARRAY[
+    'PREPARE arith_params(integer,integer) AS SELECT ARRAY[sum($1+$2)::text,sum($1-$2)::text,sum($1*$2)::text,sum($1/$2)::text,sum($1%$2)::text]::text FROM arith_input',
+    'PREPARE arith_params(real,real) AS SELECT ARRAY[sum($1+$2)::text,sum($1-$2)::text,sum($1*$2)::text,sum($1/$2)::text]::text FROM arith_input',
+    'PREPARE arith_params(float8,float8) AS SELECT ARRAY[sum($1+$2)::text,sum($1-$2)::text,sum($1*$2)::text,sum($1/$2)::text]::text FROM arith_input'
+  ] LOOP
+    FOREACH mode IN ARRAY ARRAY['off','force'] LOOP
+      PERFORM set_config('vexec.mode',mode,true);
+      SET LOCAL plan_cache_mode=force_generic_plan;
+      EXECUTE q;
+      IF mode='off' THEN expected := ARRAY[]::text[]; END IF;
+      n := 0;
+      FOREACH call IN ARRAY ARRAY['(9,2)','(-7,3)','(NULL,2)','(1,0)'] LOOP
+        n := n+1;
+        BEGIN EXECUTE 'EXECUTE arith_params'||call INTO actual;
+        EXCEPTION WHEN OTHERS THEN actual := SQLSTATE||':'||SQLERRM;
+        END;
+        IF mode='off' THEN expected := array_append(expected,actual);
+        ELSIF actual IS DISTINCT FROM expected[n] THEN
+          RAISE EXCEPTION 'broadcast mismatch: %, %',q,call;
+        END IF;
+      END LOOP;
+      EXECUTE 'DEALLOCATE arith_params';
+    END LOOP;
+  END LOOP;
+END $$;
 DROP TABLE arith_edges,arith_input;
 RESET vexec.mode;
