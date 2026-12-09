@@ -780,7 +780,7 @@ vexec_branch_scan(PlannerInfo *root, Path *path, PathTarget *branch)
 	row = create_seqscan_path(root, rel, NULL, path->parallel_workers);
 	vexec_cost_scan(root, rel, row, &quals, &steps, bms_num_members(attrs),
 					list_length(target->exprs), est.rows, est.bytes, &cost);
-	scan = vexec_scan_path(root, rel, row, &cost);
+	scan = vexec_scan_path(root, rel, row, &cost, quals.lazy != 0);
 	scan->pathtarget = target;
 	return scan;
 }
@@ -1227,7 +1227,7 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 							  declared_of(target.declared)));
 	if (add)
 	{
-		Path	   *path = vexec_scan_path(root, rel, rowpath, &cost);
+		Path	   *path = vexec_scan_path(root, rel, rowpath, &cost, quals.lazy != 0);
 		bool		index_kept = false;
 
 		/* VC13: a scan of no qual whose source's statistics answer its units */
@@ -1366,7 +1366,7 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 				pcost.total += copy_cost * rel->tuples / vexec_parallel_divisor(prowpath);
 				if (ps->mode == VEXEC_MODE_FORCE)
 					rel->partial_pathlist = NIL;
-				ppath = vexec_scan_path(root, rel, prowpath, &pcost);
+				ppath = vexec_scan_path(root, rel, prowpath, &pcost, quals.lazy != 0);
 				if (rel->reloptkind == RELOPT_BASEREL)
 					vexec_sort_keep_scan(ps, ppath);
 				add_partial_path(rel, ppath);

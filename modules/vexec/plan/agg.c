@@ -1279,7 +1279,8 @@ vector_scan_input(Path *path)
 	if (path != NULL && IsA(path, ProjectionPath))
 		path = ((ProjectionPath *) path)->subpath;
 	return vexec_enable_agg_below_min_rows && path != NULL &&
-		(vexec_is_scan_path(path) || vexec_is_device_scan_path(path));
+		(vexec_is_scan_path(path) || vexec_is_device_scan_path(path)) &&
+		!vexec_scan_path_row_output(path);
 }
 
 /* The input's cheapest partial path, where a partial and final pair may read it; else NULL. */

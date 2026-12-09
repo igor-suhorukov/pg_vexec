@@ -247,6 +247,11 @@ vexec_cost_hashjoin(PlannerInfo *root, Path *rowpath, Path *outer, Path *inner,
 
 	save_startup = (save_op + save_tuple) * inner->rows;
 	save_run = save_op * outer->rows + save_tuple * rowpath->rows;
+	/* A vector scan with a lazy qual/target returns slots, not batches.
+	 * Its row output is already charged in the child; add the parent's
+	 * packing cost instead of subtracting a boundary that still happens. */
+	outer_vector = outer_vector && !vexec_scan_path_row_output(outer);
+	inner_vector = inner_vector && !vexec_scan_path_row_output(inner);
 	if (outer_vector)
 		conv_outer = -conv_outer;
 	if (inner_vector)
@@ -307,7 +312,7 @@ vexec_cost_agg(PlannerInfo *root, Path *rowpath, Path *input, bool input_vector,
 	 * and the handing out of its rows that its cost carries is saved.
 	 */
 	cost->convert_in = vexec_convert_cost * path_width_cols(input) * input->rows;
-	if (input_vector)
+	if (input_vector && !vexec_scan_path_row_output(input))
 		cost->convert_in = -cost->convert_in;
 	cost->rowout = vexec_convert_cost * path_width_cols(rowpath) * rowpath->rows;
 	cost->startup = rowpath->startup_cost - save_hash - save_trans +
@@ -351,7 +356,7 @@ vexec_cost_sort(PlannerInfo *root, Path *rowpath, Path *input, bool input_vector
 	cost->rows = rowpath->rows;
 
 	cost->convert_in = vexec_convert_cost * path_width_cols(input) * input->rows;
-	if (input_vector)
+	if (input_vector && !vexec_scan_path_row_output(input))
 		cost->convert_in = -cost->convert_in;
 	cost->rowout = vexec_convert_cost * path_width_cols(rowpath) * rowpath->rows;
 	cost->startup = rowpath->startup_cost + vexec_batch_setup_cost + cost->convert_in;

@@ -18,6 +18,31 @@ BEGIN
   SELECT count(*) INTO n FROM cost_input WHERE i::text LIKE '%7x%';
   IF n<>0 THEN RAISE EXCEPTION 'wrong forced result'; END IF;
 END $$;
+-- A CustomScan name alone does not promise batch output. Lazy quals and
+-- targets must pay to repack rows; eager scans still remove the boundary.
+DO $$
+DECLARE q text; p jsonb; conversion float8; node text; lazy boolean;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather=0;
+  SET LOCAL vexec.mode=force;
+  FOR q,node,lazy IN SELECT * FROM (VALUES
+    ('SELECT sum(i) FROM cost_input WHERE i::text LIKE ''%7%''','VecAgg',true),
+    ('SELECT sum(i) FROM cost_input WHERE i>100','VecAgg',false),
+    ('SELECT i::text FROM cost_input ORDER BY i::text','VecSort',true),
+    ('SELECT i FROM cost_input ORDER BY i','VecSort',false),
+    ('SELECT count(*) FROM cost_input a JOIN cost_input b USING(i) WHERE a.i::text LIKE ''%7%'' AND b.i::text LIKE ''%7%''','VecHashJoin',true),
+    ('SELECT count(*) FROM cost_input a JOIN cost_input b USING(i)','VecHashJoin',false)
+  ) t(query,kind,is_lazy)
+  LOOP
+    EXECUTE 'EXPLAIN (VEXEC,FORMAT JSON) '||q INTO p;
+    SELECT (value->>'Rows In Cost')::float8 INTO conversion
+      FROM jsonb_array_elements(p->0->'Vexec'->'Alternatives')
+      WHERE value->>'Node'=node AND (value->>'Possible')::boolean;
+    IF conversion IS NULL OR (lazy AND conversion<=0) OR (NOT lazy AND conversion>=0) THEN
+      RAISE EXCEPTION 'wrong % boundary cost % for %',node,conversion,q;
+    END IF;
+  END LOOP;
+END $$;
 DROP TABLE cost_input;
 -- The cheap planning gate must keep single-row writes, RETURNING,
 -- defaults and their errors; low min_rows/force still exercise VecInsert.

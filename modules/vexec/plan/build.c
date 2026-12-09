@@ -93,7 +93,8 @@ static const CustomPathMethods vecbitmapscan_path_methods = {
  * partial path, parallel-aware and of as many workers (V4).
  */
 Path *
-vexec_scan_path(PlannerInfo *root, RelOptInfo *rel, Path *rowpath, const VexecCost *cost)
+vexec_scan_path(PlannerInfo *root, RelOptInfo *rel, Path *rowpath, const VexecCost *cost,
+				bool row_quals)
 {
 	CustomPath *cp = makeNode(CustomPath);
 
@@ -111,7 +112,10 @@ vexec_scan_path(PlannerInfo *root, RelOptInfo *rel, Path *rowpath, const VexecCo
 	cp->path.pathkeys = NIL;
 	cp->flags = CUSTOMPATH_SUPPORT_PROJECTION;
 	cp->custom_paths = NIL;
-	cp->custom_private = NIL;
+	/* Path-only metadata: a lazy qual prevents the batch interface. The
+	 * target is checked when a parent costs it, since core may project a
+	 * different target onto this path after its scan was built. */
+	cp->custom_private = list_make1(makeBoolean(row_quals));
 	cp->methods = &vecscan_path_methods;
 	return &cp->path;
 }
@@ -147,7 +151,7 @@ vexec_scan_device_path(Path *scan, const VexecCost *cost, double rows)
 	cp->path.rows = rows;
 	cp->path.startup_cost = cost->startup;
 	cp->path.total_cost = cost->total;
-	cp->custom_private = NIL;
+	cp->custom_private = list_make1(copyObject(linitial(((CustomPath *) scan)->custom_private)));
 	cp->methods = &vecscan_device_path_methods;
 	return &cp->path;
 }
@@ -167,16 +171,18 @@ vexec_is_device_scan_path(Path *path)
 void
 vexec_scan_path_set_answers(Path *path, double units, bool counts_only)
 {
+	CustomPath *cp = (CustomPath *) path;
+
 	Assert(vexec_is_scan_path(path) && !path->parallel_aware);
-	((CustomPath *) path)->custom_private = list_make2(makeFloat(psprintf("%.0f", units)),
-													   makeBoolean(counts_only));
+	cp->custom_private = list_make3(linitial(cp->custom_private),
+									makeFloat(psprintf("%.0f", units)), makeBoolean(counts_only));
 }
 
 /* F36 (§3.38): whether the source answers count(*) alone, under the scan's qual */
 bool
 vexec_scan_path_counts_only(Path *path)
 {
-	return boolVal(lsecond(((CustomPath *) path)->custom_private));
+	return boolVal(lthird(((CustomPath *) path)->custom_private));
 }
 
 bool
@@ -184,10 +190,44 @@ vexec_scan_path_answers(Path *path, double *units)
 {
 	CustomPath *cp = (CustomPath *) path;
 
-	if (!vexec_is_scan_path(path) || path->parallel_aware || cp->custom_private == NIL)
+	if (!vexec_is_scan_path(path) || path->parallel_aware || list_length(cp->custom_private) < 3)
 		return false;
-	*units = floatVal(linitial(cp->custom_private));
+	*units = floatVal(lsecond(cp->custom_private));
 	return true;
+}
+
+/* Whether a scan must hand its parent rows, as vexec_node_batchable() will
+ * require at execution. Other path kinds are not classified here. Quals
+ * were compiled for costing once when the scan was built; check the current
+ * target, since CUSTOMPATH_SUPPORT_PROJECTION lets core replace it later.
+ * Most scan targets are just Vars, which need no compiler invocation. */
+bool
+vexec_scan_path_row_output(Path *path)
+{
+	CustomPath *cp;
+	ListCell *lc;
+
+	if (path == NULL || !IsA(path, CustomPath))
+		return false;
+	cp = (CustomPath *) path;
+	if (cp->methods != &vecscan_path_methods && cp->methods != &vecscan_device_path_methods &&
+		cp->methods != &vecbitmapscan_path_methods)
+		return false;
+	/* A parameterized scan can acquire additional clauses at plan creation. */
+	if (PATH_REQ_OUTER(path) != NULL || boolVal(linitial(cp->custom_private)))
+		return true;
+	foreach(lc, path->pathtarget->exprs)
+	{
+		Node *expr = lfirst(lc);
+		VexecSteps steps = {0};
+
+		if (IsA(expr, Var) || IsA(expr, Const) || IsA(expr, Param))
+			continue;
+		vexec_oracle_expr(NULL, expr, &steps);
+		if (steps.lazy || steps.refusal)
+			return true;
+	}
+	return false;
 }
 
 /* VecScan's plan: a SeqScan's quals and target list on a CustomScan. */
@@ -256,7 +296,7 @@ vexec_bitmapscan_path(PlannerInfo *root, RelOptInfo *rel, BitmapHeapPath *bp,
 	cp->path.pathkeys = NIL;
 	cp->flags = CUSTOMPATH_SUPPORT_PROJECTION;
 	cp->custom_paths = list_make1(copy);
-	cp->custom_private = NIL;
+	cp->custom_private = list_make1(makeBoolean(quals->lazy != 0));
 	cp->methods = &vecbitmapscan_path_methods;
 	return &cp->path;
 }

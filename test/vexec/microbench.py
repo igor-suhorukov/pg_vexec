@@ -22,6 +22,7 @@ import subprocess
 
 QUERIES = {
     "point": "SELECT payload FROM vexec_bench_input WHERE id={point}",
+    "scalar": "SELECT sum(id+7) FROM vexec_bench_input",
     "integer": "SELECT sum((id+7)*(b::int+3)/(b::int+1)) FROM vexec_bench_input",
     "int8": "SELECT sum((id::bigint+7)*(b::bigint+3)/(b::bigint+1)) FROM vexec_bench_input",
     "float4": "SELECT sum((f4+0.125::real)*(f4-0.5::real)) FROM vexec_bench_input",
@@ -29,6 +30,7 @@ QUERIES = {
     "group": "SELECT g,sum(id),count(*) FROM vexec_bench_input GROUP BY g",
     "wide": "SELECT min(payload),max(payload) FROM vexec_bench_input",
     "fallback": "SELECT sum(length(reverse(payload))) FROM vexec_bench_input WHERE id%7=0",
+    "lazy": "SELECT sum(id) FROM vexec_bench_input WHERE id::text LIKE '%7%'",
 }
 MARKER = "VEXEC_MICROBENCH "
 

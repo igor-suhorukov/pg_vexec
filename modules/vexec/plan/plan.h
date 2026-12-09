@@ -327,7 +327,8 @@ extern void vexec_scan_path_set_answers(Path *path, double units, bool counts_on
 extern bool vexec_scan_path_counts_only(Path *path);
 extern bool vexec_scan_path_answers(Path *path, double *units);
 extern Path *vexec_scan_path(PlannerInfo *root, RelOptInfo *rel, Path *rowpath,
-							 const VexecCost *cost);
+							 const VexecCost *cost, bool row_quals);
+extern bool vexec_scan_path_row_output(Path *path);
 extern Path *vexec_bitmapscan_path(PlannerInfo *root, RelOptInfo *rel, BitmapHeapPath *bp,
 								   const VexecSteps *quals, const VexecSteps *target);
 extern List *vexec_flat_quals(List *quals);
