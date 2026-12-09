@@ -124,6 +124,7 @@ HEADERS = ../../include/vexec_source.h ../../include/vexec_kernels.h ../../inclu
 REGRESS = vexec_settings vexec_oracle vexec_explain vexec_layouts vexec_ipc vexec_egress vexec_ingest vexec_insert vexec_frames vexec_scan vexec_agg vexec_join vexec_heap vexec_sort vexec_packs vexec_source vexec_regex vexec_otel vexec_rewrites vexec_invariants vexec_indexpaths vexec_costs vexec_prefix vexec_short_queries vexec_limits
 REGRESS += vexec_series
 REGRESS += vexec_lazyexprs
+REGRESS += vexec_arithmetic
 
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 

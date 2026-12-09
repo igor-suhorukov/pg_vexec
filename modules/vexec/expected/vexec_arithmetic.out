@@ -1,0 +1,143 @@
+-- SPDX-License-Identifier: Apache-2.0
+SET client_min_messages=warning;
+CREATE EXTENSION IF NOT EXISTS vexec;
+RESET client_min_messages;
+SET vexec.mode=off;
+CREATE TEMP TABLE arith_input AS
+SELECT i AS id,
+       NULLIF(i%29-14,3)::smallint a2, NULLIF(i%29-14,3)::integer a4,
+       NULLIF(i%29-14,3)::bigint a8,
+       NULLIF(i%29-14,3)::real/8 f4, NULLIF(i%29-14,3)::float8/8 f8,
+       (i%7+1)::smallint b2, (i%7+1)::integer b4, (i%7+1)::bigint b8,
+       (i%7+1)::real g4, (i%7+1)::float8 g8
+FROM generate_series(1,4097) i;
+ANALYZE arith_input;
+-- Exercise every integer width pair, both float widths, casts, unary
+-- operations and a constant on either side. Compare float wire bytes too:
+-- ordinary SQL equality would hide a changed sign of zero.
+DO $$
+DECLARE
+  a record; b record; op text; pattern int; expression text; q text;
+  queries text[] := ARRAY[]::text[]; fmt text; typ text; send text; bad boolean;
+BEGIN
+  FOR a IN SELECT * FROM (VALUES ('a2','smallint'),('a4','integer'),('a8','bigint'),
+                                ('f4','real'),('f8','double precision')) t(col,typ)
+  LOOP
+    FOR b IN SELECT * FROM (VALUES ('b2','smallint'),('b4','integer'),('b8','bigint'),
+                                  ('g4','real'),('g8','double precision')) t(col,typ)
+    LOOP
+      queries := array_append(queries,format('SELECT id,%s::%s AS v FROM arith_input',a.col,b.typ));
+      IF (a.col LIKE 'a%') <> (b.col LIKE 'b%') THEN CONTINUE; END IF;
+      FOREACH op IN ARRAY ARRAY['+','-','*','/','%'] LOOP
+        IF op='%' AND a.col LIKE 'f%' THEN CONTINUE; END IF;
+        FOR pattern IN 0..2 LOOP
+          expression := format('(%s %s %s)',
+            CASE WHEN pattern=1 THEN '3::'||a.typ ELSE a.col END,op,
+            CASE WHEN pattern=2 THEN '3::'||b.typ ELSE b.col END);
+          queries := array_append(queries,'SELECT id,'||expression||' AS v FROM arith_input');
+        END LOOP;
+      END LOOP;
+    END LOOP;
+    queries := array_append(queries,format('SELECT id,-%s AS v FROM arith_input',a.col));
+    IF a.col LIKE 'a%' THEN
+      queries := array_append(queries,format('SELECT id,abs(%s) AS v FROM arith_input',a.col));
+    END IF;
+  END LOOP;
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    PERFORM set_config('vexec.batch_rows',CASE WHEN fmt='postgres' THEN '1024' ELSE '4096' END,true);
+    FOREACH q IN ARRAY queries LOOP
+      SET LOCAL vexec.mode=off;
+      EXECUTE 'CREATE TEMP TABLE arith_expected AS '||q;
+      SET LOCAL vexec.mode=force;
+      EXECUTE 'CREATE TEMP TABLE arith_actual AS '||q;
+      SET LOCAL vexec.mode=off;
+      SELECT pg_typeof(v)::text INTO typ FROM arith_expected LIMIT 1;
+      send := CASE typ WHEN 'smallint' THEN 'int2send' WHEN 'integer' THEN 'int4send'
+                      WHEN 'bigint' THEN 'int8send' WHEN 'real' THEN 'float4send'
+                      WHEN 'double precision' THEN 'float8send' END;
+      EXECUTE format('SELECT EXISTS(
+        (SELECT id,%1$s(v) FROM arith_expected EXCEPT ALL SELECT id,%1$s(v) FROM arith_actual)
+        UNION ALL
+        (SELECT id,%1$s(v) FROM arith_actual EXCEPT ALL SELECT id,%1$s(v) FROM arith_expected))',send)
+        INTO bad;
+      IF bad THEN RAISE EXCEPTION 'arithmetic mismatch in %: %',fmt,q; END IF;
+      DROP TABLE arith_expected,arith_actual;
+    END LOOP;
+  END LOOP;
+END $$;
+-- Errors on a later row, signed zero, NaN and infinities retain PostgreSQL's
+-- behavior. Both directions of constant/column arithmetic reach the kernels.
+CREATE TEMP TABLE arith_edges(a2 smallint,a4 integer,a8 bigint,f4 real,f8 float8);
+INSERT INTO arith_edges VALUES (1,1,1,1,1),
+  (32767,2147483647,9223372036854775807,'Infinity','Infinity'),
+  (-32768,-2147483648,-9223372036854775808,'-Infinity','-Infinity'),
+  (0,0,0,'-0','-0'),(NULL,NULL,NULL,'NaN','NaN');
+DO $$
+DECLARE q text; m text; fmt text; state text; message text; expected text; actual text;
+BEGIN
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    FOREACH q IN ARRAY ARRAY[
+      'SELECT a2+1::smallint FROM arith_edges', 'SELECT 1::smallint-a2 FROM arith_edges',
+      'SELECT a4+1 FROM arith_edges', 'SELECT 1-a4 FROM arith_edges',
+      'SELECT a8+1::bigint FROM arith_edges', 'SELECT 1::bigint-a8 FROM arith_edges',
+      'SELECT a8/(-1)::bigint FROM arith_edges', 'SELECT a8%(-1)::bigint FROM arith_edges',
+      'SELECT -a2 FROM arith_edges', 'SELECT abs(a4) FROM arith_edges',
+      'SELECT abs(a8) FROM arith_edges', 'SELECT a4::smallint FROM arith_edges',
+      'SELECT a8::integer FROM arith_edges', 'SELECT 1/a4 FROM arith_edges',
+      'SELECT f4::bigint FROM arith_edges', 'SELECT f8::smallint FROM arith_edges',
+      'SELECT float4send(f4+0::real) FROM arith_edges',
+      'SELECT float8send(f8+0::float8) FROM arith_edges',
+      'SELECT float4send(-f4) FROM arith_edges', 'SELECT float8send(-f8) FROM arith_edges',
+      'SELECT f4/0::real FROM arith_edges', 'SELECT 1::float8/f8 FROM arith_edges',
+      'SELECT float8send(f8) FROM arith_edges WHERE a4<0 AND 1/a4>0',
+      'SELECT 1/a4 FROM arith_edges LIMIT 0'
+    ] LOOP
+      FOREACH m IN ARRAY ARRAY['off','force'] LOOP
+        PERFORM set_config('vexec.mode',m,true);
+        BEGIN
+          EXECUTE 'SELECT array_agg(v)::text FROM ('||q||') s(v)' INTO actual;
+        EXCEPTION WHEN OTHERS THEN
+          GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,message=MESSAGE_TEXT;
+          actual := state||':'||message;
+        END;
+        IF m='off' THEN expected := actual;
+        ELSIF actual IS DISTINCT FROM expected THEN
+          RAISE EXCEPTION 'arithmetic edge mismatch in %: %, expected %, got %',fmt,q,expected,actual;
+        END IF;
+      END LOOP;
+    END LOOP;
+  END LOOP;
+END $$;
+-- Materialize arithmetic before serializing it, so the send function's scalar
+-- fallback cannot hide a kernel bug on a signed zero, infinity or NaN.
+DO $$
+DECLARE q text; fmt text; send text; bad boolean;
+BEGIN
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    FOREACH q IN ARRAY ARRAY[
+    'SELECT f4+0::real AS v FROM arith_edges', 'SELECT -f4 AS v FROM arith_edges',
+    'SELECT f8+0::float8 AS v FROM arith_edges', 'SELECT -f8 AS v FROM arith_edges',
+    'SELECT f4-f8 AS v FROM arith_edges', 'SELECT f8-f4 AS v FROM arith_edges'
+    ] LOOP
+      SET LOCAL vexec.mode=off;
+      EXECUTE 'CREATE TEMP TABLE arith_expected AS '||q;
+      SET LOCAL vexec.mode=force;
+      EXECUTE 'CREATE TEMP TABLE arith_actual AS '||q;
+      SET LOCAL vexec.mode=off;
+      SELECT CASE pg_typeof(v)::text WHEN 'real' THEN 'float4send' ELSE 'float8send' END
+        INTO send FROM arith_expected LIMIT 1;
+      EXECUTE format('SELECT EXISTS(
+        (SELECT %1$s(v) FROM arith_expected EXCEPT ALL SELECT %1$s(v) FROM arith_actual)
+        UNION ALL
+        (SELECT %1$s(v) FROM arith_actual EXCEPT ALL SELECT %1$s(v) FROM arith_expected))',send)
+        INTO bad;
+      IF bad THEN RAISE EXCEPTION 'special float mismatch: %',q; END IF;
+      DROP TABLE arith_expected,arith_actual;
+    END LOOP;
+  END LOOP;
+END $$;
+DROP TABLE arith_edges,arith_input;
+RESET vexec.mode;

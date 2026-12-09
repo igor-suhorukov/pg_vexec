@@ -68,82 +68,15 @@ typedef struct ArithInfo
 	uint8		outwidth;		/* the result type's bytes */
 } ArithInfo;
 
-/* An integer argument's values as int64, a constant repeated. */
-static int64 *
-load_int(VexecKernelCall *kc, const VexecVec *v)
-{
-	int			n = kc->nrows;
-	int64	   *out = vexec_batch_alloc(kc->work, sizeof(int64) * Max(n, 1));
-	int			i;
-
-	if (v->encoding == VEXEC_CONST)
-	{
-		int64		c = v->shape.width == 2 ? ((const int16 *) v->values)[0] :
-			v->shape.width == 4 ? ((const int32 *) v->values)[0] :
-			((const int64 *) v->values)[0];
-
-		for (i = 0; i < n; i++)
-			out[i] = c;
-		return out;
-	}
-	switch (v->shape.width)
-	{
-		case 2:
-			for (i = 0; i < n; i++)
-				out[i] = ((const int16 *) v->values)[i];
-			break;
-		case 4:
-			for (i = 0; i < n; i++)
-				out[i] = ((const int32 *) v->values)[i];
-			break;
-		default:
-			memcpy(out, v->values, sizeof(int64) * n);
-			break;
-	}
-	return out;
-}
-
-/* A float argument's values as float8, a constant repeated. */
-static float8 *
-load_float(VexecKernelCall *kc, const VexecVec *v)
-{
-	int			n = kc->nrows;
-	float8	   *out = vexec_batch_alloc(kc->work, sizeof(float8) * Max(n, 1));
-	int			i;
-
-	if (v->encoding == VEXEC_CONST)
-	{
-		float8		c = v->shape.width == 4 ? ((const float4 *) v->values)[0]
-			: ((const float8 *) v->values)[0];
-
-		for (i = 0; i < n; i++)
-			out[i] = c;
-		return out;
-	}
-	if (v->shape.width == 4)
-		for (i = 0; i < n; i++)
-			out[i] = ((const float4 *) v->values)[i];
-	else
-		memcpy(out, v->values, sizeof(float8) * n);
-	return out;
-}
-
-static float4 *
-load_float4(VexecKernelCall *kc, const VexecVec *v)
-{
-	int			n = kc->nrows;
-	float4	   *out = vexec_batch_alloc(kc->work, sizeof(float4) * Max(n, 1));
-	int			i;
-
-	if (v->encoding == VEXEC_CONST)
-	{
-		for (i = 0; i < n; i++)
-			out[i] = ((const float4 *) v->values)[0];
-		return out;
-	}
-	memcpy(out, v->values, sizeof(float4) * n);
-	return out;
-}
+/* Bind flat/constant inputs once per batch. Typed variants read the source
+ * columns directly: no widening buffers, copies or repeated-constant arrays.
+ * A zero mask broadcasts a constant without a branch in each lane. */
+#define ARITH_INPUTS(atype, btype) \
+	const atype *a = kc->args[0]->values; \
+	const btype *b = kc->nargs > 1 ? kc->args[1]->values : NULL; \
+	const int amask = kc->args[0]->encoding == VEXEC_CONST ? 0 : -1; \
+	const int bmask = kc->nargs > 1 && kc->args[1]->encoding != VEXEC_CONST ? -1 : 0; \
+	const int n = kc->nrows
 
 /* Store an exact integer result in the result's width, or mark it. */
 static inline void
@@ -172,188 +105,169 @@ store_int(VexecKernelCall *kc, int i, int128 r, int width)
 	}
 }
 
-static void
-int_arith(VexecKernelCall *kc)
-{
-	const ArithInfo *info = kc->call->extra;
-	int			n = kc->nrows;
-	int			width = info->outwidth;
-	int64	   *a = load_int(kc, kc->args[0]);
-	int64	   *b = kc->call->nargs > 1 ? load_int(kc, kc->args[1]) : NULL;
-	int			i;
-
-	switch (info->op)
-	{
-		case AO_ADD:
-			for (i = 0; i < n; i++)
-				store_int(kc, i, (int128) a[i] + b[i], width);
-			break;
-		case AO_SUB:
-			for (i = 0; i < n; i++)
-				store_int(kc, i, (int128) a[i] - b[i], width);
-			break;
-		case AO_MUL:
-			for (i = 0; i < n; i++)
-				store_int(kc, i, (int128) a[i] * b[i], width);
-			break;
-		case AO_DIV:
-			for (i = 0; i < n; i++)
-			{
-				if (b[i] == 0)
-					vexec_fail(kc, i);
-				else
-					store_int(kc, i, (int128) a[i] / b[i], width);
-			}
-			break;
-		case AO_MOD:
-			for (i = 0; i < n; i++)
-			{
-				if (b[i] == 0)
-					vexec_fail(kc, i);
-				else
-					store_int(kc, i, (int128) a[i] % b[i], width);
-			}
-			break;
-		case AO_NEG:
-			for (i = 0; i < n; i++)
-				store_int(kc, i, -(int128) a[i], width);
-			break;
-		case AO_ABS:
-			for (i = 0; i < n; i++)
-				store_int(kc, i, a[i] < 0 ? -(int128) a[i] : (int128) a[i], width);
-			break;
-		default:				/* AO_CAST */
-			for (i = 0; i < n; i++)
-				store_int(kc, i, (int128) a[i], width);
-			break;
-	}
+#define DEFINE_INT_ARITH(NAME, ATYPE, BTYPE) \
+static void \
+NAME(VexecKernelCall *kc) \
+{ \
+	const ArithInfo *info = kc->call->extra; \
+	ARITH_INPUTS(ATYPE, BTYPE); \
+	int width = info->outwidth; \
+ \
+	switch (info->op) \
+	{ \
+		case AO_ADD: \
+			for (int i = 0; i < n; i++) \
+				store_int(kc, i, (int128) a[i & amask] + b[i & bmask], width); \
+			break; \
+		case AO_SUB: \
+			for (int i = 0; i < n; i++) \
+				store_int(kc, i, (int128) a[i & amask] - b[i & bmask], width); \
+			break; \
+		case AO_MUL: \
+			for (int i = 0; i < n; i++) \
+				store_int(kc, i, (int128) a[i & amask] * b[i & bmask], width); \
+			break; \
+		case AO_DIV: \
+			for (int i = 0; i < n; i++) \
+			{ \
+				if (b[i & bmask] == 0) \
+					vexec_fail(kc, i); \
+				else \
+					store_int(kc, i, (int128) a[i & amask] / b[i & bmask], width); \
+			} \
+			break; \
+		case AO_MOD: \
+			for (int i = 0; i < n; i++) \
+			{ \
+				if (b[i & bmask] == 0) \
+					vexec_fail(kc, i); \
+				else \
+					store_int(kc, i, (int128) a[i & amask] % b[i & bmask], width); \
+			} \
+			break; \
+		case AO_NEG: \
+			for (int i = 0; i < n; i++) \
+				store_int(kc, i, -(int128) a[i & amask], width); \
+			break; \
+		case AO_ABS: \
+			for (int i = 0; i < n; i++) \
+			{ \
+				int128 x = a[i & amask]; \
+				store_int(kc, i, x < 0 ? -x : x, width); \
+			} \
+			break; \
+		default: /* AO_CAST */ \
+			for (int i = 0; i < n; i++) \
+				store_int(kc, i, (int128) a[i & amask], width); \
+			break; \
+	} \
 }
 
-/* float8: float8_pl() and its kind's conditions (float.h) */
-static void
-float8_arith(VexecKernelCall *kc)
-{
-	const ArithInfo *info = kc->call->extra;
-	int			n = kc->nrows;
-	float8	   *a = load_float(kc, kc->args[0]);
-	float8	   *b = kc->call->nargs > 1 ? load_float(kc, kc->args[1]) : NULL;
-	float8	   *out = kc->result->values;
-	int			i;
+DEFINE_INT_ARITH(int2_int2_arith, int16, int16)
+DEFINE_INT_ARITH(int2_int4_arith, int16, int32)
+DEFINE_INT_ARITH(int2_int8_arith, int16, int64)
+DEFINE_INT_ARITH(int4_int2_arith, int32, int16)
+DEFINE_INT_ARITH(int4_int4_arith, int32, int32)
+DEFINE_INT_ARITH(int4_int8_arith, int32, int64)
+DEFINE_INT_ARITH(int8_int2_arith, int64, int16)
+DEFINE_INT_ARITH(int8_int4_arith, int64, int32)
+DEFINE_INT_ARITH(int8_int8_arith, int64, int64)
 
-	for (i = 0; i < n; i++)
-	{
-		float8		x = a[i];
-		float8		y = b ? b[i] : 0;
-		float8		r;
+static const VexecKernelFn int_arith_fns[3][3] = {
+	{int2_int2_arith, int2_int4_arith, int2_int8_arith},
+	{int4_int2_arith, int4_int4_arith, int4_int8_arith},
+	{int8_int2_arith, int8_int4_arith, int8_int8_arith},
+};
 
-		switch (info->op)
-		{
-			case AO_ADD:
-				r = x + y;
-				if (unlikely(isinf(r)) && !isinf(x) && !isinf(y))
-					vexec_fail(kc, i);
-				break;
-			case AO_SUB:
-				r = x - y;
-				if (unlikely(isinf(r)) && !isinf(x) && !isinf(y))
-					vexec_fail(kc, i);
-				break;
-			case AO_MUL:
-				r = x * y;
-				if ((unlikely(isinf(r)) && !isinf(x) && !isinf(y)) ||
-					(unlikely(r == 0.0) && x != 0.0 && y != 0.0))
-					vexec_fail(kc, i);
-				break;
-			case AO_DIV:
-				if (unlikely(y == 0.0) && !isnan(x))
-				{
-					vexec_fail(kc, i);
-					r = 0;
-					break;
-				}
-				r = x / y;
-				if ((unlikely(isinf(r)) && !isinf(x)) ||
-					(unlikely(r == 0.0) && x != 0.0 && !isinf(y)))
-					vexec_fail(kc, i);
-				break;
-			default:			/* AO_NEG */
-				r = -x;
-				break;
-		}
-		out[i] = r;
-	}
+/* PostgreSQL's float overflow/underflow checks, in the result precision. */
+#define DEFINE_FLOAT_ARITH(NAME, ATYPE, BTYPE, RTYPE) \
+static void \
+NAME(VexecKernelCall *kc) \
+{ \
+	const ArithInfo *info = kc->call->extra; \
+	ARITH_INPUTS(ATYPE, BTYPE); \
+	RTYPE *out = kc->result->values; \
+	int			i; \
+ \
+	for (i = 0; i < n; i++) \
+	{ \
+		RTYPE		x = a[i & amask]; \
+		RTYPE		y = b ? b[i & bmask] : 0; \
+		RTYPE		r; \
+ \
+		switch (info->op) \
+		{ \
+			case AO_ADD: \
+				r = x + y; \
+				if (unlikely(isinf(r)) && !isinf(x) && !isinf(y)) \
+					vexec_fail(kc, i); \
+				break; \
+			case AO_SUB: \
+				r = x - y; \
+				if (unlikely(isinf(r)) && !isinf(x) && !isinf(y)) \
+					vexec_fail(kc, i); \
+				break; \
+			case AO_MUL: \
+				r = x * y; \
+				if ((unlikely(isinf(r)) && !isinf(x) && !isinf(y)) || \
+					(unlikely(r == 0.0) && x != 0.0 && y != 0.0)) \
+					vexec_fail(kc, i); \
+				break; \
+			case AO_DIV: \
+				if (unlikely(y == 0.0) && !isnan(x)) \
+				{ \
+					vexec_fail(kc, i); \
+					r = 0; \
+					break; \
+				} \
+				r = x / y; \
+				if ((unlikely(isinf(r)) && !isinf(x)) || \
+					(unlikely(r == 0.0) && x != 0.0 && !isinf(y))) \
+					vexec_fail(kc, i); \
+				break; \
+			default:			/* AO_NEG */ \
+				r = -x; \
+				break; \
+		} \
+		out[i] = r; \
+	} \
 }
 
-/* float4: float4_pl() and its kind's, in float4 */
-static void
-float4_arith(VexecKernelCall *kc)
-{
-	const ArithInfo *info = kc->call->extra;
-	int			n = kc->nrows;
-	float4	   *a = load_float4(kc, kc->args[0]);
-	float4	   *b = kc->call->nargs > 1 ? load_float4(kc, kc->args[1]) : NULL;
-	float4	   *out = kc->result->values;
-	int			i;
+DEFINE_FLOAT_ARITH(float4_arith, float4, float4, float4)
+DEFINE_FLOAT_ARITH(float4_float4_arith, float4, float4, float8)
+DEFINE_FLOAT_ARITH(float4_float8_arith, float4, float8, float8)
+DEFINE_FLOAT_ARITH(float8_float4_arith, float8, float4, float8)
+DEFINE_FLOAT_ARITH(float8_float8_arith, float8, float8, float8)
 
-	for (i = 0; i < n; i++)
-	{
-		float4		x = a[i];
-		float4		y = b ? b[i] : 0;
-		float4		r;
+static const VexecKernelFn float8_arith_fns[2][2] = {
+	{float4_float4_arith, float4_float8_arith},
+	{float8_float4_arith, float8_float8_arith},
+};
 
-		switch (info->op)
-		{
-			case AO_ADD:
-				r = x + y;
-				if (unlikely(isinf(r)) && !isinf(x) && !isinf(y))
-					vexec_fail(kc, i);
-				break;
-			case AO_SUB:
-				r = x - y;
-				if (unlikely(isinf(r)) && !isinf(x) && !isinf(y))
-					vexec_fail(kc, i);
-				break;
-			case AO_MUL:
-				r = x * y;
-				if ((unlikely(isinf(r)) && !isinf(x) && !isinf(y)) ||
-					(unlikely(r == 0.0f) && x != 0.0f && y != 0.0f))
-					vexec_fail(kc, i);
-				break;
-			case AO_DIV:
-				if (unlikely(y == 0.0f) && !isnan(x))
-				{
-					vexec_fail(kc, i);
-					r = 0;
-					break;
-				}
-				r = x / y;
-				if ((unlikely(isinf(r)) && !isinf(x)) ||
-					(unlikely(r == 0.0f) && x != 0.0f && !isinf(y)))
-					vexec_fail(kc, i);
-				break;
-			default:			/* AO_NEG */
-				r = -x;
-				break;
-		}
-		out[i] = r;
-	}
+/* Integer-to-float casts read each original width directly too. */
+#define DEFINE_INT_TO_FLOAT(NAME, ATYPE) \
+static void \
+NAME(VexecKernelCall *kc) \
+{ \
+	const ArithInfo *info = kc->call->extra; \
+	const ATYPE *a = kc->args[0]->values; \
+	int mask = kc->args[0]->encoding == VEXEC_CONST ? 0 : -1; \
+ \
+	if (info->outwidth == 8) \
+		for (int i = 0; i < kc->nrows; i++) \
+			((float8 *) kc->result->values)[i] = (float8) a[i & mask]; \
+	else \
+		for (int i = 0; i < kc->nrows; i++) \
+			((float4 *) kc->result->values)[i] = (float4) a[i & mask]; \
 }
 
-/* int2/4/8 to float4/8: the C conversion, as i4tod() and its kind's */
-static void
-int_to_float(VexecKernelCall *kc)
-{
-	const ArithInfo *info = kc->call->extra;
-	int64	   *a = load_int(kc, kc->args[0]);
-	int			i;
+DEFINE_INT_TO_FLOAT(int2_to_float, int16)
+DEFINE_INT_TO_FLOAT(int4_to_float, int32)
+DEFINE_INT_TO_FLOAT(int8_to_float, int64)
 
-	if (info->outwidth == 8)
-		for (i = 0; i < kc->nrows; i++)
-			((float8 *) kc->result->values)[i] = (float8) a[i];
-	else
-		for (i = 0; i < kc->nrows; i++)
-			((float4 *) kc->result->values)[i] = (float4) a[i];
-}
+static const VexecKernelFn int_to_float_fns[3] = {
+	int2_to_float, int4_to_float, int8_to_float
+};
 
 /* float4/8 to int2/4/8: rint(), then the integer's range (dtoi4, ftoi4) */
 static void
@@ -438,16 +352,28 @@ arith_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 	switch (info->kind)
 	{
 		case AK_INT:
-			v->fn = int_arith;
+			{
+				int a = args[0]->shape.width == 2 ? 0 : args[0]->shape.width == 4 ? 1 : 2;
+				int b = kc->nargs > 1 ?
+					(args[1]->shape.width == 2 ? 0 : args[1]->shape.width == 4 ? 1 : 2) : a;
+
+				v->fn = int_arith_fns[a][b];
+			}
 			break;
 		case AK_FLOAT4:
 			v->fn = float4_arith;
 			break;
 		case AK_FLOAT8:
-			v->fn = float8_arith;
+			{
+				int a = args[0]->shape.width == 4 ? 0 : 1;
+				int b = kc->nargs > 1 ? (args[1]->shape.width == 4 ? 0 : 1) : a;
+
+				v->fn = float8_arith_fns[a][b];
+			}
 			break;
 		case AK_INT_TO_FLOAT:
-			v->fn = int_to_float;
+			v->fn = int_to_float_fns[args[0]->shape.width == 2 ? 0 :
+										 args[0]->shape.width == 4 ? 1 : 2];
 			break;
 		case AK_FLOAT_TO_INT:
 			v->fn = float_to_int;
