@@ -5,6 +5,7 @@
 
 #include "access/transam.h"
 #include "catalog/pg_type_d.h"
+#include "utils/lsyscache.h"
 #include "common/hashfn.h"
 #include "port/pg_bitutils.h"
 #include "executor/executor.h"
@@ -305,7 +306,8 @@ typedef struct FrameCache
 	int			startoff,
 				endoff;
 	int			budget;
-	bool		streaming;
+	WindowAggState *owner;
+	AttrNumber	range_key;
 	int64		length;
 	int64		first;
 	int			count;
@@ -338,6 +340,30 @@ constant_offset(Node *expr, int *offset)
 	return false;
 }
 
+/* Only speculate with core numeric in_range functions whose nonnegative
+ * offsets cannot raise errors for values in later, possibly unrequested rows. */
+static bool
+numeric_offset(Node *expr, Oid func)
+{
+	Const *c;
+
+	if (!expr)
+		return true;
+	if (!IsA(expr, Const) || !OidIsValid(func) || func >= FirstNormalObjectId)
+		return false;
+	c = (Const *) expr;
+	if (c->constisnull)
+		return false;
+	switch (c->consttype)
+	{
+		case INT2OID: return DatumGetInt16(c->constvalue) >= 0;
+		case INT4OID: return DatumGetInt32(c->constvalue) >= 0;
+		case INT8OID: return DatumGetInt64(c->constvalue) >= 0;
+		case FLOAT8OID: return DatumGetFloat8(c->constvalue) >= 0;
+		default: return false;
+	}
+}
+
 static bool
 frame_cache_init(FunctionCallInfo fcinfo, FrameCache *cache)
 {
@@ -367,32 +393,26 @@ frame_cache_init(FunctionCallInfo fcinfo, FrameCache *cache)
 		if (plan->ordOperators[i] >= FirstNormalObjectId)
 			return false;
 	cache->options = plan->frameOptions;
-	if (((cache->options & FRAMEOPTION_RANGE) && (plan->startOffset || plan->endOffset)) ||
-		!constant_offset(plan->startOffset, &cache->startoff) ||
-		!constant_offset(plan->endOffset, &cache->endoff))
+	cache->owner = find.owner;
+	if ((cache->options & FRAMEOPTION_RANGE) && (plan->startOffset || plan->endOffset))
+	{
+		Oid type;
+
+		if (plan->ordNumCols != 1 ||
+			!numeric_offset(plan->startOffset, plan->startInRangeFunc) ||
+			!numeric_offset(plan->endOffset, plan->endInRangeFunc))
+			return false;
+		cache->range_key = plan->ordColIdx[0];
+		type = TupleDescAttr(find.owner->temp_slot_1->tts_tupleDescriptor, cache->range_key-1)->atttypid;
+		if (type != INT2OID && type != INT4OID && type != INT8OID &&
+			type != FLOAT4OID && type != FLOAT8OID)
+			return false;
+	}
+	else if (!constant_offset(plan->startOffset, &cache->startoff) ||
+			 !constant_offset(plan->endOffset, &cache->endoff))
 		return false;
 	cache->budget = vexec_batch_rows;
-	cache->streaming = (cache->options & FRAMEOPTION_ROWS) &&
-		!(cache->options & (FRAMEOPTION_START_UNBOUNDED_PRECEDING | FRAMEOPTION_END_UNBOUNDED_FOLLOWING |
-							FRAMEOPTION_EXCLUDE_GROUP | FRAMEOPTION_EXCLUDE_TIES)) &&
-		(int64) cache->startoff + cache->endoff < cache->budget;
-	if (cache->streaming)
-		cache->length = PG_INT64_MAX;
-	else
-	{
-		bool		isnull,
-					isout;
-
-		/*
-		 * Probe at most one batch before deciding to use ordinary frames.
-		 * Avoid forcing a whole large partition into the WindowAgg spool.
-		 */
-		WinGetFuncArgInPartition(PG_WINDOW_OBJECT(), 0, cache->budget, WINDOW_SEEK_CURRENT,
-								 false, &isnull, &isout);
-		if (!isout)
-			return false;
-		cache->length = WinGetPartitionRowCount(PG_WINDOW_OBJECT());
-	}
+	cache->length = PG_INT64_MAX;
 	cache->memory = AllocSetContextCreate(GetMemoryChunkContext(cache), "vexec window outputs",
 										  ALLOCSET_DEFAULT_SIZES);
 	return true;
@@ -414,11 +434,54 @@ clamped(int64 i, int count)
 	return (int) Max(0, Min(i, count));
 }
 
+/* Find the first key on or beyond the frame head, or strictly past
+ * the frame tail. NULL peer ordering is independent of direction. */
+static int
+range_boundary(FrameCache *cache, const NullableDatum *keys, int row, int n, bool head)
+{
+	WindowAggState *ws = cache->owner;
+	bool sub = (cache->options & (head ? FRAMEOPTION_START_OFFSET_PRECEDING :
+										FRAMEOPTION_END_OFFSET_PRECEDING)) != 0;
+	bool less = !head;
+	int lo = 0, hi = n;
+
+	if (!ws->inRangeAsc)
+	{
+		sub = !sub;
+		less = !less;
+	}
+	while (lo < hi)
+	{
+		int mid = lo + (hi-lo)/2;
+		bool reached;
+
+		if (keys[mid].isnull || keys[row].isnull)
+		{
+			if (keys[mid].isnull == keys[row].isnull)
+				reached = head;
+			else
+				reached = keys[row].isnull == ws->inRangeNullsFirst;
+		}
+		else
+		{
+			bool in_range = DatumGetBool(FunctionCall5Coll(head ? &ws->startInRangeFunc : &ws->endInRangeFunc,
+				ws->inRangeColl, keys[mid].value, keys[row].value,
+				head ? ws->startOffsetValue : ws->endOffsetValue, BoolGetDatum(sub), BoolGetDatum(less)));
+			reached = head ? in_range : !in_range;
+		}
+		if (reached)
+			hi = mid;
+		else
+			lo = mid+1;
+	}
+	return lo;
+}
+
 /* For ROWS, units are rows. For RANGE CURRENT ROW and GROUPS they are
  * peer groups and bounds[] converts an exclusive unit offset to a row. */
-static void
+static bool
 make_frame(FrameCache *cache, VexecWindowFrame *frame, int row, int n,
-		   int group, int ngroups, const int *bounds)
+		   int group, int ngroups, const int *bounds, const NullableDatum *keys, bool more)
 {
 	int			f = cache->options;
 	bool		rows = (f & FRAMEOPTION_ROWS) != 0;
@@ -434,6 +497,14 @@ make_frame(FrameCache *cache, VexecWindowFrame *frame, int row, int n,
 		start = bounds[start];
 		end = bounds[end];
 	}
+	if (keys && (f & (FRAMEOPTION_START_OFFSET_FOLLOWING | FRAMEOPTION_START_OFFSET_PRECEDING)))
+		start = range_boundary(cache, keys, row, n, true);
+	if (keys && (f & (FRAMEOPTION_END_OFFSET_FOLLOWING | FRAMEOPTION_END_OFFSET_PRECEDING)))
+		end = range_boundary(cache, keys, row, n, false);
+	/* The final peer group might continue in the next chunk. A clipped
+	 * exclusive end at n cannot prove that the frame ends here. */
+	if (more && end == n)
+		return false;
 	frame->row = row;
 	if (f & FRAMEOPTION_EXCLUDE_CURRENT_ROW)
 	{
@@ -449,9 +520,10 @@ make_frame(FrameCache *cache, VexecWindowFrame *frame, int row, int n,
 	}
 	else
 		add_span(frame, start, end);
+	return true;
 }
 
-static void
+static bool
 evaluate_chunk(FunctionCallInfo fcinfo, FrameCache *cache, VexecWindowEvaluate evaluate, int64 current)
 {
 	WindowObject win = PG_WINDOW_OBJECT();
@@ -465,6 +537,7 @@ evaluate_chunk(FunctionCallInfo fcinfo, FrameCache *cache, VexecWindowEvaluate e
 	int			ngroups = 0,
 				group = 0;
 	int		   *bounds;
+	NullableDatum *keys;
 	VexecWindowFrame *frames;
 	VexecType  *types[FUNC_MAX_ARGS];
 	VexecVec   *cols[FUNC_MAX_ARGS];
@@ -478,10 +551,20 @@ evaluate_chunk(FunctionCallInfo fcinfo, FrameCache *cache, VexecWindowEvaluate e
 
 	MemoryContextReset(cache->memory);
 	old = MemoryContextSwitchTo(cache->memory);
-	if (cache->streaming)
-		base = (f & FRAMEOPTION_START_OFFSET_PRECEDING) ? Max(INT64CONST(0), current - cache->startoff) : current;
+	if (current > 0)
+	{
+		bool null, out;
+		WinGetFuncArgInFrame(win, 0, 0, WINDOW_SEEK_HEAD, false, &null, &out);
+		base = Min(current, cache->owner->frameheadpos);
+	}
+	if (current-base >= budget)
+	{
+		MemoryContextSwitchTo(old);
+		return false;
+	}
 	start = (int) (current - base);
 	n = (int) Min(cache->length - base, budget);
+	keys = cache->range_key ? palloc_array(NullableDatum, n) : NULL;
 	bounds = palloc_array(int, n + 1);
 	for (int i = 0; i < PG_NARGS(); i++)
 	{
@@ -513,6 +596,13 @@ evaluate_chunk(FunctionCallInfo fcinfo, FrameCache *cache, VexecWindowEvaluate e
 			cache->length = base + n;
 			break;
 		}
+		if (keys)
+		{
+			/* The last partition fetch evaluated a simple Var/Const against
+			 * this slot. The sort key need not be a function argument. */
+			TupleTableSlot *slot = cache->owner->ss.ps.ps_ExprContext->ecxt_outertuple;
+			keys[i].value = slot_getattr(slot, cache->range_key, &keys[i].isnull);
+		}
 		if (peers && (i == 0 || !WinRowsArePeers(win, base + i - 1, base + i)))
 			bounds[ngroups++] = i;
 		vexec_batch_add_values(input, values, nulls);
@@ -520,9 +610,13 @@ evaluate_chunk(FunctionCallInfo fcinfo, FrameCache *cache, VexecWindowEvaluate e
 	bounds[ngroups] = n;
 	cache->first = current;
 	cache->count = n - start;
-	if (base + n < cache->length && (f & FRAMEOPTION_END_OFFSET_FOLLOWING))
-		cache->count -= cache->endoff;
-	Assert(cache->count > 0);
+	if (n == budget && base+n < cache->length)
+	{
+		bool null, out;
+		WinGetFuncArgInPartition(win, 0, n-start, WINDOW_SEEK_CURRENT, false, &null, &out);
+		if (out)
+			cache->length = base+n;
+	}
 	frames = palloc0_array(VexecWindowFrame, cache->count);
 	for (int i = 0; i < cache->count; i++)
 	{
@@ -530,7 +624,16 @@ evaluate_chunk(FunctionCallInfo fcinfo, FrameCache *cache, VexecWindowEvaluate e
 
 		while (group + 1 < ngroups && row >= bounds[group + 1])
 			group++;
-		make_frame(cache, &frames[i], row, n, group, ngroups, bounds);
+		if (!make_frame(cache, &frames[i], row, n, group, ngroups, bounds, keys, base+n < cache->length))
+		{
+			cache->count = i;
+			break;
+		}
+	}
+	if (!cache->count)
+	{
+		MemoryContextSwitchTo(old);
+		return false;
 	}
 	for (int i = 0; i < PG_NARGS(); i++)
 	{
@@ -553,6 +656,7 @@ evaluate_chunk(FunctionCallInfo fcinfo, FrameCache *cache, VexecWindowEvaluate e
 	vexec_batch_free(input);
 	WinSetMarkPosition(win, base);
 	MemoryContextSwitchTo(old);
+	return true;
 }
 
 static bool
@@ -577,7 +681,14 @@ evaluate_frames(FunctionCallInfo fcinfo, VexecWindowEvaluate evaluate, Datum *re
 		return false;
 	row = WinGetCurrentPosition(win);
 	if (!cache->count || row < cache->first || row >= cache->first + cache->count)
-		evaluate_chunk(fcinfo, cache, evaluate, row);
+	{
+		if (!evaluate_chunk(fcinfo, cache, evaluate, row))
+		{
+			cache->eligible = false;
+			MemoryContextReset(cache->memory);
+			return false;
+		}
+	}
 	*result = vexec_vec_datum(cache->output, &cache->output->cols[0],
 							  (int) (row - cache->first), &fcinfo->isnull);
 	return true;

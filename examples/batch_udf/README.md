@@ -346,10 +346,13 @@ bit-count transition on distinct values. With a CUDA build, run
 `psql -f native/check_windows.sql` to compare both the grouped and window
 results against PostgreSQL for the two devices and layouts.
 
-The multi-output path handles short partitions and bounded `ROWS` frames
-in overlapping batches. It requires plain input columns or constants above
-a blocking PostgreSQL Sort. Value-offset `RANGE` and larger peer-based
-frames use PostgreSQL's frame API. The ordered frame visitor uses PostgreSQL
+The multi-output path evaluates overlapping batches for ROWS, GROUPS and
+RANGE, including integer and floating-point sort keys with constant numeric
+offsets. The order column can differ from the function arguments. Each
+batch ends before the first output whose complete frame would cross its
+right edge. Frames larger than the batch budget and other range operator
+families use PostgreSQL's frame API. Lookahead requires plain arguments or
+constants above a blocking PostgreSQL Sort. The ordered frame visitor uses PostgreSQL
 tuplesort and can spill. Input from WindowAgg is materialized into host
 columns in the selected PostgreSQL or Arrow layout. A native handler can
 consume those buffers directly. [Public window API](../../include/vexec_window.h)

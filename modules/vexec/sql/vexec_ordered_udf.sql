@@ -137,9 +137,18 @@ BEGIN
              OR orderedvals IS DISTINCT FROM (SELECT array_agg(DISTINCT v ORDER BY v) FROM unnest(vals) v)',keys,w)
         INTO wrong;
       IF wrong <> 0 THEN RAISE EXCEPTION 'wrong frames for % in %',w,fmt; END IF;
-      IF w NOT LIKE 'RANGE BETWEEN 2%' AND frame_calls()-calls <> 11 THEN
+      IF frame_calls()-calls <> 11 THEN
         RAISE EXCEPTION 'expected one multi-output call per partition: %, %',w,frame_calls()-calls;
       END IF;
+    END LOOP;
+    FOREACH w IN ARRAY ARRAY['RANGE BETWEEN 7 PRECEDING AND 4 FOLLOWING EXCLUDE TIES',
+                              'GROUPS BETWEEN 2 PRECEDING AND 3 FOLLOWING EXCLUDE GROUP'] LOOP
+      calls := frame_calls();
+      EXECUTE format('SELECT count(*) FROM (SELECT frame_size(y) OVER win a, count(*) OVER win b
+        FROM numbers WHERE i<=3545 WINDOW win AS (ORDER BY (CASE WHEN i%%17=0 THEN NULL ELSE i/4 END)
+        DESC NULLS FIRST %s)) s WHERE a<>b',w) INTO wrong;
+      IF wrong<>0 OR frame_calls()-calls NOT BETWEEN 2 AND 20 THEN
+        RAISE EXCEPTION 'large partition %: % mismatches, % calls',w,wrong,frame_calls()-calls; END IF;
     END LOOP;
     -- One partition wider than a batch. Frames overlap chunk boundaries.
     calls := frame_calls();
