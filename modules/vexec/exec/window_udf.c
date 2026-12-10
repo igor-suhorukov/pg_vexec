@@ -130,8 +130,8 @@ frame_sort(const VexecWindowSpec *spec, TupleDesc desc, ExprState **equal)
 									work_mem, NULL, TUPLESORT_NONE) : NULL;
 }
 
-static void
-visit_frame(FunctionCallInfo fcinfo, const VexecWindowSpec *spec,
+void
+vexec_visit_window_args(FunctionCallInfo fcinfo, int first, int filter, const VexecWindowSpec *spec,
 			VexecWindowConsume consume, void *state)
 {
 	WindowObject win = PG_WINDOW_OBJECT();
@@ -145,10 +145,11 @@ visit_frame(FunctionCallInfo fcinfo, const VexecWindowSpec *spec,
 	MemoryContext work,
 				row;
 	bool		isout = false;
+	int			nargs = PG_NARGS() - first;
 
 	if (!WindowObjectIsValid(win) || !fn || !IsA(fn, WindowFunc) || !spec || !consume ||
 		(spec->norder && !spec->order) ||
-		spec->nvalues < 1 || spec->nvalues > PG_NARGS() ||
+		spec->nvalues < 1 || spec->nvalues > nargs ||
 		spec->norder < 0 || spec->norder > FUNC_MAX_ARGS)
 		elog(ERROR, "invalid vector window call");
 	WinCheckAndInitializeNullTreatment(win, false, fcinfo);
@@ -161,10 +162,10 @@ visit_frame(FunctionCallInfo fcinfo, const VexecWindowSpec *spec,
 	reader.consume = consume;
 	reader.state = state;
 	reader.layout = vexec_layout_config();
-	desc = CreateTemplateTupleDesc(PG_NARGS());
-	for (int i = 0; i < PG_NARGS(); i++)
+	desc = CreateTemplateTupleDesc(nargs);
+	for (int i = 0; i < nargs; i++)
 	{
-		Node	   *arg = list_nth(fn->args, i);
+		Node	   *arg = list_nth(fn->args, first + i);
 
 		TupleDescInitEntry(desc, i + 1, NULL, exprType(arg), exprTypmod(arg), 0);
 		TupleDescInitEntryCollation(desc, i + 1, exprCollation(arg));
@@ -183,11 +184,22 @@ visit_frame(FunctionCallInfo fcinfo, const VexecWindowSpec *spec,
 							errmsg("window frame exceeds the PostgreSQL window API offset range")));
 		MemoryContextSwitchTo(row);
 		ExecClearTuple(input);
-		for (int i = 0; i < PG_NARGS(); i++)
+		if (filter >= 0)
+		{
+			bool null;
+			Datum pass = WinGetFuncArgInFrame(win, filter, (int) r, WINDOW_SEEK_HEAD, r == 0, &null, &isout);
+			if (isout || null || !DatumGetBool(pass))
+			{
+				MemoryContextSwitchTo(work);
+				MemoryContextReset(row);
+				continue;
+			}
+		}
+		for (int i = 0; i < nargs; i++)
 		{
 			Form_pg_attribute att = TupleDescAttr(desc, i);
-			Datum		value = WinGetFuncArgInFrame(win, i, (int) r, WINDOW_SEEK_HEAD,
-													 r == 0 && i == 0, &input->tts_isnull[i], &isout);
+			Datum		value = WinGetFuncArgInFrame(win, first + i, (int) r, WINDOW_SEEK_HEAD,
+													 filter < 0 && r == 0 && i == 0, &input->tts_isnull[i], &isout);
 
 			if (isout)
 				break;
@@ -246,6 +258,13 @@ visit_frame(FunctionCallInfo fcinfo, const VexecWindowSpec *spec,
 	MemoryContextDelete(work);
 }
 
+static void
+visit_frame(FunctionCallInfo fcinfo, const VexecWindowSpec *spec,
+			VexecWindowConsume consume, void *state)
+{
+	vexec_visit_window_args(fcinfo, 0, -1, spec, consume, state);
+}
+
 typedef struct FindWindow
 {
 	WindowFunc *fn;
@@ -268,6 +287,14 @@ find_window(PlanState *ps, FindWindow *find)
 		}
 	}
 	return planstate_tree_walker(ps, find_window, find);
+}
+
+WindowAggState *
+vexec_window_owner(FunctionCallInfo fcinfo)
+{
+	PlanState *root = vexec_running_plan();
+	FindWindow find = {(WindowFunc *) fcinfo->flinfo->fn_expr, NULL};
+	return root && find_window(root, &find) ? find.owner : NULL;
 }
 
 typedef struct FrameCache

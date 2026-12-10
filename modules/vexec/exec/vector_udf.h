@@ -5,6 +5,10 @@
 #include "batch/batch.h"
 #include "vexec_vector.h"
 #include "vexec_table.h"
+#include "vexec_window.h"
+
+extern struct WindowAggState *vexec_window_owner(FunctionCallInfo fcinfo);
+extern void vexec_visit_window_args(FunctionCallInfo, int first, int filter, const VexecWindowSpec *, VexecWindowConsume, void *);
 
 extern const VexecTableOps *vexec_table_bind(Oid fn);
 extern void vexec_table_install(void);

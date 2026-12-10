@@ -453,3 +453,27 @@ ordered-set contract puts ordering in the aggregate implementation.
 VecAgg evaluates direct arguments such as a percentile or hypothetical
 row once per group for the final function. Constants, parameters and
 direct expressions over plain grouping columns are supported.
+
+### Aggregate-local ordering in a window on PostgreSQL 19
+
+`vexec.window_aggregate` applies an existing aggregate to each PostgreSQL
+frame. Supply a typed NULL for the result type, the aggregate's
+`regprocedure`, a DISTINCT flag, sort keys, a FILTER predicate, and the
+aggregate's input arguments. Extra arguments can serve as sort keys.
+Positive one-based key positions sort ascending with NULLs last and
+negative positions sort descending with NULLs first. With DISTINCT, order
+keys must refer to aggregate inputs. An empty key array keeps frame order.
+
+```sql
+SELECT i,
+       vexec.window_aggregate(NULL::bigint, 'sum(integer)', true,
+                              '{}', x > 0, x) OVER w AS distinct_sum,
+       vexec.window_aggregate(NULL::integer[], 'array_agg(anynonarray)', false,
+                              '{-2}', true, x, priority) OVER w AS by_priority
+FROM readings
+WINDOW w AS (ORDER BY i ROWS BETWEEN 6 PRECEDING AND CURRENT ROW);
+```
+
+The server's window executor determines membership, including peers and
+EXCLUDE. The reducer applies FILTER before evaluating input expressions.
+Registered native or SQL batch transitions receive the resulting rows.
