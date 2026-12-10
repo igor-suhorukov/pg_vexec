@@ -5,6 +5,9 @@ PG_CONFIG ?= pg_config
 ifneq ($(wildcard $(shell $(PG_CONFIG) --includedir-server)/extension/vexec/vexec_vector.h),)
 OBJS += vector_bits.o
 endif
+ifneq ($(wildcard $(shell $(PG_CONFIG) --includedir-server)/extension/vexec/vexec_window.h),)
+PG_CPPFLAGS += -DHAVE_VEXEC_WINDOW
+endif
 NVCC ?= nvcc
 NVCCFLAGS ?=
 

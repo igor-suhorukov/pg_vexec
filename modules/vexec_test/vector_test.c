@@ -2,10 +2,13 @@
 /* Direct UDF ABI fixtures. No vexec executor structures are used here. */
 #include "postgres.h"
 #include "fmgr.h"
+#include "catalog/pg_type_d.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "varatt.h"
 
 #include "vexec_vector.h"
+#include "vexec_window.h"
 #include "batch/arrow_abi.h"
 
 PG_FUNCTION_INFO_V1(vexec_test_vector_tag);
@@ -243,3 +246,81 @@ static const VexecVectorOps internal_sums = {VEXEC_VECTOR_ABI_V1, sizeof(VexecVe
 VEXEC_VECTOR_FUNCTION(vexec_test_vector_tag, tags)
 VEXEC_VECTOR_FUNCTION(vexec_test_vector_roll, rolls)
 VEXEC_VECTOR_FUNCTION(vexec_test_agg_child_trans, internal_sums)
+
+/* External consumer of the public window interface. Compare its frames to
+ * count(*) OVER ... and expose the number of multi-output invocations. */
+static int	frame_calls;
+PG_FUNCTION_INFO_V1(vexec_test_frame_size);
+PG_FUNCTION_INFO_V1(vexec_test_frame_calls);
+
+static void
+frame_sizes(const VexecVectorBatch *input, const VexecWindowFrame *frames,
+			int count, VexecVectorOutput *out)
+{
+	frame_calls++;
+	for (int i = 0; i < count; i++)
+	{
+		int64		size = 0;
+
+		for (int j = 0; j < frames[i].nspans; j++)
+			size += frames[i].spans[j].end - frames[i].spans[j].start;
+		((int64 *) out->values)[i] = size;
+		vexec_vector_valid(out, i);
+	}
+}
+
+static void
+count_frame_rows(const VexecWindowBatch *batch, void *state)
+{
+	*((int64 *) state) += batch->input.count;
+}
+
+Datum
+vexec_test_frame_size(PG_FUNCTION_ARGS)
+{
+	const VexecWindowSpec spec = {1, false, 0, NULL};
+	Datum			result;
+	int64			rows = 0;
+
+	if (vexec_window_evaluate(fcinfo, frame_sizes, &result))
+		return result;
+	vexec_window_visit(fcinfo, &spec, count_frame_rows, &rows);
+	PG_RETURN_INT64(rows);
+}
+
+Datum
+vexec_test_frame_calls(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_INT32(frame_calls);
+}
+
+
+static void
+collect_pairs(const VexecWindowBatch *frame, void *state)
+{
+	ArrayBuildState **array = state;
+
+	for (int i = 0; i < frame->input.count; i++)
+		for (int arg = 0; arg < 2; arg++)
+		{
+			bool		isnull;
+			Datum		value = frame->datum(frame, arg, i, &isnull);
+
+			*array = accumArrayResult(*array, value, isnull, INT4OID, CurrentMemoryContext);
+		}
+}
+
+PG_FUNCTION_INFO_V1(vexec_test_frame_pairs);
+
+Datum
+vexec_test_frame_pairs(PG_FUNCTION_ARGS)
+{
+	const VexecWindowOrder order[] = {{1, true, true}, {0, false, false}};
+	const VexecWindowSpec spec = {2, true, 2, order};
+	ArrayBuildState *array = NULL;
+
+	vexec_window_visit(fcinfo, &spec, collect_pairs, &array);
+	if (!array)
+		PG_RETURN_NULL();
+	return makeArrayResult(array, CurrentMemoryContext);
+}

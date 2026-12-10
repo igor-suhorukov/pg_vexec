@@ -6,6 +6,9 @@
 #include "utils/guc.h"
 #include "extension/vexec/vexec_vector.h"
 #include "vector_bits.h"
+#ifdef HAVE_VEXEC_WINDOW
+#include "extension/vexec/vexec_window.h"
+#endif
 
 PG_FUNCTION_INFO_V1(vector_bit_count);
 PG_FUNCTION_INFO_V1(vector_bit_step);
@@ -132,3 +135,45 @@ static const VexecVectorOps totals = {VEXEC_VECTOR_ABI_V1, sizeof(VexecVectorOps
 
 VEXEC_VECTOR_FUNCTION(vector_bit_count, counts)
 VEXEC_VECTOR_FUNCTION(vector_bit_step, totals)
+
+#ifdef HAVE_VEXEC_WINDOW
+/* Reuse the same strict CPU/CUDA transition on each distinct frame batch.
+ * The frame visitor supplies the values in order, including a single NULL. */
+static void
+sum_distinct_frame(const VexecWindowBatch *frame, void *state)
+{
+	VexecVectorBatch batch = frame->input;
+	VexecVectorGroups group = {.count = 1, .states = state};
+	int		   *rows = NULL;
+
+	if (batch.args[0].column.validity || batch.args[0].row_index)
+	{
+		rows = palloc_array(int, batch.count);
+		batch.rows = rows;
+		batch.count = 0;
+		for (int i = 0; i < frame->input.count; i++)
+		{
+			int			row = vexec_vector_row(&frame->input, i);
+
+			if (vexec_vector_slot(&batch.args[0], row) >= 0)
+				rows[batch.count++] = row;
+		}
+	}
+	if (batch.count)
+		sum_column(&batch, &group);
+	if (rows)
+		pfree(rows);
+}
+
+PG_FUNCTION_INFO_V1(vector_bit_distinct_window);
+
+Datum
+vector_bit_distinct_window(PG_FUNCTION_ARGS)
+{
+	const VexecWindowSpec spec = {1, true, 0, NULL};
+	NullableDatum state = {.value = Int64GetDatum(0)};
+
+	vexec_window_visit(fcinfo, &spec, sum_distinct_frame, &state);
+	return state.value;
+}
+#endif

@@ -72,6 +72,8 @@
 #include "optimizer/restrictinfo.h"
 #include "optimizer/tlist.h"
 #include "parser/parse_agg.h"
+#include "parser/parse_clause.h"
+#include "parser/parse_oper.h"
 #include "parser/parsetree.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
@@ -87,6 +89,13 @@
 #include "plan/plan.h"
 #include "source/source.h"
 
+typedef enum AggInputOrder
+{
+	AGG_INPUT_UNORDERED,
+	AGG_INPUT_SOURCE_ORDER,
+	AGG_INPUT_PREPARED
+} AggInputOrder;
+
 /* What a VecAgg path keeps for its plan: custom_private. */
 typedef struct AggPathInfo
 {
@@ -101,8 +110,7 @@ typedef struct AggPathInfo
 									 * aggregate's input is a count of the
 									 * distinct values a participant was
 									 * dealt, which it combines as count's */
-	bool		sorted_input;	/* VC4: the input a serial VecScan whose
-								 * source's order the keys are a prefix of */
+	AggInputOrder sorted_input;
 	bool		device;			/* V8b: the device's strategy priced cheaper,
 								 * or forced */
 	bool		units;			/* V8e: and the device reads its input's units */
@@ -1205,7 +1213,7 @@ agg_path(PlannerInfo *root, RelOptInfo *rel, Path *input, PathTarget *target,
 	cp->custom_paths = list_make1(input);
 	cp->custom_private = list_make4(makeInteger(info->distinct_ref),
 									makeInteger(info->distinct_combine ? 1 : 0),
-									makeInteger(info->sorted_input ? 1 : 0),
+									makeInteger(info->sorted_input),
 									makeInteger(info->device ? 1 : 0));
 	cp->custom_private = list_concat(list_make5(makeInteger(info->strategy), makeInteger(info->split),
 												makeFloat(psprintf("%.1f", info->numgroups)),
@@ -3334,6 +3342,127 @@ sorted_input_path(PlannerInfo *root, RelOptInfo *input_rel, Path *input, List *g
 }
 
 /*
+ * One input order can serve an ordered transition directly. PostgreSQL's
+ * Sort (or an ordered index) spans all input batches and spills at work_mem.
+ * Unique consumes the entire distinct tuple, including the group keys. Keep
+ * FILTER as a final boolean key so a rejected duplicate cannot hide a
+ * passing row and a group with no passing rows still reaches finalization.
+ */
+static bool
+ordered_udf_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
+				 VexecPlanState *ps, VexecAlt *alt, AggScan *as, List *groupclause,
+				 List *having, double numgroups)
+{
+	AggPathInfo info = {0};
+	AggClauseCosts costs = {0};
+	VexecCost	cost;
+	List	   *groupkeys,
+			   *keys,
+			   *sortlist;
+	List	   *args;
+	Path	   *input = input_rel->cheapest_total_path;
+	Path	   *path,
+			   *ordered;
+	PathTarget *target;
+	Aggref	   *agg,
+			   *ordinary;
+	ListCell   *lc;
+
+	if (list_length(as->aggrefs) != 1 || as->extras || root->parse->groupingSets ||
+		!grouping_is_sortable(groupclause) || !grouping_is_hashable(groupclause) ||
+		(root->parse->groupClause && !groupclause) || (groupclause && !vexec_enable_sorted_agg))
+		return false;
+	agg = linitial_node(Aggref, as->aggrefs);
+	if ((!agg->aggdistinct && !agg->aggorder) || agg->agglevelsup ||
+		agg->aggkind != AGGKIND_NORMAL || agg->aggvariadic || agg->aggdirectargs ||
+		contain_mutable_functions((Node *) agg->args) ||
+		contain_mutable_functions((Node *) agg->aggfilter) ||
+		contain_subplans((Node *) agg->args) || contain_subplans((Node *) agg->aggfilter))
+		return false;
+	if (vexec_expr_may_raise((Node *) agg->args) ||
+		vexec_expr_may_raise((Node *) agg->aggfilter))
+		return false;
+	ordinary = copyObject(agg);
+	ordinary->aggorder = ordinary->aggdistinct = NIL;
+	if (!vexec_agg_batch_bind(ordinary, AGGSPLIT_SIMPLE, NULL, NULL))
+		return false;
+
+	args = copyObject(agg->args);
+	sortlist = list_copy(agg->aggdistinct ? agg->aggdistinct : agg->aggorder);
+	target = copy_pathtarget(input->pathtarget);
+	foreach(lc, sortlist)
+	{
+		SortGroupClause *key = lfirst(lc);
+		Expr	   *expr = (Expr *) get_sortgroupclause_expr(key, args);
+
+		if (key->sortop >= FirstNormalObjectId || key->eqop >= FirstNormalObjectId)
+			return false;
+		add_new_column_to_pathtarget(target, expr);
+	}
+	if (agg->aggdistinct && agg->aggfilter)
+	{
+		SortGroupClause *key = makeNode(SortGroupClause);
+		TargetEntry *tle = makeTargetEntry(agg->aggfilter, list_length(args) + 1, NULL, true);
+
+		args = lappend(args, tle);
+		key->tleSortGroupRef = assignSortGroupRef(tle, args);
+		get_sort_group_operators(BOOLOID, true, true, false,
+								 &key->sortop, &key->eqop, NULL, NULL);
+		sortlist = lappend(sortlist, key);
+		add_new_column_to_pathtarget(target, agg->aggfilter);
+	}
+	groupkeys = list_copy_head(root->group_pathkeys, root->num_groupby_pathkeys);
+	keys = make_pathkeys_for_sortclauses(root, sortlist, args);
+	if (groupkeys)
+		keys = append_pathkeys(list_copy(groupkeys), keys);
+	ordered = get_cheapest_path_for_pathkeys(input_rel->pathlist, keys, NULL, TOTAL_COST, false);
+	if (!equal(target->exprs, input->pathtarget->exprs))
+	{
+		set_pathtarget_cost_width(root, target);
+		input = (Path *) create_projection_path(root, input_rel, input, target);
+	}
+	if (!pathkeys_contained_in(keys, input->pathkeys))
+		input = (Path *) create_sort_path(root, input_rel, input, keys, -1);
+	if (ordered && ordered != input)
+	{
+		if (!equal(target->exprs, ordered->pathtarget->exprs))
+		{
+			set_pathtarget_cost_width(root, target);
+			ordered = (Path *) create_projection_path(root, input_rel, ordered, target);
+		}
+		if (compare_path_costs(ordered, input, TOTAL_COST) < 0)
+			input = ordered;
+	}
+	if (agg->aggdistinct)
+		input = (Path *) create_unique_path(root, input_rel, input, list_length(keys), input->rows);
+	info.strategy = groupclause ? AGG_SORTED : AGG_PLAIN;
+	info.sorted_input = AGG_INPUT_PREPARED;
+	info.split = AGGSPLIT_SIMPLE;
+	info.groupclause = groupclause;
+	info.having = having;
+	info.numgroups = numgroups;
+	get_agg_clause_costs(root, info.split, &costs);
+	path = (Path *) create_agg_path(root, rel, input, rel->reltarget, info.strategy,
+									info.split, groupclause, having, &costs, numgroups);
+	vexec_cost_agg(root, path, input, vexec_is_vector_path(input), list_length(groupclause),
+				   0, 1, numgroups, &cost);
+	cost.startup = Max(cost.startup, input->startup_cost);
+	cost.total = Max(cost.total, cost.startup);
+	vexec_alt_costed(ps, alt, &cost, agg->aggdistinct ? "ordered distinct inputs to a batch transition" :
+					 "ordered inputs to a batch transition");
+	if (ps->mode == VEXEC_MODE_EXPLAIN)
+		return true;
+	path = agg_path(root, rel, input, rel->reltarget, &info, &cost);
+	path->pathkeys = groupkeys;
+	if (ps->mode == VEXEC_MODE_FORCE)
+		rel->pathlist = NIL;
+	add_path(rel, path);
+	ps->sorts_built = true;
+	ps->npossible++;
+	return true;
+}
+
+/*
  * VecAgg's alternatives for an aggregation (§3.3.3): recorded for EXPLAIN,
  * and in auto and force mode added.
  */
@@ -3398,6 +3527,9 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 	else if ((refusal = agg_refusal(root, groupclause, output_rel->reltarget, having,
 									input->pathtarget, &as)) != NULL)
 	{
+		if (as.aggrefs && (add || ps->mode == VEXEC_MODE_EXPLAIN) &&
+			ordered_udf_path(root, input_rel, output_rel, ps, alt, &as, groupclause, having, numgroups))
+			return;
 		/* a DISTINCT aggregate, and nothing else in the way: H3 */
 		if (as.distinct != NIL && as.refusal == NULL)
 		{
@@ -3608,7 +3740,7 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 			/* the savings are the rows', not the start's: the first group closes after a few */
 			scost.startup = sinput->startup_cost + vexec_batch_setup_cost;
 			scost.total = Max(scost.total, scost.startup);
-			sinfo.sorted_input = true;
+			sinfo.sorted_input = AGG_INPUT_SOURCE_ORDER;
 			newpaths = lappend(newpaths, agg_path(root, output_rel, sinput, output_rel->reltarget,
 												  &sinfo, &scost));
 		}
@@ -3985,7 +4117,7 @@ plan_vecagg(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 	Index		distinct_ref = list_length(priv) > 5 ? intVal(list_nth(priv, 5)) : 0;
 	bool		bitmap = list_length(priv) > 11 && boolVal(list_nth(priv, 11));
 	bool		distinct_combine = list_length(priv) > 6 && intVal(list_nth(priv, 6)) != 0;
-	bool		sorted_input = list_length(priv) > 7 && intVal(list_nth(priv, 7)) != 0;
+	AggInputOrder sorted_input = list_length(priv) > 7 ? intVal(list_nth(priv, 7)) : AGG_INPUT_UNORDERED;
 	bool		device = list_length(priv) > 8 && intVal(list_nth(priv, 8)) != 0;
 	bool		whole = list_length(priv) > 9 && intVal(list_nth(priv, 9)) != 0;
 	PathTarget *target = best_path->path.pathtarget;
@@ -4000,7 +4132,7 @@ plan_vecagg(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 	plan.strategy = intVal(linitial(priv));
 	plan.split = intVal(lsecond(priv));
 	plan.numgroups = floatVal(lthird(priv));
-	plan.sorted_input = sorted_input;
+	plan.sorted_input = sorted_input != AGG_INPUT_UNORDERED;
 	plan.bitmap_range = list_length(priv) > 12 ? list_nth(priv, 12) : NIL;
 	plan.device = device;
 	plan.group_bytes = list_length(priv) > 10 ? floatVal(list_nth(priv, 10)) : 0;
@@ -4075,6 +4207,22 @@ plan_vecagg(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 		{
 			Aggref	   *a = exec_aggref(aggref, plan.split, child->targetlist, bitmap);
 
+			if (sorted_input == AGG_INPUT_PREPARED)
+			{
+				List	   *actual = NIL;
+				ListCell   *ac;
+
+				foreach(ac, a->args)
+				{
+					TargetEntry *tle = lfirst(ac);
+
+					if (!tle->resjunk)
+						actual = lappend(actual, tle);
+				}
+				a->args = actual;
+				a->aggorder = a->aggdistinct = NIL;
+				a->aggpresorted = false;
+			}
 			if (distinct_combine && a->aggdistinct != NIL)
 			{
 				/*

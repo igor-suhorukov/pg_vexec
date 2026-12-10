@@ -32,6 +32,7 @@
 #include "utils/plancache.h"
 
 #include "vexec.h"
+#include "exec/vector_udf.h"
 #include "egress/egress.h"
 #include "exec/exec.h"
 #include "plan/plan.h"
@@ -290,6 +291,7 @@ _PG_init(void)
 
 	vexec_source_registry_install();
 	vexec_kernel_packs_install();
+	vexec_window_install();
 	vexec_exec_install();
 	/* the groups VecAgg's tables reached, in shared memory (C6) */
 	vexec_aggsize_install();
@@ -769,7 +771,7 @@ define_settings(void)
 							 &vexec_condcache_planning, true,
 							 PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.enable_window",
-							 "Enables vector hashed window aggregation, which only ORCA plans.",
+							 "Enables batched native window functions and ORCA vector hashed window aggregation.",
 							 NULL, &vexec_enable_window, true,
 							 PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.enable_append",

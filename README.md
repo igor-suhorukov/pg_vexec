@@ -156,6 +156,12 @@ and the state and row membership of each participating group. Both forms
 avoid packing input columns into SQL arrays. The native bit-count example
 implements both forms on CPU and CUDA. [Direct vector functions](examples/batch_udf/README.md#direct-vector-functions)
 
+vexec 1.4 accepts aggregate-local `DISTINCT` and `ORDER BY` for batch and
+native aggregate transitions. A C `WINDOW` function can consume ordered,
+deduplicated frame batches or compute several results in one call.
+`vexec.count_distinct` and `vexec.array_agg_by` expose both uses in SQL.
+[Ordered aggregates and windows](examples/batch_udf/README.md#ordered-aggregates-and-windows)
+
 ## Stream embeddings to ML frameworks
 
 Use SQL to select features and stream the results to a training or inference

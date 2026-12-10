@@ -39,8 +39,16 @@
 #include "vexec.h"
 #include "egress/egress.h"
 #include "exec/exec.h"
+#include "exec/vector_udf.h"
 
 static ExecutorRun_hook_type prev_executor_run = NULL;
+static QueryDesc *running_query;
+
+PlanState *
+vexec_running_plan(void)
+{
+	return running_query ? running_query->planstate : NULL;
+}
 
 /*
  * The result's columns in the top node's output, junk left out: the
@@ -87,7 +95,7 @@ runs_batches(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 }
 
 static void
-vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
+run_query(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
 	EState	   *estate;
 	PlanState  *ps;
@@ -151,6 +159,25 @@ vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 	if (queryDesc->query_instr)
 		InstrStop(queryDesc->query_instr);
 	MemoryContextSwitchTo(old);
+}
+
+/* A WINDOW entry point can look up its public WindowAgg plan. Nested SPI
+ * and error unwinding must restore the caller's query. */
+static void
+vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
+{
+	QueryDesc  *saved = running_query;
+
+	running_query = queryDesc;
+	PG_TRY();
+	{
+		run_query(queryDesc, direction, count);
+	}
+	PG_FINALLY();
+	{
+		running_query = saved;
+	}
+	PG_END_TRY();
 }
 
 void

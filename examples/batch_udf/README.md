@@ -152,10 +152,9 @@ SELECT i%3, dot_product(i,2) FILTER (WHERE i>10) FROM samples GROUP BY 1;
   `STYPE`. `EXPLAIN (ANALYZE, VERBOSE)` shows `Batch SFUNC Calls` and
   `Batch SFUNC Rows` on the VecAgg node that invokes the reducer.
 - The batch interface takes one or more scalar input columns. Array
-  inputs, variadic calls, aggregate-local `ORDER BY` or `DISTINCT`,
-  ordered-set aggregates and moving-window execution use their ordinary
+  inputs, variadic calls and ordered-set aggregates use their ordinary
   PostgreSQL definitions. Queries with lazy input expressions can also
-  use the scalar transition.
+  use the scalar transition. See below for ordered aggregates and windows in vexec 1.4.
 
 ### Native transition functions
 
@@ -272,6 +271,89 @@ and [CPU/CUDA example](native/vector_bits.c)
 With the CUDA example installed, `psql -f native/check_vectors.sql` compares
 both functions against PostgreSQL for both formats and devices, including a
 sparse selection and interleaved groups.
+
+## Ordered aggregates and windows
+
+With vexec 1.4, existing batch and direct-vector transition definitions
+accept PostgreSQL's aggregate call syntax. For the native bit-count example:
+
+```sql
+SELECT sensor_id, bit_total_vector(DISTINCT flags ORDER BY flags DESC)
+       FILTER (WHERE valid)
+FROM events
+GROUP BY sensor_id;
+```
+
+PostgreSQL orders the input across batch boundaries, using an ordered index
+when economical or a sort that can spill under `work_mem`. For `DISTINCT`,
+a Unique node compares the full argument tuple within each group. VecAgg
+feeds the resulting rows to the existing transition. The plan preserves
+`FILTER`, NULL ordering, collations and groups with no qualifying rows.
+`EXPLAIN (ANALYZE, VERBOSE)` shows the order source and the transition call
+count. This path handles a single ordered aggregate with safe input
+expressions. Queries with independent aggregate orders, ordered-set
+aggregates and expressions requiring PostgreSQL's evaluation order continue
+to use the server's aggregate executor.
+
+PostgreSQL 19 rejects `agg(DISTINCT x) OVER (...)` and
+`agg(x ORDER BY y) OVER (...)` during parse analysis. vexec supplies
+ordinary SQL-callable window functions for these cases. In this example
+`ts, event_id` determine which events belong to the frame. The returned
+payloads are ordered by priority ascending with NULL priorities last.
+Add a tie-breaker in a native handler's order spec when tied priorities
+need a deterministic order.
+
+```sql
+SELECT sensor_id, event_id,
+       vexec.count_distinct(flags) OVER w AS distinct_flags,
+       vexec.array_agg_by(payload, priority) OVER w AS payloads_by_priority,
+       vexec.array_agg_distinct(flags) OVER w AS sorted_flags
+FROM events
+WINDOW w AS (PARTITION BY sensor_id ORDER BY ts, event_id
+             ROWS BETWEEN 20 PRECEDING AND CURRENT ROW);
+```
+
+`count_distinct` skips NULLs and returns zero for an empty frame.
+`array_agg_distinct` keeps one NULL and orders values ascending, NULLs last.
+Both array functions return SQL NULL for an empty frame. PostgreSQL
+determines partition membership, peer groups and the window ordering.
+
+### Native window UDFs
+
+Declare the entry point with `CREATE FUNCTION ... LANGUAGE C WINDOW` and
+include `extension/vexec/vexec_window.h`. Two callbacks are available:
+
+- `vexec_window_visit` hands a reducer successive column batches from
+  the current frame. Set `nvalues` to the number of leading value arguments.
+  Supply an ordered list of zero-based SQL argument positions with direction
+  and NULL placement. Set `distinct` to compare tuples of the value
+  arguments using their PostgreSQL equality operators and collations.
+  As for a PostgreSQL DISTINCT aggregate, sort keys must then be value
+  arguments. The reducer owns its state. The executor owns the borrowed
+  columns until each callback returns.
+- `vexec_window_evaluate` hands a pure, total kernel one input batch,
+  the row spans of multiple output frames, and an output vector. It returns
+  true when it has produced the current SQL result. On false, call
+  `vexec_window_visit` or use PostgreSQL's ordinary window API. The bundled
+  integer distinct count maintains occurrence counts as rows enter and
+  leave, including exclusions. The same callback ABI permits a synchronous
+  device kernel that manages its own transfers.
+
+The native example also declares `bit_total_distinct_window(integer)`.
+Load `native/window_functions.sql` after `native/vector_functions.sql`.
+This window function uses the frame visitor and reuses the CPU/CUDA
+bit-count transition on distinct values. With a CUDA build, run
+`psql -f native/check_windows.sql` to compare both the grouped and window
+results against PostgreSQL for the two devices and layouts.
+
+The multi-output path handles short partitions and bounded `ROWS` frames
+in overlapping batches. It requires plain input columns or constants above
+a blocking PostgreSQL Sort. Value-offset `RANGE` and larger peer-based
+frames use PostgreSQL's frame API. The ordered frame visitor uses PostgreSQL
+tuplesort and can spill. Input from WindowAgg is materialized into host
+columns in the selected PostgreSQL or Arrow layout. A native handler can
+consume those buffers directly. [Public window API](../../include/vexec_window.h)
+and [external C window function](../../modules/vexec_test/vector_test.c)
 
 ## In-database ML inference
 

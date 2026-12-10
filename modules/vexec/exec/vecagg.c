@@ -699,6 +699,7 @@ struct VexecAggState
 	 * their groups, and their states' as AggCheckCallContext gives it.
 	 * The groups a batch closes wait in `made` to be handed up.
 	 */
+	bool		sorted_required; /* ordered transition over planner-proven group order */
 	bool		sorted_planned;
 	bool		sorted_decided;
 	bool		sorted;
@@ -2729,8 +2730,8 @@ sorted_decide(VexecAggState *s)
 	EState	   *estate = s->node.css.ss.ps.state;
 
 	s->sorted_decided = true;
-	s->sorted = s->sorted_planned && vexec_enable_sorted_agg && s->topn == 0 && s->topk == 0 &&
-		s->ndeal == 0 && !s->may_freeze && !s->hashes_from_child && sorted_input_holds(s);
+	s->sorted = s->sorted_required || (s->sorted_planned && vexec_enable_sorted_agg && s->topn == 0 && s->topk == 0 &&
+		s->ndeal == 0 && !s->may_freeze && !s->hashes_from_child && sorted_input_holds(s));
 	if (!s->sorted)
 	{
 		table_reset(s);
@@ -9242,7 +9243,8 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 	vexec_node_begin(node, estate);
 	node->fetch = agg_fetch;
 	vexec_agg_plan_decode(cscan, &plan);
-	s->strategy = plan.strategy;
+	s->sorted_required = plan.strategy == AGG_SORTED;
+	s->strategy = s->sorted_required ? AGG_HASHED : plan.strategy;
 	s->split = plan.split;
 	s->numgroups = plan.numgroups;
 	s->group_bytes = plan.group_bytes;
@@ -9250,7 +9252,7 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 	s->dev_planned = plan.device;
 	s->whole_cols = plan.whole_cols;
 	/* VC4: in the keys' order, or hashed, decided at the first group asked for */
-	s->sorted_planned = plan.sorted_input && plan.strategy == AGG_HASHED && plan.keycols != NIL;
+	s->sorted_planned = plan.sorted_input && s->strategy == AGG_HASHED && plan.keycols != NIL;
 	s->sorted_decided = !s->sorted_planned;
 
 	/* the child: its batches where it hands them up, else its rows */
@@ -9886,7 +9888,7 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			if (s->trans[i].bitmap_disk_groups)
 				ExplainPropertyInteger("Distinct Bitmaps Spilled", NULL, s->trans[i].bitmap_disk_groups, es);
 	if (s->sorted_planned)
-		ExplainPropertyText("Group Order", "the scan's", es);
+		ExplainPropertyText("Group Order", s->sorted_required ? "planner sort keys" : "the scan's", es);
 	if (s->sorted_planned && es->analyze && node->ran && s->sorted_decided)
 		ExplainPropertyText("Groups In Order", s->sorted ? "yes" : "no: hashed", es);
 	if (es->verbose)
