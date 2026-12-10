@@ -466,7 +466,7 @@ struct VexecAggState
 	bool		array_decided;	/* for the current table */
 	bool		array_mode;
 	char	  **slots;
-	int64	   *counts;			/* unfiltered count(*) indexed by its single integer key */
+	int64	   *counts;			/* unfiltered count(*) indexed by bounded integer keys */
 	char	   *count_group;	/* reusable output record for counts */
 	int64		count_slots_used;	/* peak counter array length, for EXPLAIN */
 	int64	   *alo;			/* per key: its range */
@@ -3811,7 +3811,7 @@ count_array_begin(VexecAggState *s)
 {
 	int64		slots;
 
-	if (!s->array_ok || !s->group_ranges || s->nkeys != 1 || s->nextra ||
+	if (!s->array_ok || !s->group_ranges || s->nextra ||
 		s->split != AGGSPLIT_SIMPLE || s->ntrans != 1 || s->topk || s->dev ||
 		s->trans[0].kind != VEXEC_AGG_COUNT_STAR || s->trans[0].filter >= 0)
 		return;
@@ -3826,6 +3826,105 @@ count_array_begin(VexecAggState *s)
 	(void) table_memory(s);
 }
 
+/* Mixed-radix indices give a composite group one contiguous counter, with
+ * a NULL position in every dimension. Bounds come from enforced quals. */
+static pg_noinline void
+count_array_multi_batch(VexecAggState *s, int nlist, bool any_redo)
+{
+	VexecNode  *node = &s->node;
+	int			batched = nlist;
+	const VexecVec *cols[INDEX_MAX_KEYS];
+	bool		flat[INDEX_MAX_KEYS];
+
+	for (int k = 0; k < s->nkeys; k++)
+	{
+		cols[k] = &node->in->cols[s->keys[k].col];
+		flat[k] = run_key_kind(&s->keys[k], cols[k]) == RUN_KEY_INT;
+	}
+	if (!any_redo && s->nkeys == 2 && flat[0] && flat[1] &&
+		s->keys[0].typlen == 4 && s->keys[1].typlen == 4)
+	{
+		const int32 *a = cols[0]->values;
+		const int32 *b = cols[1]->values;
+		int64 lo_a = s->alo[0];
+		int64 lo_b = s->alo[1];
+		int64 width_a = s->awidth[0];
+		int64 width_b = s->awidth[1];
+
+		for (int j = 0; j < nlist; j++)
+		{
+			int row = s->rows[j];
+			bool null_a = vexec_vec_isnull(cols[0], row);
+			bool null_b = vexec_vec_isnull(cols[1], row);
+			int64 x = null_a ? 0 : (int64) a[row] - lo_a + 1;
+			int64 y = null_b ? 0 : (int64) b[row] - lo_b + 1;
+			int64 index;
+
+			if (unlikely((!null_a && x <= 0) || x >= width_a ||
+						 (!null_b && y <= 0) || y >= width_b))
+				elog(ERROR, "group key outside its enforced integer bounds");
+			index = x * width_b + y;
+			if (!s->counts[index])
+			{
+				s->ngroups++;
+				s->total_groups++;
+			}
+			vexec_aggtrans_count_run(&s->counts[index], 1);
+		}
+		s->rows_batched += nlist;
+		CHECK_FOR_INTERRUPTS();
+		ResetExprContext(s->tmpcontext);
+		return;
+	}
+	for (int j = 0; j < nlist; j++)
+	{
+		int			row = s->rows[j];
+		int64		index = 0;
+		TupleTableSlot *slot = NULL;
+
+		if (any_redo && node->child_redo && vexec_bit(node->child_redo, row))
+		{
+			slot = vexec_resolve_row(node->vec_child, row);
+			batched--;
+			if (!slot)
+				continue;
+			node->loaded_row = -1;
+			s->rows_by_postgres++;
+		}
+		for (int k = 0; k < s->nkeys; k++)
+		{
+			const VexecAggKeyCol *key = &s->keys[k];
+			const VexecVec *v = cols[k];
+			bool		isnull;
+			Datum		d;
+			int64		part;
+
+			if (slot)
+				d = slot_getattr(slot, key->col + 1, &isnull);
+			else if (flat[k])
+			{
+				isnull = vexec_vec_isnull(v, row);
+				d = isnull ? 0 : vkey_value(v, row);
+			}
+			else
+				d = vexec_vec_datum(node->work, v, row, &isnull);
+			part = array_key_index(s, k, isnull, d);
+			if (unlikely(part < 0))
+				elog(ERROR, "group key outside its enforced integer bounds");
+			index = index * s->awidth[k] + part;
+		}
+		if (!s->counts[index])
+		{
+			s->ngroups++;
+			s->total_groups++;
+		}
+		vexec_aggtrans_count_run(&s->counts[index], 1);
+	}
+	s->rows_batched += batched;
+	CHECK_FOR_INTERRUPTS();
+	ResetExprContext(s->tmpcontext);
+}
+
 static void
 count_array_batch(VexecAggState *s, int nlist, bool any_redo)
 {
@@ -3835,6 +3934,11 @@ count_array_batch(VexecAggState *s, int nlist, bool any_redo)
 	bool		flat = run_key_kind(k, v) == RUN_KEY_INT;
 	int			batched = nlist;
 
+	if (s->nkeys > 1)
+	{
+		count_array_multi_batch(s, nlist, any_redo);
+		return;
+	}
 	for (int j = 0; j < nlist; j++)
 	{
 		int			row = s->rows[j];
@@ -8220,6 +8324,42 @@ top_exec(VexecAggState *s)
 	return ExecStoreMinimalTuple(s->top[s->topnext++].tup, s->topslot, false);
 }
 
+/* Reconstruct composite counter keys only while producing groups. Keep
+ * this output path separate from the ordinary hash table's iteration. */
+static pg_noinline char *
+count_array_multi_next(VexecAggState *s)
+{
+	while (s->next_made < s->nslots)
+	{
+		int64 i = s->next_made++;
+		int64 index = i;
+		char *g = s->count_group;
+
+		if (!s->counts[i])
+			continue;
+		for (int k = s->nkeys - 1; k >= 0; k--)
+		{
+			int64 part = index % s->awidth[k];
+			VexecAggProbe *probe = &s->probe_slot[k];
+
+			index /= s->awidth[k];
+			probe->isnull = group_keynulls(s, g)[k] = (part == 0);
+			if (part)
+			{
+				Datum d = key_datum(&s->keys[k], (Datum) (s->alo[k] + (part - 1)));
+
+				group_keys(s, g)[k] = d;
+				probe->value = key_bits(d, s->keys[k].typlen);
+			}
+		}
+		*(uint32 *) g = s->packed_int4 ? pair_probe_hash(s, s->probe_slot) :
+			probes_hash(s->keys, s->probe_slot, s->nkeys);
+		*(int64 *) group_state(s, g, &s->trans[0]) = s->counts[i];
+		return g;
+	}
+	return NULL;
+}
+
 /*
  * The next group of the table, or NULL once every one is out: in the order
  * they were made (X9, above), the ones a few places on fetched ahead.
@@ -8240,6 +8380,8 @@ next_group(VexecAggState *s)
 		return dev_stream_next(s);
 	if (s->counts)
 	{
+		if (s->nkeys > 1)
+			return count_array_multi_next(s);
 		while (s->next_made < s->nslots)
 		{
 			int64		i = s->next_made++;
@@ -8251,7 +8393,7 @@ next_group(VexecAggState *s)
 			p.isnull = group_keynulls(s, g)[0] = (i == 0);
 			if (i)
 			{
-				Datum		d = key_datum(&s->keys[0], (Datum) (s->alo[0] + (i - 1)));
+				Datum d = key_datum(&s->keys[0], (Datum) (s->alo[0] + (i - 1)));
 
 				group_keys(s, g)[0] = d;
 				p.value = key_bits(d, s->keys[0].typlen);

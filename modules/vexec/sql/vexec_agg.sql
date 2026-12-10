@@ -1178,7 +1178,7 @@ BEGIN
   EXECUTE 'CREATE TEMP TABLE bounded_ref AS ' || q;
   SET LOCAL vexec.mode=force;
   EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) ' || q INTO p;
-  IF NOT jsonb_path_exists(p, '$.**."Group Table" ? (@ == "array of 81 slots")') THEN
+  IF NOT jsonb_path_exists(p, '$.**."Group Count Array" ? (@ == 81)') THEN
     RAISE EXCEPTION 'expected a bounded multi-key array'; END IF;
   EXECUTE 'CREATE TEMP TABLE bounded_got AS ' || q;
   IF EXISTS ((TABLE bounded_got EXCEPT ALL TABLE bounded_ref) UNION ALL
