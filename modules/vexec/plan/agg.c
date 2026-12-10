@@ -2650,13 +2650,23 @@ integer_key_range(RelOptInfo *rel, Expr *key, int maxwidth, int64 *lower, int *w
 }
 
 static List *
-int4_distinct_range(RelOptInfo *rel, const Aggref *agg)
+int4_distinct_range(RelOptInfo *rel, const Aggref *agg, double groups)
 {
 	int64		lo;
 	int			width;
+	double		room = floor((double) get_hash_memory_limit() / Max(groups, 1.0));
+	uint64		maxwidth;
+
+	/* Reserve the same per-group overhead as bitmap_distinct_paths(). The
+	 * serialized state needs a varlena header too. Keep nvalues+7 within int
+	 * for the executor's byte count, including near the int4 endpoints. */
+	if (room <= 128)
+		return NIL;
+	room = Min(room - 128, (double) (MaxAllocSize - VARHDRSZ));
+	maxwidth = Min((uint64) room * 8, (uint64) PG_INT32_MAX - 7);
 
 	if (!integer_key_range(rel, linitial_node(TargetEntry, agg->args)->expr,
-						   VEXEC_INT2_BITMAP_BYTES * 8, &lo, &width))
+							   (int) maxwidth, &lo, &width))
 		return NIL;
 	return list_make2_int((int32) lo, width);
 }
@@ -2711,8 +2721,22 @@ bitmap_distinct_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 		distinct = Min(distinct, input->rows / Max(groups, 1.0));
 		bytes = distinct <= VEXEC_INT2_INLINE_VALUES ? sizeof(uint16) * VEXEC_INT2_INLINE_VALUES : VEXEC_INT2_BITMAP_BYTES;
 	}
-	else if (vexec_integer_distinct(d, INT4OID) && (range = int4_distinct_range(input_rel, d)) != NIL)
+	else if (vexec_integer_distinct(d, INT4OID) && (range = int4_distinct_range(input_rel, d, groups)) != NIL)
+	{
 		bytes = (lsecond_int(range) + 7) / 8;
+		if (bytes > VEXEC_INT2_BITMAP_BYTES)
+		{
+			double distinct = estimate_num_groups(root,
+				list_make1(linitial_node(TargetEntry, d->args)->expr), input->rows, NULL, NULL);
+
+			/* Bounds are proved by predicates, never statistics. Statistics
+			 * only choose the representation: don't allocate a large dense
+			 * set where the estimated sparse hash states fit in less space. */
+			distinct = Max(1.0, Min(distinct, input->rows) / Max(groups, 1.0));
+			if (bytes > distinct * 128)
+				return NIL;
+		}
+	}
 	else
 		return NIL;
 	if (groups * (bytes + 128) > get_hash_memory_limit())
