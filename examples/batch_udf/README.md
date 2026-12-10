@@ -152,9 +152,9 @@ SELECT i%3, dot_product(i,2) FILTER (WHERE i>10) FROM samples GROUP BY 1;
   `STYPE`. `EXPLAIN (ANALYZE, VERBOSE)` shows `Batch SFUNC Calls` and
   `Batch SFUNC Rows` on the VecAgg node that invokes the reducer.
 - The batch interface takes one or more scalar input columns. Array
-  inputs, variadic calls and ordered-set aggregates use their ordinary
-  PostgreSQL definitions. Queries with lazy input expressions can also
-  use the scalar transition. See below for ordered aggregates and windows in vexec 1.4.
+  inputs and variadic calls use their ordinary PostgreSQL definitions.
+  Queries with lazy input expressions can also use the scalar transition.
+  See the ordered-set and window examples below.
 
 ### Native transition functions
 
@@ -347,11 +347,11 @@ bit-count transition on distinct values. With a CUDA build, run
 results against PostgreSQL for the two devices and layouts.
 
 The multi-output path evaluates overlapping batches for ROWS, GROUPS and
-RANGE, including integer and floating-point sort keys with constant numeric
-offsets. The order column can differ from the function arguments. Each
+RANGE, including calendar intervals, numeric offsets and bound parameters. The order column can differ from the function arguments. Each
 batch ends before the first output whose complete frame would cross its
-right edge. Frames larger than the batch budget and other range operator
-families use PostgreSQL's frame API. Lookahead requires plain arguments or
+right edge. Frames larger than the batch budget and extension-defined range operators
+use PostgreSQL's frame API. Calendar and numeric comparisons that can raise
+a data error are replayed when their output row is requested. Lookahead requires plain arguments or
 constants above a blocking PostgreSQL Sort. The ordered frame visitor uses PostgreSQL
 tuplesort and can spill. Input from WindowAgg is materialized into host
 columns in the selected PostgreSQL or Arrow layout. A native handler can

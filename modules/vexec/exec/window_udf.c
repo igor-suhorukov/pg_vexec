@@ -4,6 +4,8 @@
 #include "postgres.h"
 
 #include "access/transam.h"
+#include "access/xact.h"
+#include "access/parallel.h"
 #include "catalog/pg_type_d.h"
 #include "utils/lsyscache.h"
 #include "common/hashfn.h"
@@ -20,6 +22,7 @@
 #include "vexec.h"
 #include "vexec_window.h"
 #include "exec/vector_udf.h"
+#include "expr/expr.h"
 
 typedef struct FrameReader
 {
@@ -308,6 +311,9 @@ typedef struct FrameCache
 	int			budget;
 	WindowAggState *owner;
 	AttrNumber	range_key;
+	bool		guard_bounds;
+	bool		key_byval;
+	int16		key_len;
 	int64		length;
 	int64		first;
 	int			count;
@@ -315,41 +321,16 @@ typedef struct FrameCache
 	VexecBatch *output;
 } FrameCache;
 
-/* PostgreSQL already validated nonnegative offsets when the window started.
- * Value-offset RANGE uses the opfamily's in_range function in WindowAgg. */
-static bool
-constant_offset(Node *expr, int *offset)
-{
-	if (!expr)
-		return true;
-	if (IsA(expr, Const))
-	{
-		Const	   *c = (Const *) expr;
-
-		if (!c->constisnull && c->consttype == INT8OID)
-		{
-			int64		n = DatumGetInt64(c->constvalue);
-
-			if (n >= 0 && n <= PG_INT32_MAX)
-			{
-				*offset = n;
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
 /* Only speculate with core numeric in_range functions whose nonnegative
  * offsets cannot raise errors for values in later, possibly unrequested rows. */
 static bool
-numeric_offset(Node *expr, Oid func)
+numeric_offset(Node *expr)
 {
 	Const *c;
 
 	if (!expr)
 		return true;
-	if (!IsA(expr, Const) || !OidIsValid(func) || func >= FirstNormalObjectId)
+	if (!IsA(expr, Const))
 		return false;
 	c = (Const *) expr;
 	if (c->constisnull)
@@ -396,21 +377,32 @@ frame_cache_init(FunctionCallInfo fcinfo, FrameCache *cache)
 	cache->owner = find.owner;
 	if ((cache->options & FRAMEOPTION_RANGE) && (plan->startOffset || plan->endOffset))
 	{
-		Oid type;
+		Form_pg_attribute key;
 
+		/* Opfamily callbacks installed by extensions may have side effects. */
 		if (plan->ordNumCols != 1 ||
-			!numeric_offset(plan->startOffset, plan->startInRangeFunc) ||
-			!numeric_offset(plan->endOffset, plan->endInRangeFunc))
+			(plan->startOffset && (plan->startInRangeFunc >= FirstNormalObjectId ||
+									FmgrHookIsNeeded(plan->startInRangeFunc))) ||
+			(plan->endOffset && (plan->endInRangeFunc >= FirstNormalObjectId ||
+									FmgrHookIsNeeded(plan->endInRangeFunc))))
 			return false;
 		cache->range_key = plan->ordColIdx[0];
-		type = TupleDescAttr(find.owner->temp_slot_1->tts_tupleDescriptor, cache->range_key-1)->atttypid;
-		if (type != INT2OID && type != INT4OID && type != INT8OID &&
-			type != FLOAT4OID && type != FLOAT8OID)
+		key = TupleDescAttr(find.owner->temp_slot_1->tts_tupleDescriptor, cache->range_key-1);
+		cache->key_len = key->attlen;
+		cache->key_byval = key->attbyval;
+		cache->guard_bounds = !numeric_offset(plan->startOffset) || !numeric_offset(plan->endOffset);
+		if (cache->guard_bounds && (IsInParallelMode() || IsParallelWorker()))
 			return false;
 	}
-	else if (!constant_offset(plan->startOffset, &cache->startoff) ||
-			 !constant_offset(plan->endOffset, &cache->endoff))
-		return false;
+	else
+	{
+		/* Core has evaluated these offsets, checked their types and rejected
+		 * negatives. A larger offset spans every row in a bounded chunk. */
+		if (plan->startOffset)
+			cache->startoff = Min(DatumGetInt64(find.owner->startOffsetValue), (int64) PG_INT32_MAX);
+		if (plan->endOffset)
+			cache->endoff = Min(DatumGetInt64(find.owner->endOffsetValue), (int64) PG_INT32_MAX);
+	}
 	cache->budget = vexec_batch_rows;
 	cache->length = PG_INT64_MAX;
 	cache->memory = AllocSetContextCreate(GetMemoryChunkContext(cache), "vexec window outputs",
@@ -523,6 +515,38 @@ make_frame(FrameCache *cache, VexecWindowFrame *frame, int row, int n,
 	return true;
 }
 
+typedef struct ChunkBounds
+{
+	FrameCache *cache;
+	VexecWindowFrame *frames;
+	const int *peers;
+	const NullableDatum *keys;
+	int start, nrows, ngroups;
+	bool more;
+} ChunkBounds;
+
+static void
+build_frames(void *opaque)
+{
+	ChunkBounds *chunk = opaque;
+	FrameCache *cache = chunk->cache;
+	int group = 0;
+
+	for (int i = 0; i < cache->count; i++)
+	{
+		int row = chunk->start + i;
+
+		while (group+1 < chunk->ngroups && row >= chunk->peers[group+1])
+			group++;
+		if (!make_frame(cache, &chunk->frames[i], row, chunk->nrows, group, chunk->ngroups,
+						chunk->peers, chunk->keys, chunk->more))
+		{
+			cache->count = i;
+			break;
+		}
+	}
+}
+
 static bool
 evaluate_chunk(FunctionCallInfo fcinfo, FrameCache *cache, VexecWindowEvaluate evaluate, int64 current)
 {
@@ -534,8 +558,8 @@ evaluate_chunk(FunctionCallInfo fcinfo, FrameCache *cache, VexecWindowEvaluate e
 	int64		base = 0;
 	int			n;
 	int			start;
-	int			ngroups = 0,
-				group = 0;
+	int			ngroups = 0;
+	ChunkBounds chunk;
 	int		   *bounds;
 	NullableDatum *keys;
 	VexecWindowFrame *frames;
@@ -602,6 +626,8 @@ evaluate_chunk(FunctionCallInfo fcinfo, FrameCache *cache, VexecWindowEvaluate e
 			 * this slot. The sort key need not be a function argument. */
 			TupleTableSlot *slot = cache->owner->ss.ps.ps_ExprContext->ecxt_outertuple;
 			keys[i].value = slot_getattr(slot, cache->range_key, &keys[i].isnull);
+			if (!keys[i].isnull && !cache->key_byval)
+				keys[i].value = datumCopy(keys[i].value, false, cache->key_len);
 		}
 		if (peers && (i == 0 || !WinRowsArePeers(win, base + i - 1, base + i)))
 			bounds[ngroups++] = i;
@@ -618,18 +644,16 @@ evaluate_chunk(FunctionCallInfo fcinfo, FrameCache *cache, VexecWindowEvaluate e
 			cache->length = base+n;
 	}
 	frames = palloc0_array(VexecWindowFrame, cache->count);
-	for (int i = 0; i < cache->count; i++)
+	chunk = (ChunkBounds) {cache, frames, bounds, keys, start, n, ngroups, base+n < cache->length};
+	if (cache->guard_bounds)
 	{
-		int			row = start + i;
-
-		while (group + 1 < ngroups && row >= bounds[group + 1])
-			group++;
-		if (!make_frame(cache, &frames[i], row, n, group, ngroups, bounds, keys, base+n < cache->length))
-		{
-			cache->count = i;
-			break;
-		}
+		/* Calendar/numeric arithmetic may overflow for a later output.
+		 * Replay on demand through WindowAgg's normal frame API. */
+		if (!vexec_try_batch(build_frames, &chunk))
+			cache->count = 0;
 	}
+	else
+		build_frames(&chunk);
 	if (!cache->count)
 	{
 		MemoryContextSwitchTo(old);

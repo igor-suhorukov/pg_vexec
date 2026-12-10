@@ -150,6 +150,20 @@ BEGIN
       IF wrong<>0 OR frame_calls()-calls NOT BETWEEN 2 AND 20 THEN
         RAISE EXCEPTION 'large partition %: % mismatches, % calls',w,wrong,frame_calls()-calls; END IF;
     END LOOP;
+    calls := frame_calls();
+    SELECT count(*) INTO wrong FROM (SELECT frame_size(y) OVER win a,count(*) OVER win b
+      FROM numbers WHERE i<=3545 WINDOW win AS (ORDER BY date '2024-02-22'+(i/7)
+      RANGE BETWEEN interval '2 days' PRECEDING AND interval '3 days' FOLLOWING EXCLUDE TIES)) s WHERE a<>b;
+    IF wrong<>0 OR frame_calls()-calls NOT BETWEEN 2 AND 20 THEN
+      RAISE EXCEPTION 'calendar RANGE: % mismatches, % calls',wrong,frame_calls()-calls; END IF;
+    SELECT count(*) INTO wrong FROM (SELECT frame_size(y) OVER win a,count(*) OVER win b
+      FROM numbers WHERE i<=3545 WINDOW win AS (ORDER BY (i::numeric / 7) DESC
+      RANGE BETWEEN 1.25 PRECEDING AND 0.75 FOLLOWING)) s WHERE a<>b;
+    IF wrong<>0 THEN RAISE EXCEPTION 'numeric RANGE: % mismatches',wrong; END IF;
+    -- A future timestamp overflows interval addition, but LIMIT asks only for the first frame.
+    SELECT frame_size(x) OVER (ORDER BY ts RANGE BETWEEN CURRENT ROW AND interval '1 month' FOLLOWING)
+      INTO wrong FROM (VALUES (1,timestamp '2000-01-01'), (2,timestamp '294276-12-30')) t(x,ts) LIMIT 1;
+    IF wrong<>1 THEN RAISE EXCEPTION 'speculative calendar frame'; END IF;
     -- One partition wider than a batch. Frames overlap chunk boundaries.
     calls := frame_calls();
     SELECT count(*) INTO wrong FROM (
