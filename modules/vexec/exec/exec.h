@@ -187,6 +187,7 @@ typedef struct VexecSortPlan
 	bool		bound_before_quals;
 	bool		device;			/* V8d: the device's order, planned;
 								 * decided again as the node begins */
+	bool		packed;			/* two proved NOT NULL int4 keys, one private int8 */
 } VexecSortPlan;
 
 /*

@@ -89,6 +89,10 @@
 #include <math.h>
 
 #include "access/sysattr.h"
+#include "access/stratnum.h"
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_constraint.h"
+#include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_type.h"
 #include "miscadmin.h"
 #include "nodes/extensible.h"
@@ -103,12 +107,14 @@
 #include "optimizer/tlist.h"
 #include "parser/parsetree.h"
 #include "utils/lsyscache.h"
+#include "utils/fmgroids.h"
 #include "utils/selfuncs.h"
 #include "utils/spccache.h"
 
 #include "vexec.h"
 #include "exec/device.h"
 #include "exec/exec.h"
+#include "expr/kernel.h"
 #include "plan/plan.h"
 
 static Plan *plan_vecsort(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
@@ -288,6 +294,86 @@ sort_key_exprs(List *pathkeys, PathTarget *target)
 		keys = lappend(keys, key);
 	}
 	return keys;
+}
+
+/* A normalized pair avoids repeatedly deforming secondary integer keys.
+ * First scope: a heap scan's validated NOT NULL int4 columns under an
+ * unbounded window sort. NULL/different operator semantics retain tuplesort's
+ * original keys. The private key is executor data, never a SQL expression. */
+Path *
+vexec_packed_sort_path(PlannerInfo *root, Path *path)
+{
+	SortPath *row;
+	SortPath priced;
+	Path *input;
+	Path *scan;
+	List *keys;
+	ListCell *lc;
+	VexecCost cost;
+	CustomPath *packed;
+	double rows;
+	Cost comparison;
+
+	if (!vexec_enable_sort || vexec_gpu != VEXEC_GPU_OFF || !IsA(path, SortPath) ||
+		list_length(path->pathkeys) != 2 || path->rows < Max(vexec_min_rows, 1024) ||
+		!vexec_kernel_permitted(F_BTINT4CMP) || !vexec_kernel_permitted(F_BTINT4SORTSUPPORT) ||
+		!vexec_kernel_permitted(F_BTINT8CMP) || !vexec_kernel_permitted(F_BTINT8SORTSUPPORT))
+		return NULL;
+	row = (SortPath *) path;
+	input = row->subpath;
+	scan = input;
+	while (IsA(scan, ProjectionPath))
+		scan = ((ProjectionPath *) scan)->subpath;
+	if ((scan->pathtype != T_SeqScan && !vexec_is_scan_path(scan)) ||
+		PATH_REQ_OUTER(input) || list_length(input->pathtarget->exprs) >= MaxTupleAttributeNumber)
+		return NULL;
+	foreach(lc, input->pathtarget->exprs)
+		if (!IsA(lfirst(lc), Var) || !get_typbyval(exprType(lfirst(lc))))
+			return NULL;
+	keys = sort_key_exprs(path->pathkeys, input->pathtarget);
+	if (list_length(keys) != 2)
+		return NULL;
+	foreach(lc, keys)
+	{
+		Var *v = lfirst(lc);
+		PathKey *pk = list_nth(path->pathkeys, foreach_current_index(lc));
+		RangeTblEntry *rte;
+		HeapTuple constraint;
+		Form_pg_constraint con;
+		bool valid;
+
+		if (!IsA(v, Var) || v->vartype != INT4OID || v->varattno <= 0 ||
+			v->varlevelsup || v->varnullingrels || !list_member(input->pathtarget->exprs, v) ||
+			pk->pk_cmptype != COMPARE_LT || pk->pk_opfamily != INTEGER_BTREE_FAM_OID)
+			return NULL;
+		rte = planner_rt_fetch(v->varno, root);
+		if (rte->rtekind != RTE_RELATION || get_rel_relam(rte->relid) != HEAP_TABLE_AM_OID)
+			return NULL;
+		constraint = findNotNullConstraintAttnum(rte->relid, v->varattno);
+		if (!HeapTupleIsValid(constraint))
+			return NULL;
+		con = (Form_pg_constraint) GETSTRUCT(constraint);
+		valid = con->convalidated && con->conenforced;
+		heap_freetuple(constraint);
+		if (!valid)
+			return NULL;
+	}
+
+	/* Price the extra key's width (including external sorting) and one
+	 * encoding operation per row. Comparisons use the configured direct
+	 * operator factor, as other typed kernels do. Keep all original pathkeys. */
+	priced = *row;
+	cost_sort(&priced.path, root, path->pathkeys, input->disabled_nodes,
+			  input->total_cost, input->rows, input->pathtarget->width + sizeof(int64),
+			  0, work_mem, -1);
+	rows = Max(input->rows, 2.0);
+	comparison = 2 * cpu_operator_cost * rows * log2(rows);
+	priced.path.startup_cost += comparison * (vexec_cpu_operator_factor - 1) + cpu_operator_cost * rows;
+	priced.path.total_cost += comparison * (vexec_cpu_operator_factor - 1) + cpu_operator_cost * rows;
+	vexec_cost_sort(root, &priced.path, input, vexec_is_vector_path(input), &cost);
+	packed = (CustomPath *) vecsort_path(path->parent, path->pathtarget, row, &cost, 0, false);
+	packed->custom_private = lappend(packed->custom_private, makeInteger(1));
+	return &packed->path;
 }
 
 /*
@@ -1308,7 +1394,8 @@ plan_vecsort(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 		plan.nullsfirst = lappend_int(plan.nullsfirst, sort->nullsFirst[i] ? 1 : 0);
 	}
 	plan.bound = intVal(linitial(best_path->custom_private));
-	plan.device = sort_device(root, sort, plan.bound);
+	plan.packed = list_length(best_path->custom_private) > 2 && intVal(lthird(best_path->custom_private));
+	plan.device = !plan.packed && sort_device(root, sort, plan.bound);
 
 	/* the scan tuple: the child's row, column by column */
 	foreach(lc, sort->plan.lefttree->targetlist)

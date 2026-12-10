@@ -128,6 +128,7 @@ REGRESS += vexec_lazyexprs
 REGRESS += vexec_arithmetic
 REGRESS += vexec_fused_agg
 REGRESS += vexec_agg_memory
+REGRESS += vexec_packed_sort
 REGRESS += vexec_distinct_budget
 REGRESS += vexec_group_casts
 

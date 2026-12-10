@@ -265,7 +265,7 @@ streamable(WindowAggPath *wp, int *width, List **peer_keys)
 }
 
 void
-vexec_consider_stream_window(RelOptInfo *rel, VexecPlanState *ps)
+vexec_consider_stream_window(PlannerInfo *root, RelOptInfo *rel, VexecPlanState *ps)
 {
 	List	   *paths = NIL;
 	ListCell   *lc;
@@ -276,22 +276,26 @@ vexec_consider_stream_window(RelOptInfo *rel, VexecPlanState *ps)
 	{
 		WindowAggPath *wp = lfirst(lc);
 		CustomPath *p;
+		Path *input;
 		int width;
 		List *peer_keys;
 
 		if (!IsA(wp, WindowAggPath) || !streamable(wp, &width, &peer_keys))
 			continue;
+		input = vexec_packed_sort_path(root, wp->subpath);
+		if (!input)
+			input = wp->subpath;
 		p = makeNode(CustomPath);
 		p->path.pathtype = T_CustomScan;
 		p->path.parent = rel;
 		p->path.pathtarget = wp->path.pathtarget;
 		p->path.rows = wp->path.rows;
 		p->path.pathkeys = wp->path.pathkeys;
-		p->path.disabled_nodes = wp->subpath->disabled_nodes;
-		p->path.startup_cost = wp->subpath->startup_cost;
-		p->path.total_cost = wp->subpath->total_cost + cpu_operator_cost *
+		p->path.disabled_nodes = input->disabled_nodes;
+		p->path.startup_cost = input->startup_cost;
+		p->path.total_cost = input->total_cost + cpu_operator_cost *
 			(1 + list_length(wp->winclause->partitionClause) + list_length(peer_keys)) * wp->path.rows;
-		p->custom_paths = list_make1(wp->subpath);
+		p->custom_paths = list_make1(input);
 		p->custom_private = list_make3(wp->winclause->partitionClause, makeInteger(width), peer_keys);
 		p->methods = &stream_path;
 		paths = lappend(paths, p);
