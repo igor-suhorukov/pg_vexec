@@ -344,7 +344,8 @@ vexec_packed_sort_path(PlannerInfo *root, Path *path)
 
 		if (!IsA(v, Var) || v->vartype != INT4OID || v->varattno <= 0 ||
 			v->varlevelsup || v->varnullingrels || !list_member(input->pathtarget->exprs, v) ||
-			pk->pk_cmptype != COMPARE_LT || pk->pk_opfamily != INTEGER_BTREE_FAM_OID)
+			(pk->pk_cmptype != COMPARE_LT && pk->pk_cmptype != COMPARE_GT) ||
+			pk->pk_opfamily != INTEGER_BTREE_FAM_OID)
 			return NULL;
 		rte = planner_rt_fetch(v->varno, root);
 		if (rte->rtekind != RTE_RELATION || get_rel_relam(rte->relid) != HEAP_TABLE_AM_OID)

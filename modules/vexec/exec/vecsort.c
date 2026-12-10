@@ -125,6 +125,7 @@ typedef struct VexecSortState
 	TupleTableSlot *put_slot;	/* a vector child's row, into the sort */
 	TupleTableSlot *get_slot;	/* a sorted row */
 	bool		packed;
+	uint64		packed_mask;	/* descending components have their bits inverted */
 	TupleDesc	packed_desc;
 	TupleTableSlot *packed_put;
 	TupleTableSlot *packed_get;
@@ -426,6 +427,10 @@ sort_begin(CustomScanState *css, EState *estate, int eflags)
 	{
 		if (list_length(s->plan.keycols) != 2)
 			elog(ERROR, "vexec: a packed sort without two keys");
+		if (get_opcode(linitial_oid(s->plan.operators)) == F_INT4GT)
+			s->packed_mask |= UINT64CONST(0xffffffff00000000);
+		if (get_opcode(lsecond_oid(s->plan.operators)) == F_INT4GT)
+			s->packed_mask |= UINT64CONST(0x00000000ffffffff);
 		s->packed_desc = CreateTemplateTupleDesc(s->desc->natts + 1);
 		TupleDescInitEntry(s->packed_desc, 1, "__vexec_sort_key", INT8OID, -1, 0);
 		for (i = 0; i < s->desc->natts; i++)
@@ -1648,7 +1653,7 @@ sort_put_slot(VexecSortState *s, TupleTableSlot *slot)
 		key = ((uint64) (uint32) DatumGetInt32(slot->tts_values[first]) << 32) |
 			((uint32) DatumGetInt32(slot->tts_values[second]) ^ (uint32) 0x80000000);
 		ExecClearTuple(packed);
-		packed->tts_values[0] = Int64GetDatum((int64) key);
+		packed->tts_values[0] = Int64GetDatum((int64) (key ^ s->packed_mask));
 		packed->tts_isnull[0] = false;
 		memcpy(packed->tts_values + 1, slot->tts_values, sizeof(Datum) * s->desc->natts);
 		memcpy(packed->tts_isnull + 1, slot->tts_isnull, sizeof(bool) * s->desc->natts);

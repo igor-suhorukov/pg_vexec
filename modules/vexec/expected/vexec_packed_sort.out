@@ -7,7 +7,7 @@ INSERT INTO packed_input VALUES
   (-2147483648,2147483647,NULL),(2147483647,2147483647,4);
 ANALYZE packed_input;
 DO $$
-DECLARE fmt text; mem text; q text; p jsonb;
+DECLARE fmt text; mem text; q text; direction text; p jsonb;
 BEGIN
   SET LOCAL max_parallel_workers_per_gather=0;
   FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
@@ -44,6 +44,20 @@ BEGIN
         RAISE EXCEPTION 'packed key was not used: %',p; END IF;
       IF mem='64kB' AND p::text NOT LIKE '%external merge%' THEN
         RAISE EXCEPTION 'external packed sort not exercised: %',p; END IF;
+      FOREACH direction IN ARRAY ARRAY['ASC','DESC'] LOOP
+        q:='SELECT id,k,row_number() OVER (ORDER BY k '||direction||',id DESC) AS n FROM packed_input';
+        SET LOCAL vexec.mode=off;
+        EXECUTE 'CREATE TEMP TABLE packed_ref AS '||q;
+        SET LOCAL vexec.mode=force;
+        EXECUTE 'CREATE TEMP TABLE packed_got AS '||q;
+        IF EXISTS ((TABLE packed_ref EXCEPT ALL TABLE packed_got) UNION ALL
+                   (TABLE packed_got EXCEPT ALL TABLE packed_ref)) THEN
+          RAISE EXCEPTION 'descending packed sort differs'; END IF;
+        DROP TABLE packed_ref,packed_got;
+        EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) '||q INTO p;
+        IF p::text NOT LIKE '%packed int4 pair%' THEN
+          RAISE EXCEPTION 'descending packed key was not used: %',p; END IF;
+      END LOOP;
     END LOOP;
   END LOOP;
 END $$;
