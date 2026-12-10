@@ -290,10 +290,10 @@ a Unique node compares the full argument tuple within each group. VecAgg
 feeds the resulting rows to the existing transition. The plan preserves
 `FILTER`, NULL ordering, collations and groups with no qualifying rows.
 `EXPLAIN (ANALYZE, VERBOSE)` shows the order source and the transition call
-count. This path handles a single ordered aggregate with safe input
-expressions. Queries with independent aggregate orders, ordered-set
-aggregates and expressions requiring PostgreSQL's evaluation order continue
-to use the server's aggregate executor.
+count. With several ordered UDF aggregates over a repeatable base-table scan,
+the planner costs an independently ordered branch per transition and joins
+their results by the grouping keys, including NULL keys. Each branch sees
+its own filter. A volatile scan or table sample uses PostgreSQL's executor.
 
 PostgreSQL 19 rejects `agg(DISTINCT x) OVER (...)` and
 `agg(x ORDER BY y) OVER (...)` during parse analysis. vexec supplies

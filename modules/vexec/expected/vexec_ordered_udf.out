@@ -47,6 +47,22 @@ BEGIN
     DROP TABLE ref;
   END LOOP;
 END $$;
+-- Independent input orders, including a filtered DISTINCT branch.
+DO $$
+DECLARE q text := 'SELECT k,fold(x,y ORDER BY i DESC) a,
+  fold(DISTINCT x,y ORDER BY x,y) FILTER (WHERE pass) b,
+  fold(x,y ORDER BY z,i) c FROM numbers GROUP BY k HAVING k<>8'; p jsonb;
+BEGIN
+  PERFORM set_config('vexec.mode','off',true);
+  EXECUTE 'CREATE TEMP TABLE multi_ref AS '||q;
+  PERFORM set_config('vexec.mode','force',true);
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) '||q INTO p;
+  IF jsonb_array_length(jsonb_path_query_array(p,'strict $.**."Vector SFUNC Calls"')) <> 3
+    THEN RAISE EXCEPTION 'expected three vector branches: %',p; END IF;
+  EXECUTE 'CREATE TEMP TABLE multi_got AS '||q;
+  IF EXISTS ((TABLE multi_got EXCEPT ALL TABLE multi_ref) UNION ALL
+             (TABLE multi_ref EXCEPT ALL TABLE multi_got)) THEN RAISE EXCEPTION 'wrong groups'; END IF;
+END $$;
 -- An index can deliver the order for grouping and DISTINCT together.
 CREATE INDEX numbers_kxy ON numbers(k,x DESC NULLS FIRST,y);
 ANALYZE numbers;

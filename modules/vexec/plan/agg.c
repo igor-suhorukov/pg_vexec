@@ -3098,6 +3098,26 @@ consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *out
 	ps->npossible++;
 }
 
+static Path *
+join_aggregate_groups(RelOptInfo *output, PathTarget *target, Path *left, Path *right,
+					  List *having, List *groups, List *eqops, List *collations, double numgroups)
+{
+	CustomPath *cp = makeNode(CustomPath);
+
+	cp->path.pathtype = T_CustomScan;
+	cp->path.parent = output;
+	cp->path.pathtarget = target;
+	cp->path.rows = numgroups;
+	cp->path.disabled_nodes = left->disabled_nodes + right->disabled_nodes;
+	cp->path.startup_cost = left->startup_cost + right->total_cost;
+	cp->path.total_cost = left->total_cost + right->total_cost + 2 * cpu_tuple_cost * numgroups;
+	cp->flags = CUSTOMPATH_SUPPORT_PROJECTION;
+	cp->custom_paths = list_make2(left, right);
+	cp->custom_private = list_make4(having, makeInteger(list_length(groups)), eqops, collations);
+	cp->methods = &vecaggjoin_path_methods;
+	return &cp->path;
+}
+
 /* Each argument needs its own set of (group, value) pairs. The final
  * branches have one row per group, including the NULL grouping key. */
 static bool
@@ -3149,7 +3169,6 @@ multi_distinct(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output,
 		AggScan		one = *as;
 		PathTarget *target = copy_pathtarget(keys);
 		Path	   *right = NULL;
-		CustomPath *cp;
 		bool		last = foreach_current_index(lc) + 1 == list_length(as->distinct);
 
 		one.distinct = list_make1(d);
@@ -3180,21 +3199,10 @@ multi_distinct(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output,
 			left = right;
 			continue;
 		}
-		cp = makeNode(CustomPath);
-		cp->path.pathtype = T_CustomScan;
-		cp->path.parent = output;
-		cp->path.pathtarget = last ? output->reltarget : copy_pathtarget(joined);
 		if (!last)
-			set_pathtarget_cost_width(root, cp->path.pathtarget);
-		cp->path.rows = numgroups;
-		cp->path.disabled_nodes = left->disabled_nodes + right->disabled_nodes;
-		cp->path.startup_cost = left->startup_cost + right->total_cost;
-		cp->path.total_cost = left->total_cost + right->total_cost + 2 * cpu_tuple_cost * numgroups;
-		cp->flags = CUSTOMPATH_SUPPORT_PROJECTION;
-		cp->custom_paths = list_make2(left, right);
-		cp->custom_private = list_make4(last ? having : NIL, makeInteger(list_length(groups)), eqops, collations);
-		cp->methods = &vecaggjoin_path_methods;
-		left = &cp->path;
+			set_pathtarget_cost_width(root, joined);
+		left = join_aggregate_groups(output, last ? output->reltarget : copy_pathtarget(joined),
+									 left, right, last ? having : NIL, groups, eqops, collations, numgroups);
 	}
 	if (add)
 	{
@@ -3348,10 +3356,10 @@ sorted_input_path(PlannerInfo *root, RelOptInfo *input_rel, Path *input, List *g
  * FILTER as a final boolean key so a rejected duplicate cannot hide a
  * passing row and a group with no passing rows still reaches finalization.
  */
-static bool
-ordered_udf_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
-				 VexecPlanState *ps, VexecAlt *alt, AggScan *as, List *groupclause,
-				 List *having, double numgroups)
+static Path *
+ordered_udf_branch(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
+				 PathTarget *result, Aggref *agg, List *groupclause,
+				 List *having, double numgroups, VexecCost *estimate)
 {
 	AggPathInfo info = {0};
 	AggClauseCosts costs = {0};
@@ -3364,28 +3372,22 @@ ordered_udf_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 	Path	   *path,
 			   *ordered;
 	PathTarget *target;
-	Aggref	   *agg,
-			   *ordinary;
+	Aggref	   *ordinary;
 	ListCell   *lc;
 
-	if (list_length(as->aggrefs) != 1 || as->extras || root->parse->groupingSets ||
-		!grouping_is_sortable(groupclause) || !grouping_is_hashable(groupclause) ||
-		(root->parse->groupClause && !groupclause) || (groupclause && !vexec_enable_sorted_agg))
-		return false;
-	agg = linitial_node(Aggref, as->aggrefs);
 	if ((!agg->aggdistinct && !agg->aggorder) || agg->agglevelsup ||
 		agg->aggkind != AGGKIND_NORMAL || agg->aggvariadic || agg->aggdirectargs ||
 		contain_mutable_functions((Node *) agg->args) ||
 		contain_mutable_functions((Node *) agg->aggfilter) ||
 		contain_subplans((Node *) agg->args) || contain_subplans((Node *) agg->aggfilter))
-		return false;
+		return NULL;
 	if (vexec_expr_may_raise((Node *) agg->args) ||
 		vexec_expr_may_raise((Node *) agg->aggfilter))
-		return false;
+		return NULL;
 	ordinary = copyObject(agg);
 	ordinary->aggorder = ordinary->aggdistinct = NIL;
 	if (!vexec_agg_batch_bind(ordinary, AGGSPLIT_SIMPLE, NULL, NULL))
-		return false;
+		return NULL;
 
 	args = copyObject(agg->args);
 	sortlist = list_copy(agg->aggdistinct ? agg->aggdistinct : agg->aggorder);
@@ -3396,7 +3398,7 @@ ordered_udf_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 		Expr	   *expr = (Expr *) get_sortgroupclause_expr(key, args);
 
 		if (key->sortop >= FirstNormalObjectId || key->eqop >= FirstNormalObjectId)
-			return false;
+			return NULL;
 		add_new_column_to_pathtarget(target, expr);
 	}
 	if (agg->aggdistinct && agg->aggfilter)
@@ -3442,18 +3444,91 @@ ordered_udf_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 	info.having = having;
 	info.numgroups = numgroups;
 	get_agg_clause_costs(root, info.split, &costs);
-	path = (Path *) create_agg_path(root, rel, input, rel->reltarget, info.strategy,
+	path = (Path *) create_agg_path(root, rel, input, result, info.strategy,
 									info.split, groupclause, having, &costs, numgroups);
 	vexec_cost_agg(root, path, input, vexec_is_vector_path(input), list_length(groupclause),
 				   0, 1, numgroups, &cost);
 	cost.startup = Max(cost.startup, input->startup_cost);
 	cost.total = Max(cost.total, cost.startup);
-	vexec_alt_costed(ps, alt, &cost, agg->aggdistinct ? "ordered distinct inputs to a batch transition" :
-					 "ordered inputs to a batch transition");
+	*estimate = cost;
+	path = agg_path(root, rel, input, result, &info, &cost);
+	path->pathkeys = groupkeys;
+	return path;
+}
+
+static bool
+ordered_udf_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
+				 VexecPlanState *ps, VexecAlt *alt, AggScan *as, List *groupclause,
+				 List *having, double numgroups)
+{
+	VexecCost	cost;
+	Path	   *path;
+	ListCell   *lc;
+
+	if (!as->aggrefs || as->extras || root->parse->groupingSets ||
+		!grouping_is_sortable(groupclause) || !grouping_is_hashable(groupclause) ||
+		(root->parse->groupClause && !groupclause) || (groupclause && !vexec_enable_sorted_agg))
+		return false;
+	if (list_length(as->aggrefs) == 1)
+		path = ordered_udf_branch(root, input_rel, rel, rel->reltarget, linitial(as->aggrefs),
+								  groupclause, having, numgroups, &cost);
+	else
+	{
+		PathTarget *keys = create_empty_pathtarget();
+		PathTarget *joined;
+		List	   *eqops = NIL, *collations = NIL;
+
+		List *quals = extract_actual_clauses(input_rel->baserestrictinfo, false);
+
+		/* Each branch scans the input. Repeating a sample, volatile qual or
+		 * foreign scan would give different groups to the branches. */
+		if (!vexec_enable_agg_split || input_rel->reloptkind != RELOPT_BASEREL ||
+			input_rel->rtekind != RTE_RELATION ||
+			planner_rt_fetch(input_rel->relid, root)->relkind != RELKIND_RELATION ||
+			planner_rt_fetch(input_rel->relid, root)->tablesample ||
+			contain_mutable_functions((Node *) quals) ||
+			contain_subplans((Node *) quals) ||
+			contain_mutable_functions((Node *) input_rel->reltarget->exprs))
+			return false;
+		foreach(lc, groupclause)
+		{
+			SortGroupClause *key = lfirst(lc);
+			Expr *expr = list_nth(as->groupexprs, foreach_current_index(lc));
+
+			if (!IsA(expr, Var))
+				return false;
+			add_column_to_pathtarget(keys, expr, key->tleSortGroupRef);
+			eqops = lappend_oid(eqops, key->eqop);
+			collations = lappend_oid(collations, exprCollation((Node *) expr));
+		}
+		joined = copy_pathtarget(keys);
+		path = NULL;
+		foreach(lc, as->aggrefs)
+		{
+			Aggref *agg = lfirst(lc);
+			PathTarget *target = copy_pathtarget(keys);
+			Path *branch;
+			bool last = !lnext(as->aggrefs, lc);
+
+			add_column_to_pathtarget(target, (Expr *) agg, 0);
+			add_column_to_pathtarget(joined, (Expr *) agg, 0);
+			set_pathtarget_cost_width(root, target);
+			set_pathtarget_cost_width(root, joined);
+			branch = ordered_udf_branch(root, input_rel, rel, target, agg,
+										groupclause, NIL, numgroups, &cost);
+			if (!branch)
+				return false;
+			path = !path ? branch : join_aggregate_groups(rel, last ? rel->reltarget : copy_pathtarget(joined),
+				path, branch, last ? having : NIL, groupclause, eqops, collations, numgroups);
+		}
+	}
+	if (!path)
+		return false;
+	cost.startup = path->startup_cost;
+	cost.total = path->total_cost;
+	vexec_alt_costed(ps, alt, &cost, "ordered inputs to batch transitions");
 	if (ps->mode == VEXEC_MODE_EXPLAIN)
 		return true;
-	path = agg_path(root, rel, input, rel->reltarget, &info, &cost);
-	path->pathkeys = groupkeys;
 	if (ps->mode == VEXEC_MODE_FORCE)
 		rel->pathlist = NIL;
 	add_path(rel, path);
