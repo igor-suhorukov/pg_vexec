@@ -64,6 +64,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.enable_length_columns           | on                        |      | user       | bool    |         |              |                             | f
  vexec.enable_motion_frames            | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_one_key_batches          | on                        |      | user       | bool    |         |              |                             | f
+ vexec.enable_operator_parallelism     | off                       |      | user       | bool    |         |              |                             | t
  vexec.enable_pack_prefetch            | on                        |      | user       | bool    |         |              |                             | f
  vexec.enable_packed_groups            | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_participant_rank         | on                        |      | user       | bool    |         |              |                             | t
@@ -112,7 +113,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.scan_row_bytes                  | 32                        |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.scan_rows_per_worker            | 163840                    |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.trust_source_text               | on                        |      | user       | bool    |         |              |                             | f
-(99 rows)
+(100 rows)
 
 -- the modes
 SET vexec.mode = explain;

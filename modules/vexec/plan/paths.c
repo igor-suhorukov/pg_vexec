@@ -1033,6 +1033,61 @@ heap_copy_cost(Relation relation, Bitmapset *attrs)
 	return cost;
 }
 
+/* Restrict expression-based worker sizing to plain aggregates of one heap
+ * input with actual argument work. A plain Var/count/bitmap keeps the previous rule.
+ * Reuse the configured rows-per-worker budget and vector cost factors;
+ * account for filtered output rows and leave source pruning rules alone. */
+static int
+aggregate_workers(PlannerInfo *root, RelOptInfo *rel, int workers)
+{
+	List *nodes;
+	List *args = NIL;
+	List *seen = NIL;
+	ListCell *lc;
+	VexecSteps steps = {0};
+	QualCost expr_cost;
+	Cost per_row;
+	double work;
+	double weight;
+
+	if (!vexec_enable_operator_parallelism || workers <= 0 ||
+		vexec_scan_rows_per_worker <= 0 || rel->rel_parallel_workers >= 0 ||
+		!root->parse->hasAggs || root->parse->groupClause || root->parse->groupingSets ||
+		root->parse->hasWindowFuncs || root->parse->hasSubLinks ||
+		list_length(root->parse->jointree->fromlist) != 1 ||
+		!IsA(linitial(root->parse->jointree->fromlist), RangeTblRef) ||
+		((RangeTblRef *) linitial(root->parse->jointree->fromlist))->rtindex != rel->relid)
+		return workers;
+	nodes = pull_var_clause((Node *) root->processed_tlist, PVC_INCLUDE_AGGREGATES);
+	foreach(lc, nodes)
+	{
+		Aggref *agg = lfirst(lc);
+
+		if (!IsA(agg, Aggref) || list_member(seen, agg))
+			continue;
+		if (agg->agglevelsup || agg->aggorder || agg->aggdistinct)
+			continue;
+		seen = lappend(seen, agg);
+		args = list_concat(args, list_copy(agg->args));
+		if (agg->aggfilter)
+			args = lappend(args, agg->aggfilter);
+	}
+	vexec_oracle_exprs(root, args, &steps);
+	if (steps.refusal || !(steps.kernel || steps.fallback || steps.declared || steps.lazy))
+		return workers;
+	cost_qual_eval(&expr_cost, args, root);
+	per_row = expr_cost.per_tuple - Min(steps.kernel_cost, expr_cost.per_tuple) *
+		(1 - vexec_cpu_operator_factor);
+	work = per_row * rel->rows;
+	/* Baseline scan work supplies a dimensionless row-equivalent weight.
+	 * With zero cost settings the old rule remains authoritative. */
+	if (cpu_tuple_cost <= 0 || vexec_cpu_tuple_factor <= 0 || rel->tuples <= 0)
+		return workers;
+	weight = 1 + Max(work, 0) / (cpu_tuple_cost * vexec_cpu_tuple_factor * rel->tuples);
+	return Max(workers, (int) Min(floor(rel->tuples * weight / vexec_scan_rows_per_worker),
+								(double) max_parallel_workers_per_gather));
+}
+
 /*
  * A table's sequential scan, and its vector alternative (§3.3.3, Scans):
  * for a base relation or an appendrel child that is a table, whose access
@@ -1354,6 +1409,9 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 					workers = Min(workers,
 								  Max((int) est.parallel_units - (parallel_leader_participation ? 1 : 0), 1));
 			}
+			if (src == NULL && vexec_enable_operator_parallelism &&
+				get_rel_relam(rte->relid) == HEAP_TABLE_AM_OID)
+				workers = aggregate_workers(root, rel, workers);
 
 			if (workers > 0)
 			{

@@ -111,6 +111,7 @@ extern PGDLLIMPORT double vexec_batch_setup_cost;
 extern PGDLLIMPORT int vexec_min_rows;
 extern PGDLLIMPORT int vexec_scan_rows_per_worker;
 extern PGDLLIMPORT int vexec_scan_row_bytes;
+extern PGDLLIMPORT bool vexec_enable_operator_parallelism;
 extern PGDLLIMPORT bool vexec_enable_scan;
 extern PGDLLIMPORT bool vexec_heap_page_reader;
 extern PGDLLIMPORT bool vexec_enable_prefilter;

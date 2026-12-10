@@ -56,6 +56,7 @@ int			vexec_min_rows = 10000;
 int			vexec_repartition_min_rows = 500000;
 int			vexec_scan_rows_per_worker = 163840;
 int			vexec_scan_row_bytes = 32;
+bool		vexec_enable_operator_parallelism = false;
 
 /* per node kind */
 bool		vexec_enable_scan = true;
@@ -225,6 +226,14 @@ assign_enable_motion_frames(bool newval, void *extra)
 		ResetPlanCache();
 }
 
+static void
+assign_operator_parallelism(bool newval, void *extra)
+{
+	(void) extra;
+	if (newval != vexec_enable_operator_parallelism)
+		ResetPlanCache();
+}
+
 /*
  * vexec.batch_rows (F24, §3.38): a power of two, as the rows a batch can
  * hold are; the setting's bounds keep it within them
@@ -363,6 +372,12 @@ define_settings(void)
 							163840, 0, INT_MAX,
 							PGC_USERSET, GUC_EXPLAIN,
 							NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec.enable_operator_parallelism",
+							 "Sizes heap aggregate workers using input expression costs.",
+							 "Off restores the previous worker selection. Explicit parallel_workers "
+							 "reloptions and max_parallel_workers_per_gather are always respected.",
+							 &vexec_enable_operator_parallelism, false,
+							 PGC_USERSET, GUC_EXPLAIN, NULL, assign_operator_parallelism, NULL);
 	DefineCustomIntVariable("vexec.scan_row_bytes",
 							"Counts a row of a vector scan as a row of vexec.scan_rows_per_worker for each "
 							"this many bytes its columns decode to.",
