@@ -899,15 +899,35 @@ len_kernel(VexecKernelCall *kc)
 	}
 }
 
+/* textoctetlen(), and textlen() in a single-byte encoding, read the raw
+ * size even for compressed/external Datums. Fetching their bytes here can
+ * turn a metadata operation into gigabytes of TOAST reads or decompression.
+ * The evaluator supplies flat/constant inputs and excludes strict NULLs. */
+static void
+len_metadata_kernel(VexecKernelCall *kc)
+{
+	const VexecVec *s = kc->args[0];
+	const Datum *d = s->values;
+	int32	   *out = kc->result->values;
+
+	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
+		out[i] = toast_raw_datum_size(d[vexec_arg_row(s, i)]) - VARHDRSZ;
+}
+
 static bool
 len_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 {
-	args[0] = vexec_text_plain(kc, args[0]);
+	const LenInfo *li = kc->call->extra;
+	bool		metadata = (li->octets || pg_database_encoding_max_length() == 1) &&
+		args[0]->shape.layout == VEXEC_DATUM;
+
+	if (!metadata)
+		args[0] = vexec_text_plain(kc, args[0]);
 	memset(&v->result, 0, sizeof(VexecShape));
 	v->result.layout = VEXEC_FIXED;
 	v->result.width = 4;
 	v->result.stride = 4;
-	v->fn = len_kernel;
+	v->fn = metadata ? len_metadata_kernel : len_kernel;
 	return true;
 }
 

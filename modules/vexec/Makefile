@@ -133,6 +133,7 @@ REGRESS += vexec_operator_parallelism
 REGRESS += vexec_length_reverse
 REGRESS += vexec_distinct_budget
 REGRESS += vexec_group_casts
+REGRESS += vexec_text_metadata
 
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 
