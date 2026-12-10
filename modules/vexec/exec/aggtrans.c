@@ -2222,30 +2222,81 @@ fixed_datum(const VexecAggTrans *t, const VexecVec *v, int i)
 	}
 }
 
+/*
+ * Keep the type and comparison fixed in the dense loop so the compiler can
+ * vectorize it.
+ * PostgreSQL's integer endpoints are values, not NULL sentinels: `rows`
+ * already excludes NULLs. Sparse words and the last partial word read only
+ * selected values, including for expressions computed on a subset of rows.
+ */
+#define DEFINE_MINMAX_ROWS(NAME, TYPE, GET, SET, INIT, LARGER) \
+static void \
+NAME(MinMaxState *s, const VexecVec *v, const uint64 *rows, int nrows) \
+{ \
+	const TYPE *values = (const TYPE *) v->values; \
+	TYPE		best = s->any ? GET(s->value) : (INIT); \
+	bool		any = s->any; \
+	\
+	for (int w = 0; w < VEXEC_WORDS(nrows); w++) \
+	{ \
+		uint64		word = rows[w]; \
+		int			base = w * 64; \
+		\
+		if (word == ~UINT64CONST(0) && base + 64 <= nrows) \
+		{ \
+			const TYPE *p = values + base; \
+			\
+			for (int j = 0; j < 64; j++) \
+			{ \
+				TYPE		x = p[j]; \
+				\
+				best = (LARGER) ? Max(best, x) : Min(best, x); \
+			} \
+			any = true; \
+		} \
+		else \
+		{ \
+			any |= word != 0; \
+			for (; word != 0; word &= word - 1) \
+			{ \
+				TYPE		x = values[base + pg_rightmost_one_pos64(word)]; \
+				\
+				best = (LARGER) ? Max(best, x) : Min(best, x); \
+			} \
+		} \
+	} \
+	if (any) \
+		s->value = SET(best); \
+	s->any = any; \
+}
+
+DEFINE_MINMAX_ROWS(min_int2_rows, int16, DatumGetInt16, Int16GetDatum, PG_INT16_MAX, false)
+DEFINE_MINMAX_ROWS(max_int2_rows, int16, DatumGetInt16, Int16GetDatum, PG_INT16_MIN, true)
+DEFINE_MINMAX_ROWS(min_int4_rows, int32, DatumGetInt32, Int32GetDatum, PG_INT32_MAX, false)
+DEFINE_MINMAX_ROWS(max_int4_rows, int32, DatumGetInt32, Int32GetDatum, PG_INT32_MIN, true)
+DEFINE_MINMAX_ROWS(min_int8_rows, int64, DatumGetInt64, Int64GetDatum, PG_INT64_MAX, false)
+DEFINE_MINMAX_ROWS(max_int8_rows, int64, DatumGetInt64, Int64GetDatum, PG_INT64_MIN, true)
+DEFINE_MINMAX_ROWS(min_oid_rows, Oid, DatumGetObjectId, ObjectIdGetDatum, PG_UINT32_MAX, false)
+DEFINE_MINMAX_ROWS(max_oid_rows, Oid, DatumGetObjectId, ObjectIdGetDatum, 0, true)
+
+#undef DEFINE_MINMAX_ROWS
+
 static void
 batch_minmax(VexecAggTrans *t, char **groups, Size off, char *plain,
 			 const uint64 *rows, int nrows, const VexecVec *v)
 {
-	/* the common case of a plain integer max or min, in a register */
-	if (groups == NULL && t->cmp == VEXEC_CMP_INT && t->width >= 4)
+	if (groups == NULL && (t->cmp == VEXEC_CMP_INT || t->cmp == VEXEC_CMP_UINT))
 	{
 		MinMaxState *s = (MinMaxState *) plain;
-		int64		best = 0;
-		bool		any = s->any;
 
-		if (any)
-			best = t->width == 4 ? DatumGetInt32(s->value) : DatumGetInt64(s->value);
-		VEXEC_FOREACH_ROW(rows, nrows, i)
-		{
-			int64		x = int_at(v, t->width, i);
-
-			if (!any || (t->larger ? x >= best : x <= best))
-				best = x;
-			any = true;
-		}
-		if (any)
-			s->value = t->width == 4 ? Int32GetDatum((int32) best) : Int64GetDatum(best);
-		s->any = any;
+		if (t->cmp == VEXEC_CMP_UINT)
+			(t->larger ? max_oid_rows : min_oid_rows)(s, v, rows, nrows);
+		else if (t->width == 2)
+			(t->larger ? max_int2_rows : min_int2_rows)(s, v, rows, nrows);
+		else if (t->width == 4)
+			(t->larger ? max_int4_rows : min_int4_rows)(s, v, rows, nrows);
+		else
+			(t->larger ? max_int8_rows : min_int8_rows)(s, v, rows, nrows);
 		return;
 	}
 	VEXEC_FOREACH_ROW(rows, nrows, i)
