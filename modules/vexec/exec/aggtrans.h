@@ -192,6 +192,7 @@ extern void vexec_agg_bitmap_close(VexecAggTrans *t);
 extern bool vexec_integer_distinct(const Aggref *agg, Oid type);
 
 /* Discover the optional batch SFUNC and prepare its fmgr call at executor startup. */
+extern bool vexec_window_batch_possible(Aggref *, Oid sfunc, Oid state);
 extern bool vexec_agg_batch_bind(Aggref *aggref, AggSplit split, VexecAggTrans *t,
 								 AggState *aggstate);
 extern void vexec_agg_store(AggState *aggstate, AggStatePerTrans pertrans,

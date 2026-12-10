@@ -50,6 +50,13 @@ BEGIN
         DROP TABLE vv_got;
       END LOOP;
     END LOOP;
+    q := 'SELECT i,vv.internal_sum(y) FILTER (WHERE k<>2) OVER win value,
+      sum(y) FILTER (WHERE k<>2) OVER win reference FROM vv.t
+      WINDOW win AS (PARTITION BY k ORDER BY i ROWS BETWEEN 4 PRECEDING AND 3 FOLLOWING)';
+    EXECUTE 'EXPLAIN (VERBOSE,FORMAT JSON) '||q INTO p;
+    IF position('window_aggregate' in p::text)=0 THEN RAISE EXCEPTION 'missing native window transition'; END IF;
+    EXECUTE 'SELECT count(*) FROM ('||q||') s WHERE value IS DISTINCT FROM reference' INTO calls;
+    IF calls<>0 THEN RAISE EXCEPTION 'native internal window state mismatch'; END IF;
     q := 'SELECT k,vv.internal_sum(y) FILTER (WHERE i%2=0 AND k<>3) v FROM vv.t GROUP BY k';
     EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) '||q INTO p;
     IF (p->0->'Plan'->>'Vector SFUNC Calls')::int IS DISTINCT FROM 5 THEN

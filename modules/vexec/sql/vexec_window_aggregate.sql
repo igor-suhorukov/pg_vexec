@@ -52,7 +52,7 @@ BEGIN
 END $$;
 CREATE FUNCTION drop_one(s bigint,x int) RETURNS bigint LANGUAGE SQL IMMUTABLE STRICT
 RETURN vexec.batch_state(drop_batch(s,ARRAY[x]));
-CREATE AGGREGATE moving_sum(integer) (SFUNC=add_one, STYPE=bigint, INITCOND='0',
+CREATE AGGREGATE moving_sum(integer) (SFUNC=pg_catalog.int4_sum, STYPE=bigint, INITCOND='0',
   MSFUNC=add_one, MINVFUNC=drop_one, MSTYPE=bigint, MINITCOND='0');
 SET vexec.mode = force;
 DO $$

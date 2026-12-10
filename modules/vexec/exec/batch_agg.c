@@ -122,14 +122,12 @@ parallel_compatible(char scalar, char batch)
 	return batch == PROPARALLEL_SAFE || scalar == PROPARALLEL_UNSAFE || scalar == batch;
 }
 
-bool
-vexec_agg_batch_bind(Aggref *agg, AggSplit split, VexecAggTrans *t, AggState *aggstate)
+static bool
+bind_transition(Aggref *agg, AggSplit split, Oid sfunc, Oid state, VexecAggTrans *t, AggState *aggstate)
 {
 	const VexecVectorKernels *vector;
-	Oid			sfunc;
 	Oid			inputs[FUNC_MAX_ARGS];
 	Oid			signature[FUNC_MAX_ARGS];
-	Oid			state;
 	Oid			batch = InvalidOid;
 	Oid			collation = agg->inputcollid;
 	HeapTuple	tuple;
@@ -144,23 +142,6 @@ vexec_agg_batch_bind(Aggref *agg, AggSplit split, VexecAggTrans *t, AggState *ag
 		agg->aggdistinct || (agg->aggorder && !AGGKIND_IS_ORDERED_SET(agg->aggkind)) ||
 		agg->aggvariadic || object_access_hook)
 		return false;
-	if (t)
-	{
-		sfunc = t->pertrans->transfn_oid;
-		state = t->pertrans->aggtranstype;
-	}
-	else
-	{
-		HeapTuple	at = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(agg->aggfnoid));
-		Form_pg_aggregate a;
-
-		if (!HeapTupleIsValid(at))
-			return false;
-		a = (Form_pg_aggregate) GETSTRUCT(at);
-		sfunc = a->aggtransfn;
-		state = a->aggtranstype;
-		ReleaseSysCache(at);
-	}
 	if (sfunc < FirstNormalObjectId || !vexec_kernel_permitted(sfunc))
 		return false;
 	vector = vexec_vector_bind(sfunc, vexec_layout_config().format == VEXEC_FORMAT_ARROW);
@@ -237,6 +218,37 @@ vexec_agg_batch_bind(Aggref *agg, AggSplit split, VexecAggTrans *t, AggState *ag
 								 native ? (Node *) aggstate : NULL, NULL);
 	}
 	return ok;
+}
+
+bool
+vexec_window_batch_possible(Aggref *agg, Oid sfunc, Oid state)
+{
+	return bind_transition(agg, AGGSPLIT_SIMPLE, sfunc, state, NULL, NULL);
+}
+
+bool
+vexec_agg_batch_bind(Aggref *agg, AggSplit split, VexecAggTrans *t, AggState *aggstate)
+{
+	Oid sfunc, state;
+
+	if (t)
+	{
+		sfunc = t->pertrans->transfn_oid;
+		state = t->pertrans->aggtranstype;
+	}
+	else
+	{
+		HeapTuple	at = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(agg->aggfnoid));
+		Form_pg_aggregate a;
+
+		if (!HeapTupleIsValid(at))
+			return false;
+		a = (Form_pg_aggregate) GETSTRUCT(at);
+		sfunc = a->aggtransfn;
+		state = a->aggtranstype;
+		ReleaseSysCache(at);
+	}
+	return bind_transition(agg, split, sfunc, state, t, aggstate);
 }
 
 static void

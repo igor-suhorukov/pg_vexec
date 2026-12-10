@@ -26,7 +26,9 @@ route_window(WindowFunc *fn, PlannerInfo *root)
 {
 	HeapTuple at, proc;
 	Form_pg_aggregate form;
-	bool eligible;
+	bool eligible, moving;
+	int frame = FRAMEOPTION_DEFAULTS;
+	Oid forward, inverse, state;
 	Aggref *agg;
 	ListCell *lc;
 	List *prefix;
@@ -39,13 +41,28 @@ route_window(WindowFunc *fn, PlannerInfo *root)
 		contain_volatile_functions((Node *) fn->args) || contain_volatile_functions((Node *) fn->aggfilter) ||
 		contain_subplans((Node *) fn->args) || contain_subplans((Node *) fn->aggfilter))
 		return;
+	foreach(lc, root->parse->windowClause)
+	{
+		WindowClause *w = lfirst_node(WindowClause, lc);
+		if (w->winref == fn->winref)
+		{
+			frame = w->frameOptions;
+			break;
+		}
+	}
 	proc = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn->winfnoid));
 	at = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(fn->winfnoid));
 	if (!HeapTupleIsValid(at) || !HeapTupleIsValid(proc))
 		elog(ERROR, "cache lookup failed for aggregate %u", fn->winfnoid);
 	form = (Form_pg_aggregate) GETSTRUCT(at);
-	eligible = form->aggkind == AGGKIND_NORMAL && form->aggfinalmodify == AGGMODIFY_READ_ONLY &&
-		form->aggmfinalmodify == AGGMODIFY_READ_ONLY && !((Form_pg_proc) GETSTRUCT(proc))->provariadic;
+	moving = !(frame & FRAMEOPTION_EXCLUSION) && OidIsValid(form->aggminvtransfn) &&
+		form->aggmfinalmodify == AGGMODIFY_READ_ONLY &&
+		(!(frame & FRAMEOPTION_START_UNBOUNDED_PRECEDING) || form->aggfinalmodify != AGGMODIFY_READ_ONLY);
+	eligible = form->aggkind == AGGKIND_NORMAL && (moving || form->aggfinalmodify == AGGMODIFY_READ_ONLY) &&
+		!((Form_pg_proc) GETSTRUCT(proc))->provariadic;
+	forward = moving ? form->aggmtransfn : form->aggtransfn;
+	inverse = moving ? form->aggminvtransfn : InvalidOid;
+	state = moving ? form->aggmtranstype : form->aggtranstype;
 	ReleaseSysCache(at);
 	ReleaseSysCache(proc);
 	if (!eligible)
@@ -61,7 +78,8 @@ route_window(WindowFunc *fn, PlannerInfo *root)
 		agg->args = lappend(agg->args, makeTargetEntry(arg, list_length(agg->args)+1, NULL, false));
 		agg->aggargtypes = lappend_oid(agg->aggargtypes, exprType((Node *) arg));
 	}
-	if (!vexec_agg_batch_bind(agg, AGGSPLIT_SIMPLE, NULL, NULL))
+	if (!vexec_window_batch_possible(agg, forward, state) &&
+		!(OidIsValid(inverse) && vexec_window_batch_possible(agg, inverse, state)))
 		return;
 	helper = LookupFuncName(list_make2(makeString("vexec"), makeString("window_aggregate")),
 							lengthof(signature), signature, true);
@@ -90,7 +108,15 @@ route_windows(Node *node, PlannerInfo *root)
 	if (!node)
 		return false;
 	if (IsA(node, Query))
-		return query_tree_walker((Query *) node, route_windows, root, 0);
+		{
+		Query *saved = root->parse;
+		bool done;
+
+		root->parse = (Query *) node;
+		done = query_tree_walker(root->parse, route_windows, root, 0);
+		root->parse = saved;
+		return done;
+	}
 	if (IsA(node, WindowFunc))
 		route_window((WindowFunc *) node, root);
 	return expression_tree_walker(node, route_windows, root);
