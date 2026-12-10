@@ -520,3 +520,25 @@ For an XGBoost Booster, use
 `np.asarray(SD["model"].inplace_predict(features), dtype=np.float32)`.
 Return one value per selected row in the original order. A singleton call
 uses the same worker when pg_vexec is disabled.
+
+For a buffer aggregate, declare the transition with the C symbol
+`vexec_buffer_transition` and the same SUPPORT clause. The worker receives
+the SQL state, row count and one binary column per aggregate input. Return
+the next value of the declared state type. Grouped execution preserves
+input order within each group. The following dot product uses PostgreSQL's
+STRICT transition semantics to omit rows with a NULL feature.
+
+```sql
+CREATE FUNCTION dot_step(s bigint, n integer, x bytea, y bytea)
+RETURNS bigint LANGUAGE plpython3u IMMUTABLE AS $$
+import numpy as np
+a = np.frombuffer(x, np.int32, count=n)
+b = np.frombuffer(y, np.int32, count=n)
+return s + sum(int(v)*int(w) for v, w in zip(a, b))
+$$;
+CREATE FUNCTION dot_step(bigint, integer, integer) RETURNS bigint
+AS '$libdir/vexec', 'vexec_buffer_transition'
+LANGUAGE C IMMUTABLE STRICT SUPPORT vexec.vector_function;
+CREATE AGGREGATE dot(integer, integer)
+(SFUNC=dot_step, STYPE=bigint, INITCOND='0');
+```

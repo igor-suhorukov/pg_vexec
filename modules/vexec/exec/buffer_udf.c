@@ -13,9 +13,11 @@
 #include "utils/syscache.h"
 
 #include "exec/exec.h"
+#include "exec/vector_udf.h"
 #include "vexec_vector.h"
 
 PG_FUNCTION_INFO_V1(vexec_buffer_function);
+PG_FUNCTION_INFO_V1(vexec_buffer_transition);
 
 static int
 numeric_width(Oid type)
@@ -77,8 +79,8 @@ pack_column(const VexecVectorBatch *batch, int arg, bytea *column, int width)
 
 /* Bind the overload by namespace, name, exact binary signature and owner.
  * Check permissions under the invoking role on both scalar and batch paths. */
-static bytea *
-invoke_worker(Oid wrapper, int n, int nargs, bytea **columns, int width)
+static NullableDatum
+call_worker(Oid wrapper, int n, int nargs, bytea **columns, const NullableDatum *state)
 {
 	Oid signature[FUNC_MAX_ARGS];
 	HeapTuple tuple, callback;
@@ -86,30 +88,39 @@ invoke_worker(Oid wrapper, int n, int nargs, bytea **columns, int width)
 	Oid id;
 	FmgrInfo info;
 	FunctionCallInfo call;
-	Datum result;
-	bytea *bytes;
-	Size length, data_len = (Size) n * width;
+	NullableDatum result = {0};
+	int prefix = state ? 2 : 1;
+	Oid expected;
 
-	if (nargs < 1 || nargs >= FUNC_MAX_ARGS)
+	if (nargs < 1 || nargs + prefix > FUNC_MAX_ARGS)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_FUNCTION_DEFINITION),
-						errmsg("buffer function requires between 1 and %d arguments", FUNC_MAX_ARGS-1)));
-	signature[0] = INT4OID;
-	for (int i = 0; i < nargs; i++)
-		signature[i+1] = BYTEAOID;
+						errmsg("buffer function requires between 1 and %d numeric inputs", FUNC_MAX_ARGS-prefix)));
 	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(wrapper));
 	if (!HeapTupleIsValid(tuple))
 		elog(ERROR, "cache lookup failed for function %u", wrapper);
 	proc = (Form_pg_proc) GETSTRUCT(tuple);
+	expected = state ? proc->prorettype : BYTEAOID;
+	if (state)
+	{
+		if (proc->pronargs != nargs+1 || proc->proargtypes.values[0] != expected ||
+			get_typtype(expected) == TYPTYPE_PSEUDO)
+			ereport(ERROR, (errcode(ERRCODE_INVALID_FUNCTION_DEFINITION),
+							errmsg("buffer transition requires a concrete SQL state and matching return type")));
+		signature[0] = expected;
+	}
+	signature[prefix-1] = INT4OID;
+	for (int i = 0; i < nargs; i++)
+		signature[i+prefix] = BYTEAOID;
 	id = GetSysCacheOid3(PROCNAMEARGSNSP, Anum_pg_proc_oid, CStringGetDatum(NameStr(proc->proname)),
-						 PointerGetDatum(buildoidvector(signature, nargs+1)), ObjectIdGetDatum(proc->pronamespace));
+						 PointerGetDatum(buildoidvector(signature, nargs+prefix)), ObjectIdGetDatum(proc->pronamespace));
 	callback = SearchSysCache1(PROCOID, ObjectIdGetDatum(id));
 	if (!HeapTupleIsValid(callback))
 		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_FUNCTION),
 						errmsg("missing buffer overload of %s", NameStr(proc->proname)),
-						errhint("Define the overload with a row count (integer) followed by one bytea per input column.")));
+						errhint("The overload takes the transition state (for an aggregate), an integer row count and one bytea per input column.")));
 	worker = (Form_pg_proc) GETSTRUCT(callback);
 	if (worker->prokind != PROKIND_FUNCTION || worker->proretset || worker->provariadic ||
-		worker->proowner != proc->proowner || worker->prorettype != BYTEAOID ||
+		worker->proowner != proc->proowner || worker->prorettype != expected ||
 		worker->provolatile == PROVOLATILE_VOLATILE ||
 		(proc->provolatile == PROVOLATILE_IMMUTABLE && worker->provolatile != PROVOLATILE_IMMUTABLE) ||
 		(proc->proparallel != PROPARALLEL_UNSAFE && worker->proparallel != PROPARALLEL_SAFE &&
@@ -120,20 +131,54 @@ invoke_worker(Oid wrapper, int n, int nargs, bytea **columns, int width)
 	ReleaseSysCache(tuple);
 	vexec_check_execute(id, GetUserId());
 	fmgr_info(id, &info);
-	call = palloc0(SizeForFunctionCallInfo(nargs+1));
-	InitFunctionCallInfoData(*call, &info, nargs+1, InvalidOid, NULL, NULL);
-	call->args[0].value = Int32GetDatum(n);
+	if (state && state->isnull && info.fn_strict)
+	{
+		result.isnull = true;
+		return result;
+	}
+	call = palloc0(SizeForFunctionCallInfo(nargs+prefix));
+	InitFunctionCallInfoData(*call, &info, nargs+prefix, InvalidOid, NULL, NULL);
+	if (state)
+		call->args[0] = *state;
+	call->args[prefix-1].value = Int32GetDatum(n);
 	for (int i = 0; i < nargs; i++)
-		call->args[i+1].value = PointerGetDatum(columns[i]);
-	result = FunctionCallInvoke(call);
-	if (call->isnull)
+		call->args[i+prefix].value = PointerGetDatum(columns[i]);
+	result.value = FunctionCallInvoke(call);
+	result.isnull = call->isnull;
+	return result;
+}
+
+static bytea *
+invoke_worker(Oid wrapper, int n, int nargs, bytea **columns, int width)
+{
+	NullableDatum result = call_worker(wrapper, n, nargs, columns, NULL);
+	bytea *bytes;
+	Size length, data_len = (Size) n * width;
+
+	if (result.isnull)
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("buffer worker returned a NULL buffer")));
-	bytes = DatumGetByteaPP(result);
+	bytes = DatumGetByteaPP(result.value);
 	length = VARSIZE_ANY_EXHDR(bytes);
 	if (length != data_len && length != data_len + (n+7)/8)
 		ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
 						errmsg("buffer worker returned %zu bytes for %d result(s) of width %d", length, n, width)));
 	return bytes;
+}
+
+static bool
+pack_inputs(const VexecVectorBatch *batch, bytea **columns)
+{
+	for (int i = 0; i < batch->nargs; i++)
+	{
+		int w = numeric_width(batch->args[i].type);
+		const VexecColumn *src = vexec_vector_values(&batch->args[i]);
+
+		if (src->layout != VEXEC_FIXED || src->width != w)
+			return false;
+		columns[i] = allocate_column(batch->count, w);
+		pack_column(batch, i, columns[i], w);
+	}
+	return true;
 }
 
 static bool
@@ -150,16 +195,8 @@ buffer_scalar(const VexecVectorBatch *batch, VexecVectorOutput *out)
 		return true;
 	if (out->layout != VEXEC_FIXED)
 		return false;
-	for (int i = 0; i < batch->nargs; i++)
-	{
-		int w = numeric_width(batch->args[i].type);
-		const VexecColumn *src = vexec_vector_values(&batch->args[i]);
-
-		if (src->layout != VEXEC_FIXED || src->width != w)
-			return false;
-		columns[i] = allocate_column(batch->count, w);
-		pack_column(batch, i, columns[i], w);
-	}
+	if (!pack_inputs(batch, columns))
+		return false;
 	result = invoke_worker(batch->function, batch->count, batch->nargs, columns, width);
 	data = VARDATA_ANY(result);
 	if (VARSIZE_ANY_EXHDR(result) > length)
@@ -182,22 +219,12 @@ static const VexecVectorOps buffer_ops = {
 };
 VEXEC_VECTOR_FUNCTION(vexec_buffer_function, buffer_ops)
 
-Datum
-vexec_buffer_function(PG_FUNCTION_ARGS)
+static void
+pack_singleton(FunctionCallInfo fcinfo, int first, int declared, const Oid *argtypes, bytea **columns)
 {
-	bytea *columns[FUNC_MAX_ARGS];
-	Oid oid = fcinfo->flinfo->fn_oid;
-	Oid *argtypes;
-	int declared;
-	Oid result_type = get_func_signature(oid, &argtypes, &declared);
-	int width = numeric_width(result_type);
-	bytea *result;
-	Datum aligned = 0;
-	const char *data;
-
 	if (declared != PG_NARGS())
 		elog(ERROR, "buffer function argument count differs from its declaration");
-	for (int i = 0; i < declared; i++)
+	for (int i = first; i < declared; i++)
 	{
 		Oid type = argtypes[i];
 		int w = numeric_width(type);
@@ -215,8 +242,24 @@ vexec_buffer_function(PG_FUNCTION_ARGS)
 				memcpy(VARDATA(col), PG_GETARG_POINTER(i), w);
 			VARDATA(col)[w] = 1;
 		}
-		columns[i] = col;
+		columns[i-first] = col;
 	}
+}
+
+Datum
+vexec_buffer_function(PG_FUNCTION_ARGS)
+{
+	bytea *columns[FUNC_MAX_ARGS];
+	Oid oid = fcinfo->flinfo->fn_oid;
+	Oid *argtypes;
+	int declared;
+	Oid result_type = get_func_signature(oid, &argtypes, &declared);
+	int width = numeric_width(result_type);
+	bytea *result;
+	Datum aligned = 0;
+	const char *data;
+
+	pack_singleton(fcinfo, 0, declared, argtypes, columns);
 	result = invoke_worker(oid, 1, PG_NARGS(), columns, width);
 	data = VARDATA_ANY(result);
 	if (VARSIZE_ANY_EXHDR(result) > width && !(data[width]&1))
@@ -225,4 +268,62 @@ vexec_buffer_function(PG_FUNCTION_ARGS)
 		return datumCopy(PointerGetDatum(data), false, width);
 	memcpy(&aligned, data, width);
 	return fetch_att(&aligned, true, width);
+}
+
+/* Keep per-group input order; gather indices before packing any values.
+ * One caller-owned state per group is published after all calls succeed. */
+static bool
+buffer_transition(const VexecVectorBatch *batch, VexecVectorGroups *groups)
+{
+	int *offsets = NULL, *rows = NULL;
+	NullableDatum *next = palloc_array(NullableDatum, groups->count);
+
+	if (groups->ids)
+	{
+		int *cursor = palloc_array(int, groups->count);
+
+		offsets = palloc0_array(int, groups->count+1);
+		rows = palloc_array(int, batch->count);
+		for (int j = 0; j < batch->count; j++)
+			offsets[groups->ids[j]+1]++;
+		for (int g = 0; g < groups->count; g++)
+			offsets[g+1] += offsets[g];
+		memcpy(cursor, offsets, sizeof(int) * groups->count);
+		for (int j = 0; j < batch->count; j++)
+			rows[cursor[groups->ids[j]]++] = vexec_vector_row(batch, j);
+	}
+	for (int g = 0; g < groups->count; g++)
+	{
+		VexecVectorBatch selected = *batch;
+		bytea *columns[FUNC_MAX_ARGS];
+
+		if (offsets)
+			vexec_vector_selection(&selected, rows+offsets[g], offsets[g+1]-offsets[g]);
+		if (!pack_inputs(&selected, columns))
+			return false;
+		next[g] = call_worker(batch->function, selected.count, selected.nargs, columns, &groups->states[g]);
+	}
+	memcpy(groups->states, next, sizeof(*next) * groups->count);
+	return true;
+}
+
+static const VexecVectorOps transition_ops = {
+	VEXEC_VECTOR_ABI_V1, sizeof(VexecVectorOps),
+	{NULL, buffer_transition, 0}, {NULL, buffer_transition, 0}
+};
+VEXEC_VECTOR_FUNCTION(vexec_buffer_transition, transition_ops)
+
+Datum
+vexec_buffer_transition(PG_FUNCTION_ARGS)
+{
+	bytea *columns[FUNC_MAX_ARGS];
+	Oid *argtypes;
+	int declared;
+	NullableDatum result;
+
+	get_func_signature(fcinfo->flinfo->fn_oid, &argtypes, &declared);
+	pack_singleton(fcinfo, 1, declared, argtypes, columns);
+	result = call_worker(fcinfo->flinfo->fn_oid, 1, declared-1, columns, &fcinfo->args[0]);
+	fcinfo->isnull = result.isnull;
+	return result.value;
 }

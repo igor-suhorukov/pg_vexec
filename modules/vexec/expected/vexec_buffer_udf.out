@@ -25,6 +25,22 @@ DO $$ BEGIN
   PERFORM bad(1::real);
   RAISE EXCEPTION 'malformed result accepted';
 EXCEPTION WHEN data_exception THEN NULL; END $$;
+CREATE FUNCTION add_rows(s text,n integer,x bytea) RETURNS text LANGUAGE SQL IMMUTABLE
+RETURN (s::bigint+n)::text;
+CREATE FUNCTION add_rows(text,bigint) RETURNS text AS '$libdir/vexec','vexec_buffer_transition'
+LANGUAGE C IMMUTABLE STRICT SUPPORT vexec.vector_function;
+CREATE AGGREGATE nrows(bigint) (SFUNC=add_rows,STYPE=text,INITCOND='0');
+DO $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT i%11,nrows(x) FROM signals GROUP BY i%11' INTO p;
+  IF coalesce((p->0->'Plan'->>'Vector SFUNC Calls')::int,0)=0 OR EXISTS
+    (SELECT FROM signals GROUP BY i%11 HAVING nrows(x)::bigint<>count(x))
+    THEN RAISE EXCEPTION 'missing or incorrect grouped buffer transition %',p; END IF;
+  PERFORM set_config('vexec.mode','off',true);
+  IF EXISTS (SELECT FROM signals GROUP BY i%11 HAVING nrows(x)::bigint<>count(x))
+    THEN RAISE EXCEPTION 'incorrect singleton buffer transition'; END IF;
+END $$;
 DO $test$
 DECLARE p jsonb;
 BEGIN
@@ -43,5 +59,16 @@ $py$ $sql$;
   IF coalesce((p->0->'Plan'->>'Vector UDF Rows')::int,0)<>1000 OR EXISTS
     (SELECT FROM signals WHERE product(i,x::int) IS DISTINCT FROM i*x)
     THEN RAISE EXCEPTION 'PL/Python column call failed %',p; END IF;
+  EXECUTE $sql$CREATE FUNCTION dot_step(s bigint,n integer,x bytea,y bytea) RETURNS bigint
+    LANGUAGE plpython3u IMMUTABLE AS $py$
+a = memoryview(x)[:4*n].cast('i')
+b = memoryview(y)[:4*n].cast('i')
+return s + sum(left*right for left, right in zip(a,b))
+$py$ $sql$;
+  CREATE FUNCTION dot_step(bigint,integer,integer) RETURNS bigint AS '$libdir/vexec','vexec_buffer_transition'
+    LANGUAGE C IMMUTABLE STRICT SUPPORT vexec.vector_function;
+  CREATE AGGREGATE dot(integer,integer) (SFUNC=dot_step,STYPE=bigint,INITCOND='0');
+  IF EXISTS(SELECT FROM signals GROUP BY i%5 HAVING dot(i,x::int)<>sum(i*x))
+    THEN RAISE EXCEPTION 'incorrect PL/Python dot product'; END IF;
 END $test$;
 DROP SCHEMA vu_buffer CASCADE;
