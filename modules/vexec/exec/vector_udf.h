@@ -4,6 +4,10 @@
 
 #include "batch/batch.h"
 #include "vexec_vector.h"
+#include "vexec_table.h"
+
+extern const VexecTableOps *vexec_table_bind(Oid fn);
+extern void vexec_table_install(void);
 
 extern void vexec_window_install(void);
 extern struct PlanState *vexec_running_plan(void);

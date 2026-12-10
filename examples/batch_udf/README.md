@@ -430,3 +430,14 @@ aggregate on CPU and CUDA. The aggregate calls `predict_batch` once per
 group and batch, then adds the number of positive scores to its state.
 The check compares the results to SQL expressions and verifies the
 number of function calls in the plan.
+
+## Table functions
+
+Declare a C function as `RETURNS SETOF type` or `RETURNS TABLE (...)`
+with `SUPPORT vexec.vector_function`. Export its producer descriptor with
+`VEXEC_TABLE_FUNCTION` and return `vexec_table_return(fcinfo, &ops)` from
+the SQL entry point. The producer starts once per invocation, including
+parameter changes in a LATERAL join. Each call to `next` writes up to the
+given capacity in the executor's output columns and returns its row count.
+Zero ends the stream. PostgreSQL plans can consume the same producer via
+FunctionScan. [Table producer interface](../../include/vexec_table.h)

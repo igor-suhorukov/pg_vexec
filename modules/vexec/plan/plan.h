@@ -297,6 +297,7 @@ extern void vexec_orca_limit_bound(Limit *limit);
 /* ingest.c */
 extern void vexec_consider_ingest(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte,
 								  VexecPlanState *ps);
+extern void vexec_consider_table(PlannerInfo *, RelOptInfo *, RangeTblEntry *, VexecPlanState *);
 extern void vexec_consider_series(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte,
 								 VexecPlanState *ps);
 extern void vexec_share_filter_expressions(Query *query);

@@ -292,6 +292,7 @@ _PG_init(void)
 	vexec_source_registry_install();
 	vexec_kernel_packs_install();
 	vexec_window_install();
+	vexec_table_install();
 	vexec_exec_install();
 	/* the groups VecAgg's tables reached, in shared memory (C6) */
 	vexec_aggsize_install();

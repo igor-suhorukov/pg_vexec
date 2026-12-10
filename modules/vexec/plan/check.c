@@ -199,6 +199,11 @@ is_vector_node(CustomScan *cscan)
 			list_length(cscan->custom_scan_tlist) != list_length(child->targetlist))
 			elog(ERROR, "vexec plan check: a VecInsert not in its canonical form");
 	}
+	else if (cscan->methods == vexec_table_methods())
+	{
+		if (list_length(cscan->custom_exprs) != 1 || !IsA(linitial(cscan->custom_exprs), FuncExpr) || !cscan->custom_scan_tlist)
+			elog(ERROR, "invalid vector table function plan");
+	}
 	else if (cscan->methods == vexec_ingest_methods() || cscan->methods == vexec_series_methods())
 	{
 		if (cscan->scan.scanrelid != 0 || cscan->scan.plan.lefttree != NULL ||

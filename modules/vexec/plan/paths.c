@@ -1487,6 +1487,7 @@ vexec_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEn
 	{
 		vexec_consider_ingest(root, rel, rte, ps);
 		vexec_consider_series(root, rel, rte, ps);
+		vexec_consider_table(root, rel, rte, ps);
 	}
 	else if (ps != NULL)
 	{

@@ -24,8 +24,8 @@ vexec_vector_function(PG_FUNCTION_ARGS)
 	PG_RETURN_POINTER(NULL);	/* no core planner support requests */
 }
 
-const VexecVectorKernels *
-vexec_vector_bind(Oid fn, bool arrow)
+static void *
+companion(Oid fn, bool table)
 {
 	HeapTuple	tuple;
 	Form_pg_proc proc;
@@ -33,8 +33,6 @@ vexec_vector_bind(Oid fn, bool arrow)
 	FmgrInfo	info;
 	char	   *library;
 	char	   *symbol;
-	const VexecVectorOps *(*describe)(void);
-	const VexecVectorOps *ops;
 
 	if (fn < FirstNormalObjectId || object_access_hook)
 		return NULL;
@@ -44,7 +42,7 @@ vexec_vector_bind(Oid fn, bool arrow)
 	proc = (Form_pg_proc) GETSTRUCT(tuple);
 	support = proc->prosupport;
 	if (!OidIsValid(support) || proc->prolang != ClanguageId ||
-		proc->prokind != PROKIND_FUNCTION || proc->proretset ||
+		proc->prokind != PROKIND_FUNCTION || proc->proretset != table ||
 		proc->provolatile == PROVOLATILE_VOLATILE ||
 		get_func_namespace(support) != get_namespace_oid("vexec", true) ||
 		strcmp(get_func_name(support), "vector_function") != 0 ||
@@ -63,8 +61,24 @@ vexec_vector_bind(Oid fn, bool arrow)
 	library = TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tuple, Anum_pg_proc_probin));
 	symbol = TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tuple, Anum_pg_proc_prosrc));
 	ReleaseSysCache(tuple);
-	describe = (const VexecVectorOps *(*)(void))
-		load_external_function(library, psprintf("%s_vexec_v1", symbol), false, NULL);
+	return load_external_function(library, psprintf("%s_%s", symbol,
+								  table ? "vexec_table_v1" : "vexec_v1"), false, NULL);
+}
+
+const VexecTableOps *
+vexec_table_bind(Oid fn)
+{
+	const VexecTableOps *(*describe)(void) = (const VexecTableOps *(*)(void)) companion(fn, true);
+
+	return describe ? describe() : NULL;
+}
+
+const VexecVectorKernels *
+vexec_vector_bind(Oid fn, bool arrow)
+{
+	const VexecVectorOps *(*describe)(void) = (const VexecVectorOps *(*)(void)) companion(fn, false);
+	const VexecVectorOps *ops;
+
 	if (!describe)
 		return NULL;
 	ops = describe();

@@ -324,3 +324,44 @@ vexec_test_frame_pairs(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	return makeArrayResult(array, CurrentMemoryContext);
 }
+
+/* Emit a variable number of two-column rows for each LATERAL invocation. */
+#include "vexec_table.h"
+typedef struct TestRange { int left, n; } TestRange;
+
+static void *
+range_begin(FunctionCallInfo fcinfo, TupleDesc desc)
+{
+	TestRange *r = palloc0(sizeof(*r));
+	r->left = PG_GETARG_INT32(0);
+	return r;
+}
+
+static int
+range_next(void *state, VexecVectorOutput *cols, int ncols, int capacity)
+{
+	TestRange *r = state;
+	int n = Max(0, Min(capacity, r->left));
+
+	for (int i = 0; i < n; i++)
+	{
+		int x = ++r->n;
+		((int32 *) cols[0].values)[i] = x;
+		vexec_vector_valid(&cols[0], i);
+		if (x % 3)
+		{
+			((int64 *) cols[1].values)[i] = (int64) x * x;
+			vexec_vector_valid(&cols[1], i);
+		}
+	}
+	r->left -= n;
+	return n;
+}
+static const VexecTableOps range_ops = {range_begin, range_next};
+PG_FUNCTION_INFO_V1(vexec_test_range);
+VEXEC_TABLE_FUNCTION(vexec_test_range, range_ops)
+Datum
+vexec_test_range(PG_FUNCTION_ARGS)
+{
+	return vexec_table_return(fcinfo, &range_ops);
+}
