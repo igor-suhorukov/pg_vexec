@@ -2081,10 +2081,45 @@ batch_int128(char **groups, Size off, char *plain, const uint64 *called,
 		int128		sum = s->sum;
 		int64		n = 0;
 
-		VEXEC_FOREACH_ROW(rows, nrows, i)
+		for (int w = 0; w < VEXEC_WORDS(nrows); w++)
 		{
-			sum += vals[i];
-			n++;
+			uint64		word = rows[w];
+			int			base = w * 64;
+
+			if (word == ~UINT64CONST(0) && base + 64 <= nrows)
+			{
+				const int64 *p = vals + base;
+				uint64		lo = 0;
+				uint64		hi = 0;
+
+				/*
+				 * x = signed_high32(x) * 2^32 + unsigned_low32(x).
+				 * Each sum of 64 halves fits in 64 bits, so both reductions
+				 * can use SIMD without an int128 carry chain.
+				 * Bias each high half by 2^31 to use unsigned shifts, which
+				 * also vectorize on CPUs without signed int64 SIMD shifts.
+				 * Reconstruct in int128: sum(bigint) must remain exact,
+				 * even for INT64_MIN/MAX and totals beyond int64.
+				 */
+				for (int j = 0; j < 64; j++)
+				{
+					int64		x = p[j];
+
+					lo += (uint64) x & UINT64CONST(0xffffffff);
+					hi += ((uint64) x ^ (UINT64CONST(1) << 63)) >> 32;
+				}
+				sum += ((int128) hi - (INT64CONST(64) << 31)) *
+					(UINT64CONST(1) << 32) + lo;
+				n += 64;
+			}
+			else
+			{
+				for (; word != 0; word &= word - 1)
+				{
+					sum += vals[base + pg_rightmost_one_pos64(word)];
+					n++;
+				}
+			}
 		}
 		s->sum = sum;
 		s->n += n;

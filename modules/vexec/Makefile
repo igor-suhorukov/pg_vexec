@@ -137,9 +137,13 @@ REGRESS += vexec_text_metadata
 REGRESS += vexec_array_memory
 REGRESS += vexec_modulo_prefilter
 REGRESS += vexec_dense_minmax
+REGRESS += vexec_dense_bigint
 
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
+
+# Enable the compiler's reduction cost model, as PostgreSQL's numeric.o does.
+exec/aggtrans.o: CFLAGS += $(CFLAGS_VECTORIZE)

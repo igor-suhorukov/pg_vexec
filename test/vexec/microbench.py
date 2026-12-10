@@ -36,6 +36,7 @@ QUERIES = {
     "minmax": "SELECT min(id),max(id) FROM vexec_bench_input",
     "minmax_i2": "SELECT min(b),max(b) FROM vexec_bench_input",
     "series_min": "SELECT min(i),max(i) FROM generate_series(1,{rows}) i",
+    "series_i8": "SELECT sum(i),avg(i) FROM generate_series(1::bigint,{rows}::bigint) i",
     "wide": "SELECT min(payload),max(payload) FROM vexec_bench_input",
     "fallback": "SELECT sum(length(reverse(payload))) FROM vexec_bench_input WHERE id%7=0",
     "lazy": "SELECT sum(id) FROM vexec_bench_input WHERE id::text LIKE '%7%'",
