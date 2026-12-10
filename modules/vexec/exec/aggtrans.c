@@ -600,8 +600,9 @@ vexec_integer_distinct(const Aggref *agg, Oid type)
  * permission checks, the functions, the initial values, the checks on
  * strictness, each transition once however many aggregates share it.
  */
-VexecAggTrans *
-vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState *estate, int *ntrans)
+static VexecAggTrans *
+setup_transitions(AggState *aggstate, List *aggs, List *bitmap_range, EState *estate, int *ntrans,
+				  VexecAggTrans **inverse)
 {
 	VexecAggTrans *trans = palloc0_array(VexecAggTrans, Max(aggstate->numtrans, 1));
 	ListCell   *l;
@@ -658,7 +659,7 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState 
 		if (DO_AGGSPLIT_SKIPFINAL(split))
 			peragg->finalfn_oid = finalfn_oid = InvalidOid;
 		else
-			peragg->finalfn_oid = finalfn_oid = aggform->aggfinalfn;
+			peragg->finalfn_oid = finalfn_oid = inverse ? aggform->aggmfinalfn : aggform->aggfinalfn;
 
 		if (aggtranstype == INTERNALOID)
 		{
@@ -686,7 +687,7 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState 
 		vexec_check_execute(deserialfn_oid, aggOwner);
 
 		numArguments = get_aggregate_argtypes(aggref, inputTypes);
-		peragg->numFinalArgs = 1 + (aggform->aggfinalextra ? numArguments : list_length(aggref->aggdirectargs));
+		peragg->numFinalArgs = 1 + ((inverse ? aggform->aggmfinalextra : aggform->aggfinalextra) ? numArguments : list_length(aggref->aggdirectargs));
 		peragg->aggdirectargs = ExecInitExprList(aggref->aggdirectargs, &aggstate->ss.ps);
 		if (OidIsValid(finalfn_oid))
 		{
@@ -716,12 +717,13 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState 
 					elog(ERROR, "combinefn not set for aggregate function");
 			}
 			else
-				transfn_oid = aggform->aggtransfn;
+				transfn_oid = inverse ? aggform->aggmtransfn : aggform->aggtransfn;
 			vexec_check_execute(transfn_oid, aggOwner);
 			t->user_combine = OidIsValid(aggform->aggcombinefn) &&
 				aggform->aggcombinefn >= FirstNormalObjectId;
 
-			textInitVal = SysCacheGetAttr(AGGFNOID, aggTuple, Anum_pg_aggregate_agginitval,
+			textInitVal = SysCacheGetAttr(AGGFNOID, aggTuple,
+										  inverse ? Anum_pg_aggregate_aggminitval : Anum_pg_aggregate_agginitval,
 										  &initValueIsNull);
 			initValue = initValueIsNull ? (Datum) 0 : agg_init_value(textInitVal, aggtranstype);
 
@@ -770,6 +772,19 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState 
 			t->statesize = sizeof(AggStatePerGroupData);
 			t->filter = -1;
 			t->nargs = pertrans->numTransInputs;
+			if (inverse)
+			{
+				AggStatePerTrans inv = palloc0(sizeof(*inv));
+
+				vexec_check_execute(aggform->aggminvtransfn, aggOwner);
+				*inverse = palloc(sizeof(**inverse));
+				**inverse = *t;
+				(*inverse)->pertrans = inv;
+				inv->numTransInputs = t->nargs;
+				setup_pertrans(inv, aggstate, aggref, aggform->aggminvtransfn,
+							   aggtranstype, InvalidOid, InvalidOid, initValue,
+							   initValueIsNull, inputTypes, numArguments);
+			}
 		}
 		else
 			pertrans->aggshared = true;
@@ -777,6 +792,21 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState 
 	}
 	*ntrans = aggstate->numtrans;
 	return trans;
+}
+
+VexecAggTrans *
+vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState *estate, int *ntrans)
+{
+	return setup_transitions(aggstate, aggs, bitmap_range, estate, ntrans, NULL);
+}
+
+VexecAggTrans *
+vexec_aggtrans_window(AggState *aggstate, Aggref *agg, VexecAggTrans **inverse)
+{
+	int ntrans;
+
+	return setup_transitions(aggstate, list_make1(agg), NIL, aggstate->ss.ps.state,
+							 &ntrans, inverse);
 }
 
 /* ---------------------------------------------------------------------

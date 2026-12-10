@@ -22,4 +22,37 @@ BEGIN
     RAISE EXCEPTION 'wrong result type accepted';
   EXCEPTION WHEN datatype_mismatch THEN NULL; END;
 END $$;
+CREATE SEQUENCE inverse_calls;
+CREATE SEQUENCE forward_batches;
+CREATE FUNCTION add_batch(s bigint, xs int[]) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  IF cardinality(xs)>1 THEN PERFORM nextval('forward_batches'); END IF;
+  RETURN s+(SELECT sum(x) FROM unnest(xs) x);
+END $$;
+CREATE FUNCTION add_one(s bigint,x int) RETURNS bigint LANGUAGE SQL IMMUTABLE STRICT
+RETURN vexec.batch_state(add_batch(s,ARRAY[x]));
+CREATE FUNCTION drop_batch(s bigint,xs int[]) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  PERFORM nextval('inverse_calls');
+  IF 3=ANY(xs) THEN RETURN NULL; END IF;
+  RETURN s-(SELECT sum(x) FROM unnest(xs) x);
+END $$;
+CREATE FUNCTION drop_one(s bigint,x int) RETURNS bigint LANGUAGE SQL IMMUTABLE STRICT
+RETURN vexec.batch_state(drop_batch(s,ARRAY[x]));
+CREATE AGGREGATE moving_sum(integer) (SFUNC=add_one, STYPE=bigint, INITCOND='0',
+  MSFUNC=add_one, MINVFUNC=drop_one, MSTYPE=bigint, MINITCOND='0');
+SET vexec.mode = force;
+DO $$
+DECLARE q text; p jsonb;
+BEGIN
+  q := 'SELECT i,k,x,moving_sum(x) FILTER (WHERE i%4<>0) OVER win AS got,
+    coalesce(sum(x) FILTER (WHERE i%4<>0) OVER win,0) AS want FROM w
+    WINDOW win AS (PARTITION BY k ORDER BY i RANGE BETWEEN 12 PRECEDING AND 3 FOLLOWING)';
+  EXECUTE 'EXPLAIN (VERBOSE,FORMAT JSON) '||q INTO p;
+  IF position('window_aggregate' in p::text)=0 THEN RAISE EXCEPTION 'missing window reducer %',p; END IF;
+  EXECUTE 'CREATE TEMP TABLE results AS '||q;
+  IF EXISTS(SELECT FROM results WHERE got IS DISTINCT FROM want)
+    OR NOT (SELECT is_called FROM inverse_calls) OR NOT (SELECT is_called FROM forward_batches)
+    THEN RAISE EXCEPTION 'moving batch transition, inverse or restart failed'; END IF;
+END $$;
 DROP SCHEMA vu_win CASCADE;

@@ -477,3 +477,13 @@ WINDOW w AS (ORDER BY i ROWS BETWEEN 6 PRECEDING AND CURRENT ROW);
 The server's window executor determines membership, including peers and
 EXCLUDE. The reducer applies FILTER before evaluating input expressions.
 Registered native or SQL batch transitions receive the resulting rows.
+
+An ordinary `my_aggregate(x) FILTER (WHERE ...) OVER (...)` uses the batch
+reducer when its SFUNC opts in and the window and aggregate paths are enabled.
+For repeatable inputs and a read-only final function, adjacent frames reuse
+their transition state. A moving frame can use `MSFUNC`, `MINVFUNC`,
+`MSTYPE`, `MINITCOND` and `MFINALFUNC` from the aggregate definition. Both
+moving transitions can declare the same batch or native interface as SFUNC.
+Returning NULL from the inverse transition restarts the current frame.
+PostgreSQL computes the bounds, including value-offset RANGE. Frames with
+exclusions or aggregate-local sorting use the frame visitor.

@@ -449,6 +449,8 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			vexec_defer_group_casts(parse);
 			vexec_pivot_groups(parse);
 			vexec_adjacent_ranks(parse);
+			if (vexec_enable_window && vexec_enable_agg)
+				vexec_route_window_udfs(parse, glob);
 			vexec_share_dimensions(parse);
 			vexec_share_fact_measures(parse);
 			vexec_count_membership(parse);

@@ -84,6 +84,7 @@ OBJS = \
 	motion/gpcore.o \
 	plan/shape.o \
 	plan/pivot.o \
+	plan/window_udf.o \
 	plan/neighbors.o \
 	plan/factmeasures.o \
 	plan/sharedims.o \

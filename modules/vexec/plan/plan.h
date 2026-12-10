@@ -43,6 +43,7 @@ typedef struct VexecWitness
 
 extern bool vexec_match_witness(Query *root, Node *qual, bool conditional, VexecWitness *w);
 extern void vexec_pivot_groups(Query *q);
+extern void vexec_route_window_udfs(Query *, PlannerGlobal *);
 extern void vexec_adjacent_ranks(Query *q);
 extern void vexec_share_dimensions(Query *q);
 extern void vexec_share_fact_measures(Query *q);

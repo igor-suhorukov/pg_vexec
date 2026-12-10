@@ -183,6 +183,8 @@ extern AggState *vexec_agg_context_create(PlanState *parent, EState *estate,
 extern VexecAggTrans *vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range,
 										   EState *estate, int *ntrans);
 
+extern VexecAggTrans *vexec_aggtrans_window(AggState *, Aggref *, VexecAggTrans **inverse);
+
 #define VEXEC_INT2_BITMAP_BYTES (65536 / 8)
 #define VEXEC_INT2_INLINE_VALUES 16
 extern bool vexec_agg_bitmap_room(struct VexecAggState *s);
