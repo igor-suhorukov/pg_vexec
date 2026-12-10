@@ -249,7 +249,9 @@ typedef struct HjSide
 	VexecBatch *onebatch;
 	TupleDesc	spilldesc;		/* the side's columns, its keys, the hash */
 	TupleTableSlot *spillslot;	/* virtual */
-	TupleTableSlot *readslot;	/* minimal */
+	TupleTableSlot *readslot;	/* virtual for fixed spills, otherwise minimal */
+	uint32		fixed_spill_size;	/* pointer-free spill record, or zero */
+	char	   *spill_record;	/* last record read; reusable for fixed spills */
 	TupleTableSlot *rowslot;	/* the child's row type, virtual */
 	TupleTableSlot *nullslot;	/* the child's row type, minimal */
 	Tuplestorestate *nullrows;	/* rows of a NULL key a join keeps */
@@ -2784,6 +2786,31 @@ spill_write(HjState *s, HjSide *side, TupleTableSlot *row, const HjKeyVal *kv, u
 	}
 	out->tts_values[side->ncols + s->nkeys] = UInt32GetDatum(hash);
 	out->tts_isnull[side->ncols + s->nkeys] = false;
+	if (side->fixed_spill_size)
+	{
+		int natts = side->spilldesc->natts;
+		char *record = side->spill_record;
+		char *data = record + sizeof(bool) * natts;
+
+		memcpy(record, out->tts_isnull, sizeof(bool) * natts);
+		for (int i = 0; i < natts; i++)
+		{
+			int width = TupleDescAttr(side->spilldesc, i)->attlen;
+			Datum stored;
+
+			if (out->tts_isnull[i])
+				memset(data, 0, width);
+			else
+			{
+				store_att_byval(&stored, out->tts_values[i], width);
+				memcpy(data, &stored, width);
+			}
+			data += width;
+		}
+		BufFileWrite(part_file(s, side->sidx, part_of(hash, s->level)), record, side->fixed_spill_size);
+		s->spilled_rows++;
+		return;
+	}
 	ExecStoreVirtualTuple(out);
 	tup = ExecFetchSlotMinimalTuple(out, &shouldFree);
 	BufFileWrite(part_file(s, side->sidx, part_of(hash, s->level)), tup, tup->t_len);
@@ -2793,23 +2820,49 @@ spill_write(HjState *s, HjSide *side, TupleTableSlot *row, const HjKeyVal *kv, u
 }
 
 /*
- * The next row of a file into the side's read slot, its tuple in cxt, which
- * the caller resets; NULL at the file's end.
+ * The next record into the side's read slot. Variable records live in cxt,
+ * which the caller resets. Return its byte length, or zero at EOF. The raw
+ * record remains available for repartitioning without serialization.
  */
-static MinimalTuple
+static uint32
 spill_read(HjSide *side, BufFile *file, MemoryContext cxt)
 {
 	uint32		len;
 	MinimalTuple tup;
 
+	if (side->fixed_spill_size)
+	{
+		TupleTableSlot *slot = side->readslot;
+		int natts = side->spilldesc->natts;
+		char *record = side->spill_record;
+		const char *data = record + sizeof(bool) * natts;
+
+		len = side->fixed_spill_size;
+		if (BufFileReadMaybeEOF(file, record, len, true) == 0)
+			return 0;
+		ExecClearTuple(slot);
+		memcpy(slot->tts_isnull, record, sizeof(bool) * natts);
+		for (int i = 0; i < natts; i++)
+		{
+			int width = TupleDescAttr(side->spilldesc, i)->attlen;
+			Datum stored;
+
+			memcpy(&stored, data, width);
+			slot->tts_values[i] = slot->tts_isnull[i] ? 0 : fetch_att(&stored, true, width);
+			data += width;
+		}
+		ExecStoreVirtualTuple(slot);
+		return len;
+	}
 	if (BufFileReadMaybeEOF(file, &len, sizeof(uint32), true) == 0)
-		return NULL;
+		return 0;
 	tup = (MinimalTuple) MemoryContextAlloc(cxt, len);
 	tup->t_len = len;
 	BufFileReadExact(file, (char *) tup + sizeof(uint32), len - sizeof(uint32));
 	ExecStoreMinimalTuple(tup, side->readslot, false);
 	slot_getallattrs(side->readslot);
-	return tup;
+	side->spill_record = (char *) tup;
+	return len;
 }
 
 /* A row read back: its keys and its hash, out of the read slot. */
@@ -2866,12 +2919,12 @@ file_batch(HjState *s, HjSide *side, BufFile *file, HjBatch *hb, VexecBatch *b)
 	MemoryContextReset(s->readcxt);
 	while (b->nrows < b->room && bytes < budget)
 	{
-		MinimalTuple row = spill_read(side, file, s->readcxt);
+		uint32		len = spill_read(side, file, s->readcxt);
 		int			r = b->nrows;
 
-		if (!row)
+		if (!len)
 			break;
-		bytes += row->t_len + sizeof(HjKeyVal) * s->nkeys;
+		bytes += len + sizeof(HjKeyVal) * s->nkeys;
 
 		vexec_batch_add_values(b, side->readslot->tts_values, side->readslot->tts_isnull);
 		spill_keys(s, side, &hb->keys[r * s->nkeys], &hb->hashes[r], hb->keycxt);
@@ -3043,17 +3096,17 @@ split_partition(HjState *s, HjPart *part)
 	for (int i = 0; i < 2; i++)
 	{
 		HjSide	   *side = &s->side[i];
-		MinimalTuple tup;
+		uint32		len;
 
 		if (files[i] == NULL)
 			continue;
 		spill_rewind(files[i]);
 		MemoryContextReset(s->readcxt);
-		while ((tup = spill_read(side, files[i], s->readcxt)) != NULL)
+		while ((len = spill_read(side, files[i], s->readcxt)) != 0)
 		{
 			uint32		hash = DatumGetUInt32(side->readslot->tts_values[side->ncols + s->nkeys]);
 
-			BufFileWrite(part_file(s, i, part_of(hash, s->level)), tup, tup->t_len);
+			BufFileWrite(part_file(s, i, part_of(hash, s->level)), side->spill_record, len);
 			MemoryContextReset(s->readcxt);
 			CHECK_FOR_INTERRUPTS();
 		}
@@ -5582,8 +5635,41 @@ side_init(HjState *s, HjSide *side, PlanState *ps, int sidx, int first_attno, in
 	}
 	TupleDescInitEntry(side->spilldesc, ncols + s->nkeys + 1, NULL, INT4OID, -1, 0);
 	TupleDescFinalize(side->spilldesc);
+	/* Serialize native-width fields when every attribute is by value and the fixed
+	 * record fits both the fully populated tuple and its smallest possible
+	 * NULL-bearing form. Normalized keys and the hash are always present. */
+	{
+		int natts = side->spilldesc->natts;
+		Size tuple_size = MAXALIGN(SizeofMinimalTupleHeader);
+		Size null_size = MAXALIGN(SizeofMinimalTupleHeader + (ncols ? BITMAPLEN(natts) : 0));
+		Size fixed_size = sizeof(bool) * natts;
+		bool byval = true;
+
+		for (i = 0; i < natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(side->spilldesc, i);
+
+			if (!att->attbyval)
+			{
+				byval = false;
+				break;
+			}
+			tuple_size = TYPEALIGN(TupleDescCompactAttr(side->spilldesc, i)->attalignby,
+							   tuple_size) + att->attlen;
+			if (i >= ncols)
+				null_size = TYPEALIGN(TupleDescCompactAttr(side->spilldesc, i)->attalignby,
+								  null_size) + att->attlen;
+			fixed_size += att->attlen;
+		}
+		if (byval && fixed_size <= Min(tuple_size, null_size))
+		{
+			side->fixed_spill_size = fixed_size;
+			side->spill_record = palloc(fixed_size);
+		}
+	}
 	side->spillslot = ExecInitExtraTupleSlot(estate, side->spilldesc, &TTSOpsVirtual);
-	side->readslot = ExecInitExtraTupleSlot(estate, side->spilldesc, &TTSOpsMinimalTuple);
+	side->readslot = ExecInitExtraTupleSlot(estate, side->spilldesc,
+										 side->fixed_spill_size ? &TTSOpsVirtual : &TTSOpsMinimalTuple);
 	side->rowslot = ExecInitExtraTupleSlot(estate, side->desc, &TTSOpsVirtual);
 	side->nullslot = ExecInitExtraTupleSlot(estate, side->desc, &TTSOpsMinimalTuple);
 }

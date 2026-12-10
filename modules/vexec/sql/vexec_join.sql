@@ -921,3 +921,42 @@ BEGIN
     RAISE EXCEPTION 'payload mismatch with a spilling join'; END IF;
 END $$;
 ROLLBACK;
+-- Fixed spill records preserve NULL payloads and floating-point bits on
+-- both sides, including outer joins and repeated partition reads.
+BEGIN;
+SET LOCAL vexec.mode=off;
+SET LOCAL max_parallel_workers_per_gather=0;
+SET LOCAL enable_mergejoin=off;
+SET LOCAL enable_nestloop=off;
+CREATE TEMP TABLE spill_fixed_o AS SELECT i,NULLIF(i%11,0)::smallint AS a,
+  CASE WHEN i%17=0 THEN NULL WHEN i%7=0 THEN '-0'::float8
+       WHEN i%5=0 THEN 'NaN'::float8 ELSE i::float8/3 END AS f
+  FROM generate_series(1,15000)i;
+CREATE TEMP TABLE spill_fixed_i AS SELECT i,NULLIF(i%13,0)::bigint AS b
+  FROM generate_series(1,12000)i;
+ANALYZE spill_fixed_o;
+ANALYZE spill_fixed_i;
+DO $$
+DECLARE fmt text; kind text; q text; p jsonb;
+BEGIN
+  SET LOCAL work_mem='64kB';
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    FOREACH kind IN ARRAY ARRAY['INNER','LEFT','RIGHT'] LOOP
+      q:='SELECT o.i,encode(float8send(o.f),''hex'') AS f,j.b
+        FROM spill_fixed_o o '||kind||' JOIN spill_fixed_i j ON o.i=j.i';
+      SET LOCAL vexec.mode=off;
+      EXECUTE 'CREATE TEMP TABLE spill_fixed_ref AS '||q;
+      SET LOCAL vexec.mode=force;
+      EXECUTE 'CREATE TEMP TABLE spill_fixed_got AS '||q;
+      IF EXISTS ((TABLE spill_fixed_ref EXCEPT ALL TABLE spill_fixed_got) UNION ALL
+                 (TABLE spill_fixed_got EXCEPT ALL TABLE spill_fixed_ref)) THEN
+        RAISE EXCEPTION 'fixed spill differs in % for % join',fmt,kind; END IF;
+      DROP TABLE spill_fixed_ref,spill_fixed_got;
+      EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) '||q INTO p;
+      IF NOT jsonb_path_exists(p,'$.**."Spilled Rows" ? (@ > 0)') THEN
+        RAISE EXCEPTION 'fixed spill was not exercised: %',p; END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+ROLLBACK;
