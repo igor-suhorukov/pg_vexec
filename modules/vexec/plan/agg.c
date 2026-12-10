@@ -3373,10 +3373,11 @@ ordered_udf_branch(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 			   *ordered;
 	PathTarget *target;
 	Aggref	   *ordinary;
+	bool		within = AGGKIND_IS_ORDERED_SET(agg->aggkind);
 	ListCell   *lc;
 
 	if ((!agg->aggdistinct && !agg->aggorder) || agg->agglevelsup ||
-		agg->aggkind != AGGKIND_NORMAL || agg->aggvariadic || agg->aggdirectargs ||
+		agg->aggvariadic || (!within && agg->aggdirectargs) ||
 		contain_mutable_functions((Node *) agg->args) ||
 		contain_mutable_functions((Node *) agg->aggfilter) ||
 		contain_subplans((Node *) agg->args) || contain_subplans((Node *) agg->aggfilter))
@@ -3384,13 +3385,27 @@ ordered_udf_branch(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 	if (vexec_expr_may_raise((Node *) agg->args) ||
 		vexec_expr_may_raise((Node *) agg->aggfilter))
 		return NULL;
+	if (within)
+	{
+		bool missing;
+		List *groups = group_exprs(groupclause, input->pathtarget, &missing);
+		List *vars = pull_var_clause((Node *) agg->aggdirectargs, 0);
+
+		if (missing || contain_subplans((Node *) agg->aggdirectargs) ||
+			contain_mutable_functions((Node *) agg->aggdirectargs))
+			return NULL;
+		foreach(lc, vars)
+			if (!list_member(groups, lfirst(lc)))
+				return NULL;
+	}
 	ordinary = copyObject(agg);
 	ordinary->aggorder = ordinary->aggdistinct = NIL;
 	if (!vexec_agg_batch_bind(ordinary, AGGSPLIT_SIMPLE, NULL, NULL))
 		return NULL;
 
 	args = copyObject(agg->args);
-	sortlist = list_copy(agg->aggdistinct ? agg->aggdistinct : agg->aggorder);
+	/* Ordered-set SFUNC owns its order and can read AggGetAggref(). */
+	sortlist = within ? NIL : list_copy(agg->aggdistinct ? agg->aggdistinct : agg->aggorder);
 	target = copy_pathtarget(input->pathtarget);
 	foreach(lc, sortlist)
 	{
@@ -4282,7 +4297,9 @@ plan_vecagg(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 		{
 			Aggref	   *a = exec_aggref(aggref, plan.split, child->targetlist, bitmap);
 
-			if (sorted_input == AGG_INPUT_PREPARED)
+			if (AGGKIND_IS_ORDERED_SET(a->aggkind))
+				a->aggdirectargs = (List *) to_outer((Node *) aggref->aggdirectargs, scan_tlist);
+			else if (sorted_input == AGG_INPUT_PREPARED)
 			{
 				List	   *actual = NIL;
 				ListCell   *ac;

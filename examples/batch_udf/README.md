@@ -441,3 +441,15 @@ parameter changes in a LATERAL join. Each call to `next` writes up to the
 given capacity in the executor's output columns and returns its row count.
 Zero ends the stream. PostgreSQL plans can consume the same producer via
 FunctionScan. [Table producer interface](../../include/vexec_table.h)
+
+## Ordered-set aggregates
+
+A user-defined `CREATE AGGREGATE name(direct_type ORDER BY input_type)`
+can use the same batch or native SFUNC as an ordinary aggregate. This also
+applies to `HYPOTHETICAL` and `FINALFUNC_EXTRA`. Each transition receives
+only aggregated arguments. Its original WITHIN GROUP sort specification
+is available to a native transition through `AggGetAggref`. PostgreSQL's
+ordered-set contract puts ordering in the aggregate implementation.
+VecAgg evaluates direct arguments such as a percentile or hypothetical
+row once per group for the final function. Constants, parameters and
+direct expressions over plain grouping columns are supported.

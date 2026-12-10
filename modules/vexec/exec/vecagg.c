@@ -7983,17 +7983,21 @@ group_output_cols(VexecAggState *s, char *g, const bool *needed)
 	int			i;
 
 	ExecClearTuple(slot);
+	/* Group keys occupy the leading columns, ready when ordered-set
+	 * finals evaluate their direct arguments against this virtual row. */
+	ExecStoreVirtualTuple(slot);
+	s->aggstate->ss.ps.ps_ExprContext->ecxt_outertuple = slot;
 	if (needed != NULL)
 	{
 		for (i = 0; i < s->noutcols; i++)
 			slot->tts_isnull[i] = true;
 		for (int j = 0; j < s->ntopcols; j++)
 			group_column(s, g, s->topcols[j], slot);
-		return ExecStoreVirtualTuple(slot);
+		return slot;
 	}
 	for (i = 0; i < s->noutcols; i++)
 		group_column(s, g, i, slot);
-	return ExecStoreVirtualTuple(slot);
+	return slot;
 }
 
 static TupleTableSlot *

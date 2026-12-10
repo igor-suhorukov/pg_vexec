@@ -550,7 +550,7 @@ setup_pertrans(AggStatePerTrans pertrans, AggState *aggstate, Aggref *aggref,
 	pertrans->aggtranstype = aggtranstype;
 	numTransArgs = pertrans->numTransInputs + 1;
 
-	build_aggregate_transfn_expr(inputTypes, numArguments, 0, aggref->aggvariadic,
+	build_aggregate_transfn_expr(inputTypes, numArguments, list_length(aggref->aggdirectargs), aggref->aggvariadic,
 								 aggtranstype, aggref->inputcollid, transfn_oid,
 								 InvalidOid, &transfnexpr, NULL);
 	fmgr_info(transfn_oid, &pertrans->transfn);
@@ -635,8 +635,8 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState 
 			elog(ERROR, "vexec: aggregate %d of transition %d out of range",
 				 aggref->aggno, aggref->aggtransno);
 		/* never an answer without the DISTINCT or the ORDER BY asked for */
-		if ((aggref->aggdistinct != NIL && !vexec_integer_distinct(aggref, bitmap_range ? INT4OID : INT2OID)) || aggref->aggorder != NIL ||
-			aggref->aggkind != AGGKIND_NORMAL)
+		if ((aggref->aggdistinct != NIL && !vexec_integer_distinct(aggref, bitmap_range ? INT4OID : INT2OID)) ||
+			(aggref->aggorder && !AGGKIND_IS_ORDERED_SET(aggref->aggkind)))
 			elog(ERROR, "vexec: VecAgg was given an aggregate with DISTINCT, ORDER BY or WITHIN GROUP");
 		peragg = &aggstate->peragg[aggref->aggno];
 		if (peragg->aggref != NULL)
@@ -686,8 +686,8 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState 
 		vexec_check_execute(deserialfn_oid, aggOwner);
 
 		numArguments = get_aggregate_argtypes(aggref, inputTypes);
-		peragg->numFinalArgs = aggform->aggfinalextra ? numArguments + 1 : 1;
-		peragg->aggdirectargs = NIL;
+		peragg->numFinalArgs = 1 + (aggform->aggfinalextra ? numArguments : list_length(aggref->aggdirectargs));
+		peragg->aggdirectargs = ExecInitExprList(aggref->aggdirectargs, &aggstate->ss.ps);
 		if (OidIsValid(finalfn_oid))
 		{
 			Expr	   *finalfnexpr;
@@ -741,14 +741,14 @@ vexec_aggtrans_setup(AggState *aggstate, List *aggs, List *bitmap_range, EState 
 			}
 			else
 			{
-				pertrans->numTransInputs = numArguments;
+				pertrans->numTransInputs = numArguments - list_length(aggref->aggdirectargs);
 				setup_pertrans(pertrans, aggstate, aggref, transfn_oid, aggtranstype,
 							   serialfn_oid, deserialfn_oid, initValue, initValueIsNull,
 							   inputTypes, numArguments);
 				if (pertrans->transfn.fn_strict && pertrans->initValueIsNull)
 				{
-					if (numArguments <= 0 ||
-						!IsBinaryCoercible(inputTypes[0], aggtranstype))
+					if (pertrans->numTransInputs <= 0 ||
+						!IsBinaryCoercible(inputTypes[list_length(aggref->aggdirectargs)], aggtranstype))
 						ereport(ERROR,
 								(errcode(ERRCODE_INVALID_FUNCTION_DEFINITION),
 								 errmsg("aggregate %u needs to have compatible input type and transition type",
@@ -3086,7 +3086,13 @@ vexec_aggtrans_result(VexecAggTrans *t, AggState *aggstate, int aggno, void *sta
 								 pertrans->aggCollation, (Node *) aggstate, NULL);
 		fcinfo->args[0].value = MakeExpandedObjectReadOnly(sv, snull, pertrans->transtypeLen);
 		fcinfo->args[0].isnull = snull;
-		for (i = 1; i < numFinalArgs; i++)
+		i = 1;
+		foreach_ptr(ExprState, expr, peragg->aggdirectargs)
+		{
+			fcinfo->args[i].value = ExecEvalExpr(expr, aggstate->ss.ps.ps_ExprContext, &fcinfo->args[i].isnull);
+			anynull |= fcinfo->args[i++].isnull;
+		}
+		for (; i < numFinalArgs; i++)
 		{
 			fcinfo->args[i].value = (Datum) 0;
 			fcinfo->args[i].isnull = true;
@@ -3108,6 +3114,11 @@ vexec_aggtrans_result(VexecAggTrans *t, AggState *aggstate, int aggno, void *sta
 	}
 	else
 	{
+		foreach_ptr(ExprState, expr, peragg->aggdirectargs)
+		{
+			bool unused;
+			(void) ExecEvalExpr(expr, aggstate->ss.ps.ps_ExprContext, &unused);
+		}
 		*value = MakeExpandedObjectReadOnly(sv, snull, pertrans->transtypeLen);
 		*isnull = snull;
 	}

@@ -141,7 +141,7 @@ vexec_agg_batch_bind(Aggref *agg, AggSplit split, VexecAggTrans *t, AggState *ag
 	int			n;
 
 	if (agg->aggfnoid < FirstNormalObjectId || DO_AGGSPLIT_COMBINE(split) ||
-		agg->aggdistinct || agg->aggorder || agg->aggkind != AGGKIND_NORMAL ||
+		agg->aggdistinct || (agg->aggorder && !AGGKIND_IS_ORDERED_SET(agg->aggkind)) ||
 		agg->aggvariadic || object_access_hook)
 		return false;
 	if (t)
@@ -178,6 +178,12 @@ vexec_agg_batch_bind(Aggref *agg, AggSplit split, VexecAggTrans *t, AggState *ag
 		return false;
 	if (IsPolymorphicType(state))
 		state = resolve_aggregate_transtype(agg->aggfnoid, state, inputs, n);
+	if (agg->aggdirectargs)
+	{
+		int direct = list_length(agg->aggdirectargs);
+		n -= direct;
+		memmove(inputs, inputs + direct, n * sizeof(Oid));
+	}
 	signature[0] = state;
 	for (int i = 0; i < n; i++)
 	{
