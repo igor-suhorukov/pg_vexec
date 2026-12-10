@@ -70,6 +70,7 @@ init_reducer(FunctionCallInfo fcinfo)
 	Oid result;
 	bool incremental, moving;
 	VexecWindowOrder *order;
+	int key_width;
 
 	r->owner = vexec_window_owner(fcinfo);
 	if (!r->owner)
@@ -94,16 +95,27 @@ init_reducer(FunctionCallInfo fcinfo)
 		Expr *arg = list_nth(fn->args, WINDOW_VALUES + i);
 		actual[i] = exprType((Node *) arg);
 		declared[i] = proc->proargtypes.values[i];
-		if (!IsPolymorphicType(declared[i]) && declared[i] != ANYOID && !IsBinaryCoercible(actual[i], declared[i]))
-			ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), errmsg("window aggregate argument %d has an incompatible type", i+1)));
 		ref->args = lappend(ref->args, makeTargetEntry(arg, i+1, NULL, false));
 		ref->aggargtypes = lappend_oid(ref->aggargtypes, actual[i]);
 	}
 	result = enforce_generic_type_consistency(actual, declared, proc->pronargs, proc->prorettype, false);
+	/* The parser normally inserts common-type casts. Here the arguments
+	 * belong to the variadic wrapper, so fmgr may only receive a Datum
+	 * already binary-compatible with the resolved aggregate signature. */
+	for (int i = 0; i < proc->pronargs; i++)
+	{
+		if (actual[i] == UNKNOWNOID ||
+			(!IsPolymorphicType(declared[i]) && declared[i] != ANYOID &&
+			 !IsBinaryCoercible(actual[i], declared[i])))
+			ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH),
+							errmsg("window aggregate argument %d has an incompatible type", i+1),
+							errhint("Cast the argument explicitly to the aggregate input type.")));
+	}
 	if (result != fn->wintype)
 		ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), errmsg("window result type must match the aggregate result type")));
 	ref->aggtype = result;
-	incremental = !DatumGetBool(option(win, fn, 2)) && ARR_NDIM(keys) == 0 &&
+	r->spec.distinct = DatumGetBool(option(win, fn, 2));
+	incremental = !r->spec.distinct && ARR_NDIM(keys) == 0 &&
 		IsA(linitial(fn->args), Const) &&
 		!(r->owner->frameOptions & FRAMEOPTION_EXCLUSION) &&
 		!contain_volatile_functions((Node *) fn->args) && !contain_subplans((Node *) fn->args);
@@ -116,21 +128,27 @@ init_reducer(FunctionCallInfo fcinfo)
 		moving ? form->aggmtranstype : form->aggtranstype, actual, proc->pronargs);
 	ReleaseSysCache(proc_tuple);
 	ReleaseSysCache(agg_tuple);
-	r->spec.distinct = DatumGetBool(option(win, fn, 2));
-	if (ARR_NDIM(keys) > 1 || ARR_HASNULL(keys))
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("expected one-dimensional non-NULL sort keys")));
-	r->spec.norder = ArrayGetNItems(ARR_NDIM(keys), ARR_DIMS(keys));
+	if (ARR_NDIM(keys) > 2 || (ARR_NDIM(keys) == 2 && ARR_DIMS(keys)[1] != 2) ||
+		array_contains_nulls(keys))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("expected sort positions or pairs of sort position and NULLS FIRST flag")));
+	key_width = ARR_NDIM(keys) == 2 ? 2 : 1;
+	r->spec.norder = ARR_NDIM(keys) ? ARR_DIMS(keys)[0] : 0;
 	if (r->spec.norder > FUNC_MAX_ARGS)
 		elog(ERROR, "too many window sort keys");
 	order = palloc0_array(VexecWindowOrder, r->spec.norder);
 	for (int i = 0; i < r->spec.norder; i++)
 	{
-		int k = ((int32 *) ARR_DATA_PTR(keys))[i];
+		const int32 *key = (int32 *) ARR_DATA_PTR(keys) + i * key_width;
+		int k = key[0];
 
 		if (!k || k < -nargs || k > nargs)
 			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid window sort key %d", k)));
 		order[i].argument = abs(k)-1;
-		order[i].descending = order[i].nulls_first = k < 0;
+		order[i].descending = k < 0;
+		if (key_width == 2 && key[1] != 0 && key[1] != 1)
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid NULLS FIRST flag")));
+		order[i].nulls_first = key_width == 2 ? key[1] == 1 : order[i].descending;
 	}
 	r->spec.order = order;
 	r->agg = vexec_agg_context_create(&r->owner->ss.ps, r->owner->ss.ps.state,

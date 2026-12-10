@@ -464,7 +464,10 @@ frame. Supply a typed NULL for the result type, the aggregate's
 `regprocedure`, a DISTINCT flag, sort keys, a FILTER predicate, and the
 aggregate's input arguments. Extra arguments can serve as sort keys.
 Positive one-based key positions sort ascending with NULLs last and
-negative positions sort descending with NULLs first. With DISTINCT, order
+negative positions sort descending with NULLs first. For explicit NULL
+placement, pass pairs of signed position and NULLS FIRST flag. For example,
+`ARRAY[[1,1],[-2,0]]` means key 1 ASC NULLS FIRST, then key 2 DESC NULLS LAST.
+With DISTINCT, order
 keys must refer to aggregate inputs. An empty key array keeps frame order.
 
 ```sql

@@ -16,12 +16,25 @@ BEGIN
     JOIN w a USING(i) WHERE val IS DISTINCT FROM (SELECT array_agg(x ORDER BY i DESC) FROM w
       WHERE k=a.k AND i BETWEEN got.i-8 AND got.i-1))
     THEN RAISE EXCEPTION 'wrong ordered frame'; END IF;
+  IF EXISTS (SELECT FROM (SELECT i, vexec.window_aggregate(NULL::int[],'array_agg(anynonarray)',
+      false,ARRAY[[1,1],[-2,0]],true,x,i) OVER (ORDER BY i ROWS 6 PRECEDING) val FROM w) got
+    WHERE val IS DISTINCT FROM (SELECT array_agg(x ORDER BY x ASC NULLS FIRST,i DESC NULLS LAST)
+      FROM w WHERE i BETWEEN got.i-6 AND got.i))
+    THEN RAISE EXCEPTION 'wrong NULL placement'; END IF;
   PERFORM vexec.window_aggregate(NULL::bigint,'sum(integer)',false,'{}',false,1/(i-i)) OVER () FROM w;
   BEGIN
     PERFORM vexec.window_aggregate(NULL::integer,'sum(integer)',false,'{}',true,i) OVER () FROM w;
     RAISE EXCEPTION 'wrong result type accepted';
   EXCEPTION WHEN datatype_mismatch THEN NULL; END;
 END $$;
+CREATE FUNCTION poly_step(n bigint,x anycompatible,y anycompatible) RETURNS bigint
+LANGUAGE SQL IMMUTABLE AS 'SELECT n+1';
+CREATE AGGREGATE poly(anycompatible,anycompatible)(SFUNC=poly_step,STYPE=bigint,INITCOND='0');
+DO $$ BEGIN
+  PERFORM vexec.window_aggregate(NULL::bigint,'poly(anycompatible,anycompatible)',false,'{}',true,i,i::numeric)
+    OVER () FROM w;
+  RAISE EXCEPTION 'implicit polymorphic coercion accepted';
+EXCEPTION WHEN datatype_mismatch THEN NULL; END $$;
 CREATE SEQUENCE inverse_calls;
 CREATE SEQUENCE forward_batches;
 CREATE FUNCTION add_batch(s bigint, xs int[]) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$
