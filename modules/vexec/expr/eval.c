@@ -50,6 +50,9 @@
 #include "postgres.h"
 
 #include "access/tupmacs.h"
+#include "access/xact.h"
+#include "pgstat.h"
+#include "utils/resowner.h"
 #include "executor/executor.h"
 #include "nodes/miscnodes.h"
 #include "nodes/nodeFuncs.h"
@@ -64,6 +67,7 @@
 #include "vexec.h"
 #include "batch/batch.h"
 #include "exec/exec.h"
+#include "exec/vector_udf.h"
 #include "expr/expr.h"
 #include "expr/inset.h"
 #include "expr/kernel.h"
@@ -1531,6 +1535,226 @@ call_rows(VexecEval *ev, VexecExpr *e, VexecVec **args, const uint64 *compute,
 	return v;
 }
 
+/* Isolate speculative scalar or aggregate batch calls. The caller retains
+ * any successful results in its own context and can replay data errors in
+ * PostgreSQL's row order. Resource errors and cancellation propagate. */
+bool
+vexec_try_batch(void (*call)(void *), void *arg)
+{
+	MemoryContext caller = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+	volatile bool ok = false;
+
+	BeginInternalSubTransaction(NULL);
+	PG_TRY();
+	{
+		MemoryContextSwitchTo(caller);
+		call(arg);
+		ReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(caller);
+		CurrentResourceOwner = owner;
+		ok = true;
+	}
+	PG_CATCH();
+	{
+		ErrorData  *error;
+		int			category;
+
+		MemoryContextSwitchTo(caller);
+		error = CopyErrorData();
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(caller);
+		CurrentResourceOwner = owner;
+		category = ERRCODE_TO_CATEGORY(error->sqlerrcode);
+		if (category == ERRCODE_TRANSACTION_ROLLBACK ||
+			category == ERRCODE_INSUFFICIENT_RESOURCES ||
+			category == ERRCODE_PROGRAM_LIMIT_EXCEEDED ||
+			category == ERRCODE_OPERATOR_INTERVENTION ||
+			category == ERRCODE_SYSTEM_ERROR || category == ERRCODE_INTERNAL_ERROR)
+			ReThrowError(error);
+		FreeErrorData(error);
+	}
+	PG_END_TRY();
+	return ok;
+}
+
+typedef struct BatchUdfCall
+{
+	FunctionCallInfo fcinfo;
+	Datum		result;
+} BatchUdfCall;
+
+static void
+invoke_batch_udf(void *arg)
+{
+	BatchUdfCall *call = arg;
+	PgStat_FunctionCallUsage usage;
+
+	pgstat_init_function_usage(call->fcinfo, &usage);
+	call->result = FunctionCallInvoke(call->fcinfo);
+	pgstat_end_function_usage(&usage, true);
+	if (!call->fcinfo->isnull)
+		call->result = PointerGetDatum(DatumGetArrayTypePCopy(call->result));
+}
+
+static VexecVec *
+eval_batch_udf(VexecEval *ev, VexecExpr *e, const uint64 *active)
+{
+	VexecVec   *out = new_register(ev, e->type, NULL);
+	VexecVec  **args;
+	uint64	   *live = live_rows(ev, active);
+	FunctionCallInfo fcinfo;
+	MemoryContext old;
+	Datum	   *values;
+	bool	   *nulls;
+	BatchUdfCall call;
+	int			count;
+	int			lower = 1;
+
+	/* A preceding lazy qual or aggregate FILTER may still reject these rows. */
+	if (!ev->exact)
+	{
+		vexec_bits_or_into(ev->redo, live, ev->nrows);
+		return out;
+	}
+	args = vexec_batch_alloc(ev->work, sizeof(*args) * e->nargs);
+	for (int i = 0; i < e->nargs; i++)
+		args[i] = kernel_arg(ev, vexec_eval(ev, e->args[i], live), NULL, i);
+	live = live_rows(ev, live);
+	count = vexec_bits_count(live, ev->nrows);
+	if (count == 0)
+		return out;
+
+	old = MemoryContextSwitchTo(ev->econtext->ecxt_per_tuple_memory);
+	fcinfo = palloc(SizeForFunctionCallInfo(e->nargs));
+	InitFunctionCallInfoData(*fcinfo, e->finfo, e->nargs, e->collation, NULL, NULL);
+	values = palloc(sizeof(*values) * count);
+	nulls = palloc(sizeof(*nulls) * count);
+	for (int i = 0; i < e->nargs; i++)
+	{
+		VexecType  *type = e->args[i]->type;
+		int			j = 0;
+
+		VEXEC_FOREACH_ROW(live, ev->nrows, r)
+		{
+			values[j] = vexec_vec_datum(ev->work, args[i], r, &nulls[j]);
+			j++;
+		}
+		fcinfo->args[i].value = PointerGetDatum(
+			construct_md_array(values, nulls, 1, &count, &lower, type->typid,
+							   type->typlen, type->typbyval, type->typalign));
+		fcinfo->args[i].isnull = false;
+	}
+	call.fcinfo = fcinfo;
+	if (!vexec_try_batch(invoke_batch_udf, &call) || fcinfo->isnull)
+		vexec_bits_or_into(ev->redo, live, ev->nrows);
+	else
+	{
+		ArrayType  *array = vexec_batch_result(call.result, e->type->typid, count);
+		ArrayIterator iter = array_create_iterator(array, 0, NULL);
+
+		VEXEC_FOREACH_ROW(live, ev->nrows, r)
+		{
+			Datum		value;
+			bool		isnull;
+
+			if (!array_iterate(iter, &value, &isnull))
+				elog(ERROR, "batch UDF result ended early");
+			register_store(ev, out, r, value, isnull);
+		}
+		array_free_iterator(iter);
+		ev->node->stats.udf_calls++;
+		ev->node->stats.udf_rows += count;
+	}
+	MemoryContextSwitchTo(old);
+	ResetExprContext(ev->econtext);
+	return out;
+}
+
+typedef struct VectorScalarCall
+{
+	const VexecVectorKernels *kernels;
+	VexecVectorBatch batch;
+	VexecVectorOutput out;
+	bool		accepted;
+} VectorScalarCall;
+
+static void
+invoke_vector_scalar(void *arg)
+{
+	VectorScalarCall *call = arg;
+
+	call->accepted = call->kernels->scalar(&call->batch, &call->out);
+}
+
+static VexecVec *
+eval_vector_udf(VexecEval *ev, VexecExpr *e, const uint64 *active)
+{
+	VectorScalarCall call = {0};
+	VexecVectorBatch *batch = &call.batch;
+	VexecShape	shape;
+	VexecVec   *out;
+	VexecVec  **args;
+	uint64	   *live = live_rows(ev, active);
+	MemoryContext old;
+
+	vexec_type_shape(e->type, &ev->node->layout, &shape);
+	out = new_register(ev, e->type, &shape);
+	vexec_vector_output(ev->work, out, &call.out);
+	if (!ev->exact)
+	{
+		vexec_bits_or_into(ev->redo, live, ev->nrows);
+		return out;
+	}
+	args = vexec_batch_alloc(ev->work, sizeof(*args) * Max(e->nargs, 1));
+	for (int i = 0; i < e->nargs; i++)
+		args[i] = vexec_eval(ev, e->args[i], live);
+	live = live_rows(ev, live);
+	if (e->strict)
+		for (int i = 0; i < e->nargs; i++)
+			if (args[i]->validity || args[i]->encoding == VEXEC_JOIN_INDEXED)
+				VEXEC_FOREACH_ROW(live, ev->nrows, r)
+				{
+					if (vexec_vec_isnull(args[i], r))
+						vexec_bit_clear(live, r);
+				}
+	batch->count = vexec_bits_count(live, ev->nrows);
+	if (!batch->count)
+		return out;
+	if (batch->count != ev->nrows)
+	{
+		int		   *rows = vexec_batch_alloc(ev->work, sizeof(int) * batch->count);
+		int			n = 0;
+
+		VEXEC_FOREACH_ROW(live, ev->nrows, r)
+			rows[n++] = r;
+		vexec_vector_selection(batch, rows, n);
+	}
+	call.kernels = e->vector;
+	batch->function = e->funcid;
+	batch->collation = e->collation;
+	batch->nargs = e->nargs;
+	batch->args = vexec_vector_inputs(ev->work, args, e->nargs);
+	batch->nrows = ev->nrows;
+	old = MemoryContextSwitchTo(ev->econtext->ecxt_per_tuple_memory);
+	if (!vexec_try_batch(invoke_vector_scalar, &call) || !call.accepted)
+	{
+		vexec_bits_or_into(ev->redo, live, ev->nrows);
+		/* Discard any partial writes, including borrowed by-reference values. */
+		out = new_register(ev, e->type, &shape);
+		vexec_vector_output(ev->work, out, &call.out);
+	}
+	else
+	{
+		ev->node->stats.vector_calls++;
+		ev->node->stats.vector_rows += batch->count;
+	}
+	MemoryContextSwitchTo(old);
+	ResetExprContext(ev->econtext);
+	return out;
+}
+
 /* A call with a kernel. */
 static VexecVec *
 eval_call(VexecEval *ev, VexecExpr *e, const uint64 *active)
@@ -2078,6 +2302,10 @@ eval_step(VexecEval *ev, VexecExpr *e, const uint64 *active)
 			return eval_booltest(ev, e, active);
 		case VE_CALL:
 			return eval_call(ev, e, active);
+		case VE_VECTOR_UDF:
+			return eval_vector_udf(ev, e, active);
+		case VE_BATCH_UDF:
+			return eval_batch_udf(ev, e, active);
 		case VE_DISTINCT:
 			return eval_distinct(ev, e, active);
 		case VE_SAOP:

@@ -115,6 +115,10 @@ typedef struct VexecAggTrans
 	AggStatePerTrans pertrans;	/* in the AggState's array */
 	Aggref	   *aggref;			/* the first aggregate of this state */
 	VexecAggKind kind;
+	const VexecVectorKernels *vector; /* direct transition over borrowed columns */
+	FunctionCallInfo batchfn;	/* optional batch implementation of SFUNC */
+	int64		batch_calls;
+	int64		batch_rows;
 	const char *kindname;		/* for EXPLAIN */
 
 	/* the kind's parameters */
@@ -185,6 +189,21 @@ extern bool vexec_agg_bitmap_room(struct VexecAggState *s);
 extern void vexec_agg_bitmap_close(VexecAggTrans *t);
 extern bool vexec_integer_distinct(const Aggref *agg, Oid type);
 
+/* Discover the optional batch SFUNC and prepare its fmgr call at executor startup. */
+extern bool vexec_agg_batch_bind(Aggref *aggref, AggSplit split, VexecAggTrans *t,
+								 AggState *aggstate);
+extern void vexec_agg_store(AggState *aggstate, AggStatePerTrans pertrans,
+							AggStatePerGroup group, Datum value, bool isnull);
+extern void vexec_agg_invoke(AggState *aggstate, AggStatePerTrans pertrans,
+							 AggStatePerGroup group, FunctionCallInfo fcinfo);
+extern void vexec_agg_sql_batches(VexecAggTrans *trans, int ntrans, const bool *batched,
+								  AggState *aggstate, VexecBatch *work, char **groups,
+								  Size off, char *plain, const uint64 *rows, int nrows,
+								  VexecVec **columns);
+extern void vexec_agg_batch_advance(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
+								   char **groups, Size off, char *plain, const uint64 *rows,
+								   int nrows, VexecVec **args);
+
 /* A kind for the transition, from its function and its argument's type. */
 extern void vexec_aggtrans_choose(VexecAggTrans *t, AggSplit split, Oid argtype,
 								  int32 argtypmod);
@@ -202,13 +221,13 @@ extern void vexec_aggtrans_advance(VexecAggTrans *t, AggState *aggstate, void *s
 /*
  * The rows of a batch through a vectorized transition, in row order: each
  * row of `rows` whose FILTER passed into groups[row]'s state at `off`, or
- * into `plain` when groups is NULL.  arg is the argument's column (NULL for
+ * into `plain` when groups is NULL.  args are the argument columns (NULL for
  * count(*)), filter the FILTER's, or NULL.
  */
 extern void vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 								 char **groups, Size off, char *plain,
 								 const uint64 *rows, int nrows,
-								 VexecVec *arg, VexecVec *filter);
+								 VexecVec **args, VexecVec *filter);
 
 /*
  * F32 (§3.38): a run's rows added at once to a count(*)'s state, an int64.

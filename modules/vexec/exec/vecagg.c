@@ -420,6 +420,8 @@ struct VexecAggState
 	bool		any_lazy;		/* an input PostgreSQL's evaluator computes */
 	bool		floats_ok;		/* a float's transition may take a batch at
 								 * once: nothing else here can raise */
+	int			sql_transitions;
+	int			ordered_transitions; /* transitions whose errors must stay in row order */
 	bool	   *batched;		/* per transition, for the current batch */
 	VexecAggSumExpr sum_expr;
 	bool		sum_expr_taken;
@@ -2987,9 +2989,10 @@ row_inputs(VexecAggState *s, VexecAggTrans *t, int row, TupleTableSlot *slot, bo
 
 /* The vectorized transitions marked batched, over the rows of `rows`. */
 static void
-batch_transitions(VexecAggState *s, const uint64 *rows, int n)
+batch_transitions(VexecAggState *s, const uint64 *rows, int n, char **groups, char *plain)
 {
 	VexecNode  *node = &s->node;
+	bool		have_sql = false;
 
 	if (!vexec_bits_any(rows, n))
 		return;
@@ -2997,16 +3000,53 @@ batch_transitions(VexecAggState *s, const uint64 *rows, int n)
 	{
 		VexecAggTrans *t = &s->trans[i];
 
+		if (s->batched[i] && t->batchfn && !t->batchfn->context)
+		{
+			have_sql = true;
+			continue;
+		}
 		if (!s->batched[i])
 			continue;
 		vexec_aggtrans_batch(t, s->aggstate, node->work,
-							 s->strategy == AGG_PLAIN ? NULL : s->groups,
-							 s->stateoff + t->stateoff,
-							 s->strategy == AGG_PLAIN ? group_state(s, s->plaingroup, t) : NULL,
+							 groups, s->stateoff + t->stateoff,
+							 plain ? group_state(s, plain, t) : NULL,
 							 rows, n,
-							 t->nargs > 0 ? node->outputs[t->firstarg] : NULL,
+							 t->nargs > 0 ? &node->outputs[t->firstarg] : NULL,
 							 t->filter >= 0 ? node->outputs[t->filter] : NULL);
 	}
+	if (have_sql)
+		vexec_agg_sql_batches(s->trans, s->ntrans, s->batched, s->aggstate, node->work,
+							  groups, s->stateoff, plain, rows, n, node->outputs);
+}
+
+/* A frozen table and a sorted scan can have states in two generations.
+ * If both contribute rows, calling the UDFs once per generation could
+ * report a later row's exception first. Use SFUNC in row order here. */
+static void
+mixed_context_udfs(VexecAggState *s, const uint64 *rows, int n, ExprContext *mainctx)
+{
+	bool		any = false;
+
+	for (int i = 0; i < s->ntrans; i++)
+		any |= s->batched[i] && s->trans[i].batchfn;
+	if (!any)
+		return;
+	VEXEC_FOREACH_ROW(rows, n, row)
+	{
+		s->aggstate->curaggcontext = vexec_bit(s->bmask, row) ? bmask_context(s) : mainctx;
+		for (int i = 0; i < s->ntrans; i++)
+		{
+			VexecAggTrans *t = &s->trans[i];
+
+			if (s->batched[i] && t->batchfn && row_inputs(s, t, row, NULL, false))
+				vexec_aggtrans_advance(t, s->aggstate, group_state(s, s->groups[row], t),
+									   s->argvals, s->argnulls);
+		}
+	}
+	s->aggstate->curaggcontext = mainctx;
+	for (int i = 0; i < s->ntrans; i++)
+		if (s->trans[i].batchfn)
+			s->batched[i] = false;
 }
 
 /*
@@ -3299,14 +3339,7 @@ agg_one_key(VexecAggState *s, int nlist, int n)
 	}
 	if (in_batch_table)
 		s->aggstate->curaggcontext = bmask_context(s);
-	for (int i = 0; i < s->ntrans; i++)
-	{
-		VexecAggTrans *t = &s->trans[i];
-
-		vexec_aggtrans_batch(t, s->aggstate, node->work, NULL, 0, group_state(s, g, t), taken, n,
-							 t->nargs > 0 ? node->outputs[t->firstarg] : NULL,
-							 t->filter >= 0 ? node->outputs[t->filter] : NULL);
-	}
+	batch_transitions(s, taken, n, NULL, g);
 	s->aggstate->curaggcontext = mainctx;
 	s->rows_batched += nlist;
 	s->one_key_batches++;
@@ -4033,7 +4066,11 @@ agg_batch(VexecAggState *s)
 	for (i = 0; i < s->ntrans; i++)
 	{
 		VexecAggTrans *t = &s->trans[i];
-		bool		ok = t->kind != VEXEC_AGG_FMGR;
+		bool		total = t->vector && (t->vector->flags & VEXEC_VECTOR_TRANSITION_NEVER_RAISES);
+		bool		ok = t->kind != VEXEC_AGG_FMGR ||
+			(t->batchfn && !any_redo && !s->any_lazy &&
+			 (total || s->ordered_transitions == 1 ||
+			  (!t->batchfn->context && s->sql_transitions == s->ordered_transitions)));
 		int			k;
 
 		for (k = 0; k < t->nargs && ok; k++)
@@ -4315,14 +4352,19 @@ batched:
 	s->rows_batched += vexec_bits_count(taken, n);
 	if (s->bmask != NULL && vexec_bits_any(s->bmask, n))
 	{
+		uint64	   *main_rows = vexec_bits_andnot(node->work, taken, s->bmask, n);
+
+		if (s->ordered_transitions && vexec_bits_any(main_rows, n))
+			mixed_context_udfs(s, taken, n, mainctx);
 		/* the table's groups, then the batch table's in its memory (C2) */
-		batch_transitions(s, vexec_bits_andnot(node->work, taken, s->bmask, n), n);
+		batch_transitions(s, main_rows, n, s->groups, NULL);
 		s->aggstate->curaggcontext = bmask_context(s);
-		batch_transitions(s, vexec_bits_and(node->work, taken, s->bmask, n), n);
+		batch_transitions(s, vexec_bits_and(node->work, taken, s->bmask, n), n, s->groups, NULL);
 		s->aggstate->curaggcontext = mainctx;
 	}
 	else
-		batch_transitions(s, taken, n);
+		batch_transitions(s, taken, n, s->strategy == AGG_PLAIN ? NULL : s->groups,
+						  s->strategy == AGG_PLAIN ? s->plaingroup : NULL);
 	ResetExprContext(s->tmpcontext);
 }
 
@@ -9404,7 +9446,18 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 		}
 		vexec_aggtrans_choose(t, t->aggref->aggsplit, argtype, argtypmod);
 		if (t->kind == VEXEC_AGG_FMGR)
+		{
 			s->floats_ok = false;
+			if (vexec_agg_batch_bind(t->aggref, t->aggref->aggsplit, t, s->aggstate))
+			{
+				t->kindname = t->vector ? "vector SFUNC" : "batch SFUNC";
+				if (!t->batchfn->context)
+					s->sql_transitions++;
+			}
+		}
+		if ((t->kind == VEXEC_AGG_FMGR || t->may_raise || t->order_dependent) &&
+			!(t->vector && (t->vector->flags & VEXEC_VECTOR_TRANSITION_NEVER_RAISES)))
+			s->ordered_transitions++;
 	}
 
 	/*
@@ -9840,11 +9893,28 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	{
 		StringInfoData buf;
 		int			fast = 0;
+		int64		batch_calls = 0;
+		int64		batch_rows = 0;
+		bool		has_batch = false;
+		bool		has_vector = false;
+		int64		vector_calls = 0, vector_rows = 0;
 
 		initStringInfo(&buf);
 		for (i = 0; i < s->ntrans; i++)
 		{
-			if (s->trans[i].kind != VEXEC_AGG_FMGR)
+			if (s->trans[i].vector)
+			{
+				has_vector = true;
+				vector_calls += s->trans[i].batch_calls;
+				vector_rows += s->trans[i].batch_rows;
+			}
+			else if (s->trans[i].batchfn)
+			{
+				has_batch = true;
+				batch_calls += s->trans[i].batch_calls;
+				batch_rows += s->trans[i].batch_rows;
+			}
+			if (s->trans[i].kind != VEXEC_AGG_FMGR || s->trans[i].batchfn)
 				fast++;
 			if (i > 0)
 				appendStringInfoString(&buf, ", ");
@@ -9852,6 +9922,16 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		}
 		ExplainPropertyText("Batch Format",
 							node->layout.format == VEXEC_FORMAT_ARROW ? "arrow" : "postgres", es);
+		if (es->analyze && has_vector)
+		{
+			ExplainPropertyInteger("Vector SFUNC Calls", NULL, vector_calls, es);
+			ExplainPropertyInteger("Vector SFUNC Rows", NULL, vector_rows, es);
+		}
+		if (es->analyze && has_batch)
+		{
+			ExplainPropertyInteger("Batch SFUNC Calls", NULL, batch_calls, es);
+			ExplainPropertyInteger("Batch SFUNC Rows", NULL, batch_rows, es);
+		}
 		ExplainPropertyText("Vector Transitions", psprintf("%d of %d", fast, s->ntrans), es);
 		if (s->ntrans > 0)
 			ExplainPropertyText("Transitions", buf.data, es);

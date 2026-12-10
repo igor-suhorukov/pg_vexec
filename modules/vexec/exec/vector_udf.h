@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#ifndef VEXEC_VECTOR_UDF_H
+#define VEXEC_VECTOR_UDF_H
+
+#include "batch/batch.h"
+#include "vexec_vector.h"
+
+extern const VexecVectorKernels *vexec_vector_bind(Oid fn, bool arrow);
+extern VexecVectorInput *vexec_vector_inputs(VexecBatch *work, VexecVec **args, int n);
+extern void vexec_vector_output(VexecBatch *work, VexecVec *vec, VexecVectorOutput *out);
+extern void vexec_vector_selection(VexecVectorBatch *batch, int *rows, int count);
+#endif

@@ -75,6 +75,7 @@ typedef struct Export
 	VexecBatch *batch;
 	MemoryContext ecxt;
 	ExportPrivate *priv;
+	bool		borrow_only;
 } Export;
 
 static void
@@ -404,7 +405,7 @@ varlena_target(Export *ex, const VexecType *type, bool view)
  * dictionary column is its codes, with its dictionary exported the same
  * way.
  */
-static void
+static bool
 export_vec(Export *ex, const VexecVec *v, int n, const char *name,
 		   struct ArrowSchema *cs, struct ArrowArray *ca)
 {
@@ -416,8 +417,19 @@ export_vec(Export *ex, const VexecVec *v, int n, const char *name,
 	const void *values = col.values;
 	char	   *layout_name;
 
+	if (ex->borrow_only && (col.shape.layout == VEXEC_DATUM || VEXEC_NESTED_LAYOUT(col.shape.layout) ||
+							(col.flags & VEXEC_VEC_LENGTHS)))
+		return false;
 	if (col.encoding == VEXEC_CONST)
-		vexec_vec_flatten(ex->batch, &col);
+	{
+		if (ex->borrow_only)
+		{
+			col.encoding = VEXEC_FLAT;
+			col.nvalues = n = 1;
+		}
+		else
+			vexec_vec_flatten(ex->batch, &col);
+	}
 	null_count = col.validity ? vexec_vec_null_count(ex->batch, &col) : 0;
 	values = col.values;
 	layout_name = vexec_shape_name(type, &col.shape);
@@ -445,8 +457,7 @@ export_vec(Export *ex, const VexecVec *v, int n, const char *name,
 		ca->buffers[1] = col.codes;
 		cs->dictionary = ealloc0(ex, sizeof(struct ArrowSchema));
 		ca->dictionary = ealloc0(ex, sizeof(struct ArrowArray));
-		export_vec(ex, col.dictionary, col.dictionary->nvalues, "", cs->dictionary, ca->dictionary);
-		return;
+		return export_vec(ex, col.dictionary, col.dictionary->nvalues, "", cs->dictionary, ca->dictionary);
 	}
 
 	switch (col.shape.layout)
@@ -479,8 +490,12 @@ export_vec(Export *ex, const VexecVec *v, int n, const char *name,
 						if (col.shape.arrow_values)
 						{
 							/* ±infinity: PostgreSQL's values, a copy */
-							int32	   *out = ealloc_aligned(ex, sizeof(int32) * n);
+							int32	   *out;
 							int			i;
+
+							if (ex->borrow_only)
+								return false;
+							out = ealloc_aligned(ex, sizeof(int32) * n);
 
 							for (i = 0; i < n; i++)
 							{
@@ -503,8 +518,12 @@ export_vec(Export *ex, const VexecVec *v, int n, const char *name,
 						t.ext_metadata = pg_extension_metadata(ex, type);
 						if (col.shape.arrow_values)
 						{
-							int64	   *out = ealloc_aligned(ex, sizeof(int64) * n);
+							int64	   *out;
 							int			i;
+
+							if (ex->borrow_only)
+								return false;
+							out = ealloc_aligned(ex, sizeof(int64) * n);
 
 							for (i = 0; i < n; i++)
 							{
@@ -541,9 +560,12 @@ export_vec(Export *ex, const VexecVec *v, int n, const char *name,
 					if (col.shape.stride != type->typlen)
 					{
 						/* PostgreSQL's array stride: packed for Arrow, a copy */
-						char	   *out = ealloc_aligned(ex, (Size) type->typlen * n);
+						char	   *out;
 						int			i;
 
+						if (ex->borrow_only)
+							return false;
+						out = ealloc_aligned(ex, (Size) type->typlen * n);
 						for (i = 0; i < n; i++)
 							memcpy(out + (Size) i * type->typlen,
 								   (const char *) col.values + (Size) i * col.shape.stride,
@@ -653,6 +675,33 @@ finish:
 		meta_add(&meta, "ARROW:extension:metadata", t.ext_metadata ? t.ext_metadata : "");
 	}
 	cs->metadata = meta_encode(ex, &meta);
+	return true;
+}
+
+/* Column-only C Data descriptors. The consumer can release descriptors
+ * independently, but may borrow payloads only for the duration of the UDF. */
+bool
+vexec_borrow_arrow(const VexecVectorInput *input, struct ArrowSchema *schema, struct ArrowArray *array)
+{
+	const VexecVec *vec = input->private_data;
+	Export		ex = {0};
+	MemoryContext old;
+	bool		ok;
+
+	ex.borrow_only = true;
+	ex.ecxt = AllocSetContextCreate(CurrentMemoryContext, "vexec borrowed Arrow column", ALLOCSET_SMALL_SIZES);
+	ex.priv = MemoryContextAllocZero(ex.ecxt, sizeof(ExportPrivate));
+	ex.priv->ecxt = ex.ecxt;
+	old = MemoryContextSwitchTo(ex.ecxt);
+	ok = export_vec(&ex, vec, vec->nvalues, "", schema, array);
+	MemoryContextSwitchTo(old);
+	if (!ok)
+	{
+		MemoryContextDelete(ex.ecxt);
+		memset(schema, 0, sizeof(*schema));
+		memset(array, 0, sizeof(*array));
+	}
+	return ok;
 }
 
 /*
@@ -663,7 +712,7 @@ void
 vexec_batch_export(VexecBatch *batch, const char *const *names,
 				   struct ArrowSchema *schema, struct ArrowArray *array)
 {
-	Export		ex;
+	Export		ex = {0};
 	int			i;
 
 	memset(schema, 0, sizeof(*schema));

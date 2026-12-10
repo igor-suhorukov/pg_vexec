@@ -1,0 +1,148 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#ifndef VEXEC_VECTOR_H
+#define VEXEC_VECTOR_H
+
+#include "fmgr.h"
+#include "vexec_source.h"
+
+/*
+ * A LANGUAGE C function with SUPPORT vexec.vector_function exports a second
+ * symbol, <SQL function's C symbol>_vexec_v1, returning a static descriptor.
+ * Use VEXEC_VECTOR_FUNCTION below. All payload pointers refer to host memory.
+ * Buffers and row selections are borrowed until the synchronous call returns.
+ */
+#define VEXEC_VECTOR_ABI_V1 1
+
+struct ArrowArray;
+struct ArrowSchema;
+
+typedef struct VexecVectorInput
+{
+	Oid			type;
+	int32		typmod;
+	Oid			collation;
+	int			length;			/* physical rows, before optional indirection */
+	const int  *row_index;		/* join output mapping, or NULL */
+	VexecColumn column;			/* actual shape, buffers and encoding */
+	const struct VexecVectorInput *children[2];	/* list elements or map keys/values */
+	/* Optional synchronous Arrow C Data view of the physical storage. A
+	 * constant has length one; row_index and the batch selection stay separate.
+	 * False means the storage would require conversion. Release both
+	 * descriptors before returning. The underlying buffers are read-only. */
+	bool (*borrow_arrow) (const struct VexecVectorInput *, struct ArrowSchema *, struct ArrowArray *);
+	const void *private_data;
+} VexecVectorInput;
+
+/* Arrow BinaryView/StringView, including the inline representation. */
+typedef union VexecVectorView
+{
+	struct { int32 size; char data[12]; } inlined;
+	struct { int32 size; char prefix[4]; int32 buffer_index; int32 offset; } ref;
+	int64		align_dummy;
+} VexecVectorView;
+
+typedef struct VexecVectorBatch
+{
+	Oid			function;
+	Oid			collation;
+	int			nargs;
+	const VexecVectorInput *args;
+	int			nrows;			/* physical result capacity / logical input length */
+	int			count;			/* selected rows, in original order */
+	const int  *rows;			/* NULL for first .. first + count - 1 */
+	int			first;
+} VexecVectorBatch;
+
+static inline int
+vexec_vector_row(const VexecVectorBatch *batch, int i)
+{
+	return batch->rows ? batch->rows[i] : batch->first + i;
+}
+
+/* Resolve one logical row. NULL returns -1 without reading a dictionary code.
+ * On success, read the returned slot from vexec_vector_values(input). */
+static inline int
+vexec_vector_slot(const VexecVectorInput *input, int row)
+{
+	const VexecColumn *c = &input->column;
+	int			i = input->row_index ? input->row_index[row] : row;
+
+	if (c->encoding == VEXEC_CONST)
+		i = 0;
+	if (c->validity && !(c->validity[i >> 6] & (UINT64CONST(1) << (i & 63))))
+		return -1;
+	return c->encoding == VEXEC_DICT ? c->codes[i] : i;
+}
+
+static inline const VexecColumn *
+vexec_vector_values(const VexecVectorInput *input)
+{
+	return input->column.encoding == VEXEC_DICT ? input->column.dictionary : &input->column;
+}
+
+typedef struct VexecVectorOutput
+{
+	Oid			type;
+	int32		typmod;
+	uint8		layout;
+	bool		arrow_values;
+	int16		scale;
+	int32		width;
+	int32		stride;
+	void	   *values;			/* final output slots, indexed by logical row */
+	uint64	   *validity;		/* initially all NULL; mark each non-NULL answer */
+	MemoryContext memory;		/* owner for by-reference PostgreSQL Datums */
+	/* Reserve the single auxiliary byte buffer for VIEW or OFFSETS once. */
+	char	   *(*reserve_bytes) (struct VexecVectorOutput *out, Size bytes);
+	void	   *private_data;
+} VexecVectorOutput;
+
+static inline void
+vexec_vector_valid(VexecVectorOutput *out, int row)
+{
+	out->validity[row >> 6] |= UINT64CONST(1) << (row & 63);
+}
+
+typedef struct VexecVectorGroups
+{
+	int			count;
+	const int  *ids;			/* selected ordinal -> group; NULL = one group */
+	NullableDatum *states;		/* incoming and outgoing PostgreSQL STYPE values */
+	MemoryContext memory;		/* allocate retained internal state here */
+	FunctionCallInfo fcinfo;	/* context APIs only; row arguments are unavailable */
+} VexecVectorGroups;
+
+/* Return false to request PostgreSQL evaluation of the selected rows. A
+ * transition that declines must leave all states, including pointees, intact.
+ * Scalar callbacks may use ereport for data errors; vexec replays them in
+ * demand order. Transitions run in aggregate context, in input order. */
+/* Both the transition and its scalar fallback must be free of input-dependent
+ * errors to set this flag. Independent transitions may then be batched together. */
+#define VEXEC_VECTOR_TRANSITION_NEVER_RAISES 1U
+
+typedef struct VexecVectorKernels
+{
+	bool (*scalar) (const VexecVectorBatch *batch, VexecVectorOutput *out);
+	bool (*transition) (const VexecVectorBatch *batch, VexecVectorGroups *groups);
+	uint32 flags;
+} VexecVectorKernels;
+
+typedef struct VexecVectorOps
+{
+	uint32		version;
+	Size		size;
+	VexecVectorKernels postgres;
+	VexecVectorKernels arrow;
+} VexecVectorOps;
+
+#ifdef __cplusplus
+#define VEXEC_VECTOR_LINKAGE extern "C"
+#else
+#define VEXEC_VECTOR_LINKAGE extern
+#endif
+
+#define VEXEC_VECTOR_FUNCTION(symbol, descriptor) \
+	VEXEC_VECTOR_LINKAGE PGDLLEXPORT const VexecVectorOps *symbol##_vexec_v1(void); \
+	PGDLLEXPORT const VexecVectorOps *symbol##_vexec_v1(void) { return &(descriptor); }
+
+#endif

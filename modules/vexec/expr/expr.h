@@ -49,6 +49,7 @@
 
 #include "executor/execdesc.h"
 #include "fmgr.h"
+#include "utils/array.h"
 #include "nodes/execnodes.h"
 #include "nodes/primnodes.h"
 
@@ -65,6 +66,8 @@ typedef enum VexecExprKind
 	VE_CONST,					/* a constant */
 	VE_PARAM,					/* a parameter, read once a batch */
 	VE_CALL,					/* a function with a kernel */
+	VE_VECTOR_UDF,			/* borrowed columns and a writable result vector */
+	VE_BATCH_UDF,			/* one array-function call over selected rows */
 	VE_AND,
 	VE_OR,
 	VE_NOT,
@@ -156,6 +159,7 @@ typedef struct VexecExpr
 	void	   *extra;			/* the kernel's own data for this call */
 	bool		strict;
 	bool		fused;			/* original expression includes eliminated calls */
+	const VexecVectorKernels *vector;
 	FmgrInfo   *finfo;			/* for the row-by-row variant */
 	/* VE_CALL bound to a kernel pack's declaration (packs.c), else NULL */
 	const struct VexecKernelPack *pack;
@@ -253,6 +257,10 @@ typedef struct VexecEval
 									 * conditions are being evaluated */
 } VexecEval;
 
+/* batch_udf.c */
+extern bool vexec_batch_arguments(FuncExpr *marker, FuncExpr **function, List **inputs);
+extern ArrayType *vexec_batch_result(Datum result, Oid element, int count);
+
 /* compile.c */
 extern const char *vexec_expr_impurity(Node *expr, bool kernels);
 extern VexecExpr *vexec_compile_expr(VexecCompileContext *cc, Expr *expr);
@@ -286,6 +294,7 @@ extern const char *vexec_find_bytes(const char *s, size_t len, const char *lit,
 extern const char *vexec_find_bytes_kind(void);
 
 /* eval.c */
+extern bool vexec_try_batch(void (*call)(void *), void *arg);
 extern VexecVec *vexec_eval(VexecEval *ev, VexecExpr *e, const uint64 *active);
 extern uint64 *vexec_eval_qual(VexecEval *ev, VexecExpr *e, const uint64 *active);
 extern uint64 *vexec_bits_copy(VexecBatch *work, const uint64 *bits, int nrows);

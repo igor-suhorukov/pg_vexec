@@ -1,0 +1,350 @@
+# Batch UDFs
+
+Use an ordinary PostgreSQL function for the batch implementation. Each
+argument is a one-dimensional array containing one input column. Return a
+one-dimensional array with one value per input row, in the same order.
+`vexec.batch_value` opts a scalar call site into this contract. PostgreSQL
+retains the types, overload resolution, privileges, and dependencies of the
+original expression.
+
+For example, these two definitions work on an installation of vexec 1.1
+with standard PostgreSQL languages.
+
+```sql
+CREATE FUNCTION add_columns(xs integer[], ys integer[]) RETURNS integer[]
+LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
+  SELECT array_agg(x + y ORDER BY ord)
+  FROM unnest(xs, ys) WITH ORDINALITY AS input(x, y, ord)
+$$;
+
+CREATE FUNCTION add_offset(x integer, delta integer DEFAULT 1) RETURNS integer
+LANGUAGE SQL IMMUTABLE PARALLEL SAFE
+RETURN vexec.batch_value(add_columns(ARRAY[x], ARRAY[delta]));
+
+CREATE TEMP TABLE samples AS SELECT i FROM generate_series(1, 10000) i;
+SET vexec.mode = force;
+EXPLAIN (ANALYZE, VERBOSE, COSTS OFF)
+SELECT add_offset(i) FROM samples WHERE i % 3 = 0;
+```
+
+Look for `Batch UDF Calls` and `Batch UDF Rows` on the vector node.
+These count successful array calls and the rows they answered. A partial
+batch can occur after a filter, in a conditional expression, or at the end
+of a scan. The session's `vexec.batch_rows` sets the upper bound for an
+input batch.
+
+## Function contract
+
+- Each output must depend only on the corresponding inputs. The result for a
+  row must also be valid when the function receives just that row. Normalize
+  against fixed model parameters. Normalization over the incoming batch,
+  ranking, sequence advancement and training updates depend on batch
+  boundaries and require a different SQL operation.
+- Declare the batch function `IMMUTABLE` or `STABLE` according to its actual
+  behavior. It must be free of externally visible side effects. Core
+  PostgreSQL plans, including `vexec.mode = off`, invoke it on singleton
+  arrays. A vector node may evaluate a whole batch before a parent consumes
+  it. A recoverable function error sends those rows through PostgreSQL's
+  singleton evaluation in demand order.
+- Input arrays may contain NULL elements. Handle those explicitly and put
+  NULLs in the corresponding result positions when appropriate. PostgreSQL's
+  `STRICT` on the array implementation applies to the array argument as a
+  whole. A non-NULL result of incorrect rank or length raises SQLSTATE
+  `2202E`. A whole-array NULL leads to scalar evaluation.
+- The expression compiler recognizes a direct call of the form
+  `vexec.batch_value(f(ARRAY[x], ARRAY[y], ...))` after PostgreSQL planning.
+  Each scalar argument may be a column, a constant, or a vectorizable
+  expression. For a feature matrix, pass one scalar column per feature. A
+  PostgreSQL `ARRAY` of arrays produces a multidimensional array and takes
+  the scalar path. Use a simple `LANGUAGE SQL ... RETURN` wrapper with the default
+  `CALLED ON NULL INPUT` so PostgreSQL can inline it. The SQL string body
+  `AS 'SELECT ...'` works when PostgreSQL inlines it too.
+- Volatile implementations, security-definer functions, functions with local
+  `SET` clauses, and functions claimed by an fmgr hook retain PostgreSQL's
+  execution. A wrapper that PostgreSQL keeps opaque, including a strict
+  wrapper around these array constructors, also runs through its scalar
+  entry point. The caller needs the usual EXECUTE privileges.
+- Arrays cross the PostgreSQL function boundary in server memory. PL/Python
+  converts these to Python lists. A CUDA implementation transfers data to and
+  from the device. The function owns device selection, model lifetime and
+  device buffers. No ML framework or CUDA toolkit is required by vexec.
+
+## Native CPU and CUDA
+
+The native example counts set bits in 32-bit integers, including negative
+values, and preserves NULLs. The C implementation uses PostgreSQL's array
+buffer directly. Its optional CUDA implementation runs one thread per
+non-NULL element. The same scalar call works with either implementation.
+
+Build in `examples/batch_udf/native` using the target server's `pg_config`.
+
+```sh
+make PG_CONFIG=/path/to/pg_config
+make PG_CONFIG=/path/to/pg_config install
+psql -v ON_ERROR_STOP=1 -f functions.sql
+```
+
+For CUDA, start with a clean build, set `WITH_CUDA=1` for both make commands,
+and put the CUDA runtime on the linker's and server's library paths.
+`NVCC` and `NVCCFLAGS` can select a toolkit and GPU architecture. Installing
+the C functions requires a role permitted to create `LANGUAGE C` functions.
+
+```sql
+SET vexec.mode = force;
+SET vexec.gpu = off;
+SELECT count_bits(-1), count_bits(0), count_bits(NULL); -- 32, 0, NULL
+SET vexec.gpu = force;
+EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) SELECT count_bits(i) FROM samples;
+```
+
+In these examples, `off` selects CPU, `force` requires CUDA and `auto` selects
+CUDA when available. Choosing the device inside a UDF also works on an
+ordinary heap scan without a GPU scan provider.
+
+## User-defined aggregates
+
+Starting with vexec 1.2, define the aggregate with PostgreSQL's usual
+`CREATE AGGREGATE`. Its `SFUNC` can use a SQL-standard `RETURN` body
+to call `vexec.batch_state(reducer(state, ARRAY[x], ...))`. The reducer
+returns one updated state for one group. A role that can create SQL
+functions and aggregates in its schema can use this form.
+
+This aggregate computes the sum of products of two integer columns.
+
+```sql
+CREATE FUNCTION dot_batch(s numeric, xs int[], ys int[]) RETURNS numeric
+LANGUAGE SQL IMMUTABLE PARALLEL SAFE
+RETURN s + (SELECT coalesce(sum(x::numeric*y),0) FROM unnest(xs,ys) t(x,y));
+
+CREATE FUNCTION dot_step(s numeric, x int, y int) RETURNS numeric
+LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE
+RETURN vexec.batch_state(dot_batch(s, ARRAY[x], ARRAY[y]));
+
+CREATE AGGREGATE dot_product(int,int)
+(SFUNC = dot_step, STYPE = numeric, INITCOND = '0',
+ COMBINEFUNC = numeric_add, PARALLEL = SAFE);
+
+EXPLAIN (ANALYZE, VERBOSE, COSTS OFF)
+SELECT i%3, dot_product(i,2) FILTER (WHERE i>10) FROM samples GROUP BY 1;
+```
+
+- The first parameter is the incoming PostgreSQL state. Each subsequent
+  array contains one argument column for the same selected rows in input
+  order. Folding any partition of those rows must produce the same state
+  as applying the scalar transition repeatedly, including its NULL and
+  error behavior. Use the declared state type for the result.
+- PostgreSQL applies `INITCOND` and `STRICT` rules. A strict `SFUNC`
+  skips a row if any input is NULL. With no initial value it takes the
+  first eligible input as the state. A non-strict `SFUNC` can receive a
+  NULL state and arrays with NULL elements. Empty groups follow the
+  aggregate's usual finalization rules.
+- VecAgg gathers interleaved rows by group for SQL wrappers. It keeps
+  pending results until all eligible reducers succeed. On a recoverable
+  exception it runs the original transitions in row order. Declare the
+  wrapper and reducer `IMMUTABLE` or `STABLE` according to their behavior.
+  PostgreSQL resolves the reducer by OID in the stored `RETURN` body and
+  tracks its dependencies. The executing role needs permission on the
+  reducer. A local `SET` clause, security-definer execution or a function
+  hook selects the ordinary transition path.
+- Partial aggregation uses the same reducer on each worker when the
+  aggregate and its functions allow it. PostgreSQL's `COMBINEFUNC`,
+  `SERIALFUNC`, `DESERIALFUNC` and `FINALFUNC` operate on the declared
+  `STYPE`. `EXPLAIN (ANALYZE, VERBOSE)` shows `Batch SFUNC Calls` and
+  `Batch SFUNC Rows` on the VecAgg node that invokes the reducer.
+- The batch interface takes one or more scalar input columns. Array
+  inputs, variadic calls, aggregate-local `ORDER BY` or `DISTINCT`,
+  ordered-set aggregates and moving-window execution use their ordinary
+  PostgreSQL definitions. Queries with lazy input expressions can also
+  use the scalar transition.
+
+### Native transition functions
+
+An existing scalar transition, including a C function with `STYPE = internal`,
+can declare `SUPPORT vexec.batch_aggregate`. Provide an overload in the same
+schema with the same name and owner that takes `(state, input1[], ...)`
+and returns the same state type. PostgreSQL requires a superuser to attach
+a planner support function. The scalar entry point belongs in `SFUNC`.
+The native overload receives the normal aggregate call context and can use
+`AggCheckCallContext` to allocate its state in group memory. VecAgg
+resolves the exact overload at executor startup. A missing overload or an
+overload inaccessible to the caller leaves the ordinary `SFUNC` available.
+
+For a native transition that may mutate an opaque state, VecAgg batches
+consecutive selected rows of each group. When another transition could
+raise first it uses PostgreSQL's row order. For a C reducer with a
+SQL-visible state, the SQL wrapper form above also supports gathering
+interleaved groups.
+
+The native example defines `bit_total(integer)`. Its CPU path sums bit
+counts locally. In CUDA mode each block reduces its counts on the GPU
+and the backend receives one eight-byte total per call. Run
+`psql -f examples/batch_udf/native/check_aggregate.sql` after installing
+the CUDA example to check both paths.
+
+## Direct vector functions
+
+In vexec 1.3 a native library can provide a PostgreSQL row entry point and
+a vector entry point for the same SQL function. Install vexec and its headers,
+restart the preloaded server and run `ALTER EXTENSION vexec UPDATE` for an
+existing installation. Build the native example as described above, then load
+`native/vector_functions.sql`. It declares a scalar function and a transition
+using ordinary PostgreSQL signatures.
+
+```sql
+CREATE FUNCTION count_bits_vector(integer) RETURNS integer
+AS '$libdir/vexec_bits', 'vector_bit_count'
+LANGUAGE C STABLE STRICT PARALLEL RESTRICTED SUPPORT vexec.vector_function;
+
+CREATE FUNCTION bit_total_vector_step(bigint, integer) RETURNS bigint
+AS '$libdir/vexec_bits', 'vector_bit_step'
+LANGUAGE C STABLE STRICT PARALLEL RESTRICTED SUPPORT vexec.vector_function;
+
+CREATE AGGREGATE bit_total_vector(integer)
+(SFUNC = bit_total_vector_step, STYPE = bigint, INITCOND = '0',
+ COMBINEFUNC = int8pl, PARALLEL = RESTRICTED);
+```
+
+Include `postgres.h` and `extension/vexec/vexec_vector.h`. Export the
+companion for each C symbol with `VEXEC_VECTOR_FUNCTION`. Its descriptor
+has independent `postgres` and `arrow` entries selected by
+`vexec.batch_format`. Set the callback to NULL for an unsupported format.
+For example, PostgreSQL and Arrow both store an `integer` in four bytes,
+so they can share a handler.
+
+```c
+static const VexecVectorOps counts = {
+    VEXEC_VECTOR_ABI_V1, sizeof(VexecVectorOps),
+    {.scalar = count_column}, {.scalar = count_column}
+};
+VEXEC_VECTOR_FUNCTION(vector_bit_count, counts)
+```
+
+- **Inputs.** Each call borrows the physical columns and the selected rows
+  for its duration. Inspect each column's layout, stride and encoding.
+  `vexec_vector_row` maps a selected ordinal to its logical row.
+  `vexec_vector_slot` resolves constants, dictionaries, NULLs and join
+  indirection. Its result indexes `vexec_vector_values(input)->values`,
+  with a negative slot indicating NULL. A contiguous selection needs only
+  its start and count.
+- **Scalar output.** Write each answer at its logical row in `out->values`
+  and set its bit with `vexec_vector_valid`. The next expression reads this
+  vector directly. For PostgreSQL by-reference Datums, allocate retained
+  values in `out->memory`. For Arrow views or offsets, `out->reserve_bytes`
+  allocates the final payload once. Fill offsets for all physical rows and
+  the end position, including gaps in a filtered batch.
+- **Arrow consumers.** Include `extension/vexec/arrow_abi.h` or the Apache
+  Arrow ABI header and call `input->borrow_arrow(input, &schema, &array)`.
+  On success the Arrow C Data descriptors reference the input buffers.
+  The row selection and join indices are separate. A constant contains a
+  single value, and a dictionary exposes its codes and dictionary. Release
+  both descriptors before returning. The call returns false for storage
+  that requires conversion, including PostgreSQL varlena Datums. List
+  and map inputs expose their children through the native descriptor.
+- **Aggregate transition.** The `transition` callback receives a state
+  per participating group. For selected ordinal `i`, update
+  `groups->states[groups->ids ? groups->ids[i] : 0]`. Rows arrive in
+  input order, and a batch can contain interleaved groups. Respect
+  PostgreSQL's transition semantics throughout the fold, including a
+  strict transition that returns NULL. Allocate retained `internal`
+  state in `groups->memory`. A state already owned by the aggregate can
+  be updated in place. A replacement pass-by-reference SQL state follows
+  PostgreSQL's normal copy and ownership rules. The combine, serialization and
+  final functions continue to operate on its declared state type.
+- **Fallback.** Ordinary plans call the SQL function's row entry point.
+  A vector callback can return false for an unsupported batch. A declining
+  transition must leave the original states and their pointees intact for
+  replay. PostgreSQL privileges, volatility, function configuration and
+  hooks also govern eligibility. By default VecAgg preserves error order
+  between transitions. A transition and row implementation that are both
+  free of input-dependent errors can declare
+  `VEXEC_VECTOR_TRANSITION_NEVER_RAISES` to batch independent transitions
+  in the same query.
+
+Run `EXPLAIN (ANALYZE, VERBOSE)` and check `Vector UDF Calls/Rows` for a
+scalar or `Vector SFUNC Calls/Rows` for a transition. These count successful
+direct calls and the rows passed to them. The CUDA example transfers host
+buffers to the device and writes the result back into executor-owned host
+storage. The same interface can wrap an ML runtime that accepts borrowed
+buffers and caller-provided output. Ordinary PL/Python functions use the
+array interface described above. [C interface](../../include/vexec_vector.h)
+and [CPU/CUDA example](native/vector_bits.c)
+
+With the CUDA example installed, `psql -f native/check_vectors.sql` compares
+both functions against PostgreSQL for both formats and devices, including a
+sparse selection and interleaved groups.
+
+## In-database ML inference
+
+Install PL/Python for your PostgreSQL build and place the framework in the
+Python environment used by the database server. In a database with vexec
+installed, enable `plpython3u` and run the example as a role allowed to
+create functions in that language.
+
+```sh
+psql -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS plpython3u'
+psql -v ON_ERROR_STOP=1 -f examples/batch_udf/pytorch.sql
+```
+
+```sql
+SET vexec.mode = force;
+SET vexec.gpu = force;
+EXPLAIN (ANALYZE, VERBOSE, COSTS OFF)
+SELECT predict(i::real, 1::real) FROM samples;
+```
+
+The example initializes a two-feature linear model once per backend and
+device in PL/Python's `SD`. It transfers the selected rows together and runs
+one inference call under `torch.inference_mode()`. It returns NULL for rows
+with missing features. Connections have independent model caches. The
+examples use `PARALLEL RESTRICTED` to keep model execution in the leader.
+
+The same SQL signature can serve a deployed Keras or XGBoost model. For
+example, given two features and a single numeric prediction per row, keep
+the input selection and result placement from the PyTorch example and use
+the following inference calls.
+
+**TensorFlow / Keras**. With the TensorFlow backend, load the model once
+per backend and device and evaluate it with training disabled. Set
+`placement` to `"/CPU:0"` or an available `"/GPU:0"` and supply a versioned
+model file readable by the server. [Keras model inference](https://keras.io/api/models/model_training_apis/)
+
+```python
+import keras
+import numpy as np
+import tensorflow as tf
+
+features = np.asarray([[xs[i], ys[i]] for i in rows], dtype=np.float32)
+with tf.device(placement):
+    if placement not in SD:
+        SD[placement] = keras.models.load_model("/models/score-v1.keras", compile=False)
+    scores = SD[placement](features, training=False).numpy().reshape(-1).tolist()
+```
+
+**XGBoost**. Cache a booster for each selected device. For CPU inference
+pass a NumPy matrix. For CUDA, use a CuPy matrix on the matching device and
+copy the prediction vector back once. [XGBoost in-place prediction](https://xgboost.readthedocs.io/en/stable/prediction.html#in-place-prediction)
+
+```python
+import numpy as np
+import xgboost as xgb
+
+if device not in SD:
+    booster = xgb.Booster()
+    booster.load_model("/models/score-v1.ubj")
+    booster.set_param({"device": device})
+    SD[device] = booster
+features = np.asarray([[xs[i], ys[i]] for i in rows], dtype=np.float32)
+if device == "cuda":
+    import cupy as cp
+    scores = cp.asnumpy(SD[device].inplace_predict(cp.asarray(features))).tolist()
+else:
+    scores = SD[device].inplace_predict(features).tolist()
+```
+
+
+With both examples installed, run `psql -f examples/batch_udf/check.sql`.
+It exercises scalar inference and the `positive_predictions(x,y)`
+aggregate on CPU and CUDA. The aggregate calls `predict_batch` once per
+group and batch, then adds the number of positive scores to its state.
+The check compares the results to SQL expressions and verifies the
+number of function calls in the plan.

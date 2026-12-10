@@ -119,6 +119,43 @@ The images include the pg_vexec integrations for pgvector and PostGIS.
 Install the corresponding pgvector or PostGIS extension separately to use its
 types and functions.
 
+## Run user-defined functions in batches
+
+A scalar SQL function can call a native, SQL, or PL/Python implementation once
+per batch. Put one input column in each array and wrap the call in
+`vexec.batch_value(...)`. For example, a native function that counts set
+bits in an array of integers can serve this scalar SQL function.
+
+```sql
+CREATE FUNCTION count_bits(x integer) RETURNS integer
+LANGUAGE SQL STABLE PARALLEL RESTRICTED
+RETURN vexec.batch_value(bit_counts(ARRAY[x]));
+
+SELECT count_bits(flags) FROM events;
+```
+
+The same definition works in ordinary PostgreSQL plans. Existing databases
+can enable the SQL helper with `ALTER EXTENSION vexec UPDATE` after installing
+the new library and restarting PostgreSQL. For the complete native CPU/CUDA
+implementation, an in-database PyTorch example, and the batch contract, see
+[Batch UDFs](examples/batch_udf/README.md).
+
+Use a standard PostgreSQL `CREATE AGGREGATE` for batch aggregation. Its scalar
+transition can call `vexec.batch_state(reducer(state, ARRAY[x], ...))`.
+VecAgg passes one group's selected rows to the reducer and uses the declared
+combine and final functions. A native transition can also expose an array
+overload through `SUPPORT vexec.batch_aggregate`, including for an `internal`
+state. The examples include a SQL dot product, a CPU/CUDA bit-count aggregate
+and grouped PyTorch inference. [User-defined aggregates](examples/batch_udf/README.md#user-defined-aggregates)
+
+Native functions can also read PostgreSQL or Arrow column buffers directly.
+In vexec 1.3, declare `SUPPORT vexec.vector_function` on a scalar C function
+or on the `SFUNC` of a standard `CREATE AGGREGATE`. A scalar handler writes
+into the executor's output vector. A transition receives the input columns
+and the state and row membership of each participating group. Both forms
+avoid packing input columns into SQL arrays. The native bit-count example
+implements both forms on CPU and CUDA. [Direct vector functions](examples/batch_udf/README.md#direct-vector-functions)
+
 ## Stream embeddings to ML frameworks
 
 Use SQL to select features and stream the results to a training or inference

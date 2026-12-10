@@ -1236,7 +1236,6 @@ fmgr_advance(VexecAggTrans *t, AggState *aggstate, AggStatePerGroup pergroup,
 	FunctionCallInfo fcinfo = pertrans->transfn_fcinfo;
 	int			n = pertrans->numTransInputs;
 	MemoryContext old;
-	Datum		newVal;
 	int			i;
 
 	for (i = 0; i < n; i++)
@@ -1283,6 +1282,17 @@ fmgr_advance(VexecAggTrans *t, AggState *aggstate, AggStatePerGroup pergroup,
 			return;
 	}
 
+	vexec_agg_invoke(aggstate, pertrans, pergroup, fcinfo);
+}
+
+/* Both entry points return the ordinary PostgreSQL transition state. */
+void
+vexec_agg_invoke(AggState *aggstate, AggStatePerTrans pertrans,
+				 AggStatePerGroup pergroup, FunctionCallInfo fcinfo)
+{
+	MemoryContext old;
+	Datum		newVal;
+
 	aggstate->curpertrans = pertrans;
 	aggstate->current_set = 0;
 	old = MemoryContextSwitchTo(aggstate->tmpcontext->ecxt_per_tuple_memory);
@@ -1290,14 +1300,27 @@ fmgr_advance(VexecAggTrans *t, AggState *aggstate, AggStatePerGroup pergroup,
 	fcinfo->args[0].isnull = pergroup->transValueIsNull;
 	fcinfo->isnull = false;
 	newVal = FunctionCallInvoke(fcinfo);
-	if (!pertrans->transtypeByVal &&
-		DatumGetPointer(newVal) != DatumGetPointer(pergroup->transValue))
-		newVal = ExecAggCopyTransValue(aggstate, pertrans, newVal, fcinfo->isnull,
-									   pergroup->transValue, pergroup->transValueIsNull);
-	pergroup->transValue = newVal;
-	pergroup->transValueIsNull = fcinfo->isnull;
+	vexec_agg_store(aggstate, pertrans, pergroup, newVal, fcinfo->isnull);
 	MemoryContextSwitchTo(old);
 	aggstate->curpertrans = NULL;
+}
+
+/* PostgreSQL's state ownership rules for scalar, array and vector SFUNCs. */
+void
+vexec_agg_store(AggState *aggstate, AggStatePerTrans pertrans,
+				AggStatePerGroup pergroup, Datum newVal, bool isnull)
+{
+	if (!pertrans->transtypeByVal &&
+		DatumGetPointer(newVal) != DatumGetPointer(pergroup->transValue))
+	{
+		MemoryContext old = CurrentMemoryContext;
+
+		newVal = ExecAggCopyTransValue(aggstate, pertrans, newVal, isnull,
+									   pergroup->transValue, pergroup->transValueIsNull);
+		MemoryContextSwitchTo(old);
+	}
+	pergroup->transValue = newVal;
+	pergroup->transValueIsNull = isnull;
 }
 
 static inline int64
@@ -2466,14 +2489,20 @@ batch_combine_bytes(VexecAggTrans *t, char **groups, Size off, char *plain,
 void
 vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 					 char **groups, Size off, char *plain,
-					 const uint64 *rows, int nrows, VexecVec *arg, VexecVec *filter)
+					 const uint64 *rows, int nrows, VexecVec **args, VexecVec *filter)
 {
+	VexecVec   *arg = args ? args[0] : NULL;
 	uint64	   *take = filtered_rows(work, rows, nrows, filter);
 	uint64	   *called;
 	VexecVec   *v;
 
 	if (!vexec_bits_any(take, nrows))
 		return;
+	if (t->batchfn)
+	{
+		vexec_agg_batch_advance(t, aggstate, work, groups, off, plain, take, nrows, args);
+		return;
+	}
 	if (t->kind == VEXEC_AGG_COUNT_STAR)
 	{
 		batch_count(groups, off, plain, take, nrows);

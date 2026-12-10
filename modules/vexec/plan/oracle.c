@@ -254,7 +254,8 @@ oracle_program(OracleContext *ctx, VexecExpr *e)
 		ctx->steps->fallback++;
 		return;
 	}
-	if (e->kind == VE_CALL || e->kind == VE_DISTINCT || e->kind == VE_SAOP)
+	if (e->kind == VE_CALL || e->kind == VE_DISTINCT || e->kind == VE_SAOP ||
+		e->kind == VE_BATCH_UDF || e->kind == VE_VECTOR_UDF)
 	{
 		if (e->decl)
 		{
@@ -268,7 +269,7 @@ oracle_program(OracleContext *ctx, VexecExpr *e)
 			QualCost qc = {0, 0};
 
 			ctx->steps->kernel++;
-			if (ctx->root && e->fused)
+			if (ctx->root && (e->fused || e->kind == VE_BATCH_UDF))
 			{
 				QualCost arg_cost;
 

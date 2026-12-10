@@ -1,0 +1,190 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "postgres.h"
+
+#include "access/transam.h"
+#include "catalog/namespace.h"
+#include "catalog/objectaccess.h"
+#include "catalog/pg_language_d.h"
+#include "catalog/pg_proc.h"
+#include "miscadmin.h"
+#include "utils/acl.h"
+#include "utils/builtins.h"
+#include "utils/lsyscache.h"
+#include "utils/syscache.h"
+
+#include "batch/export.h"
+#include "exec/vector_udf.h"
+#include "expr/kernel.h"
+
+PG_FUNCTION_INFO_V1(vexec_vector_function);
+
+Datum
+vexec_vector_function(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_POINTER(NULL);	/* no core planner support requests */
+}
+
+const VexecVectorKernels *
+vexec_vector_bind(Oid fn, bool arrow)
+{
+	HeapTuple	tuple;
+	Form_pg_proc proc;
+	Oid			support;
+	FmgrInfo	info;
+	char	   *library;
+	char	   *symbol;
+	const VexecVectorOps *(*describe)(void);
+	const VexecVectorOps *ops;
+
+	if (fn < FirstNormalObjectId || object_access_hook)
+		return NULL;
+	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
+	if (!HeapTupleIsValid(tuple))
+		return NULL;
+	proc = (Form_pg_proc) GETSTRUCT(tuple);
+	support = proc->prosupport;
+	if (!OidIsValid(support) || proc->prolang != ClanguageId ||
+		proc->prokind != PROKIND_FUNCTION || proc->proretset ||
+		proc->provolatile == PROVOLATILE_VOLATILE ||
+		get_func_namespace(support) != get_namespace_oid("vexec", true) ||
+		strcmp(get_func_name(support), "vector_function") != 0 ||
+		!vexec_kernel_permitted(fn) || !vexec_kernel_permitted(support) ||
+		object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+	{
+		ReleaseSysCache(tuple);
+		return NULL;
+	}
+	fmgr_info(support, &info);
+	if (info.fn_addr != vexec_vector_function)
+	{
+		ReleaseSysCache(tuple);
+		return NULL;
+	}
+	library = TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tuple, Anum_pg_proc_probin));
+	symbol = TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tuple, Anum_pg_proc_prosrc));
+	ReleaseSysCache(tuple);
+	describe = (const VexecVectorOps *(*)(void))
+		load_external_function(library, psprintf("%s_vexec_v1", symbol), false, NULL);
+	if (!describe)
+		return NULL;
+	ops = describe();
+	if (!ops || ops->version != VEXEC_VECTOR_ABI_V1 || ops->size < sizeof(VexecVectorOps))
+		return NULL;
+	return arrow ? &ops->arrow : &ops->postgres;
+}
+
+/* Only these small descriptors are copied. The payload and validity buffers
+ * stay in the input vectors, including constant and dictionary columns. */
+static void
+borrow_column(VexecBatch *work, const VexecVec *v, VexecVectorInput *input)
+{
+	VexecColumn *c = &input->column;
+
+	if (v->encoding == VEXEC_JOIN_INDEXED)
+	{
+		input->row_index = v->row_index;
+		v = v->indexed_base;
+	}
+	input->borrow_arrow = vexec_borrow_arrow;
+	input->private_data = v;
+	input->type = v->type->typid;
+	input->typmod = v->type->typmod;
+	input->collation = v->type->collation;
+	input->length = v->nvalues;
+	c->layout = v->shape.layout;
+	c->encoding = v->encoding;
+	c->flags = v->flags;
+	c->arrow_values = v->shape.arrow_values;
+	c->scale = v->shape.scale;
+	c->width = v->shape.width;
+	c->stride = v->shape.stride;
+	c->validity = v->validity;
+	c->values = v->values;
+	c->buffers = (const void *const *) v->buffers;
+	c->buffer_sizes = v->buffer_sizes;
+	c->nbuffers = v->nbuffers;
+	c->datums = v->datums;
+	if (v->encoding == VEXEC_DICT)
+	{
+		VexecVectorInput *dict = vexec_batch_alloc0(work, sizeof(*dict));
+
+		borrow_column(work, v->dictionary, dict);
+		c->dictionary = &dict->column;
+		c->ndictionary = dict->length;
+		c->codes = v->codes;
+	}
+	if (VEXEC_NESTED_LAYOUT(c->layout))
+		for (int i = 0; i < (c->layout == VEXEC_MAP ? 2 : 1); i++)
+		{
+			VexecVectorInput *child = vexec_batch_alloc0(work, sizeof(*child));
+
+			borrow_column(work, v->children[i], child);
+			input->children[i] = child;
+		}
+}
+
+VexecVectorInput *
+vexec_vector_inputs(VexecBatch *work, VexecVec **args, int n)
+{
+	VexecVectorInput *inputs = vexec_batch_alloc0(work, sizeof(*inputs) * Max(n, 1));
+
+	for (int i = 0; i < n; i++)
+		borrow_column(work, args[i], &inputs[i]);
+	return inputs;
+}
+
+void
+vexec_vector_selection(VexecVectorBatch *batch, int *rows, int count)
+{
+	batch->count = count;
+	batch->first = count ? rows[0] : 0;
+	batch->rows = count && rows[count - 1] - rows[0] + 1 != count ? rows : NULL;
+}
+
+/* Even an all-NULL OFFSETS register has an addressable empty data buffer. */
+static char empty_bytes;
+
+static char *
+reserve_bytes(VexecVectorOutput *out, Size size)
+{
+	VexecVec   *vec = out->private_data;
+
+	if ((vec->nbuffers && vec->buffers[0] != &empty_bytes) ||
+		(out->layout != VEXEC_VIEW && out->layout != VEXEC_OFFSETS) ||
+		!AllocSizeIsValid(size))
+		elog(ERROR, "invalid vector UDF output buffer reservation");
+	if (!vec->nbuffers)
+	{
+		vec->buffers = MemoryContextAlloc(out->memory, sizeof(char *));
+		vec->buffer_sizes = MemoryContextAlloc(out->memory, sizeof(int64));
+	}
+	vec->buffer_sizes[0] = size;
+	vec->buffers[0] = MemoryContextAlloc(out->memory, Max(size, 1));
+	vec->nbuffers = 1;
+	return vec->buffers[0];
+}
+
+void
+vexec_vector_output(VexecBatch *work, VexecVec *vec, VexecVectorOutput *out)
+{
+	out->type = vec->type->typid;
+	out->typmod = vec->type->typmod;
+	out->layout = vec->shape.layout;
+	out->arrow_values = vec->shape.arrow_values;
+	out->scale = vec->shape.scale;
+	out->width = vec->shape.width;
+	out->stride = vec->shape.stride;
+	out->values = vec->values;
+	vec->validity = vexec_bitmap_alloc(work, vec->nvalues, false);
+	out->validity = vec->validity;
+	out->memory = work->mcxt;
+	out->private_data = vec;
+	out->reserve_bytes = reserve_bytes;
+	if (out->layout == VEXEC_OFFSETS)
+	{
+		vec->buffers = vexec_batch_alloc(work, sizeof(char *));
+		vec->buffer_sizes = vexec_batch_alloc0(work, sizeof(int64));
+		vec->buffers[0] = &empty_bytes;
+		vec->nbuffers = 1;
+	}
+}

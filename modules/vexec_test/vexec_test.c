@@ -49,6 +49,7 @@
 #include "utils/date.h"
 #include "utils/datum.h"
 #include "utils/guc.h"
+#include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/numeric.h"
@@ -85,6 +86,27 @@ PG_FUNCTION_INFO_V1(vexec_test_scaled);
 PG_FUNCTION_INFO_V1(vexec_test_scaled_key);
 PG_FUNCTION_INFO_V1(vexec_test_agg_child_trans);
 PG_FUNCTION_INFO_V1(vexec_test_agg_child_final);
+PG_FUNCTION_INFO_V1(vexec_test_int8_batch);
+
+/* Exercise the call context and core's opaque, serializable int8_avg state. */
+Datum
+vexec_test_int8_batch(PG_FUNCTION_ARGS)
+{
+	LOCAL_FCINFO(step, 2);
+	ArrayIterator iter = array_create_iterator(PG_GETARG_ARRAYTYPE_P(1), 0, NULL);
+
+	InitFunctionCallInfoData(*step, fcinfo->flinfo, 2, PG_GET_COLLATION(), fcinfo->context, NULL);
+	step->args[0] = fcinfo->args[0];
+	while (array_iterate(iter, &step->args[1].value, &step->args[1].isnull))
+	{
+		step->isnull = false;
+		step->args[0].value = int8_avg_accum(step);
+		step->args[0].isnull = step->isnull;
+	}
+	array_free_iterator(iter);
+	fcinfo->isnull = step->args[0].isnull;
+	return step->args[0].value;
+}
 
 /* A transition whose state deliberately lives in a child of the aggregate
  * context. Tests must include that child's allocation in VecAgg's limit. */

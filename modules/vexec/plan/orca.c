@@ -494,7 +494,8 @@ orca_agg(VexecPlanState *ps, Agg *agg)
 			vexec_oracle_expr(NULL, (Node *) aggref->aggfilter, &steps);
 		if (aggref->args != NIL)
 			argtype = exprType((Node *) linitial_node(TargetEntry, aggref->args)->expr);
-		if (vexec_agg_vectorized(aggref->aggfnoid, agg->aggsplit, argtype, NULL, NULL))
+		if (vexec_agg_vectorized(aggref->aggfnoid, agg->aggsplit, argtype, NULL, NULL) ||
+			vexec_agg_batch_bind(aggref, agg->aggsplit, NULL, NULL))
 			nvec++;
 	}
 	if (steps.refusal)

@@ -478,6 +478,11 @@ count_vector_aggs(List *aggrefs, AggSplit split, List **names)
 			argtype = exprType((Node *) linitial_node(TargetEntry, aggref->args)->expr);
 		if (vexec_agg_vectorized(aggref->aggfnoid, split, argtype, &name, NULL))
 			n++;
+		else if (vexec_agg_batch_bind(aggref, split, NULL, NULL))
+		{
+			n++;
+			name = "batch SFUNC";
+		}
 		if (names)
 			*names = lappend(*names, (char *) (name ? name : "fmgr"));
 	}

@@ -12,6 +12,8 @@
 #include "batch/arrow_abi.h"
 #include "batch/batch.h"
 
+extern bool vexec_borrow_arrow(const VexecVectorInput *input, struct ArrowSchema *schema,
+							   struct ArrowArray *array);
 extern VEXEC_API void vexec_batch_export(VexecBatch *batch, const char *const *names,
 										 struct ArrowSchema *schema,
 										 struct ArrowArray *array);

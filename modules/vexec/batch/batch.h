@@ -39,7 +39,7 @@
 #include "executor/tuptable.h"
 #include "utils/memutils.h"
 
-#include "vexec_source.h"
+#include "vexec_vector.h"
 
 #include "vexec.h"
 
@@ -255,22 +255,7 @@ typedef struct VexecBatch
 } VexecBatch;
 
 /* An Arrow view (Columnar.rst:492-524): 16 bytes. */
-typedef union VexecView
-{
-	struct
-	{
-		int32		size;
-		char		data[12];
-	}			inlined;
-	struct
-	{
-		int32		size;
-		char		prefix[4];
-		int32		buffer_index;
-		int32		offset;
-	}			ref;
-	int64		align_dummy;
-} VexecView;
+typedef VexecVectorView VexecView;
 
 #define VEXEC_VIEW_INLINE	12
 

@@ -1613,6 +1613,16 @@ vexec_node_explain_properties(VexecNode *node, List *ancestors, ExplainState *es
 		if (st->declared_rows > 0)
 			ExplainPropertyInteger("Rows Through Declared Calls", NULL,
 								   st->declared_rows, es);
+		if (st->vector_calls > 0)
+		{
+			ExplainPropertyInteger("Vector UDF Calls", NULL, st->vector_calls, es);
+			ExplainPropertyInteger("Vector UDF Rows", NULL, st->vector_rows, es);
+		}
+		if (st->udf_calls > 0)
+		{
+			ExplainPropertyInteger("Batch UDF Calls", NULL, st->udf_calls, es);
+			ExplainPropertyInteger("Batch UDF Rows", NULL, st->udf_rows, es);
+		}
 		if (st->decoded_rows > 0)
 		{
 			ExplainPropertyInteger("Values Decoded", NULL, st->decoded_rows, es);

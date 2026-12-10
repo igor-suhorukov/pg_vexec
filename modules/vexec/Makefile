@@ -34,6 +34,8 @@ OBJS = \
 	exec/devasked.o \
 	exec/exchange.o \
 	exec/aggtrans.o \
+	exec/batch_agg.o \
+	exec/vector_udf.o \
 	exec/device.o \
 	exec/methods.o \
 	exec/node.o \
@@ -56,6 +58,7 @@ OBJS = \
 	exec/interval.o \
 	exec/indexreuse.o \
 	exec/vecwindow.o \
+	expr/batch_udf.o \
 	expr/compile.o \
 	expr/eval.o \
 	expr/k_arith.o \
@@ -113,17 +116,18 @@ OBJS = \
 PGFILEDESC = "vexec - a vectorized planner and executor for PostgreSQL 19"
 
 EXTENSION = vexec
-DATA = vexec--1.0.sql
+DATA = vexec--1.0.sql vexec--1.0--1.1.sql vexec--1.1--1.2.sql vexec--1.2--1.3.sql
 
 # The batch-source contract, for storage modules built elsewhere, the
 # kernel packs' registry, for packs built elsewhere, and the egress API, for
 # an extension that serves Arrow to clients (V10): installed into the
 # server's include directory, under extension/vexec/.
-HEADERS = ../../include/vexec_source.h ../../include/vexec_kernels.h ../../include/vexec_egress.h \
+HEADERS = batch/arrow_abi.h ../../include/vexec_vector.h ../../include/vexec_source.h ../../include/vexec_kernels.h ../../include/vexec_egress.h \
 	../../include/vexec_sink.h ../../include/vexec_device.h ../../include/vexec_device_format.h
 
 REGRESS = vexec_settings vexec_oracle vexec_explain vexec_layouts vexec_ipc vexec_egress vexec_ingest vexec_insert vexec_frames vexec_scan vexec_agg vexec_join vexec_heap vexec_sort vexec_packs vexec_source vexec_regex vexec_otel vexec_rewrites vexec_invariants vexec_indexpaths vexec_costs vexec_prefix vexec_short_queries vexec_limits
 REGRESS += vexec_series
+REGRESS += vexec_batch_udf vexec_batch_agg vexec_vector_udf
 REGRESS += vexec_lazyexprs
 REGRESS += vexec_arithmetic
 REGRESS += vexec_fused_agg

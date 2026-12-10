@@ -66,6 +66,7 @@
 #include "expr/expr.h"
 #include "expr/inset.h"
 #include "expr/kernel.h"
+#include "exec/vector_udf.h"
 
 /*
  * Whether a function may be called ahead of PostgreSQL's order through
@@ -916,6 +917,78 @@ compile_length_reverse(VexecCompileContext *cc, FuncExpr *f)
 	return e;
 }
 
+/* The marker and the array function remain in the original expression.
+ * ExecInitExpr checks their permissions and supplies the scalar redo path. */
+static VexecExpr *
+compile_batch_udf(VexecCompileContext *cc, FuncExpr *marker)
+{
+	FuncExpr   *function;
+	List	   *inputs;
+	ListCell   *lc;
+	VexecExpr  *e;
+	int			i = 0;
+
+	if (!vexec_batch_arguments(marker, &function, &inputs))
+		return NULL;
+	e = new_expr(cc, VE_BATCH_UDF, (Expr *) marker, list_length(inputs));
+	e->funcid = function->funcid;
+	e->collation = function->inputcollid;
+	foreach(lc, inputs)
+	{
+		e->args[i] = vexec_compile_expr(cc, lfirst(lc));
+		if (e->args[i++] == NULL)
+			return NULL;
+	}
+	if (!cc->estimate)
+	{
+		MemoryContext old = MemoryContextSwitchTo(cc->mcxt);
+		List	   *columns = NIL;
+		FuncExpr   *call;
+
+		/* Even ARRAY[constant] changes length between batches. Supply real
+		 * types and collations to fmgr without promising constant values. */
+		foreach(lc, function->args)
+		{
+			Node	   *arg = lfirst(lc);
+
+			columns = lappend(columns, makeVar(INDEX_VAR, list_length(columns) + 1,
+											  exprType(arg), exprTypmod(arg), exprCollation(arg), 0));
+		}
+		call = makeFuncExpr(function->funcid, function->funcresulttype, columns,
+							function->funccollid, function->inputcollid, function->funcformat);
+		e->finfo = palloc0(sizeof(FmgrInfo));
+		fmgr_info(e->funcid, e->finfo);
+		fmgr_info_set_expr((Node *) call, e->finfo);
+		MemoryContextSwitchTo(old);
+	}
+	cc->nkernels++;
+	return e;
+}
+
+/* The original FuncExpr remains the executor's ACL check and ordered redo. */
+static VexecExpr *
+compile_vector_udf(VexecCompileContext *cc, FuncExpr *f)
+{
+	const VexecVectorKernels *kernels = vexec_vector_bind(f->funcid,
+										vexec_layout_config().format == VEXEC_FORMAT_ARROW);
+	VexecExpr  *e;
+	ListCell   *lc;
+	int			i = 0;
+
+	if (!kernels || !kernels->scalar)
+		return NULL;
+	e = new_expr(cc, VE_VECTOR_UDF, (Expr *) f, list_length(f->args));
+	e->vector = kernels;
+	e->funcid = f->funcid;
+	e->collation = f->inputcollid;
+	e->strict = func_strict(f->funcid);
+	foreach(lc, f->args)
+		if (!(e->args[i++] = vexec_compile_expr(cc, lfirst(lc))))
+			return NULL;
+	cc->nkernels++;
+	return e;
+}
+
 /* The vector forms; NULL for an expression that has none. */
 static VexecExpr *
 compile_vector(VexecCompileContext *cc, Expr *expr)
@@ -1005,6 +1078,9 @@ compile_vector(VexecCompileContext *cc, Expr *expr)
 
 				if (f->funcretset)
 					return NULL;
+				if (f->funcid >= FirstNormalObjectId &&
+					((e = compile_vector_udf(cc, f)) != NULL || (e = compile_batch_udf(cc, f)) != NULL))
+					return e;
 				e = compile_length_reverse(cc, f);
 				if (e)
 					return e;
@@ -1080,7 +1156,7 @@ dict_input(VexecExpr *e)
 		return NULL;
 	e->dict_col = e->kind == VE_VAR ? e->col : -1;
 	/* a CASE's argument is a register of the batch's rows, not the column's values */
-	e->dict_pure = e->kind != VE_PARAM && e->kind != VE_FALLBACK && e->kind != VE_CASETEST;
+	e->dict_pure = e->kind != VE_VECTOR_UDF && e->kind != VE_BATCH_UDF && e->kind != VE_PARAM && e->kind != VE_FALLBACK && e->kind != VE_CASETEST;
 	for (i = 0; i < e->nargs; i++)
 	{
 		const VexecExpr *a = e->args[i];
