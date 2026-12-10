@@ -57,6 +57,7 @@ extern void vexec_rewrite_correlated(Query *root);
 extern void vexec_rewrite_membership(Query *root);
 extern void vexec_transfer_predicates(Query *query);
 extern void vexec_hoist_invariants(Query *query);
+extern void vexec_defer_group_casts(Query *query);
 extern Path *vexec_index_reuse_path(PlannerInfo *root, RelOptInfo *rel, IndexPath *index);
 
 /*

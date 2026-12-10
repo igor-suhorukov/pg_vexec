@@ -88,6 +88,7 @@ OBJS = \
 	plan/factjoin.o \
 	plan/correlated.o \
 	plan/agg.o \
+	plan/groupcasts.o \
 	plan/build.o \
 	plan/check.o \
 	plan/cost.o \
@@ -128,6 +129,7 @@ REGRESS += vexec_arithmetic
 REGRESS += vexec_fused_agg
 REGRESS += vexec_agg_memory
 REGRESS += vexec_distinct_budget
+REGRESS += vexec_group_casts
 
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 
