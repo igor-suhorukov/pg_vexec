@@ -608,8 +608,16 @@ scan_begin(CustomScanState *css, EState *estate, int eflags)
 
 	/* X3: the quals heap's page reader checks before deforming a tuple */
 	if (s->heap_pages && !s->bitmap && vexec_enable_prefilter && cscan->scan.plan.qual != NIL)
+	{
+		bool		varlena = false;
+
+		/* Scalar modulo has no measured benefit when there is no varlena
+		 * materialization to avoid; ordinary integer scans keep vector quals. */
+		for (i = 0; i < s->nattrs; i++)
+			varlena |= node->in->types[i]->typlen == -1;
 		s->checks = vexec_heap_checks(s->rel, cscan->scan.scanrelid, cscan->scan.plan.qual,
-									  &s->nchecks, &s->nchecked_quals);
+									  varlena, &s->nchecks, &s->nchecked_quals);
+	}
 }
 
 /*
@@ -3861,6 +3869,8 @@ scan_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	{
 		int			maxpins;
 		int64		copied;
+		uint64		mod_checked;
+		uint64		mod_skipped;
 
 		if (s->node.jfilter && s->node.jfilter->pair_words)
 			ExplainPropertyInteger("Rows Removed by Composite Key", NULL, s->node.jfilter->pair_removed, es);
@@ -3868,6 +3878,11 @@ scan_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		if (s->nchecks > 0)
 			ExplainPropertyInteger("Rows Prefiltered", NULL,
 								   vexec_heap_reader_prefiltered(s->heap), es);
+		vexec_heap_reader_modulo_stats(s->heap, &mod_checked, &mod_skipped);
+		if (mod_checked > 0)
+			ExplainPropertyUInteger("Modulo Prefilter Rows Checked", NULL, mod_checked, es);
+		if (mod_skipped > 0)
+			ExplainPropertyUInteger("Modulo Prefilter Batches Skipped", NULL, mod_skipped, es);
 		vexec_heap_reader_pin_stats(s->heap, &maxpins, &copied);
 		ExplainPropertyInteger("Heap Pins per Batch", NULL, maxpins, es);
 		if (copied > 0 || es->format != EXPLAIN_FORMAT_TEXT)

@@ -135,6 +135,7 @@ REGRESS += vexec_distinct_budget
 REGRESS += vexec_group_casts
 REGRESS += vexec_text_metadata
 REGRESS += vexec_array_memory
+REGRESS += vexec_modulo_prefilter
 
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 

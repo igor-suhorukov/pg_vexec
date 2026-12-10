@@ -215,6 +215,8 @@ struct VexecHeapReader
 	/* X3: the quals checked before a tuple is deformed (above) */
 	VexecHeapCheck *checks;
 	int			nchecks;
+	bool		mod_checks;		/* some checks need selectivity feedback */
+	bool		checks_now;		/* at least one check is active this batch */
 	int			check_maxattr;	/* the deepest attribute a check reads */
 	int32	   *offs;			/* per attribute, its offset the walk found,
 								 * -1 for a NULL */
@@ -767,12 +769,51 @@ vexec_heap_reader_set_checks(VexecHeapReader *hr, VexecHeapCheck *checks, int nc
 {
 	hr->checks = checks;
 	hr->nchecks = nchecks;
+	hr->checks_now = nchecks > 0;
+	hr->mod_checks = false;
 	hr->check_maxattr = 0;
 	for (int i = 0; i < nchecks; i++)
+	{
 		hr->check_maxattr = Max(hr->check_maxattr, checks[i].attnum);
+		hr->mod_checks |= checks[i].kind == VEXEC_CHECK_INT_MOD;
+	}
 	if (hr->jf != NULL)
 		hr->check_maxattr = Max(hr->check_maxattr, hr->jf_att + 1);
 	checked_walk(hr);
+}
+
+/* Require at least three quarters of checked rows to be rejected before
+ * keeping the scalar check enabled. Probe again after 32 batches so a
+ * later selective region can enable it again;
+ * the skipped batches take deform(), not a scalar no-op check per tuple. */
+#define MODULO_CHECK_SAMPLE_ROWS 1024
+#define MODULO_CHECK_OFF_BATCHES 32
+
+static void
+checks_for_batch(VexecHeapReader *hr)
+{
+	if (!hr->mod_checks)
+		return;
+	hr->checks_now = false;
+	for (int i = 0; i < hr->nchecks; i++)
+	{
+		VexecHeapCheck *k = &hr->checks[i];
+
+		if (k->kind == VEXEC_CHECK_INT_MOD)
+		{
+			if (k->mod_off_batches > 0)
+				k->mod_off_batches--;
+			else if (k->mod_checked >= MODULO_CHECK_SAMPLE_ROWS)
+			{
+				if (k->mod_passed > k->mod_checked / 4)
+					k->mod_off_batches = MODULO_CHECK_OFF_BATCHES;
+				k->mod_checked = k->mod_passed = 0;
+			}
+			if (k->mod_off_batches > 0)
+				k->mod_skipped_batches++;
+		}
+		hr->checks_now |= k->mod_off_batches == 0;
+	}
 }
 
 /* The walk by steps with the checks' attributes stepped on (build_walk()). */
@@ -861,10 +902,24 @@ check_int(const VexecHeapCheck *k, const char *p)
  * read the value as it lies, which passes.
  */
 static bool
-check_passes(const VexecHeapCheck *k, const char *p)
+check_passes(VexecHeapCheck *k, const char *p)
 {
 	bool		m = false;
 
+	if (k->kind == VEXEC_CHECK_INT_MOD)
+	{
+		int32		v;
+
+		if (p != NULL)
+		{
+			memcpy(&v, p, sizeof(v));
+			m = v % k->mod_divisor == k->mod_remainder;
+		}
+		k->mod_checked++;
+		k->mod_total++;
+		k->mod_passed += m;
+		return m;
+	}
 	if (k->kind == VEXEC_CHECK_NULL)
 		return (p == NULL) != k->negate;
 	if (p == NULL)
@@ -1070,10 +1125,12 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 		}
 		for (int i = 0; i < hr->nchecks; i++)
 		{
-			const VexecHeapCheck *k = &hr->checks[i];
+			VexecHeapCheck *k = &hr->checks[i];
 			int			a = k->attnum - 1;
 			const char *p;
 
+			if (k->mod_off_batches > 0)
+				continue;
 			if (a < cached)
 				p = tp + TupleDescCompactAttr(desc, a)->attcacheoff;
 			else
@@ -1152,10 +1209,12 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 	/* the checks, the walk going only as deep as the next one asks */
 	for (int i = 0; i < hr->nchecks; i++)
 	{
-		const VexecHeapCheck *k = &hr->checks[i];
+		VexecHeapCheck *k = &hr->checks[i];
 		int			a = k->attnum - 1;
 		const char *p;
 
+		if (k->mod_off_batches > 0)
+			continue;
 		if (a >= natts)
 			continue;			/* a value the tuple lacks: the node decides */
 		if (a < cached)
@@ -1315,6 +1374,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 	vexec_batch_reset(in);
 	if (hr->done)
 		return false;
+	checks_for_batch(hr);
 	if (deforms)
 		vexec_batch_begin_rows_limit(in, max_rows);
 	/* F24: the batch's room, or the setting's rows where no column is made */
@@ -1374,7 +1434,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 				Assert(ItemIdIsNormal(lpp));
 				if (bounded && past_bound(hr, tup, ItemIdGetLength(lpp)))
 					continue;
-				if (hr->nchecks > 0 || hr->jf_now)
+				if (hr->checks_now || hr->jf_now)
 				{
 					int			kept = deform_checked(hr, in, out, tup, page_values);
 
@@ -1447,6 +1507,24 @@ vexec_heap_reader_rescan(VexecHeapReader *hr)
 	hr->page_values = false;
 	hr->index = 0;
 	hr->done = false;
+	/* A new outer parameter can change the distribution completely. */
+	for (int i = 0; i < hr->nchecks; i++)
+	{
+		hr->checks[i].mod_off_batches = 0;
+		hr->checks[i].mod_checked = hr->checks[i].mod_passed = 0;
+	}
+	hr->checks_now = hr->nchecks > 0;
+}
+
+void
+vexec_heap_reader_modulo_stats(VexecHeapReader *hr, uint64 *checked, uint64 *skipped)
+{
+	*checked = *skipped = 0;
+	for (int i = 0; i < hr->nchecks; i++)
+	{
+		*checked += hr->checks[i].mod_total;
+		*skipped += hr->checks[i].mod_skipped_batches;
+	}
 }
 
 /* The scan ends: let go of every page but the scan's own, which it ends. */

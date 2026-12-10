@@ -40,6 +40,7 @@
  *	column LIKE constant	a literal, a prefix, a suffix or a substring,
  *							H7's kinds (expr/k_text.c), NOT LIKE too
  *	column IS [NOT] NULL
+ *	int4 column % positive constant = constant, adaptively (heap.c)
  *
  * None of these can raise, so a tuple one of them rejects is one
  * PostgreSQL rejects -- at that qual, or at an earlier one of the prefix --
@@ -204,6 +205,52 @@ const_bytes(Datum d, const char **p, int *len)
 }
 
 static bool
+check_modulo(OpExpr *op, Index scanrelid, Relation rel, VexecHeapCheck *k)
+{
+	OpExpr	   *mod;
+	Const	   *remainder;
+	Const	   *divisor;
+	Var		   *var;
+	Node	   *left;
+	Node	   *right;
+
+	if (list_length(op->args) != 2 || op->opretset || op->opresulttype != BOOLOID)
+		return false;
+	left = linitial(op->args);
+	right = lsecond(op->args);
+	if (IsA(left, Const))
+	{
+		Node	   *tmp = left;
+
+		left = right;
+		right = tmp;
+	}
+	if (!IsA(left, OpExpr) || !IsA(right, Const) || get_opcode(op->opno) != F_INT4EQ)
+		return false;
+	mod = (OpExpr *) left;
+	remainder = (Const *) right;
+	if (get_opcode(mod->opno) != F_INT4MOD || mod->opretset ||
+		mod->opresulttype != INT4OID || list_length(mod->args) != 2 ||
+		(var = column_of(linitial(mod->args), scanrelid, rel)) == NULL ||
+		var->vartype != INT4OID || !IsA(lsecond(mod->args), Const))
+		return false;
+	divisor = lsecond_node(Const, mod->args);
+	/* Only the proved non-raising form belongs in the prefix of checks.
+	 * Generic parameters and zero/negative divisors keep the normal path. */
+	if (divisor->constisnull || divisor->consttype != INT4OID ||
+		DatumGetInt32(divisor->constvalue) <= 0 ||
+		remainder->constisnull || remainder->consttype != INT4OID ||
+		!vexec_kernel_permitted(F_INT4EQ) || !vexec_kernel_permitted(F_INT4MOD))
+		return false;
+	k->kind = VEXEC_CHECK_INT_MOD;
+	k->attnum = var->varattno;
+	k->attlen = sizeof(int32);
+	k->mod_divisor = DatumGetInt32(divisor->constvalue);
+	k->mod_remainder = DatumGetInt32(remainder->constvalue);
+	return true;
+}
+
+static bool
 check_opexpr(OpExpr *op, Index scanrelid, Relation rel, VexecHeapCheck *k)
 {
 	Node	   *left;
@@ -214,6 +261,9 @@ check_opexpr(OpExpr *op, Index scanrelid, Relation rel, VexecHeapCheck *k)
 	Form_pg_attribute att;
 	Expr *integer;
 	void *prefix;
+
+	if (check_modulo(op, scanrelid, rel, k))
+		return true;
 
 	/* Use the compiler's exact matcher, including C collation, built-in
 	 * type IO functions, permissions and decimal range overflow rules. */
@@ -435,7 +485,8 @@ check_cmp(const void *a, const void *b)
  * prefix, they stand for.  NULL where none.
  */
 VexecHeapCheck *
-vexec_heap_checks(Relation rel, Index scanrelid, List *quals, int *ncheck, int *nquals)
+vexec_heap_checks(Relation rel, Index scanrelid, List *quals, bool allow_modulo,
+				  int *ncheck, int *nquals)
 {
 	VexecHeapCheck *checks = palloc0(sizeof(VexecHeapCheck) * Max(list_length(quals), 1));
 	int			n = 0;
@@ -443,7 +494,8 @@ vexec_heap_checks(Relation rel, Index scanrelid, List *quals, int *ncheck, int *
 
 	foreach(lc, quals)
 	{
-		if (!check_from_qual(lfirst(lc), scanrelid, rel, &checks[n]))
+		if (!check_from_qual(lfirst(lc), scanrelid, rel, &checks[n]) ||
+			(checks[n].kind == VEXEC_CHECK_INT_MOD && !allow_modulo))
 			break;
 		n++;
 	}

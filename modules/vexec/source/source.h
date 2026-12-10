@@ -45,7 +45,8 @@ typedef enum VexecHeapCheckKind
 	VEXEC_CHECK_NULL,			/* IS NULL */
 	VEXEC_CHECK_INT_SET,		/* INT's equal to one of many: in `set` */
 	VEXEC_CHECK_BYTES_SET,		/* BYTES' of many: in `set` */
-	VEXEC_CHECK_INT_PREFIX		/* integer -> text LIKE a decimal prefix */
+	VEXEC_CHECK_INT_PREFIX,		/* integer -> text LIKE a decimal prefix */
+	VEXEC_CHECK_INT_MOD			/* int4 % positive constant = constant */
 } VexecHeapCheckKind;
 
 typedef struct VexecHeapCheck
@@ -64,10 +65,19 @@ typedef struct VexecHeapCheck
 	struct VexecInSet *set;		/* INT_SET's and BYTES_SET's values, the set of
 								 * them (expr/inset.h), else NULL */
 	const struct VexecIntegerPrefix *int_prefix;
+	int32		mod_divisor;
+	int32		mod_remainder;
+	/* Modulo's scalar check is worth doing only when it discards enough
+	 * rows. Feedback belongs to this reader, never to a cached plan. */
+	uint64		mod_checked;
+	uint64		mod_passed;
+	uint64		mod_total;
+	uint64		mod_skipped_batches;
+	int			mod_off_batches;
 } VexecHeapCheck;
 
 extern VexecHeapCheck *vexec_heap_checks(Relation rel, Index scanrelid, List *quals,
-										 int *ncheck, int *nquals);
+										 bool allow_modulo, int *ncheck, int *nquals);
 
 extern bool vexec_heap_reader_possible(Relation rel);
 extern VexecHeapReader *vexec_heap_reader_begin(TableScanDesc scan, VexecBatch *batch,
@@ -85,6 +95,7 @@ extern void vexec_heap_reader_pin_stats(VexecHeapReader *hr, int *maxpins, int64
 extern void vexec_heap_reader_set_checks(VexecHeapReader *hr, VexecHeapCheck *checks,
 										 int nchecks);
 extern int64 vexec_heap_reader_prefiltered(VexecHeapReader *hr);
+extern void vexec_heap_reader_modulo_stats(VexecHeapReader *hr, uint64 *checked, uint64 *skipped);
 extern void vexec_heap_reader_set_bound(VexecHeapReader *hr, struct VexecSortBound *bound);
 struct VexecJoinFilter;
 extern void vexec_heap_reader_set_join_filter(VexecHeapReader *hr, struct VexecJoinFilter *jf,
