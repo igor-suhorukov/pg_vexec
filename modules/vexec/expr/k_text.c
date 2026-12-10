@@ -885,7 +885,11 @@ len_kernel(VexecKernelCall *kc)
 		{
 			int32		n = utf8_chars(a, alen);
 
-			if (n < 0)
+			/* A fused length(reverse(x)) is equivalent only for whole
+			 * characters. Redo the original expression for malformed text
+			 * supplied by another extension, including embedded NULs. */
+			if (n < 0 || (kc->call->fused &&
+				pg_encoding_verifymbstr(PG_UTF8, a, alen) != alen))
 			{
 				vexec_fail(kc, i);
 				n = 0;

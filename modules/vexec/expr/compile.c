@@ -890,6 +890,32 @@ compile_integer_prefix(VexecCompileContext *cc, Expr *expr)
 	return e;
 }
 
+/* Reversal preserves the number of characters. Keep the original SQL
+ * expression for ExecInitExpr's permission checks and ordered redo, and
+ * compile only the input and length kernel. Recheck both builtins at each
+ * compilation so hooks and per-function settings remain observable. */
+static VexecExpr *
+compile_length_reverse(VexecCompileContext *cc, FuncExpr *f)
+{
+	FuncExpr *reverse;
+	VexecExpr *e;
+
+	if ((f->funcid != F_LENGTH_TEXT && f->funcid != F_CHAR_LENGTH_TEXT &&
+		 f->funcid != F_CHARACTER_LENGTH_TEXT) || list_length(f->args) != 1 ||
+		!IsA(linitial(f->args), FuncExpr))
+		return NULL;
+	reverse = linitial_node(FuncExpr, f->args);
+	if (reverse->funcid != F_REVERSE_TEXT || reverse->funcretset ||
+		list_length(reverse->args) != 1 || reverse->funcresulttype != TEXTOID ||
+		exprType(linitial(reverse->args)) != TEXTOID ||
+		!vexec_kernel_permitted(f->funcid) || !vexec_kernel_permitted(reverse->funcid))
+		return NULL;
+	e = compile_call(cc, (Expr *) f, VE_CALL, f->funcid, reverse->args, f->inputcollid);
+	if (e)
+		e->fused = true;
+	return e;
+}
+
 /* The vector forms; NULL for an expression that has none. */
 static VexecExpr *
 compile_vector(VexecCompileContext *cc, Expr *expr)
@@ -979,6 +1005,9 @@ compile_vector(VexecCompileContext *cc, Expr *expr)
 
 				if (f->funcretset)
 					return NULL;
+				e = compile_length_reverse(cc, f);
+				if (e)
+					return e;
 				return compile_call(cc, expr, VE_CALL, f->funcid, f->args, f->inputcollid);
 			}
 		case T_OpExpr:
