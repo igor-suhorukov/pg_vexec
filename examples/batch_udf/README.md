@@ -490,3 +490,33 @@ moving transitions can declare the same batch or native interface as SFUNC.
 Returning NULL from the inverse transition restarts the current frame.
 PostgreSQL computes the bounds, including value-offset RANGE. Frames with
 exclusions or aggregate-local sorting use the frame visitor.
+
+### Numeric buffer functions for PL/Python and ML
+
+The scalar SQL function declares its usual input and result types. Use
+`AS '$libdir/vexec','vexec_buffer_function' LANGUAGE C` and
+`SUPPORT vexec.vector_function`. Define an overload with the same name,
+schema and owner in PL/Python or another PostgreSQL language. Its first
+argument is the selected row count (`integer`), followed by one `bytea`
+per numeric input. The worker returns `bytea`. Mark it STABLE or IMMUTABLE,
+consistent with the scalar declaration. Both paths check EXECUTE on the
+worker. Creating the C declaration requires PostgreSQL superuser privileges.
+
+Each input contains `n × width` native-endian value bytes followed by
+`ceil(n/8)` validity bytes, least significant bit first. A zero bit marks
+a NULL, whose input bytes are zero. Supported SQL types are smallint, integer,
+bigint, real and double precision. The result uses its SQL type's width and
+can omit the bitmap if every result is valid. The adapter gathers selected
+rows, sends one batch per call and writes results into their vector slots.
+PL/Python owns its bytes and can retain a view safely. There is a host copy
+at the bytea boundary. The native C ABI above borrows the executor's buffers.
+
+[PyTorch buffer UDF](pytorch_buffers.sql) implements two-feature inference
+on CPU or CUDA and preserves NULLs. NumPy's `frombuffer` also feeds
+`pyarrow.Array.from_buffers` or a matrix for other inference libraries.
+For a Keras model cached in `SD["model"]`, use
+`np.asarray(SD["model"](features, training=False), dtype=np.float32)`.
+For an XGBoost Booster, use
+`np.asarray(SD["model"].inplace_predict(features), dtype=np.float32)`.
+Return one value per selected row in the original order. A singleton call
+uses the same worker when pg_vexec is disabled.
