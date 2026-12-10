@@ -698,10 +698,11 @@ SELECT agg_figure('SELECT u, count(*), sum(x) FROM ar GROUP BY u', 'Batches Keye
        agg_figure('SELECT u, count(*), sum(x) FROM ar GROUP BY u', 'Batches Keyed by Columns') > 0 AS by_columns;
 RESET vexec.enable_key_runs;
 -- F38 (§3.38): C5's table sized by the groups its LIMIT keeps, not the
--- planner's estimate of all of them; off, by the estimate
-SELECT agg_figure('SELECT u, count(*) FROM ar GROUP BY u LIMIT 7', 'Buckets') <= 2048 AS few_buckets;
+-- planner's estimate of all of them; off, by the estimate. Sparse keys
+-- require buckets rather than the array representation.
+SELECT agg_figure('SELECT u*1000003::bigint, count(*) FROM ar GROUP BY 1 LIMIT 7', 'Buckets') <= 2048 AS few_buckets;
 SET vexec.enable_topk_table_bound = off;
-SELECT agg_figure('SELECT u, count(*) FROM ar GROUP BY u LIMIT 7', 'Buckets') > 2048 AS many_buckets;
+SELECT agg_figure('SELECT u*1000003::bigint, count(*) FROM ar GROUP BY 1 LIMIT 7', 'Buckets') > 2048 AS many_buckets;
 RESET vexec.enable_topk_table_bound;
 RESET max_parallel_workers;
 CREATE FUNCTION agg_runs() RETURNS SETOF text LANGUAGE sql AS $f$

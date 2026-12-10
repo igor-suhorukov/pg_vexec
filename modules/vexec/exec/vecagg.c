@@ -1853,8 +1853,9 @@ table_reset(VexecAggState *s)
 }
 
 /*
- * W23: the hashed table, made as its first group is looked for -- a row's,
- * a device's answer's or an array's groups' -- not as the node begins: a
+ * W23: hash buckets are made when a lookup needs them; an array can keep
+ * all its groups, including through spill, without buckets. A device's
+ * table is made for its answer, not as the node begins: a
  * node whose device hands its answer up from its pages, and a stage the
  * device takes whole with the stage above it, which never runs, make none,
  * where a table of the planner's estimate, up to two million buckets zeroed
@@ -1862,6 +1863,16 @@ table_reset(VexecAggState *s)
  * faults (pg_vector_executor.md §3.28).  An empty table made for a device's
  * answer is sized by its groups (table_hint).
  */
+static void
+table_create(VexecAggState *s, uint32 nelements)
+{
+	Assert(s->strategy == AGG_HASHED && s->table == NULL);
+	s->table = vagg_create(s->hashcxt, nelements, s);
+	s->table_lazy = false;
+	if (s->buckets_initial == 0)
+		s->buckets_initial = s->table->size;
+}
+
 static void
 table_make(VexecAggState *s)
 {
@@ -1898,10 +1909,7 @@ table_make(VexecAggState *s)
 	if (s->topk_skip && vexec_enable_topk_table_bound)
 		size = Min(size, 64.0 * (double) s->topk);
 
-	s->table = vagg_create(s->hashcxt, (uint32) Min(Max(size, 64), 1 << 30), s);
-	s->table_lazy = false;
-	if (s->buckets_initial == 0)
-		s->buckets_initial = s->table->size;
+	table_create(s, (uint32) Min(Max(size, 64), 1 << 30));
 }
 
 /* ---------------------------------------------------------------------
@@ -2449,6 +2457,13 @@ array_decide(VexecAggState *s, int nlist)
 		s->nslots = sample_array_slots(s, nlist);
 	if (!s->nslots)
 		return;
+	/* Sampling is not a memory bound. A wide first batch must not allocate
+	 * an array larger than this node's remaining budget. */
+	if (table_memory(s) + sizeof(char *) * s->nslots > s->memlimit)
+	{
+		s->nslots = 0;
+		return;
+	}
 	s->slots = MemoryContextAllocExtended(s->hashcxt, sizeof(char *) * s->nslots,
 										  MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
 	s->array_mode = true;
@@ -2497,18 +2512,50 @@ array_extend(VexecAggState *s, const VexecAggProbe *probe, int64 *slot)
 }
 
 /*
- * The array given up for the hash table: a key out of its range, or the
- * table past its memory, about to spill.  Its groups go into the hash
- * table by the hashes they were made with, in the order they were made.
+ * A key outside the array's extensible range: migrate its groups by their
+ * hashes, in insertion order, if buckets fit. Otherwise retain the array
+ * for existing-key lookups and start spilling new keys. A memory-driven
+ * spill also keeps the array and never needs this migration.
  */
-static void
+static bool
 array_leave(VexecAggState *s)
 {
 	VexecAggProbe *row_probe = s->probe;
 	uint32		row_hash = *(uint32 *) s->probe_group;
 
 	if (s->table == NULL)
-		table_make(s);
+	{
+		/* Size by the groups actually migrated, with 80% bucket occupancy.
+		 * This fits every insertion without growing a table sized by an
+		 * inaccurate planner estimate. Arrays hold at most ARRAY_SLOTS keys. */
+		uint32		nelements = (uint32) Max(64.0, s->nmade * 0.9 / 0.8);
+		Size		bytes = vagg_estimate_space(nelements);
+		Size		used = table_memory(s);
+		uint32		remembered = (uint32) Min(Max((double) nelements,
+			(double) vexec_aggsize_get(s->size_key) * 0.9 / 0.8), 1 << 30);
+		Size		remembered_bytes = vagg_estimate_space(remembered);
+
+		/* Keep the existing rescan/repeated-plan sizing benefit when the
+		 * remembered table also fits alongside the array. */
+		if (remembered_bytes <= s->memlimit &&
+			s->memlimit - remembered_bytes >= ALLOCSET_DEFAULT_INITSIZE &&
+			used <= s->memlimit - remembered_bytes - ALLOCSET_DEFAULT_INITSIZE)
+		{
+			nelements = remembered;
+			bytes = remembered_bytes;
+		}
+
+		/* The array and its groups remain live during migration. If the
+		 * buckets do not fit alongside them, keep the array for lookups and
+		 * spill new keys. Memory pressure never needs another lookup table. */
+		if (bytes > s->memlimit || s->memlimit - bytes < ALLOCSET_DEFAULT_INITSIZE ||
+			used > s->memlimit - bytes - ALLOCSET_DEFAULT_INITSIZE)
+		{
+			spill_begin(s);
+			return false;
+		}
+		table_create(s, nelements);
+	}
 	/* each group's keys its probe, which the table compares an entry with */
 	s->probe = s->probe_slot;
 	for (int64 i = 0; i < s->nmade; i++)
@@ -2541,6 +2588,7 @@ array_leave(VexecAggState *s)
 	s->slots = NULL;
 	s->array_mode = false;
 	s->array_left++;
+	return true;
 }
 
 /* ---------------------------------------------------------------------
@@ -2779,11 +2827,13 @@ row_group(VexecAggState *s, TupleTableSlot *slot, int row, uint32 hash)
 		return s->plaingroup;
 	if (s->sorted)
 		return sorted_row_group(s, slot, row);
-	if (unlikely(s->table == NULL))
+	if (unlikely(s->table == NULL) && !s->array_mode)
 		table_make(s);
 	*(uint32 *) s->probe_group = hash;
 	if (s->spilling)
 	{
+		if (s->array_mode)
+			return array_slot(s, s->probe, &si) ? s->slots[si] : NULL;
 		e = vagg_lookup_hash(s->table, s->probe_group, hash);
 		return e ? e->group : NULL;
 	}
@@ -2832,7 +2882,8 @@ row_group(VexecAggState *s, TupleTableSlot *slot, int row, uint32 hash)
 			}
 			return g;
 		}
-		array_leave(s);
+		if (!array_leave(s))
+			return NULL;
 	}
 	e = vagg_insert_hash(s->table, s->probe_group, hash, &found);
 	if (!found)
@@ -2870,8 +2921,8 @@ group_made(VexecAggState *s)
 			freeze_for_good(s);
 			return;
 		}
-		if (s->array_mode)
-			array_leave(s);
+		/* An array continues finding existing groups after spilling starts;
+		 * new keys go to partitions without allocating hash buckets. */
 		spill_begin(s);
 	}
 	else if (s->may_freeze && s->depth == 0 &&

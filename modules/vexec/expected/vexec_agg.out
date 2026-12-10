@@ -1249,11 +1249,13 @@ SET hash_mem_multiplier = 1;
 -- cheaper by 2% only, four by 40%
 SET max_parallel_workers_per_gather = 4;
 SELECT agg_explain('SELECT k, count(*), sum(n) FROM ah GROUP BY k', '^ {20}(Table|Spill|Groups Handed)');
-                  agg_explain                  
------------------------------------------------
+                        agg_explain                         
+------------------------------------------------------------
                      Table Frozen At: N groups
                      Groups Handed On: N
-(2 rows)
+                     Table Thawed After: N groups handed on
+                     Table Frozen Again At: N groups
+(4 rows)
 
 SELECT agg_check('SELECT k, count(*), sum(id), sum(n), max(t), min(d) FROM ah GROUP BY k');
   agg_check   
@@ -1940,15 +1942,16 @@ SELECT agg_figure('SELECT u, count(*), sum(x) FROM ar GROUP BY u', 'Batches Keye
 
 RESET vexec.enable_key_runs;
 -- F38 (§3.38): C5's table sized by the groups its LIMIT keeps, not the
--- planner's estimate of all of them; off, by the estimate
-SELECT agg_figure('SELECT u, count(*) FROM ar GROUP BY u LIMIT 7', 'Buckets') <= 2048 AS few_buckets;
+-- planner's estimate of all of them; off, by the estimate. Sparse keys
+-- require buckets rather than the array representation.
+SELECT agg_figure('SELECT u*1000003::bigint, count(*) FROM ar GROUP BY 1 LIMIT 7', 'Buckets') <= 2048 AS few_buckets;
  few_buckets 
 -------------
  t
 (1 row)
 
 SET vexec.enable_topk_table_bound = off;
-SELECT agg_figure('SELECT u, count(*) FROM ar GROUP BY u LIMIT 7', 'Buckets') > 2048 AS many_buckets;
+SELECT agg_figure('SELECT u*1000003::bigint, count(*) FROM ar GROUP BY 1 LIMIT 7', 'Buckets') > 2048 AS many_buckets;
  many_buckets 
 --------------
  t
@@ -2594,9 +2597,9 @@ SELECT agg_check('SELECT k2, count(*), sum(id) FROM aa WHERE id <= 1000 OR id % 
 (1 row)
 
 SELECT agg_explain('SELECT id % 30000, count(*) FROM aa GROUP BY 1', 'Group Table|Spill Depth');
-                 agg_explain                  
-----------------------------------------------
-   Group Table: array of N slots, then hashed
+           agg_explain           
+---------------------------------
+   Group Table: array of N slots
    Spill Depth: N
 (2 rows)
 
