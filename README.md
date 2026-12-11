@@ -170,6 +170,11 @@ the new library and restarting PostgreSQL. For the complete native CPU/CUDA
 implementation, an in-database PyTorch example, and the batch contract, see
 [Batch UDFs](examples/batch_udf/README.md).
 
+For CPU inference with scikit-learn, the examples load a trained
+`StandardScaler` + `LinearRegression` pipeline once per backend and call
+`predict()` on a batch. Both SQL-array and numeric-buffer functions preserve
+NULLs. [scikit-learn examples](examples/batch_udf/README.md#scikit-learn)
+
 Use a standard PostgreSQL `CREATE AGGREGATE` for batch aggregation. Its scalar
 transition can call `vexec.batch_state(reducer(state, ARRAY[x], ...))`.
 VecAgg passes one group's selected rows to the reducer and uses the declared

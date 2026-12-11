@@ -466,6 +466,82 @@ group and batch, then adds the number of positive scores to its state.
 The check compares the results to SQL expressions and verifies the
 number of function calls in the plan.
 
+### scikit-learn
+
+The CPU examples use a saved scikit-learn `Pipeline` containing
+`StandardScaler` and `LinearRegression`. The scaler uses parameters learned
+from the fixed training set; inference does not fit or normalize against the
+incoming SQL batch. The sample model predicts `2*x - y` within floating-point
+rounding, giving the checks an independent SQL reference.
+
+Install NumPy, scikit-learn and joblib in the Python environment used by
+`plpython3u`. Run [sklearn_train.py](sklearn_train.py) in that environment,
+outside the UDF, to create `/tmp/vexec-sklearn-v1.joblib` on the database
+server's filesystem. The PostgreSQL operating-system user must be able to
+read the file. For deployment, use a versioned model path in both SQL files.
+Load only trusted joblib artifacts and keep the training and server package
+versions the same. [scikit-learn model persistence](https://scikit-learn.org/stable/model_persistence.html)
+
+```sh
+python3 examples/batch_udf/sklearn_train.py /tmp/vexec-sklearn-v1.joblib
+psql -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS vexec'
+psql -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS plpython3u'
+psql -v ON_ERROR_STOP=1 -f examples/batch_udf/sklearn.sql
+psql -v ON_ERROR_STOP=1 -f examples/batch_udf/sklearn_buffers.sql
+psql -v ON_ERROR_STOP=1 -f examples/batch_udf/check_sklearn.sql
+```
+
+[sklearn.sql](sklearn.sql) defines `sklearn_predict(x, y)` using
+`vexec.batch_value`. Its PL/Python worker receives two SQL arrays as Python
+lists, builds an `n_samples × 2` NumPy matrix and calls `model.predict()` once
+for the rows with both features present. It returns one value per input row,
+with NULL in positions missing either feature. The trained pipeline is loaded
+into the worker's `SD` cache once per backend. The function also works with
+`vexec.mode = off`, when the worker receives singleton arrays.
+
+[sklearn_buffers.sql](sklearn_buffers.sql) defines
+`sklearn_predict_buffers(x, y)` with the same behavior through the numeric
+buffer adapter. Its worker reads double-precision values with
+`np.frombuffer`, combines the input validity bitmaps, gathers the valid
+features into a NumPy matrix and returns prediction bytes followed by their
+validity bitmap. This path copies at the `bytea` boundary and allocates a
+feature matrix and a separate prediction array. It avoids SQL-array packing
+and Python input lists.
+Creating this example's `LANGUAGE C` declaration requires a superuser.
+
+```sql
+CREATE TEMP TABLE sklearn_samples AS
+SELECT i, CASE WHEN i % 37 <> 0 THEN (i - 2000)::double precision END AS x,
+          CASE WHEN i % 41 <> 0 THEN (i % 59)::double precision END AS y
+FROM generate_series(1, 4103) i;
+
+SET vexec.mode = force;
+EXPLAIN (ANALYZE, VERBOSE, COSTS OFF)
+SELECT sklearn_predict(x,y), sklearn_predict_buffers(x,y)
+FROM sklearn_samples WHERE i % 3 = 1;
+```
+
+Look for `Batch UDF Calls` / `Batch UDF Rows` for the SQL-array function and
+`Vector UDF Calls` / `Vector UDF Rows` for the numeric-buffer function. The
+[check script](check_sklearn.sql) compares both implementations to `2*x - y`
+and saved singleton predictions with a relative tolerance of `1e-9` (absolute
+`1e-9` near zero). It exercises `off` and `force`, PostgreSQL and Arrow
+layouts, batch limits of 1,024 and 2,048 rows, filters, constant inputs,
+missing features, all-NULL results, empty selections and partial final
+batches. It also checks that `force` performs batch calls.
+
+The check passed with Python 3.12.10, scikit-learn 1.9.1, NumPy 2.5.4,
+SciPy 1.18.1 and joblib 1.6.0. This verifies the saved pipeline above;
+other estimators and preprocessing steps need their own checks against the
+scalar UDF contract.
+
+Each connection has its own model cache. Both examples use
+`PARALLEL RESTRICTED` to run inference in the leader. They run on the CPU;
+`vexec.gpu` does not select a device for these scikit-learn functions. Use
+`predict()` or a fitted transform whose result for a row is independent of
+the other rows in the batch. Training, `partial_fit()` and batch-dependent
+transforms do not satisfy the scalar UDF contract.
+
 ## Table functions
 
 Declare a C function as `RETURNS SETOF type` or `RETURNS TABLE (...)`
