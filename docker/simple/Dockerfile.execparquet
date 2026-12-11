@@ -74,7 +74,9 @@ RUN pg_config="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
         && git -C /src log -1 --format='building %h %s'; \
     fi \
  && make -C /src -j"$(nproc)" PG_CONFIG="$pg_config" EXTENSIONS=vexec_parquet with_llvm=no \
- && make -C /src PG_CONFIG="$pg_config" EXTENSIONS=vexec_parquet with_llvm=no DESTDIR=/out install
+ && make -C /src PG_CONFIG="$pg_config" EXTENSIONS=vexec_parquet with_llvm=no DESTDIR=/out install \
+ && make -C /src PG_CONFIG="$pg_config" WITH_PARQUET=1 cli \
+ && make -C /src PG_CONFIG="$pg_config" WITH_PARQUET=1 DESTDIR=/out install-cli
 
 FROM ${BASE_IMAGE}
 ARG ARROW_VERSION=26.0.0-1

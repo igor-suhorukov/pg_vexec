@@ -4,6 +4,7 @@ set -euo pipefail
 
 image=$1
 extra_extension=${2:-}
+profile=${3:-}
 expected_preload=vexec,vexec_pgvector,vexec_postgis,vexec_flight${extra_extension:+,$extra_extension}
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
 container=$(docker run -d --network none -e POSTGRES_HOST_AUTH_METHOD=trust "$image" -c vexec.mode=auto)
@@ -27,6 +28,19 @@ if [[ "$preload" != "$expected_preload" ]]; then
   echo "$image: expected shared_preload_libraries=$expected_preload, got '$preload'" >&2
   exit 1
 fi
+if [[ "$profile" == full ]]; then
+  result=$(docker exec --user postgres "$container" pgvexec -no-init --profile full -csv -noheader \
+    -c "SELECT '[1,2,3]'::vector <-> '[1,2,4]'::vector, ST_AsText(ST_Point(17,25)), 'key=>value'::hstore->'key', similarity('hello','hello'), length(digest('abc','sha256'))")
+  test "$result" = '1,POINT(17 25),value,1,32'
+  vector_distance=$(printf '%s\n' embedding '"[1,2,3]"' | \
+    docker exec -i --user postgres "$container" pgvexec -no-init --profile vector \
+      --schema 'embedding vector(3)' --read-csv records=- -csv -noheader \
+      -c "SELECT embedding <-> '[1,2,4]'::vector FROM records")
+  test "$vector_distance" = 1
+  integrations=$(docker exec --user postgres "$container" pgvexec -no-init --profile full -csv --list-extensions)
+  grep -q '^vector,0.8.7,0.8.7,t,compatible pack loaded$' <<< "$integrations"
+  grep -q '^postgis,3.7.0,3.7.0,t,compatible pack loaded$' <<< "$integrations"
+fi
 "${psql[@]}" -c 'CREATE EXTENSION vexec' -c 'SELECT count(*) FROM vexec.kernels()'
 if [[ "$extra_extension" == vexec_parquet ]]; then
   "${psql[@]}" -c 'CREATE EXTENSION vexec_parquet' \
@@ -34,4 +48,17 @@ if [[ "$extra_extension" == vexec_parquet ]]; then
     -c 'INSERT INTO readings VALUES (17), (25)'
   values=$("${psql[@]}" -Atc 'SELECT value FROM readings ORDER BY value')
   test "$values" = $'17\n25'
+  local_sum=$(docker exec --user postgres "$container" pgvexec -no-init -csv -noheader \
+    -c 'CREATE TABLE readings (value int) USING vexec_parquet; INSERT INTO readings VALUES (17), (25); SELECT sum(value) FROM readings')
+  test "$local_sum" = 42
+  json_sum=$(printf '%s\n' '{"value":17}' '{"value":25}' | \
+    docker exec -i --user postgres "$container" pgvexec -no-init --read-jsonl readings=- \
+      -csv -noheader -c 'SELECT sum(value) FROM readings')
+  test "$json_sum" = 42
+  printf '%s\n' 'value' '17' '25' | \
+    docker exec -i --user postgres "$container" pgvexec -no-init --read-csv readings=- \
+      --write-parquet /tmp/pgvexec-ci.parquet -c 'SELECT * FROM readings'
+  parquet_sum=$(docker exec --user postgres "$container" pgvexec -no-init \
+    --parquet readings=/tmp/pgvexec-ci.parquet -csv -noheader -c 'SELECT sum(value) FROM readings')
+  test "$parquet_sum" = 42
 fi

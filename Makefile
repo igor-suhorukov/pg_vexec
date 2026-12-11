@@ -36,4 +36,10 @@ all install uninstall clean:
 		$(MAKE) -C modules/$$m PG_CONFIG='$(PG_CONFIG)' PROTOC_C='$(PROTOC_C)' VEXEC_INCLUDE='$(CURDIR)/include' $@; \
 	done
 
-.PHONY: all install uninstall clean
+cli install-cli uninstall-cli clean-cli:
+	$(MAKE) -C cli/pgvexec PG_CONFIG='$(PG_CONFIG)' $(patsubst %-cli,%,$(patsubst cli,all,$@))
+
+test-cli: cli
+	python3 test/cli/test_cli.py '$(CURDIR)/cli/pgvexec/pgvexec'
+
+.PHONY: all install uninstall clean cli install-cli uninstall-cli clean-cli test-cli

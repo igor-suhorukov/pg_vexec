@@ -36,6 +36,8 @@ jobs:
       arm64: ${{ steps.push.outputs.arm64 }}
       amd64-parquet: ${{ steps.push.outputs.amd64-parquet }}
       arm64-parquet: ${{ steps.push.outputs.arm64-parquet }}
+      amd64-full: ${{ steps.push.outputs.amd64-full }}
+      arm64-full: ${{ steps.push.outputs.arm64-full }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,10 +61,18 @@ jobs:
             --build-arg REVISION="$GITHUB_SHA" \
             --tag pg-vexec:ci-parquet -
 
-      - name: Start PostgreSQL and test both images
+      - name: Build the full image with pgvector and PostGIS
+        run: |
+          docker build --platform "linux/$ARCH" \
+            --file docker/simple/Dockerfile.full \
+            --build-arg BASE_IMAGE=pg-vexec:ci-parquet \
+            --tag pg-vexec:ci-full - < docker/simple/Dockerfile.full
+
+      - name: Start PostgreSQL and test the images
         run: |
           bash .github/scripts/test-image.sh pg-vexec:ci
           bash .github/scripts/test-image.sh pg-vexec:ci-parquet vexec_parquet
+          bash .github/scripts/test-image.sh pg-vexec:ci-full vexec_parquet full
 
       - name: Push the tested architecture images
         id: push
@@ -70,7 +80,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for suffix in '' '-parquet'; do
+          for suffix in '' '-parquet' '-full'; do
             ref="ghcr.io/${GITHUB_REPOSITORY,,}:sha-$GITHUB_SHA$suffix-$ARCH"
             docker tag "pg-vexec:ci$suffix" "$ref"
             docker push "$ref"
@@ -83,7 +93,7 @@ jobs:
     needs: build
     strategy:
       matrix:
-        suffix: ['', '-parquet']
+        suffix: ['', '-parquet', '-full']
     runs-on: ubuntu-24.04
     permissions:
       packages: write

@@ -13,18 +13,45 @@ aggregates, and sorts. A single query can use both.
 only system catalogs, including expanded metadata views, retain cost-based
 selection in this mode so that selective index probes remain available.
 
+## Run SQL from the shell
+
+The [pgvexec CLI](cli/pgvexec/README.md) runs PostgreSQL SQL in an automatically
+managed local workspace, with DuckDB-style command-line options. It starts
+PostgreSQL with pg_vexec and Parquet enabled and removes temporary storage
+when finished.
+
+```sh
+pgvexec --parquet sales=sales.parquet -csv -c \
+  'SELECT region, sum(amount) FROM sales GROUP BY region'
+
+cat sales.jsonl | pgvexec --read-jsonl sales=- -csv -c \
+  'SELECT region, sum(amount) FROM sales GROUP BY region'
+
+cat sales.csv | pgvexec --read-csv sales=- --write-parquet result.parquet -c \
+  'SELECT * FROM sales WHERE amount > 0'
+
+pgvexec --extension pgvector -csv -c \
+  "SELECT '[1,2,3]'::vector <-> '[1,2,4]'::vector AS distance"
+```
+
+Build with `make cli`; see the CLI guide for installation requirements,
+stdin, persistent workspaces, extension profiles (`vector`, `gis`, `full`)
+and compatibility details. `--list-extensions` shows available and enabled
+extensions, including compatibility with their vexec packs.
+
 ## Quick start with Docker
 
-Choose a prebuilt image from GitHub Container Registry. Both tags support
+Choose a prebuilt image from GitHub Container Registry. All tags support
 Linux on AMD64 and ARM64.
 
 | Image tag | When to use it |
 | --- | --- |
 | `19` | Run analytical queries on ordinary PostgreSQL tables. |
 | `19-parquet` | Also read or write Parquet data on local storage or Amazon S3. |
+| `19-full` | Parquet and CLI profiles with pgvector, PostGIS, pg_trgm, hstore and pgcrypto. |
 
 These tags follow the project's `main` branch. To keep a deployment on a
-specific release, use its Git tag, adding `-parquet` for the Parquet image.
+specific release, use its Git tag, adding `-parquet` or `-full` for those images.
 
 With Docker installed, run the following in a terminal. Replace the password
 and use `19-parquet` on the first line if you want Parquet support.
@@ -235,7 +262,7 @@ list available operations, run `CREATE EXTENSION vexec;` in your database.
 
 - See how the extension works with PostgreSQL and the Apache Cloudberry port in the [architecture overview](doc/vectorized-postgresql-extension.md).
 - Compare query timings across configurations in the [ClickBench and TPC-H measurements](doc/vectorized-postgresql-extension.md#measurements).
-- To build a Docker image yourself, use the [base image Dockerfile](docker/simple/Dockerfile.base) or the [Parquet image Dockerfile](docker/simple/Dockerfile.execparquet).
+- To build a Docker image yourself, use the [base image Dockerfile](docker/simple/Dockerfile.base), [Parquet image Dockerfile](docker/simple/Dockerfile.execparquet), or [full image Dockerfile](docker/simple/Dockerfile.full).
 
 ## License
 

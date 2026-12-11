@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# PostgreSQL + vexec + Parquet + the dependencies of pgvexec --profile full.
+# Build on the matching Parquet image; no source checkout of pg_vexec is needed.
+#
+# docker build -t pg_vexec:19-full - < docker/simple/Dockerfile.full
+# docker run --rm -i --user postgres --entrypoint pgvexec pg_vexec:19-full \
+#     --profile full -csv -c "SELECT '[1,2]'::vector <-> '[2,2]'::vector"
+#
+# Versions match the vexec kernel packs. PostGIS includes geometry/geography
+# and topology; raster and protobuf/MVT support are omitted.
+ARG BASE_IMAGE=pg_vexec:19-parquet
+FROM ${BASE_IMAGE} AS build
+ARG PGVECTOR_TAG=v0.8.7
+ARG PGVECTOR_COMMIT=f37c13f68b57d2c3472b2214fbcff699d6d34876
+ARG POSTGIS_TAG=3.7.0
+ARG POSTGIS_COMMIT=1fdbb1cbb0e076816be06c401c5a5a2cf2c487f9
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential pkg-config git ca-certificates autoconf automake libtool bison flex \
+        "postgresql-server-dev-$PG_MAJOR=$PG_VERSION" \
+        libxml2-dev libgeos-dev libproj-dev libjson-c-dev \
+ && git clone --quiet --depth 1 --branch "$PGVECTOR_TAG" https://github.com/pgvector/pgvector.git /tmp/pgvector \
+ && test "$(git -C /tmp/pgvector rev-parse HEAD)" = "$PGVECTOR_COMMIT" \
+ && pg_config="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
+ && make -C /tmp/pgvector -j"$(nproc)" PG_CONFIG="$pg_config" OPTFLAGS= with_llvm=no \
+ && make -C /tmp/pgvector PG_CONFIG="$pg_config" OPTFLAGS= with_llvm=no DESTDIR=/out install \
+ && git clone --quiet --depth 1 --branch "$POSTGIS_TAG" https://github.com/postgis/postgis.git /tmp/postgis \
+ && test "$(git -C /tmp/postgis rev-parse HEAD)" = "$POSTGIS_COMMIT" \
+ && cd /tmp/postgis && ./autogen.sh \
+ && ./configure --with-pgconfig="$pg_config" --without-raster --without-protobuf \
+ && make -j"$(nproc)" \
+ && make DESTDIR=/out install
+
+FROM ${BASE_IMAGE}
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libxml2 libgeos-c1t64 libproj25 libjson-c5 \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/ /
+RUN ! ldd "/usr/lib/postgresql/$PG_MAJOR/lib/vector.so" | grep 'not found' \
+ && ! ldd "/usr/lib/postgresql/$PG_MAJOR/lib/postgis-3.so" | grep 'not found' \
+ && test -f "$(pg_config --sharedir)/extension/hstore.control" \
+ && test -f "$(pg_config --sharedir)/extension/pg_trgm.control" \
+ && test -f "$(pg_config --sharedir)/extension/pgcrypto.control"
