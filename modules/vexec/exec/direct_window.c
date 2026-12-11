@@ -46,7 +46,8 @@ typedef struct DirectWindow
 	Oid		   *collations;
 	NullableDatum *previous,
 			   *current;
-	TupleTableSlot *replay_slot;
+	uint64 *span_selection;
+	int64 replayed;
 	MemoryContext key_memory;
 	bool		started;
 	WindowOutput *outputs;
@@ -228,10 +229,19 @@ descriptor_batch(TupleDesc desc, MemoryContext memory)
 
 /* Only rows requiring PostgreSQL expression replay cross through a slot.
  * Resolve a replay batch a row at a time, so LIMIT cannot expose later errors. */
+static bool
+window_redo(VexecNode *child, int row)
+{
+	return (child->redo && vexec_bit(child->redo, row)) ||
+		(child->child_redo && vexec_bit(child->child_redo, row));
+}
+
 static VexecBatch *
 input_batch(DirectWindow *s)
 {
 	VexecBatch *one = s->single;
+
+	s->span_selection = NULL;
 
 	for (;;)
 	{
@@ -258,15 +268,34 @@ input_batch(DirectWindow *s)
 				s->replay = 0;
 			}
 			{
-				int			i = s->replay++;
+				int start = s->replay;
 
-				if ((child->redo && vexec_bit(child->redo, i)) || (child->child_redo && vexec_bit(child->child_redo, i)))
-					slot = vexec_resolve_row(child, i);
-				else if (!b->selection || vexec_bit(b->selection, i))
+				if (!window_redo(child, start))
 				{
-					slot = s->replay_slot;
-					vexec_batch_store_row(b, i, slot);
+					uint64 *mask;
+					int count = 0;
+
+					vexec_batch_reset(one);
+					mask = vexec_bitmap_alloc(one, b->nrows, false);
+					do
+					{
+						int row = s->replay++;
+
+						if (!b->selection || vexec_bit(b->selection, row))
+						{
+							vexec_bit_set(mask, row);
+							count++;
+						}
+					} while (s->replay < b->nrows && !window_redo(child, s->replay));
+					if (!count)
+						continue;
+					s->span_selection = mask;
+					s->borrowed++;
+					return b;
 				}
+				s->replay++;
+				s->replayed++;
+				slot = vexec_resolve_row(child, start);
 				if (!slot)
 					continue;
 			}
@@ -346,11 +375,11 @@ fetch_window(VexecNode *node)
 	vexec_batch_reset(out);
 	saved = MemoryContextSwitchTo(out->mcxt);
 	out->nrows = b->nrows;
-	out->selection = b->selection;
+	out->selection = s->span_selection ? s->span_selection : b->selection;
 	rows = vexec_batch_alloc(out, sizeof(int) * b->nrows);
 	runs = vexec_batch_alloc(out, sizeof(int) * (b->nrows + 1));
 	for (int i = 0; i < b->nrows; i++)
-		if (!b->selection || vexec_bit(b->selection, i))
+		if (!out->selection || vexec_bit(out->selection, i))
 		{
 			if (partition_start(s, b, i))
 				runs[nruns++] = n;
@@ -421,7 +450,6 @@ window_begin(CustomScanState *css, EState *estate, int flags)
 	s->keys = palloc_array(AttrNumber, s->nkeys);
 	s->equal = palloc_array(FmgrInfo, s->nkeys);
 	s->collations = palloc_array(Oid, s->nkeys);
-	s->replay_slot = ExecInitExtraTupleSlot(estate, ExecGetResultType(s->child), &TTSOpsVirtual);
 	s->current = palloc_array(NullableDatum, s->nkeys);
 	s->previous = palloc0_array(NullableDatum, s->nkeys);
 	foreach_ptr(List, key, keys)
@@ -498,6 +526,8 @@ window_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	if (es->analyze)
 	{
 		ExplainPropertyInteger("Borrowed Input Batches", NULL, s->borrowed, es);
+		if (s->replayed)
+			ExplainPropertyInteger("Window Input Rows Replayed", NULL, s->replayed, es);
 		ExplainPropertyInteger("Window Kernel Calls", NULL, s->calls, es);
 	}
 }

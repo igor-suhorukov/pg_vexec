@@ -25,6 +25,18 @@ BEGIN
        (p->0->'Plan'->>'Rows Sent to PostgreSQL')::int IS DISTINCT FROM 4 OR
        EXISTS (SELECT FROM numbers WHERE selective(i) IS DISTINCT FROM i)
       THEN RAISE EXCEPTION 'incorrect selective replay: %',p; END IF;
+    q := 'SELECT frame_size(v) OVER (ROWS UNBOUNDED PRECEDING) n,v
+            FROM (SELECT selective(i) v FROM numbers OFFSET 0) sub';
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) '||q INTO p;
+    IF (p->0->'Plan'->>'Window Input Rows Replayed')::int IS DISTINCT FROM 4 OR
+       coalesce((p->0->'Plan'->>'Borrowed Input Batches')::int,0)<5
+       THEN RAISE EXCEPTION 'expected borrowed runs around replay: %',p; END IF;
+    EXECUTE 'SELECT count(*) FROM ('||q||') t WHERE n IS DISTINCT FROM v' INTO calls;
+    IF calls<>0 THEN RAISE EXCEPTION 'changed window order around replay'; END IF;
+    -- A later failing row must stay untouched when LIMIT consumes a clean prefix.
+    EXECUTE 'SELECT frame_size(v) OVER (ROWS UNBOUNDED PRECEDING)
+      FROM (SELECT selective(CASE WHEN i=10 THEN -1 ELSE i END) v FROM numbers OFFSET 0) s LIMIT 1' INTO calls;
+    IF calls<>1 THEN RAISE EXCEPTION 'incorrect prefix'; END IF;
     FOREACH w IN ARRAY ARRAY[
       'ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW',
       'PARTITION BY k ORDER BY i ROWS BETWEEN 4 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW',
