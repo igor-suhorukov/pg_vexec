@@ -12,6 +12,7 @@
 #   VEXEC_BUILD   where it is built: /tmp/vexec-build
 #   PG_CONFIG     the server's: /usr/local/pgsql/bin/pg_config
 #   MAKE_JOBS     1
+#   VEXEC_WITH_PYTHON  build the optional direct PL/Python adapter (requires Python dev files)
 #   VEXEC_SKIP_MODULES  the modules left out: a leg of a pack or of
 #                 vexec_flight builds its module from its own mount
 set -eu
@@ -53,6 +54,7 @@ echo "building against $pg_version at $(cat "$("$PG_CONFIG" --bindir)/../.pg_ref
 # dependencies are -- its own dev images (modules/vexec_flight/docker) --
 # and vexec_parquet where Arrow C++ is (docker/Dockerfile.parquet's image).
 modules="vexec vexec_test vexec_testpack vexec_pgvector vexec_postgis"
+if [ "${VEXEC_WITH_PYTHON:-0}" = 1 ]; then modules="$modules vexec_python"; fi
 command -v protoc-c > /dev/null && modules="$modules vexec_flight"
 pkg-config --exists arrow parquet arrow-s3 2> /dev/null && modules="$modules vexec_parquet"
 for m in $modules; do

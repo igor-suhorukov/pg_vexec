@@ -69,6 +69,21 @@ input batch.
   from the device. The function owns device selection, model lifetime and
   device buffers. No ML framework or CUDA toolkit is required by vexec.
 
+### Lifetime of borrowed vector buffers
+
+**Keeping a reference to a borrowed buffer after the function returns is an
+error.** pg_vexec can immediately reuse or free the memory. The rule covers
+input and output columns, validity and selection buffers, aggregate state
+handles, and every object that shares their storage. It applies to scalar,
+aggregate and window callbacks in either layout.
+
+For example, saving a Python `memoryview`, a NumPy slice, a PyTorch tensor
+or an Arrow array backed by a borrowed buffer in `SD`, `GD`, a closure or a
+model cache is an error. Complete asynchronous work that reads or writes the
+buffer before returning. If data must survive the call, make an independent
+copy while the buffer is valid, such as `numpy_array.copy()` or
+`tensor.detach().clone()`, and wait for any asynchronous copy to finish.
+
 ## Native CPU and CUDA
 
 The native example counts set bits in 32-bit integers, including negative
@@ -556,7 +571,9 @@ a `VexecFinalBatch` and write into `VexecVectorOutput`. State handles refer to
 the live groups. For a strict function, iterate the selected rows and leave
 NULL result slots untouched. Finalizers must be read-only, pure and total.
 Keeping any borrowed state pointer, buffer or derived view after returning
-is an error. Copy values that must outlive the call into your own storage.
+is an error. For a by-reference PostgreSQL result, allocate the payload in
+`out->memory`. Storing a pointer into the borrowed state in an output slot
+would keep that reference alive after return.
 
 VecAgg uses this path for catalog transition states when all aggregate
 outputs have compatible one-argument finalizers. Direct arguments,
@@ -584,3 +601,59 @@ window implementation. EXPLAIN ANALYZE reports `Borrowed Input Batches` and
 Saving an input or output pointer, or any view of it, after a callback returns
 is an error. This applies even when the next callback belongs to the same
 partition. Copy values needed by the next call into the partition state.
+For a variable-width result, the output column allows a single auxiliary
+buffer reservation per batch, which may contain several partitions.
+
+### Direct PL/Python buffers
+
+Build the optional adapter with the PostgreSQL 19 installation and Python
+development files for the interpreter used by `plpython3u`.
+
+```sh
+make -C modules/vexec_python PG_CONFIG=/path/to/pg_config
+make -C modules/vexec_python PG_CONFIG=/path/to/pg_config install
+```
+
+If PL/Python was packaged separately, set `PYTHON_CONFIG` to that
+interpreter's `python3-config`. Install the adapter in the database with
+`CREATE EXTENSION vexec_python CASCADE`. For the project's test build and
+suite, `VEXEC_WITH_PYTHON=1` includes the adapter and its regression test.
+
+Define a scalar function with its ordinary numeric SQL signature, the C
+symbol `vexec_python_scalar` from `$libdir/vexec_python`, and
+`SUPPORT vexec.vector_function`. Define its same-name PL/Python overload
+as `(b vexec.batch_view) RETURNS void` with `TRANSFORM FOR TYPE
+vexec.batch_view`. The overload writes the output column in place. For a
+transition, use `vexec_python_transition` and define the Python overload as
+`(state_type, vexec.batch_view) RETURNS state_type`. Register the C transition
+with ordinary `CREATE AGGREGATE`. Both overloads must have the same owner and
+compatible volatility and parallel declarations. The caller needs EXECUTE
+on the worker. The same worker can process one row in ordinary SQL execution.
+
+The Python argument is a dictionary. Its numeric values and bitmaps are
+typed, native-endian `memoryview` objects over executor memory in either
+layout. Supported column types are `smallint`, `integer`, `bigint`, `real`
+and `double precision`. An aggregate worker receives the ordinary PL/Python
+representation of its SQL state and a selection belonging to one group.
+
+| Field | How to use it |
+| --- | --- |
+| `count`, `first`, `rows` | Iterate `rows` when present, otherwise `range(first, first + count)`. Access only these selected logical rows. |
+| `inputs` | Tuple of read-only column descriptors in declaration order. |
+| `slots` | For selected ordinal `i` and logical row `r`, the physical slot `j` is `slots[i]` when present, otherwise `r`. A negative slot is NULL. |
+| `validity` | Input with no bitmap has all physical slots valid. Otherwise test bit `j % 64` in word `j // 64` before reading. |
+| `values`, `stride` | Read the input at `values[j * stride]`. Stride is in elements. |
+| `output`, `nrows` | Scalar destination with capacity `nrows`. Write to `values[r * stride]` and set the validity bit for each non-NULL result. The bitmap starts clear. An aggregate receives `output=None`. |
+
+**Saving the dictionary, a memoryview, or any array or tensor sharing its
+storage after return is an error.** The prohibition includes storing it in
+PL/Python's `SD` or `GD`. A model with independently owned weights can be
+cached. A model retaining an input tensor from this call cannot. Make a copy
+for retained data and finish device operations involving borrowed host memory
+before returning.
+
+The PyTorch example writes a dense CPU result with `torch.mul(..., out=...)`
+and handles sparse inputs by logical index. NumPy ufuncs can likewise accept
+a view of the output with `out=`. Frameworks that allocate their own output
+require an explicit copy to that destination. GPU inference also requires
+host/device transfers. [PyTorch direct-buffer example](pytorch_views.sql)

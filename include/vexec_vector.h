@@ -10,6 +10,8 @@
  * symbol, <SQL function's C symbol>_vexec_v1, returning a static descriptor.
  * Use VEXEC_VECTOR_FUNCTION below. All payload pointers refer to host memory.
  * Buffers and row selections are borrowed until the synchronous call returns.
+ * Keeping a pointer or derived view after return is an error. Copy data
+ * that must outlive the call, and complete asynchronous access before return.
  */
 #define VEXEC_VECTOR_ABI_V1 1
 

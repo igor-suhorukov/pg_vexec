@@ -42,5 +42,9 @@ fi
 if [ "$rc" -eq 0 ]; then
 	PGHOST="$D/sock" PGUSER=postgres PGDATABASE=contrib_regression python3 "$here/metamorphic.py" || rc=1
 fi
+if [ "$rc" -eq 0 ] && [ "${VEXEC_WITH_PYTHON:-0}" = 1 ]; then
+	PGHOST="$D/sock" PGUSER=postgres make -s -C "$BUILD/modules/vexec_python" \
+		PG_CONFIG="$BINDIR/pg_config" REGRESS_OPTS=--dbname=vexec_python_regression installcheck || rc=$?
+fi
 server_stop "$D"
 exit $rc
