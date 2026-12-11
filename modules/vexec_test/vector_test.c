@@ -629,3 +629,41 @@ VEXEC_COMBINE_FUNCTION(vexec_test_combine, sum_combines)
 VEXEC_COMBINE_FUNCTION(vexec_test_combine_int8, int8_combines)
 VEXEC_DESERIAL_FUNCTION(vexec_test_deserialize, sum_decoders)
 VEXEC_SERIAL_FUNCTION(vexec_test_serialize, sum_encoders)
+
+PG_FUNCTION_INFO_V1(vexec_test_selective);
+Datum
+vexec_test_selective(PG_FUNCTION_ARGS)
+{
+	int v = PG_GETARG_INT32(0);
+
+	if (v < 0)
+		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE), errmsg("negative test input")));
+	PG_RETURN_INT32(v);
+}
+
+static bool
+selective_identity(const VexecVectorBatch *batch, VexecVectorOutput *out)
+{
+	const VexecVectorInput *arg = &batch->args[0];
+	const int32 *values = vexec_vector_values(arg)->values;
+
+	for (int i = 0; i < batch->count; i++)
+	{
+		int row = vexec_vector_row(batch, i);
+		int v = values[vexec_vector_slot(arg, row)];
+
+		if (v < 0 || v % 997 == 0)
+			vexec_vector_replay(out, row);
+		else
+		{
+			((int32 *) out->values)[row] = v;
+			vexec_vector_valid(out, row);
+		}
+	}
+	return true;
+}
+
+static const VexecVectorOps selective_ops = {VEXEC_VECTOR_ABI_V2, sizeof(VexecVectorOps),
+	{selective_identity, NULL, VEXEC_VECTOR_SCALAR_ROW_REPLAY},
+	{selective_identity, NULL, VEXEC_VECTOR_SCALAR_ROW_REPLAY}};
+VEXEC_VECTOR_FUNCTION(vexec_test_selective, selective_ops)

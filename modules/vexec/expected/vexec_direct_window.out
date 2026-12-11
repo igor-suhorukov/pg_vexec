@@ -7,6 +7,8 @@ SET search_path = direct_window, public;
 CREATE FUNCTION frame_size(int) RETURNS bigint
 AS '$libdir/vexec_test', 'vexec_test_frame_size'
 LANGUAGE C WINDOW STABLE SUPPORT vexec.vector_function;
+CREATE FUNCTION selective(int) RETURNS int AS '$libdir/vexec_test','vexec_test_selective'
+LANGUAGE C IMMUTABLE STRICT SUPPORT vexec.vector_function;
 SET max_parallel_workers_per_gather = 0;
 SET vexec.mode = off;
 CREATE TABLE numbers AS SELECT i, CASE WHEN i%5<>0 THEN i%7 END k
@@ -17,6 +19,12 @@ DECLARE fmt text; w text; q text; p jsonb; calls int;
 BEGIN
   FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
     PERFORM set_config('vexec.batch_format',fmt,true);
+    PERFORM set_config('vexec.mode','force',true);
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT selective(i) FROM numbers' INTO p;
+    IF (p->0->'Plan'->>'Vector UDF Rows')::int IS DISTINCT FROM 4196 OR
+       (p->0->'Plan'->>'Rows Sent to PostgreSQL')::int IS DISTINCT FROM 4 OR
+       EXISTS (SELECT FROM numbers WHERE selective(i) IS DISTINCT FROM i)
+      THEN RAISE EXCEPTION 'incorrect selective replay: %',p; END IF;
     FOREACH w IN ARRAY ARRAY[
       'ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW',
       'PARTITION BY k ORDER BY i ROWS BETWEEN 4 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW',

@@ -82,7 +82,10 @@ bind_columns(Oid fn, bool arrow, const char *suffix)
 	if (!describe)
 		return NULL;
 	ops = describe();
-	if (!ops || ops->version != VEXEC_VECTOR_ABI_V1 || ops->size < sizeof(VexecVectorOps))
+	if (!ops || ops->size < sizeof(VexecVectorOps) ||
+		(ops->version != VEXEC_VECTOR_ABI_V1 && ops->version != VEXEC_VECTOR_ABI_V2) ||
+		(((ops->postgres.flags | ops->arrow.flags) & VEXEC_VECTOR_SCALAR_ROW_REPLAY) &&
+		 (ops->version != VEXEC_VECTOR_ABI_V2 || strcmp(suffix, "vexec_v1") != 0)))
 		return NULL;
 	return arrow ? &ops->arrow : &ops->postgres;
 }

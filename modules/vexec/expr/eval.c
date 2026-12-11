@@ -1676,7 +1676,7 @@ typedef struct VectorScalarCall
 {
 	const VexecVectorKernels *kernels;
 	VexecVectorBatch batch;
-	VexecVectorOutput out;
+	VexecSelectiveOutput out;
 	bool		accepted;
 } VectorScalarCall;
 
@@ -1685,7 +1685,7 @@ invoke_vector_scalar(void *arg)
 {
 	VectorScalarCall *call = arg;
 
-	call->accepted = call->kernels->scalar(&call->batch, &call->out);
+	call->accepted = call->kernels->scalar(&call->batch, &call->out.output);
 }
 
 static VexecVec *
@@ -1701,7 +1701,7 @@ eval_vector_udf(VexecEval *ev, VexecExpr *e, const uint64 *active)
 
 	vexec_type_shape(e->type, &ev->node->layout, &shape);
 	out = new_register(ev, e->type, &shape);
-	vexec_vector_output(ev->work, out, &call.out);
+	vexec_vector_output(ev->work, out, &call.out.output);
 	if (!ev->exact)
 	{
 		vexec_bits_or_into(ev->redo, live, ev->nrows);
@@ -1732,6 +1732,8 @@ eval_vector_udf(VexecEval *ev, VexecExpr *e, const uint64 *active)
 		vexec_vector_selection(batch, rows, n);
 	}
 	call.kernels = e->vector;
+	if (e->vector->flags & VEXEC_VECTOR_SCALAR_ROW_REPLAY)
+		call.out.redo = vexec_bitmap_alloc(ev->work, ev->nrows, false);
 	batch->function = e->funcid;
 	batch->collation = e->collation;
 	batch->nargs = e->nargs;
@@ -1743,10 +1745,21 @@ eval_vector_udf(VexecEval *ev, VexecExpr *e, const uint64 *active)
 		vexec_bits_or_into(ev->redo, live, ev->nrows);
 		/* Discard any partial writes, including borrowed by-reference values. */
 		out = new_register(ev, e->type, &shape);
-		vexec_vector_output(ev->work, out, &call.out);
+		vexec_vector_output(ev->work, out, &call.out.output);
 	}
 	else
 	{
+		if (call.out.redo)
+		{
+			VEXEC_FOREACH_ROW(call.out.redo, ev->nrows, row)
+			{
+				if (!vexec_bit(live, row))
+					continue;
+				vexec_bit_set(ev->redo, row);
+				vexec_bit_clear(out->validity, row);
+				batch->count--;
+			}
+		}
 		ev->node->stats.vector_calls++;
 		ev->node->stats.vector_rows += batch->count;
 	}

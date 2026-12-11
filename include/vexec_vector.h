@@ -14,6 +14,7 @@
  * that must outlive the call, and complete asynchronous access before return.
  */
 #define VEXEC_VECTOR_ABI_V1 1
+#define VEXEC_VECTOR_ABI_V2 2
 
 struct ArrowArray;
 struct ArrowSchema;
@@ -103,6 +104,24 @@ static inline void
 vexec_vector_valid(VexecVectorOutput *out, int row)
 {
 	out->validity[row >> 6] |= UINT64CONST(1) << (row & 63);
+}
+
+/* Only an ABI v2 scalar declaring VEXEC_VECTOR_SCALAR_ROW_REPLAY may
+ * request individual rows. On true, write valid results for the remaining
+ * selected rows. Variable-length offsets must still describe all slots.
+ * Returning false or throwing discards the whole call as in v1. */
+#define VEXEC_VECTOR_SCALAR_ROW_REPLAY 2U
+typedef struct VexecSelectiveOutput
+{
+	VexecVectorOutput output;
+	uint64 *redo;
+} VexecSelectiveOutput;
+
+static inline void
+vexec_vector_replay(VexecVectorOutput *out, int row)
+{
+	uint64 *redo = ((VexecSelectiveOutput *) out)->redo;
+	redo[row >> 6] |= UINT64CONST(1) << (row & 63);
 }
 
 typedef struct VexecVectorGroups
