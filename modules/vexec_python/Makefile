@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 MODULE_big = vexec_python
-OBJS = dispatch.o transform.o
+OBJS = dispatch.o roles.o transform.o
 EXTENSION = vexec_python
 DATA = vexec_python--1.0.sql
-REGRESS = vexec_python
+REGRESS = vexec_python vexec_python_roles
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 VEXEC_INCLUDE ?= $(srcdir)/../../include

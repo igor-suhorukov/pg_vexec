@@ -64,8 +64,8 @@ vexec_python_width(Oid type)
 	pg_unreachable();
 }
 
-static void
-bind_worker(Oid wrapper, bool aggregate, FmgrInfo *info)
+void
+vexec_python_bind(Oid wrapper, PythonRole role, FmgrInfo *info)
 {
 	Oid view = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("batch_view"),
 							   ObjectIdGetDatum(get_namespace_oid("vexec", false)));
@@ -73,7 +73,8 @@ bind_worker(Oid wrapper, bool aggregate, FmgrInfo *info)
 	HeapTuple decl = SearchSysCache1(PROCOID, ObjectIdGetDatum(wrapper));
 	HeapTuple tuple;
 	Form_pg_proc proc, worker;
-	Oid signature[2], id;
+	Oid signature[FUNC_MAX_ARGS], id, result;
+	int n = 0;
 	Datum transforms;
 	bool isnull;
 	AclResult acl;
@@ -81,14 +82,27 @@ bind_worker(Oid wrapper, bool aggregate, FmgrInfo *info)
 	if (!HeapTupleIsValid(decl) || !OidIsValid(view))
 		elog(ERROR, "missing vexec_python declaration");
 	proc = (Form_pg_proc) GETSTRUCT(decl);
-	if (aggregate && (proc->pronargs < 2 || proc->proargtypes.values[0] != proc->prorettype ||
+	if (role == PY_TRANSITION && (proc->pronargs < 2 || proc->proargtypes.values[0] != proc->prorettype ||
 					  get_typtype(proc->prorettype) == TYPTYPE_PSEUDO))
 		ereport(ERROR, (errcode(ERRCODE_INVALID_FUNCTION_DEFINITION),
 						errmsg("transition requires a concrete state type matching its result")));
-	signature[0] = aggregate ? proc->prorettype : view;
-	signature[1] = view;
+	if (role == PY_FINAL && proc->pronargs != 1)
+		elog(ERROR, "Python finalizer requires exactly one state argument");
+	if (role == PY_WINDOW && (proc->prokind != PROKIND_WINDOW || proc->pronargs == 0))
+		elog(ERROR, "Python window function requires WINDOW and at least one argument");
+	if (role == PY_TRANSITION)
+		signature[n++] = proc->prorettype;
+	if (role == PY_TABLE)
+	{
+		if (!proc->proretset || proc->pronargs >= FUNC_MAX_ARGS)
+			elog(ERROR, "Python table function requires a set result and room for a batch_view argument");
+		n = proc->pronargs;
+		memcpy(signature, proc->proargtypes.values, n * sizeof(Oid));
+	}
+	signature[n++] = view;
+	result = role == PY_TRANSITION ? proc->prorettype : role == PY_TABLE ? INT4OID : VOIDOID;
 	id = GetSysCacheOid3(PROCNAMEARGSNSP, Anum_pg_proc_oid, CStringGetDatum(NameStr(proc->proname)),
-						 PointerGetDatum(buildoidvector(signature, aggregate ? 2 : 1)),
+						 PointerGetDatum(buildoidvector(signature, n)),
 						 ObjectIdGetDatum(proc->pronamespace));
 	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(id));
 	if (!HeapTupleIsValid(tuple))
@@ -98,7 +112,8 @@ bind_worker(Oid wrapper, bool aggregate, FmgrInfo *info)
 	transforms = SysCacheGetAttr(PROCOID, tuple, Anum_pg_proc_protrftypes, &isnull);
 	if (worker->prolang != lang || worker->prokind != PROKIND_FUNCTION || worker->proretset ||
 		worker->proowner != proc->proowner || worker->provariadic ||
-		worker->prorettype != (aggregate ? proc->prorettype : VOIDOID) ||
+		worker->prorettype != result ||
+		(role == PY_TABLE && worker->proisstrict && !proc->proisstrict) ||
 		worker->provolatile == PROVOLATILE_VOLATILE ||
 		(proc->provolatile == PROVOLATILE_IMMUTABLE && worker->provolatile != PROVOLATILE_IMMUTABLE) ||
 		(proc->proparallel != PROPARALLEL_UNSAFE && worker->proparallel != PROPARALLEL_SAFE &&
@@ -116,23 +131,26 @@ bind_worker(Oid wrapper, bool aggregate, FmgrInfo *info)
 	fmgr_info(id, info);
 }
 
-static NullableDatum
-invoke(FmgrInfo *worker, const VexecVectorBatch *batch, VexecVectorOutput *out,
-	   const NullableDatum *state)
+NullableDatum
+vexec_python_invoke(FmgrInfo *worker, BorrowedCall *active, const NullableDatum *prefix, int nargs)
 {
-	LOCAL_FCINFO(call, 2);
-	BorrowedCall active = {++generation, CurrentMemoryContext, batch, out};
+	LOCAL_FCINFO(local, 2);
+	FunctionCallInfo call;
 	const BorrowedCall *previous = current_call;
 	NullableDatum result = {0, true};
-	int nargs = state ? 2 : 1;
 
-	if (state && state->isnull && worker->fn_strict)
-		return result;
-	InitFunctionCallInfoData(*call, worker, nargs, batch->collation, NULL, NULL);
-	if (state)
-		call->args[0] = *state;
-	call->args[nargs - 1] = (NullableDatum) {UInt32GetDatum(active.token), false};
-	current_call = &active;
+	if (worker->fn_strict)
+		for (int i = 0; i < nargs; i++)
+			if (prefix[i].isnull)
+				return result;
+	call = nargs <= 1 ? local : palloc(SizeForFunctionCallInfo(nargs + 1));
+	active->token = ++generation;
+	active->memory = CurrentMemoryContext;
+	InitFunctionCallInfoData(*call, worker, nargs + 1, active->batch->collation, NULL, NULL);
+	if (nargs)
+		memcpy(call->args, prefix, nargs * sizeof(NullableDatum));
+	call->args[nargs] = (NullableDatum) {UInt32GetDatum(active->token), false};
+	current_call = active;
 	PG_TRY();
 	{
 		result.value = FunctionCallInvoke(call);
@@ -143,11 +161,22 @@ invoke(FmgrInfo *worker, const VexecVectorBatch *batch, VexecVectorOutput *out,
 		current_call = previous;
 	}
 	PG_END_TRY();
+	if (call != local)
+		pfree(call);
 	return result;
 }
 
-static bool
-numeric_inputs(const VexecVectorBatch *b)
+static NullableDatum
+invoke(FmgrInfo *worker, const VexecVectorBatch *batch, VexecVectorOutput *out,
+	   const NullableDatum *state)
+{
+	BorrowedCall call = {.batch = batch, .output = out, .capacity = batch->nrows};
+
+	return vexec_python_invoke(worker, &call, state, state ? 1 : 0);
+}
+
+bool
+vexec_python_inputs(const VexecVectorBatch *b)
 {
 	for (int i = 0; i < b->nargs; i++)
 	{
@@ -167,9 +196,9 @@ scalar(const VexecVectorBatch *b, VexecVectorOutput *out)
 	FmgrInfo info;
 
 	if (out->layout != VEXEC_FIXED || out->width != vexec_python_width(out->type) ||
-		out->stride < out->width || out->stride % out->width || !numeric_inputs(b))
+		out->stride < out->width || out->stride % out->width || !vexec_python_inputs(b))
 		return false;
-	bind_worker(b->function, false, &info);
+	vexec_python_bind(b->function, PY_SCALAR, &info);
 	invoke(&info, b, out, NULL);
 	return true;
 }
@@ -182,9 +211,9 @@ transition(const VexecVectorBatch *batch, VexecVectorGroups *groups)
 	FmgrInfo info;
 	int *offsets = NULL, *rows = NULL;
 
-	if (!numeric_inputs(batch))
+	if (!vexec_python_inputs(batch))
 		return false;
-	bind_worker(batch->function, true, &info);
+	vexec_python_bind(batch->function, PY_TRANSITION, &info);
 	if (groups->ids)
 	{
 		int *cursor = palloc_array(int, groups->count);
@@ -265,7 +294,7 @@ singleton(FunctionCallInfo fcinfo, bool aggregate)
 				memcpy(&values[i], PG_GETARG_POINTER(i), width);
 		}
 	}
-	bind_worker(batch.function, aggregate, &info);
+	vexec_python_bind(batch.function, aggregate ? PY_TRANSITION : PY_SCALAR, &info);
 	if (aggregate)
 	{
 		NullableDatum state = invoke(&info, &batch, NULL, &fcinfo->args[0]);
@@ -273,17 +302,9 @@ singleton(FunctionCallInfo fcinfo, bool aggregate)
 		fcinfo->isnull = state.isnull;
 		return state.value;
 	}
-	out.type = result;
-	out.layout = VEXEC_FIXED;
-	out.stride = out.width = vexec_python_width(result);
-	out.values = &answer;
-	out.validity = &bits;
+	vexec_python_one_output(result, &out, &answer, &bits);
 	invoke(&info, &batch, &out, NULL);
-	if (!(bits & 1))
-		PG_RETURN_NULL();
-	if (!get_typbyval(result))
-		return datumCopy(PointerGetDatum(&answer), false, out.width);
-	return fetch_att(&answer, true, out.width);
+	return vexec_python_result(fcinfo, &out);
 }
 
 Datum
@@ -296,4 +317,34 @@ Datum
 vexec_python_transition(PG_FUNCTION_ARGS)
 {
 	return singleton(fcinfo, true);
+}
+
+void
+vexec_python_check_output(const VexecVectorOutput *out)
+{
+	int width = vexec_python_width(out->type);
+
+	if (out->layout != VEXEC_FIXED || out->width != width ||
+		out->stride < width || out->stride % width)
+		elog(ERROR, "Python worker requires a fixed-width numeric output");
+}
+
+void
+vexec_python_one_output(Oid type, VexecVectorOutput *out, uint64 *value, uint64 *valid)
+{
+	out->type = type;
+	out->layout = VEXEC_FIXED;
+	out->stride = out->width = vexec_python_width(type);
+	out->values = value;
+	out->validity = valid;
+}
+
+Datum
+vexec_python_result(FunctionCallInfo fcinfo, const VexecVectorOutput *out)
+{
+	if (!(*out->validity & 1))
+		PG_RETURN_NULL();
+	if (!get_typbyval(out->type))
+		return datumCopy(PointerGetDatum(out->values), false, out->width);
+	return fetch_att(out->values, true, out->width);
 }

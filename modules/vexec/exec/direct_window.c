@@ -27,6 +27,7 @@ typedef struct WindowOutput
 	VexecWindowStep step;
 	Size		size;
 	void	   *state;
+	MemoryContext partition_memory;
 } WindowOutput;
 
 typedef struct DirectWindow
@@ -384,7 +385,8 @@ fetch_window(VexecNode *node)
 		{
 			if (run < nruns && from == runs[run])
 			{
-				memset(col->state, 0, col->size);
+				MemoryContextReset(col->partition_memory);
+				col->state = MemoryContextAllocZero(col->partition_memory, Max(col->size, 1));
 				run++;
 			}
 			vexec_vector_selection(&args, rows + from, runs[run] - from);
@@ -458,7 +460,8 @@ window_begin(CustomScanState *css, EState *estate, int flags)
 			if (!AllocSizeIsValid(col->size))
 				elog(ERROR, "window function no longer supplies its streaming kernel");
 			col->step = node->layout.format == VEXEC_FORMAT_ARROW ? ops->arrow : ops->postgres;
-			col->state = palloc0(Max(col->size, 1));
+			col->partition_memory = AllocSetContextCreate(node->mcxt, "window function partition",
+														ALLOCSET_SMALL_SIZES);
 		}
 	}
 	vexec_node_compile(node, NIL, scan->scan.plan.targetlist);

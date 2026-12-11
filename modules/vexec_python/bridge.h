@@ -2,15 +2,45 @@
 #ifndef VEXEC_PYTHON_BRIDGE_H
 #define VEXEC_PYTHON_BRIDGE_H
 #include "vexec_vector.h"
+#include "utils/memutils.h"
+
+typedef enum PythonRole
+{
+	PY_SCALAR, PY_TRANSITION, PY_FINAL, PY_WINDOW, PY_TABLE
+} PythonRole;
+
+/* Lazily initialized by the PL/Python transform with the GIL held. */
+typedef struct PythonState
+{
+	MemoryContext owner;
+	MemoryContextCallback cleanup;
+	void *dict;
+} PythonState;
 
 typedef struct BorrowedCall
 {
 	uint32		token;
 	MemoryContext memory;
 	const VexecVectorBatch *batch;
-	VexecVectorOutput *output;
+	VexecVectorOutput *output;			/* scalar, final or window destination */
+	VexecVectorOutput *outputs;			/* table destinations in SQL order */
+	int noutputs, capacity;
+	const VexecFinalBatch *final;
+	struct varlena **varlena_states;
+	PythonState *state;
+	const char *mode;
+	int64 position;
+	int preceding;
+	bool exclude_current;
 } BorrowedCall;
 
 extern const BorrowedCall *vexec_python_current(uint32 token);
 extern int	vexec_python_width(Oid type);
+extern void vexec_python_bind(Oid wrapper, PythonRole role, FmgrInfo *info);
+extern NullableDatum vexec_python_invoke(FmgrInfo *worker, BorrowedCall *active,
+										 const NullableDatum *prefix, int nargs);
+extern bool vexec_python_inputs(const VexecVectorBatch *batch);
+extern void vexec_python_check_output(const VexecVectorOutput *out);
+extern void vexec_python_one_output(Oid type, VexecVectorOutput *out, uint64 *value, uint64 *valid);
+extern Datum vexec_python_result(FunctionCallInfo fcinfo, const VexecVectorOutput *out);
 #endif

@@ -3,6 +3,7 @@
 #include <Python.h>
 #include "postgres.h"
 #include "catalog/pg_type_d.h"
+#include "varatt.h"
 #include "bridge.h"
 
 PG_FUNCTION_INFO_V1(batch_view_to_python);
@@ -93,6 +94,134 @@ input_column(const BorrowedCall *call, const VexecVectorInput *arg)
 				  src->validity, slots, b->count, false);
 }
 
+/* Keep the Python dictionary in the executor's invocation/partition context.
+ * A backend error or a LIMIT can end either before the next worker call. */
+static void
+release_dict(void *opaque)
+{
+	PythonState *state = opaque;
+	PyGILState_STATE gil = PyGILState_Ensure();
+
+	Py_DECREF((PyObject *) state->dict);
+	state->dict = NULL;
+	PyGILState_Release(gil);
+}
+
+static PyObject *
+state_dict(PythonState *state)
+{
+	if (!state->dict)
+	{
+		state->dict = PyDict_New();
+		if (!state->dict)
+			return NULL;
+		state->cleanup.func = release_dict;
+		state->cleanup.arg = state;
+		MemoryContextRegisterResetCallback(state->owner, &state->cleanup);
+	}
+	Py_INCREF((PyObject *) state->dict);
+	return (PyObject *) state->dict;
+}
+
+/* Read one field per NullableDatum without packing states or NULL flags.
+ * Slicing a typed memoryview changes its stride and keeps the underlying
+ * memory borrowed. The other field and the padding are outside the slice. */
+static PyObject *
+state_field(const char *field, int nrows, int width, const char *fmt)
+{
+	Size stride = sizeof(NullableDatum);
+	Size bytes = nrows ? (Size) (nrows - 1) * stride + width : 0;
+	PyObject *raw = view(field, bytes, fmt, false);
+	PyObject *step = PyLong_FromSize_t(stride / width);
+	PyObject *slice = step ? PySlice_New(NULL, NULL, step) : NULL;
+	PyObject *result = raw && slice ? PyObject_GetItem(raw, slice) : NULL;
+
+	Py_XDECREF(slice);
+	Py_XDECREF(step);
+	Py_XDECREF(raw);
+	return result;
+}
+
+static PyObject *
+state_values(const BorrowedCall *call)
+{
+	const VexecFinalBatch *f = call->final;
+	const char *values = (const char *) &f->states[0].value;
+	int width;
+
+	if (call->varlena_states)
+	{
+		PyObject *items = PyTuple_New(f->nrows);
+
+		if (!items)
+			return NULL;
+		for (int i = 0; i < f->nrows; i++)
+		{
+			const struct varlena *v = call->varlena_states[i];
+			PyObject *item;
+
+			if (v)
+				item = view(VARDATA_ANY(v), VARSIZE_ANY_EXHDR(v), "B", false);
+			else
+			{
+				Py_INCREF(Py_None);
+				item = Py_None;
+			}
+			if (!item)
+			{
+				Py_DECREF(items);
+				return NULL;
+			}
+			PyTuple_SET_ITEM(items, i, item);
+		}
+		return items;
+	}
+	width = vexec_python_width(f->state_type);
+#ifdef WORDS_BIGENDIAN
+	values += sizeof(Datum) - width;
+#endif
+	return state_field(values, f->nrows, width, format(f->state_type));
+}
+
+static PyObject *
+state_column(const BorrowedCall *call)
+{
+	const VexecFinalBatch *f = call->final;
+	PyObject *dict = PyDict_New();
+
+	if (dict && (!put(dict, "values", state_values(call)) ||
+				 !put(dict, "nulls", state_field((const char *) &f->states[0].isnull,
+												 f->nrows, sizeof(bool), "?"))))
+		Py_CLEAR(dict);
+	return dict;
+}
+
+static PyObject *
+output_column(const VexecVectorOutput *out, int capacity)
+{
+	return column(out->type, capacity, out->width, out->stride, out->values, out->validity, NULL, 0, true);
+}
+
+static PyObject *
+output_columns(const BorrowedCall *call)
+{
+	PyObject *cols = PyTuple_New(call->noutputs);
+
+	if (cols)
+		for (int i = 0; i < call->noutputs; i++)
+		{
+			PyObject *col = output_column(&call->outputs[i], call->capacity);
+
+			if (!col)
+			{
+				Py_DECREF(cols);
+				return NULL;
+			}
+			PyTuple_SET_ITEM(cols, i, col);
+		}
+	return cols;
+}
+
 Datum
 batch_view_to_python(PG_FUNCTION_ARGS)
 {
@@ -117,9 +246,16 @@ batch_view_to_python(PG_FUNCTION_ARGS)
 		!put(dict, "count", PyLong_FromLong(b->count)) ||
 		!put(dict, "nrows", PyLong_FromLong(b->nrows)) ||
 		!put(dict, "rows", view(b->rows, sizeof(int) * b->count, "i", false)) ||
-		(out ? !put(dict, "output", column(out->type, b->nrows, out->width, out->stride,
-										  out->values, out->validity, NULL, 0, true)) :
-		 PyDict_SetItemString(dict, "output", Py_None) < 0))
+		(out ? !put(dict, "output", output_column(out, call->capacity)) :
+		 PyDict_SetItemString(dict, "output", Py_None) < 0) ||
+		(call->outputs && !put(dict, "outputs", output_columns(call))) ||
+		(call->final && !put(dict, "states", state_column(call))) ||
+		(call->state && !put(dict, "state", state_dict(call->state))) ||
+		(call->mode && (!put(dict, "mode", PyUnicode_FromString(call->mode)) ||
+						!put(dict, "position", PyLong_FromLongLong(call->position)))) ||
+		(call->mode && strcmp(call->mode, "stream") == 0 &&
+		 (!put(dict, "preceding", PyLong_FromLong(call->preceding)) ||
+		  !put(dict, "exclude_current", PyBool_FromLong(call->exclude_current)))))
 		goto fail;
 	Py_DECREF(args);
 	PG_RETURN_POINTER(dict);

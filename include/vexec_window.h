@@ -53,7 +53,8 @@ typedef void (*VexecWindowEvaluate) (const VexecVectorBatch *input,
 /* Direct causal ROWS windows. Return SIZE_MAX from state_size to use the
  * standard WINDOW function for this frame. preceding=-1 denotes unbounded.
  * The executor zeroes state for a new partition and retains it across calls.
- * step receives rows from one partition in order, and writes at logical row
+ * GetMemoryChunkContext(state) owns partition-lifetime allocations and reset
+ * callbacks. step receives rows from one partition in order, and writes at logical row
  * indices. Both layout callbacks must be pure, total and synchronous.
  * Saving any borrowed buffer or derived view after return is an error. */
 typedef void (*VexecWindowStep)(const VexecVectorBatch *, int frame_options,

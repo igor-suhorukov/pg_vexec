@@ -643,7 +643,7 @@ representation of its SQL state and a selection belonging to one group.
 | `slots` | For selected ordinal `i` and logical row `r`, the physical slot `j` is `slots[i]` when present, otherwise `r`. A negative slot is NULL. |
 | `validity` | Input with no bitmap has all physical slots valid. Otherwise test bit `j % 64` in word `j // 64` before reading. |
 | `values`, `stride` | Read the input at `values[j * stride]`. Stride is in elements. |
-| `output`, `nrows` | Scalar destination with capacity `nrows`. Write to `values[r * stride]` and set the validity bit for each non-NULL result. The bitmap starts clear. An aggregate receives `output=None`. |
+| `output`, `nrows` | Scalar destination with capacity `nrows`. Write to `values[r * stride]` and set the validity bit for each non-NULL result. The bitmap starts clear. A transition receives `output=None`. |
 
 **Saving the dictionary, a memoryview, or any array or tensor sharing its
 storage after return is an error.** The prohibition includes storing it in
@@ -657,6 +657,81 @@ and handles sparse inputs by logical index. NumPy ufuncs can likewise accept
 a view of the output with `out=`. Frameworks that allocate their own output
 require an explicit copy to that destination. GPU inference also requires
 host/device transfers. [PyTorch direct-buffer example](pytorch_views.sql)
+
+### PL/Python finalizers, window functions and table functions
+
+Declare the SQL entry point with its PostgreSQL signature. Point it at the
+corresponding symbol in `$libdir/vexec_python` and supply a same-name
+`LANGUAGE plpython3u` overload in the same schema. Each overload declares
+`TRANSFORM FOR TYPE vexec.batch_view` and follows the ownership, volatility,
+parallel-safety and EXECUTE rules above. These declarations work with both
+PostgreSQL and Arrow batches.
+
+| SQL declaration | PL/Python worker signature |
+| --- | --- |
+| One-argument, read-only aggregate `FINALFUNC` using `vexec_python_final` | `(b vexec.batch_view) RETURNS void` |
+| `WINDOW` function using `vexec_python_window` | `(b vexec.batch_view) RETURNS void` |
+| `RETURNS TABLE (...)` or `RETURNS SETOF ...` using `vexec_python_table` | `(ordinary_input_args..., b vexec.batch_view) RETURNS integer` |
+
+For example, these wrappers use three Python workers called `finish`,
+`frame_sum` and `series`.
+
+```sql
+CREATE FUNCTION finish(bigint) RETURNS bigint
+AS '$libdir/vexec_python', 'vexec_python_final'
+LANGUAGE C IMMUTABLE STRICT SUPPORT vexec.vector_function;
+
+CREATE FUNCTION frame_sum(integer) RETURNS bigint
+AS '$libdir/vexec_python', 'vexec_python_window'
+LANGUAGE C WINDOW IMMUTABLE SUPPORT vexec.vector_function;
+
+CREATE FUNCTION series(integer) RETURNS TABLE (x integer, y bigint)
+AS '$libdir/vexec_python', 'vexec_python_table'
+LANGUAGE C IMMUTABLE STRICT SUPPORT vexec.vector_function;
+```
+
+**Finalizer.** Set `FINALFUNC = finish` in `CREATE AGGREGATE`. For each
+selected logical row `r`, read `b['states']['nulls'][r]` before reading
+`b['states']['values'][r]`. For a pass-by-value numeric SQL state these are
+read-only, strided memoryviews of the group-state handles. For `text` and
+`bytea`, each non-NULL entry is a read-only byte view of the PostgreSQL
+payload. Text uses the server encoding. PostgreSQL fetches or decompresses
+TOAST values when necessary. Write the numeric result at logical row `r` of
+`b['output']` and set its validity bit. A strict wrapper receives only
+non-NULL states. Ordinary PostgreSQL invokes the same worker for one state.
+
+**Window.** Implement both modes of the worker for the same SQL result.
+With `b['mode'] == 'stream'`, `VecWindowFunction` supplies selected input
+rows in partition order and writable numeric output at the same logical
+indices. `position` is the zero-based partition position of the first
+selected row. `preceding` is the number of preceding rows or `-1` for
+unbounded preceding. `exclude_current` identifies `EXCLUDE CURRENT ROW`.
+Keep rolling values in `b['state']`, a dictionary shared across batches
+and reset at every partition. Streaming workers and finalizers must be pure
+and total over their declared inputs.
+
+With `b['mode'] == 'frame'`, PostgreSQL's WindowAgg supplies the members
+of the current frame in batches after applying its boundaries and exclusions.
+Here `position` is the current output row's partition position and `state`
+is fresh for each frame. Each call writes the cumulative frame result into
+output slot **0**. The last chunk supplies the SQL result. An empty frame
+produces one call with `count == 0`. This supports ordinary plans and frames
+such as `RANGE`, `GROUPS` and frames ending in `FOLLOWING`.
+
+**Table function.** The worker receives ordinary SQL inputs followed by
+the view. Fill the numeric column descriptors in `b['outputs']` in SQL
+declaration order, setting validity bits for non-NULL values. Return the
+number of rows written, from zero through `b['nrows']`. Zero ends the scan.
+`position` counts rows already emitted. The `state` dictionary belongs to
+one invocation, including each outer row of a `LATERAL` join. A
+`VecTableFunction` consumer reads the filled columns directly. A regular
+FunctionScan materializes those results in PostgreSQL's tuplestore.
+
+**Keeping a borrowed buffer or a derived view after the worker returns is
+an error**, including in the window or table `state` dictionary. Store
+independently owned values there. The regression example contains the full
+Python bodies and compares the results in ordinary and vector plans.
+[Runnable SQL declarations and workers](../../modules/vexec_python/sql/vexec_python_roles.sql)
 
 ### Direct partial aggregation functions
 
