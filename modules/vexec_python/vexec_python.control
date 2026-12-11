@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 comment = 'Borrow vector input and output buffers in PL/Python functions'
-default_version = '1.0'
+default_version = '1.1'
 module_pathname = '$libdir/vexec_python'
 requires = 'vexec, plpython3u'
 schema = vexec

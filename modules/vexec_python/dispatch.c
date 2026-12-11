@@ -24,7 +24,7 @@ PG_FUNCTION_INFO_V1(vexec_python_transition);
 PG_FUNCTION_INFO_V1(vexec_python_grouped_transition);
 
 static const BorrowedCall *current_call;
-static uint32 generation;
+static uint64 generation;
 
 Datum
 batch_view_in(PG_FUNCTION_ARGS)
@@ -43,9 +43,15 @@ batch_view_out(PG_FUNCTION_ARGS)
 const BorrowedCall *
 vexec_python_current(uint32 token)
 {
-	if (!current_call || current_call->token != token)
+	if (!current_call || (uint32) current_call->token != token)
 		elog(ERROR, "batch_view is outside its originating call");
 	return current_call;
+}
+
+const BorrowedCall *
+vexec_python_active(uint64 token)
+{
+	return current_call && current_call->token == token ? current_call : NULL;
 }
 
 int
@@ -68,8 +74,9 @@ vexec_python_width(Oid type)
 void
 vexec_python_bind(Oid wrapper, PythonRole role, FmgrInfo *info)
 {
+	Oid ns = get_namespace_oid("vexec", false);
 	Oid view = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("batch_view"),
-							   ObjectIdGetDatum(get_namespace_oid("vexec", false)));
+							   ObjectIdGetDatum(ns));
 	Oid lang = get_language_oid("plpython3u", false);
 	HeapTuple decl = SearchSysCache1(PROCOID, ObjectIdGetDatum(wrapper));
 	HeapTuple tuple;
@@ -105,6 +112,18 @@ vexec_python_bind(Oid wrapper, PythonRole role, FmgrInfo *info)
 	id = GetSysCacheOid3(PROCNAMEARGSNSP, Anum_pg_proc_oid, CStringGetDatum(NameStr(proc->proname)),
 						 PointerGetDatum(buildoidvector(signature, n)),
 						 ObjectIdGetDatum(proc->pronamespace));
+	/* Existing declarations retain precedence during a rolling upgrade. */
+	if (!OidIsValid(id))
+	{
+		view = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("raw_batch_view"),
+							   ObjectIdGetDatum(ns));
+		if (OidIsValid(view))
+		{
+			signature[n - 1] = view;
+			id = GetSysCacheOid3(PROCNAMEARGSNSP, Anum_pg_proc_oid, CStringGetDatum(NameStr(proc->proname)),
+								 PointerGetDatum(buildoidvector(signature, n)), ObjectIdGetDatum(proc->pronamespace));
+		}
+	}
 	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(id));
 	if (!HeapTupleIsValid(tuple))
 		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_FUNCTION),
@@ -122,7 +141,7 @@ vexec_python_bind(Oid wrapper, PythonRole role, FmgrInfo *info)
 		isnull || !OidIsValid(get_transform_fromsql(view, lang, oid_array_to_list(transforms))))
 		ereport(ERROR, (errcode(ERRCODE_INVALID_FUNCTION_DEFINITION),
 						errmsg("incompatible batch_view overload of %s", NameStr(proc->proname)),
-						errhint("Declare a PL/Python overload with TRANSFORM FOR TYPE vexec.batch_view.")));
+						errhint("Declare a PL/Python overload with a transform for its batch view type.")));
 	ReleaseSysCache(tuple);
 	ReleaseSysCache(decl);
 	acl = object_aclcheck(ProcedureRelationId, id, GetUserId(), ACL_EXECUTE);
@@ -146,7 +165,6 @@ vexec_python_invoke(FmgrInfo *worker, BorrowedCall *active, const NullableDatum 
 				return result;
 	call = nargs <= 1 ? local : palloc(SizeForFunctionCallInfo(nargs + 1));
 	active->token = ++generation;
-	active->memory = CurrentMemoryContext;
 	InitFunctionCallInfoData(*call, worker, nargs + 1, active->batch->collation, NULL, NULL);
 	if (nargs)
 		memcpy(call->args, prefix, nargs * sizeof(NullableDatum));

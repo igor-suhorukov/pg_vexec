@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 SET client_min_messages = warning;
-CREATE EXTENSION IF NOT EXISTS vexec_python CASCADE;
+CREATE EXTENSION IF NOT EXISTS vexec_python VERSION '1.0' CASCADE;
+ALTER EXTENSION vexec_python UPDATE;
 CREATE SCHEMA pyview;
 SET search_path = pyview, public;
 CREATE FUNCTION plus_one(b vexec.batch_view) RETURNS void
@@ -91,6 +92,72 @@ LANGUAGE C STABLE STRICT SUPPORT vexec.vector_function;
 DO $$ BEGIN
   PERFORM set_config('vexec.mode','off',true);
   IF inside(1) IS DISTINCT FROM 42 THEN RAISE EXCEPTION 'invalid nested call'; END IF;
+END $$;
+-- Raw workers use physical maps directly. Compare lazy slot resolution on
+-- one input only, leaving the constant unmaterialized.
+CREATE FUNCTION raw_sum(b vexec.raw_batch_view) RETURNS void LANGUAGE plpython3u IMMUTABLE
+TRANSFORM FOR TYPE vexec.raw_batch_view AS $$
+a, k = b['inputs']
+out = b['output']
+def read(col, row):
+    p = col['row_index'][row] if col['row_index'] is not None else row
+    if col['encoding'] == 'constant':
+        p = 0
+    valid = col['row_validity']
+    if valid is not None and not (valid[p//64] >> (p%64) & 1):
+        return -1, None
+    j = p if col['codes'] is None else col['codes'][p]
+    return j, col['values'][j*col['stride']]
+assert 'slots' not in a and 'slots' not in k
+slots = a['resolve_slots']()
+if b['count'] > 1:
+    GD['saw_' + k['encoding']] = True
+    GD['saw_' + a['encoding']] = True
+    assert k['encoding'] == 'constant' and len(k['values']) == 1
+    if a['codes'] is not None:
+        assert a['codes'].readonly and slots.readonly
+rows = b['rows'] if b['rows'] is not None else range(b['first'], b['first'] + b['count'])
+for i,row in enumerate(rows):
+    j,x = read(a,row)
+    if slots is not None:
+        assert slots[i] == j
+    _,y = read(k,row)
+    if x is not None and y is not None:
+        out['values'][row*out['stride']] = x+y
+        out['validity'][row//64] |= 1 << (row%64)
+$$;
+CREATE FUNCTION raw_sum(int,int) RETURNS int AS '$libdir/vexec_python','vexec_python_scalar'
+LANGUAGE C IMMUTABLE SUPPORT vexec.vector_function;
+CREATE FUNCTION saw_encoding(kind text) RETURNS bool LANGUAGE plpython3u VOLATILE
+AS $$ return GD.pop('saw_' + kind, False) $$;
+DO $$
+DECLARE fmt text;
+BEGIN
+  PERFORM set_config('vexec.mode','off',true);
+  IF raw_sum(5,37) IS DISTINCT FROM 42 OR raw_sum(NULL,37) IS NOT NULL THEN
+    RAISE EXCEPTION 'incorrect singleton raw view'; END IF;
+  PERFORM set_config('vexec.mode','force',true);
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    CREATE TEMP TABLE raw_results AS SELECT i,raw_sum(x,37) AS total FROM samples WHERE i%3=0;
+    IF NOT saw_encoding('constant') OR EXISTS (SELECT FROM raw_results r JOIN samples USING (i)
+      WHERE total IS DISTINCT FROM x+37) THEN RAISE EXCEPTION 'incorrect constant view %',fmt; END IF;
+    DROP TABLE raw_results;
+  END LOOP;
+  IF current_setting('vexec_test.source_dictionaries',true) IS NOT NULL THEN
+    CREATE EXTENSION IF NOT EXISTS vexec_test;
+    CREATE TEMP TABLE raw_strings (i int, s text) USING vexec_test_am;
+    INSERT INTO raw_strings SELECT i,repeat('a',x) FROM samples;
+    PERFORM set_config('vexec_test.source_dictionaries','on',true);
+    PERFORM set_config('vexec.batch_dictionary','on',true);
+    FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+      PERFORM set_config('vexec.batch_format',fmt,true);
+      CREATE TEMP TABLE raw_results AS SELECT i,raw_sum(length(s),37) AS total FROM raw_strings WHERE i%3=0;
+      IF NOT saw_encoding('dictionary') OR EXISTS (SELECT FROM raw_results JOIN samples USING (i)
+        WHERE total IS DISTINCT FROM x+37) THEN RAISE EXCEPTION 'incorrect dictionary view %',fmt; END IF;
+      DROP TABLE raw_results;
+    END LOOP;
+  END IF;
 END $$;
 CREATE ROLE vexec_py_reader;
 GRANT USAGE ON SCHEMA pyview TO vexec_py_reader;

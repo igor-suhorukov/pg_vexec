@@ -19,8 +19,7 @@ typedef struct PythonState
 
 typedef struct BorrowedCall
 {
-	uint32		token;
-	MemoryContext memory;
+	uint64		token;
 	const VexecVectorBatch *batch;
 	VexecVectorOutput *output;			/* scalar, final or window destination */
 	VexecVectorOutput *outputs;			/* table destinations in SQL order */
@@ -37,6 +36,7 @@ typedef struct BorrowedCall
 } BorrowedCall;
 
 extern const BorrowedCall *vexec_python_current(uint32 token);
+extern const BorrowedCall *vexec_python_active(uint64 token);
 extern int	vexec_python_width(Oid type);
 extern void vexec_python_bind(Oid wrapper, PythonRole role, FmgrInfo *info);
 extern NullableDatum vexec_python_invoke(FmgrInfo *worker, BorrowedCall *active,

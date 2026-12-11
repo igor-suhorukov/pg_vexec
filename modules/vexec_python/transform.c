@@ -7,6 +7,7 @@
 #include "bridge.h"
 
 PG_FUNCTION_INFO_V1(batch_view_to_python);
+PG_FUNCTION_INFO_V1(raw_batch_view_to_python);
 
 static const char *
 format(Oid type)
@@ -53,7 +54,7 @@ view(const void *data, Size bytes, const char *fmt, bool writable)
 
 static PyObject *
 column(Oid type, int length, int width, int stride, const void *data,
-	   const uint64 *validity, const int *slots, int count, bool writable)
+	   const uint64 *validity, bool writable)
 {
 	Size size = length ? (Size) (length - 1) * stride + width : 0;
 	PyObject *dict = PyDict_New();
@@ -63,8 +64,7 @@ column(Oid type, int length, int width, int stride, const void *data,
 	if (!put(dict, "values", view(data, size, format(type), writable)) ||
 		!put(dict, "stride", PyLong_FromLong(stride / width)) ||
 		!put(dict, "validity", view(validity, (Size) ((length + 63) / 64) * sizeof(uint64),
-									"Q", writable)) ||
-		!put(dict, "slots", view(slots, (Size) count * sizeof(int), "i", false)))
+									"Q", writable)))
 	{
 		Py_DECREF(dict);
 		return NULL;
@@ -72,26 +72,93 @@ column(Oid type, int length, int width, int stride, const void *data,
 	return dict;
 }
 
+/* Return a read-only int view owned by Python. No PostgreSQL allocation
+ * or error unwinding is needed when the worker requests it lazily. */
 static PyObject *
-input_column(const BorrowedCall *call, const VexecVectorInput *arg)
+normalized_slots(const VexecVectorBatch *b, const VexecVectorInput *arg)
+{
+	PyObject *bytes, *raw, *slots;
+	char *dst;
+
+	if (!arg->row_index && arg->column.encoding == VEXEC_FLAT)
+		Py_RETURN_NONE;
+	bytes = PyBytes_FromStringAndSize(NULL, (Py_ssize_t) b->count * sizeof(int));
+	if (!bytes)
+		return NULL;
+	dst = PyBytes_AS_STRING(bytes);
+	for (int i = 0; i < b->count; i++)
+	{
+		int slot = vexec_vector_slot(arg, vexec_vector_row(b, i));
+
+		memcpy(dst + (Size) i * sizeof(int), &slot, sizeof(int));
+	}
+	raw = PyMemoryView_FromObject(bytes);
+	Py_DECREF(bytes);
+	if (!raw)
+		return NULL;
+	slots = PyObject_CallMethod(raw, "cast", "s", "i");
+	Py_DECREF(raw);
+	return slots;
+}
+
+static PyObject *
+resolve_slots(PyObject *self, PyObject *unused)
+{
+	unsigned long long token;
+	int index;
+	const BorrowedCall *call;
+
+	if (!PyArg_ParseTuple(self, "Ki", &token, &index))
+		return NULL;
+	call = vexec_python_active(token);
+	if (!call)
+		return PyErr_Format(PyExc_RuntimeError, "batch view is outside its originating call");
+	return normalized_slots(call->batch, &call->batch->args[index]);
+}
+
+static PyMethodDef resolve_method = {"resolve_slots", resolve_slots, METH_NOARGS,
+	"Resolve selected logical rows to value slots for this invocation."};
+
+static PyObject *
+slot_resolver(const BorrowedCall *call, int index)
+{
+	PyObject *key = Py_BuildValue("(Ki)", (unsigned long long) call->token, index);
+	PyObject *method = key ? PyCFunction_New(&resolve_method, key) : NULL;
+
+	Py_XDECREF(key);
+	return method;
+}
+
+static PyObject *
+input_column(const BorrowedCall *call, int index, bool physical)
 {
 	const VexecVectorBatch *b = call->batch;
+	const VexecVectorInput *arg = &b->args[index];
+	const VexecColumn *c = &arg->column;
 	const VexecColumn *src = vexec_vector_values(arg);
-	int length = arg->length;
-	int *slots = NULL;
+	int length = c->encoding == VEXEC_CONST ? 1 : arg->length;
+	int nvalues = c->encoding == VEXEC_DICT ? c->ndictionary : length;
+	PyObject *dict = column(arg->type, nvalues, src->width, src->stride, src->values,
+							src->validity, false);
 
-	if (arg->row_index || arg->column.encoding != VEXEC_FLAT)
+	if (!dict)
+		return NULL;
+	if (physical)
 	{
-		slots = MemoryContextAlloc(call->memory, sizeof(int) * b->count);
-		for (int i = 0; i < b->count; i++)
-			slots[i] = vexec_vector_slot(arg, vexec_vector_row(b, i));
+		const char *encoding = c->encoding == VEXEC_CONST ? "constant" :
+							   c->encoding == VEXEC_DICT ? "dictionary" : "flat";
+
+		if (!put(dict, "encoding", PyUnicode_FromString(encoding)) ||
+			!put(dict, "row_index", view(arg->row_index, (Size) b->nrows * sizeof(int), "i", false)) ||
+			!put(dict, "codes", view(c->codes, (Size) length * sizeof(int32), "i", false)) ||
+			!put(dict, "row_validity", view(c->validity, (Size) ((length + 63) / 64) * sizeof(uint64),
+										   "Q", false)) ||
+			!put(dict, "resolve_slots", slot_resolver(call, index)))
+			Py_CLEAR(dict);
 	}
-	if (arg->column.encoding == VEXEC_CONST)
-		length = 1;
-	else if (arg->column.encoding == VEXEC_DICT)
-		length = arg->column.ndictionary;
-	return column(arg->type, length, src->width, src->stride, src->values,
-				  src->validity, slots, b->count, false);
+	else if (!put(dict, "slots", normalized_slots(b, arg)))
+		Py_CLEAR(dict);
+	return dict;
 }
 
 /* Keep the Python dictionary in the executor's invocation/partition context.
@@ -199,7 +266,11 @@ state_column(const BorrowedCall *call)
 static PyObject *
 output_column(const VexecVectorOutput *out, int capacity)
 {
-	return column(out->type, capacity, out->width, out->stride, out->values, out->validity, NULL, 0, true);
+	PyObject *dict = column(out->type, capacity, out->width, out->stride, out->values, out->validity, true);
+
+	if (dict && PyDict_SetItemString(dict, "slots", Py_None) < 0)
+		Py_CLEAR(dict);
+	return dict;
 }
 
 static PyObject *
@@ -227,8 +298,8 @@ StaticAssertDecl(sizeof(VexecWindowFrame) == 8*sizeof(int) &&
 				 offsetof(VexecWindowFrame, spans) == 2*sizeof(int) &&
 				 offsetof(VexecWindowSpan, end) == sizeof(int), "window frame buffer layout");
 
-Datum
-batch_view_to_python(PG_FUNCTION_ARGS)
+static Datum
+batch_to_python(FunctionCallInfo fcinfo, bool physical)
 {
 	const BorrowedCall *call = vexec_python_current(PG_GETARG_UINT32(0));
 	const VexecVectorBatch *b = call->batch;
@@ -240,7 +311,7 @@ batch_view_to_python(PG_FUNCTION_ARGS)
 		goto fail;
 	for (int i = 0; i < b->nargs; i++)
 	{
-		PyObject *arg = input_column(call, &b->args[i]);
+		PyObject *arg = input_column(call, i, physical);
 
 		if (!arg)
 			goto fail;
@@ -276,4 +347,16 @@ fail:
 	PyErr_Clear();
 	ereport(ERROR, (errmsg("could not create PL/Python batch memory views")));
 	PG_RETURN_NULL();
+}
+
+Datum
+batch_view_to_python(PG_FUNCTION_ARGS)
+{
+	return batch_to_python(fcinfo, false);
+}
+
+Datum
+raw_batch_view_to_python(PG_FUNCTION_ARGS)
+{
+	return batch_to_python(fcinfo, true);
 }

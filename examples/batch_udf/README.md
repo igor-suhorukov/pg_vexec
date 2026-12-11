@@ -809,3 +809,28 @@ indices in the input. Write the result at output slot `i`. The partition
 position of that output is `position+i`. PostgreSQL applies peer boundaries
 and exclusions. When a frame exceeds the chunk budget or lookahead cannot
 preserve demand order, the worker receives ordinary frame chunks.
+
+### Borrowing physical indices in PL/Python
+
+With vexec_python 1.1, declare the worker's last parameter as
+`b vexec.raw_batch_view` and use `TRANSFORM FOR TYPE vexec.raw_batch_view`.
+Existing installations can run `ALTER EXTENSION vexec_python UPDATE`.
+All worker roles accept this type. Keep a single matching worker signature
+per role. If both view types are declared, the ordinary `batch_view`
+overload takes precedence.
+
+For each selected logical row, read `row_index[row]` if a join supplied an
+index, otherwise use the logical row. For `encoding == 'constant'`, use
+physical position zero. Check that position in `row_validity` before
+reading its dictionary code. A missing bitmap means all entries are valid.
+For `encoding == 'dictionary'`, `codes[position]` indexes the values.
+For flat and constant inputs the position itself indexes the values.
+Multiply the value index by `stride` when indexing the typed `values`
+view. The maps and input buffers are read-only. These steps allocate no
+array of resolved indices.
+
+A worker can call `col['resolve_slots']()` once and reuse its result for
+the duration of the invocation. It returns `None` for an unindexed flat
+column or materializes one integer per selected row, with -1 for a NULL.
+Retaining a batch, a derived view, or the resolver after return is an error,
+including in Python globals, model objects, and asynchronous work.
