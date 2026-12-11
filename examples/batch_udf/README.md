@@ -254,6 +254,13 @@ VEXEC_VECTOR_FUNCTION(vector_bit_count, counts)
   both descriptors before returning. The call returns false for storage
   that requires conversion, including PostgreSQL varlena Datums. List
   and map inputs expose their children through the native descriptor.
+  A scalar callback can advertise `VEXEC_VECTOR_INPUT_LIST`,
+  `VEXEC_VECTOR_INPUT_MAP`, and `VEXEC_VECTOR_INPUT_STRUCT` in the flags
+  for each layout it accepts. A compatible source can lend flat child
+  columns across a vector projection. For a named composite, check the
+  parent validity first, then read field `k` at `children[0][k]`.
+  The parent width is its field count. Sources can supply ordinary
+  PostgreSQL storage when a nested layout is unavailable.
 - **Aggregate transition.** The `transition` callback receives a state
   per participating group. For selected ordinal `i`, update
   `groups->states[groups->ids ? groups->ids[i] : 0]`. Rows arrive in
@@ -273,6 +280,11 @@ VEXEC_VECTOR_FUNCTION(vector_bit_count, counts)
   free of input-dependent errors can declare
   `VEXEC_VECTOR_TRANSITION_NEVER_RAISES` to batch independent transitions
   in the same query.
+  With `VEXEC_VECTOR_ABI_V2` a scalar callback can opt into
+  `VEXEC_VECTOR_SCALAR_ROW_REPLAY`. Call `vexec_vector_replay(out, row)`
+  for each selected logical row needing ordinary evaluation, finish the
+  other outputs and return true. A streaming window consumes the clean
+  ranges from the borrowed batch and resolves exceptional rows on demand.
 
 Run `EXPLAIN (ANALYZE, VERBOSE)` and check `Vector UDF Calls/Rows` for a
 scalar or `Vector SFUNC Calls/Rows` for a transition. These count successful
@@ -779,7 +791,13 @@ partial producer. `Vector DESERIALFUNC Calls` and `Vector COMBINEFUNC Calls`
 are reported by the combining stage. A normal Gather or partition exchange
 can copy the serialized bytes between PostgreSQL processes. The direct
 interface removes packing into SQL arrays and unpacking callback results at
-the UDF boundary. [C implementations used by the regression test](../../modules/vexec_test/vector_test.c)
+the UDF boundary. When a partial VecAgg provides direct state columns,
+VecRepartition groups row indices by destination and writes its frames from
+those columns. `Frame Preparation Slot Rows` counts input rows staged
+through tuple slots by the frame path. `Frame Gather Bytes` counts value
+buffers assembled for encoding. `Frame Bytes Written` counts encoded
+frames before the partition store adds its record header. These counters
+describe the reporting participant. [C implementations used by the regression test](../../modules/vexec_test/vector_test.c)
 
 ### Updating several groups in one PL/Python call
 

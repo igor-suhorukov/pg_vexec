@@ -308,6 +308,7 @@ typedef struct SrcState
 	UnitDict  **last_dict;		/* per column: the last unit's dictionary */
 	bool		tids;
 	bool		compact;
+	bool		has_struct;
 	int			max_rows;
 	Unit	   *unit;			/* the unit being handed, or NULL */
 	int			pos;
@@ -383,6 +384,7 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 			if (supported)
 			{
 				st->layouts[i] = VEXEC_STRUCT;
+				st->has_struct = true;
 				st->dict[i] = false;
 			}
 		}
@@ -984,7 +986,8 @@ src_next(void *arg, VexecSourceBatch *batch)
 	batch->visible = NULL;
 	batch->tids = st->tids ? out->tids : NULL;
 	batch->columns = out->columns;
-	batch->nested_datum = test_nested_datum;
+	if (st->has_struct)
+		batch->nested_datum = test_nested_datum;
 	batch->owner = out;
 	return true;
 }
