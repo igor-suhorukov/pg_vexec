@@ -185,7 +185,7 @@ vexec_vec_set_null(VexecBatch *batch, VexecVec *v, int row)
 
 /* Store one PostgreSQL value in a preallocated build-shape column. */
 void
-vexec_vec_write_build(VexecBatch *batch, VexecVec *v, int row, Datum d, bool isnull)
+vexec_vec_write_build(VexecBatch *batch, VexecVec *v, int row, const Datum *value, bool isnull)
 {
 	const VexecType *type = v->type;
 
@@ -197,6 +197,8 @@ vexec_vec_write_build(VexecBatch *batch, VexecVec *v, int row, Datum d, bool isn
 	}
 	else
 	{
+		Datum d = *value;
+
 		if (v->validity)
 			vexec_bit_set(v->validity, row);
 		switch (v->shape.layout)
@@ -239,7 +241,7 @@ vexec_batch_add_values(VexecBatch *batch, const Datum *values, const bool *isnul
 	{
 		VexecVec   *v = &batch->cols[i];
 
-		vexec_vec_write_build(batch, v, row, values[i], isnull[i]);
+		vexec_vec_write_build(batch, v, row, &values[i], isnull[i]);
 		v->nvalues = row + 1;
 	}
 	batch->nrows = row + 1;

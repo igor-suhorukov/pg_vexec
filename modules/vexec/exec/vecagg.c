@@ -7950,33 +7950,33 @@ unpack_setup(VexecAggState *s)
  * ---------------------------------------------------------------------
  */
 
-/* A group's column i of the scan tuple into the slot. */
+/* Extract one group column for either a virtual tuple or a vector writer. */
 static inline void
-group_column(VexecAggState *s, char *g, int i, TupleTableSlot *slot)
+group_column(VexecAggState *s, char *g, int i, Datum *value, bool *isnull)
 {
 	int			src = s->outsrc[i];
 
 	switch (s->outkind[i])
 	{
 		case VEXEC_AGGCOL_KEY:
-			slot->tts_values[i] = group_keys(s, g)[src];
-			slot->tts_isnull[i] = group_keynulls(s, g)[src];
+			*value = group_keys(s, g)[src];
+			*isnull = group_keynulls(s, g)[src];
 			/* F29: a packed group, a final stage's, its text in it at the offset its Datum holds */
-			if (!slot->tts_isnull[i] && !s->keys[src].typbyval && group_packed(g))
-				slot->tts_values[i] = packed_ref(g, slot->tts_values[i]);
-			if (!slot->tts_isnull[i] && group_keyform(s, g, src) != 0)
+			if (!*isnull && !s->keys[src].typbyval && group_packed(g))
+				*value = packed_ref(g, *value);
+			if (!*isnull && group_keyform(s, g, src) != 0)
 			{
 				/* F14: its numeric, made in the row's memory, which the next row's output resets */
 				MemoryContext old = MemoryContextSwitchTo(s->node.css.ss.ps.ps_ExprContext->ecxt_per_tuple_memory);
 
-				slot->tts_values[i] = vexec_scaled_to_numeric(NULL, DatumGetInt64(slot->tts_values[i]),
+				*value = vexec_scaled_to_numeric(NULL, DatumGetInt64(*value),
 															   group_keyform(s, g, src) - 1);
 				MemoryContextSwitchTo(old);
 			}
 			break;
 		case VEXEC_AGGCOL_EXTRA:
-			slot->tts_values[i] = group_extras(s, g)[src];
-			slot->tts_isnull[i] = group_extranulls(s, g)[src];
+			*value = group_extras(s, g)[src];
+			*isnull = group_extranulls(s, g)[src];
 			break;
 		case VEXEC_AGGCOL_AGG:
 			{
@@ -7984,7 +7984,7 @@ group_column(VexecAggState *s, char *g, int i, TupleTableSlot *slot)
 				VexecAggTrans *st = t->share >= 0 ? &s->trans[t->share] : t;
 
 				vexec_aggtrans_result(t, s->aggstate, src, group_state(s, g, st),
-									  &slot->tts_values[i], &slot->tts_isnull[i]);
+									  value, isnull);
 			}
 			break;
 	}
@@ -8010,11 +8010,14 @@ group_output_cols(VexecAggState *s, char *g, const bool *needed)
 		for (i = 0; i < s->noutcols; i++)
 			slot->tts_isnull[i] = true;
 		for (int j = 0; j < s->ntopcols; j++)
-			group_column(s, g, s->topcols[j], slot);
+		{
+			i = s->topcols[j];
+			group_column(s, g, i, &slot->tts_values[i], &slot->tts_isnull[i]);
+		}
 		return slot;
 	}
 	for (i = 0; i < s->noutcols; i++)
-		group_column(s, g, i, slot);
+		group_column(s, g, i, &slot->tts_values[i], &slot->tts_isnull[i]);
 	return slot;
 }
 
@@ -8737,7 +8740,6 @@ static VexecBatch *
 state_output_batch(VexecAggState *s)
 {
 	VexecBatch *out = s->outb;
-	TupleTableSlot *slot = s->node.css.ss.ss_ScanTupleSlot;
 	char *group;
 	char **groups;
 	int n = 1;
@@ -8766,12 +8768,14 @@ state_output_batch(VexecAggState *s)
 	}
 	for (int j = 0; j < n; j++)
 	{
-		ExecClearTuple(slot);
 		for (int c = 0; c < s->noutcols; c++)
 			if (!s->output_kernels[c])
 			{
-				group_column(s, groups[j], c, slot);
-				vexec_vec_write_build(out, &out->cols[c], j, slot->tts_values[c], slot->tts_isnull[c]);
+				Datum value = (Datum) 0;
+				bool isnull = true;
+
+				group_column(s, groups[j], c, &value, &isnull);
+				vexec_vec_write_build(out, &out->cols[c], j, &value, isnull);
 			}
 		s->outhash[j] = *(uint32 *) groups[j];
 	}
