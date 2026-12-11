@@ -365,3 +365,20 @@ vexec_test_range(PG_FUNCTION_ARGS)
 {
 	return vexec_table_return(fcinfo, &range_ops);
 }
+
+static void
+finish_internal_sum(const VexecFinalBatch *batch, VexecVectorOutput *out)
+{
+	for (int i = 0; i < batch->count; i++)
+	{
+		int r = batch->rows ? batch->rows[i] : i;
+
+		if (batch->states[r].isnull)
+			elog(ERROR, "strict finalizer received a NULL state");
+		((int64 *) out->values)[r] = *(int64 *) DatumGetPointer(batch->states[r].value);
+		vexec_vector_valid(out, r);
+	}
+}
+
+static const VexecFinalOps sum_finals = {finish_internal_sum, finish_internal_sum};
+VEXEC_FINAL_FUNCTION(vexec_test_agg_child_final, sum_finals)

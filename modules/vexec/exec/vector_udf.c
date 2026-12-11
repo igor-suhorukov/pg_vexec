@@ -25,7 +25,7 @@ vexec_vector_function(PG_FUNCTION_ARGS)
 }
 
 static void *
-companion(Oid fn, bool table)
+companion(Oid fn, char kind, bool table, const char *suffix)
 {
 	HeapTuple	tuple;
 	Form_pg_proc proc;
@@ -42,7 +42,7 @@ companion(Oid fn, bool table)
 	proc = (Form_pg_proc) GETSTRUCT(tuple);
 	support = proc->prosupport;
 	if (!OidIsValid(support) || proc->prolang != ClanguageId ||
-		proc->prokind != PROKIND_FUNCTION || proc->proretset != table ||
+		proc->prokind != kind || proc->proretset != table ||
 		proc->provolatile == PROVOLATILE_VOLATILE ||
 		get_func_namespace(support) != get_namespace_oid("vexec", true) ||
 		strcmp(get_func_name(support), "vector_function") != 0 ||
@@ -62,13 +62,13 @@ companion(Oid fn, bool table)
 	symbol = TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tuple, Anum_pg_proc_prosrc));
 	ReleaseSysCache(tuple);
 	return load_external_function(library, psprintf("%s_%s", symbol,
-								  table ? "vexec_table_v1" : "vexec_v1"), false, NULL);
+								  suffix), false, NULL);
 }
 
 const VexecTableOps *
 vexec_table_bind(Oid fn)
 {
-	const VexecTableOps *(*describe)(void) = (const VexecTableOps *(*)(void)) companion(fn, true);
+	const VexecTableOps *(*describe)(void) = (const VexecTableOps *(*)(void)) companion(fn, PROKIND_FUNCTION, true, "vexec_table_v1");
 
 	return describe ? describe() : NULL;
 }
@@ -76,7 +76,7 @@ vexec_table_bind(Oid fn)
 const VexecVectorKernels *
 vexec_vector_bind(Oid fn, bool arrow)
 {
-	const VexecVectorOps *(*describe)(void) = (const VexecVectorOps *(*)(void)) companion(fn, false);
+	const VexecVectorOps *(*describe)(void) = (const VexecVectorOps *(*)(void)) companion(fn, PROKIND_FUNCTION, false, "vexec_v1");
 	const VexecVectorOps *ops;
 
 	if (!describe)
@@ -85,6 +85,15 @@ vexec_vector_bind(Oid fn, bool arrow)
 	if (!ops || ops->version != VEXEC_VECTOR_ABI_V1 || ops->size < sizeof(VexecVectorOps))
 		return NULL;
 	return arrow ? &ops->arrow : &ops->postgres;
+}
+
+VexecFinalKernel
+vexec_final_bind(Oid fn, bool arrow)
+{
+	const VexecFinalOps *(*describe)(void) = companion(fn, PROKIND_FUNCTION, false, "vexec_final_v1");
+	const VexecFinalOps *ops = describe ? describe() : NULL;
+
+	return ops ? (arrow ? ops->arrow : ops->postgres) : NULL;
 }
 
 /* Only these small descriptors are copied. The payload and validity buffers

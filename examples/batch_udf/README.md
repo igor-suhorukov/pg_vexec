@@ -546,3 +546,19 @@ LANGUAGE C IMMUTABLE STRICT SUPPORT vexec.vector_function;
 CREATE AGGREGATE dot(integer, integer)
 (SFUNC=dot_step, STYPE=bigint, INITCOND='0');
 ```
+
+### Native aggregate finalization
+
+Declare the SQL `FINALFUNC` with its ordinary state argument and return type,
+add `SUPPORT vexec.vector_function` and export its companion with
+`VEXEC_FINAL_FUNCTION(symbol, ops)`. The PostgreSQL and Arrow callbacks receive
+a `VexecFinalBatch` and write into `VexecVectorOutput`. State handles refer to
+the live groups. For a strict function, iterate the selected rows and leave
+NULL result slots untouched. Finalizers must be read-only, pure and total.
+Keeping any borrowed state pointer, buffer or derived view after returning
+is an error. Copy values that must outlive the call into your own storage.
+
+VecAgg uses this path for catalog transition states when all aggregate
+outputs have compatible one-argument finalizers. Direct arguments,
+FINALFUNC_EXTRA and partial serialization retain PostgreSQL's finalization
+rules. EXPLAIN ANALYZE reports `Vector FINALFUNC Calls`.

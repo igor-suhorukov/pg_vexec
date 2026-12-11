@@ -15,7 +15,7 @@ CREATE AGGREGATE vv.strict_roll(bigint,int) (SFUNC=vv.strict_step,STYPE=bigint);
 CREATE FUNCTION vv.sum_step(internal,int) RETURNS internal AS '$libdir/vexec_test','vexec_test_agg_child_trans'
 LANGUAGE C IMMUTABLE SUPPORT vexec.vector_function;
 CREATE FUNCTION vv.sum_final(internal) RETURNS bigint AS '$libdir/vexec_test','vexec_test_agg_child_final'
-LANGUAGE C IMMUTABLE STRICT;
+LANGUAGE C IMMUTABLE STRICT SUPPORT vexec.vector_function;
 CREATE AGGREGATE vv.internal_sum(int) (SFUNC=vv.sum_step,STYPE=internal,FINALFUNC=vv.sum_final);
 SET max_parallel_workers_per_gather=0;
 SET vexec.mode=off;
@@ -50,6 +50,13 @@ BEGIN
         DROP TABLE vv_got;
       END LOOP;
     END LOOP;
+    q := 'SELECT i%2050 k,vv.internal_sum(y) v FROM vv.t GROUP BY i%2050';
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) '||q INTO p;
+    calls := (p->0->'Plan'->>'Vector FINALFUNC Calls')::int;
+    IF calls IS NULL OR calls NOT BETWEEN 2 AND 2050 THEN RAISE EXCEPTION 'no native finalizer %',p; END IF;
+    EXECUTE 'SELECT count(*) FROM ('||q||') a JOIN (SELECT i%2050 k,sum(y) v FROM vv.t GROUP BY 1) b USING(k)
+      WHERE a.v IS DISTINCT FROM b.v' INTO calls;
+    IF calls<>0 THEN RAISE EXCEPTION 'wrong native finalizer result'; END IF;
     q := 'SELECT i,vv.internal_sum(y) FILTER (WHERE k<>2) OVER win value,
       sum(y) FILTER (WHERE k<>2) OVER win reference FROM vv.t
       WINDOW win AS (PARTITION BY k ORDER BY i ROWS BETWEEN 4 PRECEDING AND 3 FOLLOWING)';

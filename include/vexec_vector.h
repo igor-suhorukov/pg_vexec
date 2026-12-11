@@ -145,4 +145,24 @@ typedef struct VexecVectorOps
 	VEXEC_VECTOR_LINKAGE PGDLLEXPORT const VexecVectorOps *symbol##_vexec_v1(void); \
 	PGDLLEXPORT const VexecVectorOps *symbol##_vexec_v1(void) { return &(descriptor); }
 
+/* A FINALFUNC companion borrows read-only group states. A strict finalizer
+ * receives only non-NULL states in rows (NULL means all rows). Write each
+ * answer to its original output slot. The callback must be pure and total.
+ * Borrowed states, buffers and derived views must not escape the call. */
+typedef struct VexecFinalBatch
+{
+	Oid function, state_type, collation;
+	int nrows, count;
+	const int *rows;
+	const NullableDatum *states;
+} VexecFinalBatch;
+typedef void (*VexecFinalKernel)(const VexecFinalBatch *, VexecVectorOutput *);
+typedef struct VexecFinalOps
+{
+	VexecFinalKernel postgres, arrow;
+} VexecFinalOps;
+#define VEXEC_FINAL_FUNCTION(symbol, descriptor) \
+	VEXEC_VECTOR_LINKAGE PGDLLEXPORT const VexecFinalOps *symbol##_vexec_final_v1(void); \
+	PGDLLEXPORT const VexecFinalOps *symbol##_vexec_final_v1(void) { return &(descriptor); }
+
 #endif

@@ -137,6 +137,10 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "exec/vector_udf.h"
+#include "utils/expandeddatum.h"
+#include "catalog/pg_aggregate.h"
+#include "utils/syscache.h"
 
 #include "access/detoast.h"
 #include "access/htup_details.h"
@@ -610,6 +614,9 @@ struct VexecAggState
 	/* output */
 	bool		filled;
 	bool		done;
+	VexecFinalKernel *finals;
+	int final_row;
+	int64 final_calls;
 	VexecBatch *outb;			/* X9: the batch of groups a vector parent
 								 * takes, the scan tuple's columns */
 	uint32	   *outhash;		/* and its rows' groups' hashes */
@@ -8675,6 +8682,122 @@ vexec_agg_dealt_partition(VexecNode *node)
  * columns keep their build shapes, which every kernel reads, and a frame
  * takes as they are.
  */
+/* A caller-owned output column for each opted-in FINALFUNC. Gather only
+ * references to states in the current hash table. next_out_group can destroy
+ * a table or rotate a sorted generation, so never read across that boundary. */
+static VexecBatch *
+final_batch(VexecAggState *s)
+{
+	VexecBatch *out = s->outb;
+	TupleTableSlot *slot = s->node.css.ss.ss_ScanTupleSlot;
+	char *group = next_out_group(s);
+	char **groups;
+	int n = 1;
+
+	if (!group)
+		return NULL;
+	vexec_batch_reset(out);
+	groups = vexec_batch_alloc(out, sizeof(char *) * vexec_batch_rows);
+	groups[0] = group;
+	if (s->strategy == AGG_HASHED && !s->sorted && !s->boutput && !s->counts &&
+		!s->topk && !(s->dev && s->dev->stream))
+		while (n < vexec_batch_rows && s->next_made < s->nmade)
+			groups[n++] = next_group(s);
+	vexec_batch_begin_rows_limit(out, n);
+	for (int j = 0; j < n; j++)
+	{
+		ExecClearTuple(slot);
+		for (int c = 0; c < s->noutcols; c++)
+		{
+			if (s->finals[c])
+				slot->tts_isnull[c] = true;
+			else
+				group_column(s, groups[j], c, slot);
+		}
+		s->outhash[j] = *(uint32 *) groups[j];
+		vexec_batch_add_values(out, slot->tts_values, slot->tts_isnull);
+	}
+	for (int c = 0; c < s->noutcols; c++)
+	{
+		AggStatePerAgg a;
+		VexecAggTrans *t;
+		VexecFinalBatch batch = {0};
+		VexecVectorOutput target = {0};
+		VexecShape shape;
+		NullableDatum *states;
+		int *rows;
+
+		if (!s->finals[c])
+			continue;
+		a = &s->aggstate->peragg[s->outsrc[c]];
+		t = &s->trans[a->transno];
+		states = vexec_batch_alloc(out, sizeof(*states)*n);
+		rows = vexec_batch_alloc(out, sizeof(*rows)*n);
+		for (int j = 0; j < n; j++)
+		{
+			AggStatePerGroup g = (AggStatePerGroup) group_state(s, groups[j], t);
+			states[j].isnull = g->transValueIsNull;
+			states[j].value = MakeExpandedObjectReadOnly(g->transValue, g->transValueIsNull,
+														 t->pertrans->transtypeLen);
+			if (!a->finalfn.fn_strict || !states[j].isnull)
+				rows[batch.count++] = j;
+		}
+		batch.function = a->finalfn_oid;
+		batch.state_type = t->pertrans->aggtranstype;
+		batch.collation = t->pertrans->aggCollation;
+		batch.nrows = n;
+		batch.rows = batch.count == n ? NULL : rows;
+		batch.states = states;
+		vexec_type_shape(out->types[c], &s->node.layout, &shape);
+		vexec_vec_init(out, &out->cols[c], &shape, n);
+		vexec_vector_output(out, &out->cols[c], &target);
+		if (batch.count)
+		{
+			MemoryContext old = MemoryContextSwitchTo(out->mcxt);
+			s->finals[c](&batch, &target);
+			MemoryContextSwitchTo(old);
+			s->final_calls++;
+		}
+	}
+	out->filling = false;
+	return out;
+}
+
+static void
+bind_finals(VexecAggState *s)
+{
+	VexecFinalKernel *kernels = palloc0_array(VexecFinalKernel, s->noutcols);
+	bool found = false;
+	for (int c = 0; c < s->noutcols; c++)
+	{
+		AggStatePerAgg a;
+		VexecAggTrans *t;
+		HeapTuple tuple;
+		bool readonly;
+
+		if (s->outkind[c] != VEXEC_AGGCOL_AGG)
+			continue;
+		a = &s->aggstate->peragg[s->outsrc[c]];
+		t = &s->trans[a->transno];
+		if (t->kind != VEXEC_AGG_FMGR || t->share >= 0 || !OidIsValid(a->finalfn_oid) ||
+			a->numFinalArgs != 1 || DO_AGGSPLIT_SKIPFINAL(a->aggref->aggsplit))
+			return;
+		tuple = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(a->aggref->aggfnoid));
+		if (!HeapTupleIsValid(tuple))
+			elog(ERROR, "aggregate disappeared");
+		readonly = ((Form_pg_aggregate) GETSTRUCT(tuple))->aggfinalmodify == AGGMODIFY_READ_ONLY;
+		ReleaseSysCache(tuple);
+		if (!readonly)
+			return;
+		kernels[c] = vexec_final_bind(a->finalfn_oid, s->node.layout.format == VEXEC_FORMAT_ARROW);
+		if (!kernels[c])
+			return;
+		found = true;
+	}
+	if (found)
+		s->finals = kernels;
+}
+
 static VexecBatch *
 agg_next_batch(VexecNode *node)
 {
@@ -8684,6 +8807,8 @@ agg_next_batch(VexecNode *node)
 
 	if (s->ndeal > 0)
 		return next_dealt_batch(s);
+	if (s->finals && !s->topn)
+		return final_batch(s);
 	vexec_batch_reset(out);
 	vexec_batch_begin_rows(out);
 	/* the results' memory, of the batch before: copied into it */
@@ -8728,11 +8853,26 @@ agg_exec(CustomScanState *css)
 		char	   *g;
 
 		ResetExprContext(econtext);
-		g = next_out_group(s);
-		if (g == NULL)
-			return ExecClearTuple(css->ss.ps.ps_ResultTupleSlot);
-		s->last_hash = *(uint32 *) g;
-		econtext->ecxt_scantuple = group_output(s, g);
+		if (s->finals)
+		{
+			if (s->final_row >= s->outb->nrows)
+			{
+				if (!final_batch(s))
+					return ExecClearTuple(css->ss.ps.ps_ResultTupleSlot);
+				s->final_row = 0;
+			}
+			s->last_hash = s->outhash[s->final_row];
+			vexec_batch_store_row(s->outb, s->final_row++, css->ss.ss_ScanTupleSlot);
+			econtext->ecxt_scantuple = css->ss.ss_ScanTupleSlot;
+		}
+		else
+		{
+			g = next_out_group(s);
+			if (!g)
+				return ExecClearTuple(css->ss.ps.ps_ResultTupleSlot);
+			s->last_hash = *(uint32 *) g;
+			econtext->ecxt_scantuple = group_output(s, g);
+		}
 		if (css->ss.ps.qual != NULL && !ExecQual(css->ss.ps.qual, econtext))
 		{
 			InstrCountFiltered1(css, 1);
@@ -9530,7 +9670,8 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 	 * it is -- no HAVING, no projection -- and no column of it is a state
 	 * kept in memory, an internal one
 	 */
-	if (css->ss.ps.qual == NULL && css->ss.ps.ps_ProjInfo == NULL)
+	bind_finals(s);
+	if (s->finals || (css->ss.ps.qual == NULL && css->ss.ps.ps_ProjInfo == NULL))
 	{
 		TupleDesc	scandesc = css->ss.ss_ScanTupleSlot->tts_tupleDescriptor;
 		VexecType **types = palloc(sizeof(VexecType *) * Max(scandesc->natts, 1));
@@ -9549,9 +9690,12 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 		{
 			s->outb = vexec_batch_create(node->mcxt, scandesc->natts, types);
 			s->outhash = palloc0_array(uint32, VEXEC_BATCH_ROWS);
-			node->next_out = agg_next_batch;
+			if (css->ss.ps.qual == NULL && css->ss.ps.ps_ProjInfo == NULL)
+				node->next_out = agg_next_batch;
 		}
 	}
+	if (!s->outb)
+		s->finals = NULL;
 	s->groupcxt = BumpContextCreate(node->mcxt, "VecAgg groups", ALLOCSET_DEFAULT_SIZES);
 	s->hashcxt = AllocSetContextCreate(node->mcxt, "VecAgg hash table", ALLOCSET_DEFAULT_SIZES);
 
@@ -9597,6 +9741,11 @@ agg_rescan(CustomScanState *css)
 {
 	VexecAggState *s = (VexecAggState *) css;
 
+	if (s->finals)
+	{
+		vexec_batch_reset(s->outb);
+		s->final_row = 0;
+	}
 	device_reset(s);
 	spill_close_all(s);
 	s->depth = 0;
@@ -9869,6 +10018,8 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	int			i;
 
 	CbExplainRelabel(css, es, agg_label(s), NULL);
+	if (s->finals && es->analyze)
+		ExplainPropertyInteger("Vector FINALFUNC Calls", NULL, s->final_calls, es);
 	if (es->analyze && s->filtered_rows)
 		ExplainPropertyInteger("Rows Removed Before Grouping", NULL, s->filtered_rows, es);
 	if (s->nkeys > 0)
