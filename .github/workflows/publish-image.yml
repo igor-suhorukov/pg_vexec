@@ -65,10 +65,10 @@ jobs:
 
       - name: Build the full image with pgvector and PostGIS
         run: |
-          docker build --platform "linux/$ARCH" \
+          git archive "$GITHUB_SHA" | docker build --platform "linux/$ARCH" \
             --file docker/simple/Dockerfile.full \
             --build-arg BASE_IMAGE=pg-vexec:ci-parquet \
-            --tag pg-vexec:ci-full - < docker/simple/Dockerfile.full
+            --tag pg-vexec:ci-full -
 
       - name: Build the ML image with PL/Python and scikit-learn
         run: |
