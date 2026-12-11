@@ -1,5 +1,10 @@
 # Batch UDFs
 
+**Vectorized UDF support in pg_vexec is experimental.** API stability across
+releases is not guaranteed. This applies to the pg_vexec SQL helpers, native
+callback interfaces, and PL/Python batch and buffer interfaces used by scalar,
+aggregate, window, and table functions.
+
 Use an ordinary PostgreSQL function for the batch implementation. Each
 argument is a one-dimensional array containing one input column. Return a
 one-dimensional array with one value per input row, in the same order.

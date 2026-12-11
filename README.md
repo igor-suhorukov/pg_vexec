@@ -121,6 +121,9 @@ types and functions.
 
 ## Run user-defined functions in batches
 
+**Vectorized UDF support in pg_vexec is experimental.** Its API may change
+between releases without backward compatibility.
+
 A scalar SQL function can call a native, SQL, or PL/Python implementation once
 per batch. Put one input column in each array and wrap the call in
 `vexec.batch_value(...)`. For example, a native function that counts set
