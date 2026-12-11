@@ -65,7 +65,7 @@ fi
 if [[ "$profile" == ml ]]; then
   docker exec --user postgres "$container" python3 /opt/pgvexec/examples/sklearn_train.py
   docker exec --user postgres "$container" pgvexec -no-init /tmp/ml-workspace \
-    --profile ml --model /tmp/vexec-sklearn-v1.joblib -bail \
+    --profile ml --param model_path=/tmp/vexec-sklearn-v1.joblib -bail \
     -c '.read /opt/pgvexec/examples/sklearn_buffers.sql'
   printf '%s\n' 'id,x,y' '1,3,1' '2,,4' '3,5,2' | \
     docker exec -i --user postgres "$container" pgvexec -no-init /tmp/ml-workspace \

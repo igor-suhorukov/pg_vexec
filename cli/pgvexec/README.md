@@ -178,13 +178,56 @@ This function reads files from the current directory and writes results to
 stdout. For persistent workspaces or file exports, provide a writable mount
 with permissions for the image's `postgres` user.
 
+## Parameters for UDFs
+
+Pass one or more named values with the repeatable `--param NAME=VALUE`
+option. A SQL, C or PL/Python function can read each value through
+`current_setting('pgvexec.NAME')`. For example, this SQL function uses two
+parameters to scale and offset its input:
+
+```sh
+pgvexec --param scale=2 --param offset=3 -json -c \
+  "CREATE FUNCTION adjust(x double precision) RETURNS double precision
+   LANGUAGE SQL STABLE
+   RETURN x * current_setting('pgvexec.scale')::double precision
+            + current_setting('pgvexec.offset')::double precision;
+   SELECT adjust(10) AS value"
+```
+
+The result is `[{"value":23}]`. Values are literal text; the UDF casts them
+to the types it needs. Use JSON text for a list or object, for example
+`--param 'options={"columns":["x","y"]}'`, then read it with
+`current_setting('pgvexec.options')::jsonb`. Empty values (`--param label=`),
+spaces, quotes, equals signs, newlines and UTF-8 are preserved. An omitted
+parameter can be read with `current_setting('pgvexec.name', true)`, which
+returns NULL.
+
+Names contain ASCII letters, digits and underscores, start with a letter or
+underscore, and have at most 63 bytes. They are normalized to lowercase.
+Up to 256 parameters are accepted. Repeating a name replaces its value;
+the last occurrence wins. Parameters are set before init scripts, imports
+and commands, regardless of their position among those actions. They are
+passed as query parameters to PostgreSQL without SQL substitution.
+
+Persistent workspaces save parameters in their private `pgvexec.conf`.
+Explicit parameters override matching saved keys and retain the others.
+With `-readonly`, overrides apply to the invocation without rewriting that
+file. `.open` restores the target workspace's parameters and then applies
+the invocation's explicit parameters. A temporary workspace inherits only
+those explicit values. The combined configuration is limited to 64 KiB,
+including encoded parameter values.
+
+Version-1 and version-2 configurations remain readable and are saved as
+version 3 on a writable open. The former version-2 model selection becomes
+the generic `model_path` parameter. The old `--model FILE` option is replaced
+by `--param model_path=FILE`. File paths are passed as text, so supply an
+absolute path when the UDF opens a file, such as
+`--param model_path="$PWD/score-v1.joblib"`.
+
 ## ML inference from files
 
-Use `--profile ml` to enable PL/Python and `--model FILE` to select a trained
-model. The model option resolves a readable regular file to an absolute path
-and sets `pgvexec.model_path` before init scripts, imports and commands,
-regardless of where the flag appears. UDFs read this setting to load the
-artifact and expose predictions through their SQL signatures.
+Use `--profile ml` to enable PL/Python. The scikit-learn example reads the
+generic `model_path` parameter to select its trained model.
 
 The [scikit-learn examples](../../examples/batch_udf/README.md#scikit-learn)
 load a saved `StandardScaler` + `LinearRegression` pipeline and cache it in
@@ -193,7 +236,7 @@ run this from the repository root:
 
 ```sh
 python3 examples/batch_udf/sklearn_train.py ./score-v1.joblib
-pgvexec --profile ml --model ./score-v1.joblib -bail \
+pgvexec --profile ml --param model_path="$PWD/score-v1.joblib" -bail \
   -cmd '.read examples/batch_udf/sklearn_buffers.sql' \
   --parquet samples=features.parquet --write-parquet predictions.parquet \
   -c 'SELECT id, sklearn_predict_buffers(x::double precision,y::double precision) AS score
@@ -207,23 +250,19 @@ CLI's `-batch` flag controls prompts; vector batch size is set with SQL
 `SET vexec.batch_rows=1024` (supported limits: 1024, 2048 and 4096).
 
 For a persistent workspace, install the UDF once. The extension selection
-and model path are restored on later invocations:
+and parameters are restored on later invocations:
 
 ```sh
-pgvexec ./ml-workspace --profile ml --model ./score-v1.joblib -bail \
+pgvexec ./ml-workspace --profile ml --param model_path="$PWD/score-v1.joblib" -bail \
   -c '.read examples/batch_udf/sklearn_buffers.sql'
 pgvexec ./ml-workspace --parquet samples=features.parquet -csv \
   -c 'SELECT id, sklearn_predict_buffers(x::double precision,y::double precision) AS score
       FROM samples'
 ```
 
-`--model` overrides the saved path and saves the new selection after setup
-succeeds. With `-readonly`, the override applies to the invocation without
-rewriting the workspace configuration. `.open` restores the target's saved
-model; an explicit `--model` follows each `.open`. Older version-1 workspace
-configurations remain readable and are saved as version 2 on a writable open.
-The model file remains external to the workspace. If it is removed, select
-an existing file with `--model` to open that workspace again.
+The model file remains external to the workspace. The UDF loads it when
+inference is requested. Select a new version with
+`--param model_path=/models/score-v2.joblib`.
 
 Each CLI invocation starts a new PostgreSQL process and loads its own model
 cache. Process many files together with a Parquet glob or run several SQL
@@ -252,7 +291,7 @@ docker run --rm --user "$(id -u):$(id -g)" --entrypoint python3 \
 # Export on stdout, letting the host shell create the output file.
 docker run --rm --user postgres --entrypoint pgvexec \
   -v "$PWD:/work:ro" -w /work pg_vexec:19-ml \
-  --profile ml --model /work/score-v1.joblib -bail \
+  --profile ml --param model_path=/work/score-v1.joblib -bail \
   -cmd '.read /opt/pgvexec/examples/sklearn_buffers.sql' \
   --parquet samples=features.parquet --write-parquet - \
   -c 'SELECT id, sklearn_predict_buffers(x::double precision,y::double precision) AS score
@@ -328,7 +367,7 @@ argument is SQL to execute and exit.
 | `-readonly` | Default SQL transactions to read-only |
 | `-help`, `-version` | Print help/version without starting PostgreSQL |
 | `--pg-bindir DIR` | PostgreSQL executable directory |
-| `--model FILE` | Set the model artifact path before startup SQL; saved with persistent workspaces |
+| `--param NAME=VALUE` | Pass named text values to UDFs before startup SQL; repeatable and saved with persistent workspaces |
 | `--parquet TABLE=PATH` | Attach an external Parquet source as a temporary table |
 | `--read-json TABLE=PATH` | Read a JSON object or array of objects into an inferred temporary table |
 | `--read-jsonl TABLE=PATH` | Read JSONL/NDJSON objects into an inferred temporary table |

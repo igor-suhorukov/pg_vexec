@@ -480,7 +480,8 @@ outside the UDF, to create `/tmp/vexec-sklearn-v1.joblib` on the database
 server's filesystem. The PostgreSQL operating-system user must be able to
 read the file. To select another model without changing the UDF, use
 `SET pgvexec.model_path='/models/score-v1.joblib'` in the SQL session, or
-the CLI's `--model FILE`. An unset or empty setting uses the example's
+the CLI's generic `--param model_path=/models/score-v1.joblib`. An unset or
+empty setting uses the example's
 `/tmp/vexec-sklearn-v1.joblib` default. Each worker caches the selected model
 and reloads it when the path changes. Deploy a new version under a new path.
 Load only trusted joblib artifacts and keep the training and server package

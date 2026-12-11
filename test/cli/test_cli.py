@@ -173,66 +173,76 @@ class CliTest(unittest.TestCase):
         self.assertEqual(listed["vector"]["integration"], "compatible pack loaded")
         self.assertEqual(listed["postgis"]["integration"], "compatible pack loaded")
 
-    def test_model_validation_and_global_order(self):
-        artifact = self.root / "model ' ; --.joblib"
-        artifact.write_bytes(b"opaque artifact; the CLI does not deserialize it")
-        for path in ("", self.root, self.root / "missing"):
-            with self.subTest(path=path):
-                result = self.run_cli("--model", path, "-c", "SELECT 1", code=2)
-                self.assertIn("readable regular file", result.stderr)
-        newline = self.root / "line\nbreak.joblib"
-        newline.touch()
-        self.assertIn("newline", self.run_cli("--model", newline, "-c", "SELECT 1", code=2).stderr)
-        result = self.run_cli("-json", "-c", "SELECT current_setting('pgvexec.model_path') AS path",
-                              "--model", artifact)
-        self.assertEqual(json.loads(result.stdout), [{"path": str(artifact.resolve())}])
-        init = self.root / "model-init.sql"
-        init.write_text("SELECT current_setting('pgvexec.model_path') AS path;\n")
-        # The model is set before init files, regardless of option order.
-        result = subprocess.run([CLI, "-init", str(init), "--model", str(artifact), "-no-stdin"],
+    def test_udf_parameters_validation_and_values(self):
+        for spec in ("", "missing_equals", "=value", "1bad=x", "bad.key=x", "bad-key=x", "x"*64+"=x"):
+            with self.subTest(spec=spec):
+                self.assertIn("pgvexec:", self.run_cli("--param", spec, "-c", "SELECT 1", code=2).stderr)
+        self.run_cli("--model", "unused", "-c", "SELECT 1", code=2)
+        value = "Кавычки ' ; --\nline=two\\tail"
+        result = self.run_cli("-json", "-c", """
+            CREATE FUNCTION label(x text) RETURNS text LANGUAGE SQL STABLE
+            RETURN current_setting('pgvexec.prefix') || x || current_setting('pgvexec.suffix');
+            SELECT label('42') AS label, current_setting('pgvexec.limit_value')::int AS n,
+                   current_setting('pgvexec.options')::jsonb AS options,
+                   current_setting('pgvexec.empty') AS empty,
+                   current_setting('pgvexec.absent',true) AS absent;
+        """, "--param", "prefix="+value, "--param", "suffix=!", "--param", "Limit_Value=17",
+                              "--param=limit_value=25", "--param", 'options={"fields":["x","y"]}', "--param", "empty=")
+        self.assertEqual(json.loads(result.stdout), [{"label": value+"42!", "n": 25,
+                                                     "options": {"fields": ["x","y"]}, "empty": "", "absent": None}])
+        options = [item for i in range(257) for item in ("--param", f"key{i}=x")]
+        self.assertIn("too many", self.run_cli(*options, "-c", "SELECT 1", code=2).stderr)
+        self.assertIn("64 KiB", self.run_cli("--param", "large="+"x"*33000, "-c", "SELECT 1", code=1).stderr)
+
+    def test_udf_parameters_before_init(self):
+        init = self.root / "params-init.sql"
+        init.write_text(".mode json\nSELECT current_setting('pgvexec.label') AS label;\n")
+        result = subprocess.run([CLI, "-init", str(init), "-no-stdin", "--param", "label=ready"],
                                 text=True, capture_output=True, timeout=45)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(str(artifact.resolve()), result.stdout)
+        self.assertEqual(json.loads(result.stdout), [{"label": "ready"}])
 
-    def test_model_persistence_readonly_and_replacement(self):
-        first, second = self.root / "model-v1.joblib", self.root / "model-v2.joblib"
-        first.write_bytes(b"first")
-        second.write_bytes(b"second")
-        query = "SELECT current_setting('pgvexec.model_path') AS path"
-        self.run_cli(self.workspace, "--model", first, "-c", "SELECT 1")
+    def test_udf_parameters_persistence_and_readonly(self):
+        value = "строка ' ; --\n"+"x"*5000+"=tail"
+        query = "SELECT current_setting('pgvexec.label') AS label, current_setting('pgvexec.empty') AS empty"
+        self.run_cli(self.workspace, "--param", "label="+value, "--param", "empty=", "-c", "SELECT 1")
         config = self.workspace / "pgvexec.conf"
         saved = config.read_bytes()
-        self.assertTrue(saved.startswith(b"pgvexec extensions 2\n"))
-        self.assertEqual(json.loads(self.run_cli(self.workspace, "-json", "-c", query).stdout), [{"path": str(first)}])
-        readonly = self.run_cli(self.workspace, "-readonly", "--model", second, "-json", "-c", query)
-        self.assertEqual(json.loads(readonly.stdout), [{"path": str(second)}])
+        self.assertTrue(saved.startswith(b"pgvexec extensions 3\n"))
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(self.run_cli(self.workspace, "-json", "-c", query).stdout), [{"label": value, "empty": ""}])
+        readonly = self.run_cli(self.workspace, "-readonly", "--param", "label=temporary", "-json", "-c", query)
+        self.assertEqual(json.loads(readonly.stdout), [{"label": "temporary", "empty": ""}])
         self.assertEqual(config.read_bytes(), saved)
-        first.unlink()
-        self.assertIn("readable regular file", self.run_cli(self.workspace, "-c", query, code=1).stderr)
-        self.assertEqual(config.read_bytes(), saved)
-        result = self.run_cli(self.workspace, "--model", second, "-json", "-c", query)
-        self.assertEqual(json.loads(result.stdout), [{"path": str(second)}])
-        self.assertIn(f"model {second}\n", config.read_text())
+        result = self.run_cli(self.workspace, "--param", "label=updated", "-json", "-c", query)
+        self.assertEqual(json.loads(result.stdout), [{"label": "updated", "empty": ""}])
+        self.assertEqual(config.read_text().count("param label "), 1)
 
-    def test_model_open_and_old_config(self):
-        first, second = self.root / "a.joblib", self.root / "b.joblib"
-        first.touch()
-        second.touch()
+    def test_udf_parameters_open_and_legacy_config(self):
         other = self.root / "other"
-        self.run_cli(self.workspace, "--model", first, "-c", "SELECT 1")
-        self.run_cli(other, "--model", second, "-c", "SELECT 1")
-        query = "SELECT current_setting('pgvexec.model_path',true) AS path;"
+        self.run_cli(self.workspace, "--param", "label=first", "-c", "SELECT 1")
+        self.run_cli(other, "--param", "label=second", "--param", "extra=kept", "-c", "SELECT 1")
+        query = "SELECT current_setting('pgvexec.label',true) AS label;"
         result = self.run_cli(self.workspace, "-json", data=f'.open "{other}"\n{query}\n.open :memory:\n{query}\n')
-        self.assertEqual([json.loads(x) for x in result.stdout.splitlines()],
-                         [[{"path": str(second)}], [{"path": None}]])
-        result = self.run_cli(self.workspace, "--model", first, "-json", "-c", f'.open "{other}"\n{query}')
-        self.assertEqual(json.loads(result.stdout), [{"path": str(first)}])
+        self.assertEqual([json.loads(x) for x in result.stdout.splitlines()], [[{"label": "second"}], [{"label": None}]])
+        result = self.run_cli(self.workspace, "--param", "label=explicit", "-json", "-c", f'.open "{other}"\n{query}')
+        self.assertEqual(json.loads(result.stdout), [{"label": "explicit"}])
+        self.assertEqual(json.loads(self.run_cli(other, "-json", "-c", "SELECT current_setting('pgvexec.extra') AS extra").stdout), [{"extra": "kept"}])
         legacy = self.root / "legacy"
         self.run_cli(legacy, "-c", "SELECT 1")
         config = legacy / "pgvexec.conf"
-        config.write_text(config.read_text().replace("pgvexec extensions 2\n", "pgvexec extensions 1\n"))
+        config.write_text(config.read_text().replace("pgvexec extensions 3\n", "pgvexec extensions 1\n"))
         self.run_cli(legacy, "-c", "SELECT 1")
-        self.assertTrue(config.read_text().startswith("pgvexec extensions 2\n"))
+        self.assertTrue(config.read_text().startswith("pgvexec extensions 3\n"))
+        config.write_text("pgvexec extensions 2\nmodel /not-an-existing-file.joblib\n")
+        migrated = self.run_cli(legacy, "-json", "-c", "SELECT current_setting('pgvexec.model_path') AS value")
+        self.assertEqual(json.loads(migrated.stdout), [{"value": "/not-an-existing-file.joblib"}])
+        saved = config.read_bytes()
+        for record in ("param bad.key 61", "param key 0", "param key 00", "param key zz"):
+            with self.subTest(record=record):
+                config.write_text("pgvexec extensions 3\n"+record+"\n")
+                self.assertIn("invalid pgvexec.conf", self.run_cli(legacy, "-c", "SELECT 1", code=1).stderr)
+        config.write_bytes(saved)
 
     def test_ml_profile_and_saved_pipeline(self):
         self.require_extensions("plpython3u")
@@ -254,7 +264,7 @@ $$;
         script = self.root / "install.sql"
         script.write_text((examples / "sklearn.sql").read_text() + (examples / "sklearn_buffers.sql").read_text())
         # Install once in a workspace. Subsequent invocations restore ML + model.
-        self.run_cli(self.workspace, "--profile", "ml", "--model", artifact,
+        self.run_cli(self.workspace, "--profile", "ml", "--param", f"model_path={artifact}",
                      "-bail", "-c", f'.read "{script}"')
         query = "SELECT id, sklearn_predict(x,y) AS a, sklearn_predict_buffers(x,y) AS b FROM samples ORDER BY id"
         result = self.run_cli(self.workspace, "--schema", "id integer, x double precision, y double precision",

@@ -38,7 +38,8 @@ Build with `make cli`; see the CLI guide for installation requirements,
 stdin, persistent workspaces, extension profiles (`vector`, `gis`, `ml`, `full`)
 and compatibility details. `--list-extensions` shows available and enabled
 extensions, including compatibility with their vexec packs.
-For scikit-learn inference, use `--profile ml --model FILE` with the
+For scikit-learn inference, use
+`--profile ml --param model_path=/models/score.joblib` with the
 [CLI ML examples](cli/pgvexec/README.md#ml-inference-from-files).
 
 ## Quick start with Docker

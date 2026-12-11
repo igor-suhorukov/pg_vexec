@@ -49,27 +49,85 @@ bool extension_profile(Extensions *e, const char *profile)
     return false;
 }
 
-bool model_request(Extensions *e, const char *path)
+static bool parameter_set(Extensions *e, const char *name, const char *value)
 {
-    char *resolved=*path ? realpath(path,NULL) : NULL;
-    struct stat st;
-    if (!resolved || stat(resolved,&st) || !S_ISREG(st.st_mode) || access(resolved,R_OK)) {
-        fprintf(stderr,"pgvexec: model must be a readable regular file: %s\n",path);
-        free(resolved); return false;
+    size_t len=strlen(name);
+    char key[64];
+    if (!len || len>=sizeof(key)) goto invalid;
+    for (size_t i=0; i<len; i++) {
+        char c=name[i];
+        if (c>='A' && c<='Z') c+=(char)('a'-'A');
+        if (!((c>='a' && c<='z') || c=='_' || (i && c>='0' && c<='9'))) goto invalid;
+        key[i]=c;
     }
-    if (strchr(resolved,'\n') || strchr(resolved,'\r')) {
-        fputs("pgvexec: model path must not contain a newline\n",stderr);
-        free(resolved); return false;
+    key[len]=0;
+    for (size_t i=0; i<e->nparams; i++) if (!strcmp(e->params[i].name,key)) {
+        char *copy=duplicate(value);
+        free(e->params[i].value); e->params[i].value=copy;
+        return true;
     }
-    free(e->model); e->model=resolved;
+    if (e->nparams>=256) { fputs("pgvexec: too many UDF parameters (max 256)\n",stderr); return false; }
+    Parameter *next=realloc(e->params,(e->nparams+1)*sizeof(*next));
+    if (!next) { perror("pgvexec: allocation"); exit(1); }
+    e->params=next; e->params[e->nparams++]=(Parameter){duplicate(key),duplicate(value)};
     return true;
+invalid:
+    fprintf(stderr,"pgvexec: invalid parameter name: %s (use letters, digits and _; start with a letter or _; max 63 bytes)\n",name);
+    return false;
+}
+
+bool parameter_request(Extensions *e, const char *spec)
+{
+    char *name=duplicate(spec), *value=strchr(name,'=');
+    if (!value) { fputs("pgvexec: --param expects NAME=VALUE\n",stderr); free(name); return false; }
+    *value++=0;
+    bool ok=parameter_set(e,name,value);
+    free(name);
+    return ok;
+}
+
+static int unhex(char c)
+{
+    if (c>='0' && c<='9') return c-'0';
+    if (c>='a' && c<='f') return c-'a'+10;
+    if (c>='A' && c<='F') return c-'A'+10;
+    return -1;
+}
+
+/* Values are hex encoded in the private config, preserving newlines and UTF-8. */
+static bool parameter_load(Extensions *e, char *record)
+{
+    char *hex=strchr(record,' ');
+    if (!hex) return false;
+    *hex++=0;
+    size_t len=strlen(hex);
+    if (len%2) return false;
+    char *value=allocate(len/2+1);
+    for (size_t i=0; i<len; i+=2) {
+        int hi=unhex(hex[i]), lo=unhex(hex[i+1]);
+        if (hi<0 || lo<0 || (!hi && !lo)) { free(value); return false; }
+        value[i/2]=(char)((hi<<4)|lo);
+    }
+    bool ok=parameter_set(e,record,value);
+    free(value);
+    return ok;
+}
+
+static size_t config_size(const Extensions *e)
+{
+    size_t bytes=sizeof("pgvexec extensions 3\n")-1;
+    for (size_t i=0; i<e->sql.count; i++) bytes+=11+strlen(e->sql.items[i]);
+    for (size_t i=0; i<e->preload.count; i++) bytes+=9+strlen(e->preload.items[i]);
+    for (size_t i=0; i<e->nparams; i++) bytes+=8+strlen(e->params[i].name)+2*strlen(e->params[i].value);
+    return bytes;
 }
 
 void extensions_free(Extensions *e)
 {
     for (size_t i=0; i<e->sql.count; i++) free(e->sql.items[i]);
     for (size_t i=0; i<e->preload.count; i++) free(e->preload.items[i]);
-    free(e->sql.items); free(e->preload.items); free(e->model); memset(e,0,sizeof(*e));
+    for (size_t i=0; i<e->nparams; i++) { free(e->params[i].name); free(e->params[i].value); }
+    free(e->sql.items); free(e->preload.items); free(e->params); memset(e,0,sizeof(*e));
 }
 
 /* Query the selected PostgreSQL installation, rather than the build host's.
@@ -121,25 +179,27 @@ static bool load_config(Runtime *r)
     }
     FILE *f=fdopen(fd,"r");
     if (!f) { close(fd); return false; }
-    char line[8192];
+    char line[65537];
     bool header=fgets(line,sizeof(line),f)!=NULL;
     bool version2=header && !strcmp(line,"pgvexec extensions 2\n");
-    bool ok=header && (version2 || !strcmp(line,"pgvexec extensions 1\n"));
+    bool version3=header && !strcmp(line,"pgvexec extensions 3\n");
+    bool ok=header && (version2 || version3 || !strcmp(line,"pgvexec extensions 1\n"));
     while (ok && fgets(line,sizeof(line),f)) {
         char *nl=strchr(line,'\n');
         if (!nl) { ok=false; break; }
         *nl=0;
         if (!strncmp(line,"extension ",10)) ok=extension_request(&r->extensions,line+10);
         else if (!strncmp(line,"preload ",8)) ok=extension_preload(&r->extensions,line+8);
+        else if (version3 && !strncmp(line,"param ",6)) ok=parameter_load(&r->extensions,line+6);
         else if (version2 && !strncmp(line,"model ",6) && line[6]=='/') {
-            /* A command-line model can replace an artifact that was removed. */
-            free(r->extensions.model); r->extensions.model=duplicate(line+6);
+            /* Migrate the former version-2 artifact setting to a generic value. */
+            ok=parameter_set(&r->extensions,"model_path",line+6);
         }
         else ok=false;
     }
     if (ferror(f)) ok=false;
     fclose(f);
-    if (!ok) fputs("pgvexec: invalid pgvexec.conf (expected extension/preload entries in version 1, or extension/preload/model in version 2)\n",stderr);
+    if (!ok) fputs("pgvexec: invalid pgvexec.conf (expected format version 1, 2 or 3)\n",stderr);
     return ok;
 }
 
@@ -150,14 +210,9 @@ bool extensions_prepare(Runtime *r, const Extensions *requested, char **preload)
         !extension_preload(e,"vexec") || !extension_preload(e,"vexec_parquet") || !load_config(r)) return false;
     for (size_t i=0; i<requested->sql.count; i++) if (!extension_request(e,requested->sql.items[i])) return false;
     for (size_t i=0; i<requested->preload.count; i++) if (!extension_preload(e,requested->preload.items[i])) return false;
-    if (requested->model) {
-        if (!model_request(e,requested->model)) return false;
-    } else if (e->model) {
-        char *saved=duplicate(e->model);
-        bool valid=model_request(e,saved);
-        free(saved);
-        if (!valid) return false;
-    }
+    for (size_t i=0; i<requested->nparams; i++)
+        if (!parameter_set(e,requested->params[i].name,requested->params[i].value)) return false;
+    if (config_size(e)>65536) { fputs("pgvexec: workspace configuration exceeds 64 KiB\n",stderr); return false; }
     char *share=pg_directory(r,"--sharedir"), *lib=pg_directory(r,"--pkglibdir");
     bool ok=share && lib;
     for (size_t i=0; ok && i<e->sql.count; i++) {
@@ -210,12 +265,14 @@ bool extensions_activate(Runtime *r, bool readonly)
         if (!ok) { command(r->conn,"ROLLBACK"); return false; }
     }
     if (!command(r->conn,"COMMIT")) return false;
-    if (r->extensions.model) {
-        const char *path=r->extensions.model;
-        PGresult *q=PQexecParams(r->conn,"SELECT set_config('pgvexec.model_path',$1,false)",1,NULL,&path,NULL,NULL,0);
+    for (size_t i=0; i<r->extensions.nparams; i++) {
+        const Parameter *param=&r->extensions.params[i];
+        char *name=format("pgvexec.%s",param->name);
+        const char *values[]={name,param->value};
+        PGresult *q=PQexecParams(r->conn,"SELECT set_config($1,$2,false)",2,NULL,values,NULL,NULL,0);
         bool ok=PQresultStatus(q)==PGRES_TUPLES_OK;
-        if (!ok) fprintf(stderr,"pgvexec: model setup: %s",PQerrorMessage(r->conn));
-        PQclear(q);
+        if (!ok) fprintf(stderr,"pgvexec: parameter setup: %s",PQerrorMessage(r->conn));
+        PQclear(q); free(name);
         if (!ok) return false;
     }
     return true;
@@ -229,10 +286,15 @@ bool extensions_save(Runtime *r, bool readonly)
     FILE *f=fd>=0 ? fdopen(fd,"w") : NULL;
     bool ok=f!=NULL;
     if (f) {
-        fputs("pgvexec extensions 2\n",f);
+        fputs("pgvexec extensions 3\n",f);
         for (size_t i=0; i<r->extensions.sql.count; i++) fprintf(f,"extension %s\n",r->extensions.sql.items[i]);
         for (size_t i=0; i<r->extensions.preload.count; i++) fprintf(f,"preload %s\n",r->extensions.preload.items[i]);
-        if (r->extensions.model) fprintf(f,"model %s\n",r->extensions.model);
+        for (size_t i=0; i<r->extensions.nparams; i++) {
+            fprintf(f,"param %s ",r->extensions.params[i].name);
+            for (const unsigned char *p=(const unsigned char *)r->extensions.params[i].value; *p; p++)
+                fprintf(f,"%02x",(unsigned int)*p);
+            fputc('\n',f);
+        }
         ok=!ferror(f) && fflush(f)==0 && fsync(fd)==0;
         if (fclose(f)) ok=false;
     } else if (fd>=0) close(fd);
