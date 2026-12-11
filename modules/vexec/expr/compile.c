@@ -970,7 +970,7 @@ static VexecExpr *
 compile_vector_udf(VexecCompileContext *cc, FuncExpr *f)
 {
 	const VexecVectorKernels *kernels = vexec_vector_bind(f->funcid,
-										vexec_layout_config().format == VEXEC_FORMAT_ARROW);
+										vexec_layout_config().format == VEXEC_FORMAT_ARROW, true);
 	VexecExpr  *e;
 	ListCell   *lc;
 	int			i = 0;

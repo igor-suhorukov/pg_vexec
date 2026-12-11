@@ -173,6 +173,117 @@ class CliTest(unittest.TestCase):
         self.assertEqual(listed["vector"]["integration"], "compatible pack loaded")
         self.assertEqual(listed["postgis"]["integration"], "compatible pack loaded")
 
+    def test_model_validation_and_global_order(self):
+        artifact = self.root / "model ' ; --.joblib"
+        artifact.write_bytes(b"opaque artifact; the CLI does not deserialize it")
+        for path in ("", self.root, self.root / "missing"):
+            with self.subTest(path=path):
+                result = self.run_cli("--model", path, "-c", "SELECT 1", code=2)
+                self.assertIn("readable regular file", result.stderr)
+        newline = self.root / "line\nbreak.joblib"
+        newline.touch()
+        self.assertIn("newline", self.run_cli("--model", newline, "-c", "SELECT 1", code=2).stderr)
+        result = self.run_cli("-json", "-c", "SELECT current_setting('pgvexec.model_path') AS path",
+                              "--model", artifact)
+        self.assertEqual(json.loads(result.stdout), [{"path": str(artifact.resolve())}])
+        init = self.root / "model-init.sql"
+        init.write_text("SELECT current_setting('pgvexec.model_path') AS path;\n")
+        # The model is set before init files, regardless of option order.
+        result = subprocess.run([CLI, "-init", str(init), "--model", str(artifact), "-no-stdin"],
+                                text=True, capture_output=True, timeout=45)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(artifact.resolve()), result.stdout)
+
+    def test_model_persistence_readonly_and_replacement(self):
+        first, second = self.root / "model-v1.joblib", self.root / "model-v2.joblib"
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+        query = "SELECT current_setting('pgvexec.model_path') AS path"
+        self.run_cli(self.workspace, "--model", first, "-c", "SELECT 1")
+        config = self.workspace / "pgvexec.conf"
+        saved = config.read_bytes()
+        self.assertTrue(saved.startswith(b"pgvexec extensions 2\n"))
+        self.assertEqual(json.loads(self.run_cli(self.workspace, "-json", "-c", query).stdout), [{"path": str(first)}])
+        readonly = self.run_cli(self.workspace, "-readonly", "--model", second, "-json", "-c", query)
+        self.assertEqual(json.loads(readonly.stdout), [{"path": str(second)}])
+        self.assertEqual(config.read_bytes(), saved)
+        first.unlink()
+        self.assertIn("readable regular file", self.run_cli(self.workspace, "-c", query, code=1).stderr)
+        self.assertEqual(config.read_bytes(), saved)
+        result = self.run_cli(self.workspace, "--model", second, "-json", "-c", query)
+        self.assertEqual(json.loads(result.stdout), [{"path": str(second)}])
+        self.assertIn(f"model {second}\n", config.read_text())
+
+    def test_model_open_and_old_config(self):
+        first, second = self.root / "a.joblib", self.root / "b.joblib"
+        first.touch()
+        second.touch()
+        other = self.root / "other"
+        self.run_cli(self.workspace, "--model", first, "-c", "SELECT 1")
+        self.run_cli(other, "--model", second, "-c", "SELECT 1")
+        query = "SELECT current_setting('pgvexec.model_path',true) AS path;"
+        result = self.run_cli(self.workspace, "-json", data=f'.open "{other}"\n{query}\n.open :memory:\n{query}\n')
+        self.assertEqual([json.loads(x) for x in result.stdout.splitlines()],
+                         [[{"path": str(second)}], [{"path": None}]])
+        result = self.run_cli(self.workspace, "--model", first, "-json", "-c", f'.open "{other}"\n{query}')
+        self.assertEqual(json.loads(result.stdout), [{"path": str(first)}])
+        legacy = self.root / "legacy"
+        self.run_cli(legacy, "-c", "SELECT 1")
+        config = legacy / "pgvexec.conf"
+        config.write_text(config.read_text().replace("pgvexec extensions 2\n", "pgvexec extensions 1\n"))
+        self.run_cli(legacy, "-c", "SELECT 1")
+        self.assertTrue(config.read_text().startswith("pgvexec extensions 2\n"))
+
+    def test_ml_profile_and_saved_pipeline(self):
+        self.require_extensions("plpython3u")
+        # Keep this optional in the base suite; the ML image supplies these modules.
+        probe = self.run_cli("--profile", "ml", "-json", "-c", """
+            CREATE FUNCTION ml_available() RETURNS bool LANGUAGE plpython3u AS $$
+import importlib.util
+return all(importlib.util.find_spec(name) is not None for name in ('numpy','sklearn','joblib'))
+$$;
+            SELECT ml_available() AS available;
+        """)
+        if not json.loads(probe.stdout)[0]["available"]:
+            self.skipTest("scikit-learn is not installed in the server Python environment")
+        artifact = self.root / "pipeline ' v1.joblib"
+        examples = Path(__file__).resolve().parents[2] / "examples" / "batch_udf"
+        train = subprocess.run([sys.executable, str(examples / "sklearn_train.py"), str(artifact)],
+                               text=True, capture_output=True, timeout=45)
+        self.assertEqual(train.returncode, 0, train.stderr)
+        script = self.root / "install.sql"
+        script.write_text((examples / "sklearn.sql").read_text() + (examples / "sklearn_buffers.sql").read_text())
+        # Install once in a workspace. Subsequent invocations restore ML + model.
+        self.run_cli(self.workspace, "--profile", "ml", "--model", artifact,
+                     "-bail", "-c", f'.read "{script}"')
+        query = "SELECT id, sklearn_predict(x,y) AS a, sklearn_predict_buffers(x,y) AS b FROM samples ORDER BY id"
+        result = self.run_cli(self.workspace, "--schema", "id integer, x double precision, y double precision",
+                              "--read-csv", "samples=-", "-json", "-c", query,
+                              data="id,x,y\n1,3,1\n2,,4\n3,5,2\n")
+        scores = json.loads(result.stdout)
+        self.assertEqual([x["id"] for x in scores], [1, 2, 3])
+        self.assertIsNone(scores[1]["a"])
+        self.assertIsNone(scores[1]["b"])
+        for row, expected in ((scores[0], 5), (scores[2], 8)):
+            self.assertAlmostEqual(row["a"], expected)
+            self.assertAlmostEqual(row["b"], expected)
+        # A path change in one backend must refresh both workers' SD caches.
+        replacement = self.root / "pipeline-v2.joblib"
+        change = "import joblib, sys; m=joblib.load(sys.argv[1]); m.steps[-1][1].intercept_ += 10; joblib.dump(m,sys.argv[2])"
+        trained = subprocess.run([sys.executable, "-c", change, str(artifact), str(replacement)],
+                                 text=True, capture_output=True, timeout=45)
+        self.assertEqual(trained.returncode, 0, trained.stderr)
+        sql_path = str(replacement).replace("'", "''")
+        result = self.run_cli(self.workspace, "-json", "-c",
+                              "SELECT sklearn_predict(3.,1.) AS a, sklearn_predict_buffers(3.,1.) AS b; "
+                              f"SET pgvexec.model_path='{sql_path}'; "
+                              "SELECT sklearn_predict(3.,1.) AS a, sklearn_predict_buffers(3.,1.) AS b;")
+        self.assertEqual(len(result.stdout.splitlines()), 2)
+        for values, expected in zip(result.stdout.splitlines(), (5, 15)):
+            row = json.loads(values)[0]
+            self.assertAlmostEqual(row["a"], expected)
+            self.assertAlmostEqual(row["b"], expected)
+
     def test_extension_integration_diagnostics(self):
         self.require_extensions("vector", "vexec_pgvector")
         result = self.run_cli("-json", "-cmd", "CREATE EXTENSION vector", "--list-extensions")

@@ -5,8 +5,11 @@ LANGUAGE plpython3u STABLE PARALLEL RESTRICTED AS $python$
 import joblib
 import numpy as np
 
-if "model" not in SD:
-    SD["model"] = joblib.load("/tmp/vexec-sklearn-v1.joblib")
+path = plpy.execute("SELECT coalesce(nullif(current_setting('pgvexec.model_path', true), ''), "
+                    "'/tmp/vexec-sklearn-v1.joblib') AS path")[0]["path"]
+if SD.get("model_path") != path:
+    SD["model"] = joblib.load(path)
+    SD["model_path"] = path
 
 # Double-precision values occupy 8*n bytes, followed by validity bits.
 xs = np.frombuffer(x, dtype=np.float64, count=n)

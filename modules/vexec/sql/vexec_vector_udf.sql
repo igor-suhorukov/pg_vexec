@@ -144,6 +144,31 @@ BEGIN
  IF EXISTS (SELECT FROM vv.records WHERE vv.field(v) IS DISTINCT FROM CASE WHEN id%7<>0 THEN nullif(id%17,0) END)
    THEN RAISE EXCEPTION 'incorrect borrowed composite field'; END IF;
 END $$;
+-- A relation/audit hook must permit scalar batching and retain execution checks.
+CREATE FUNCTION vv.access_hook(oid) RETURNS void AS '$libdir/vexec_test','vexec_test_vector_access_hook'
+LANGUAGE C VOLATILE;
+DO $$
+DECLARE fmt text; mode text; p jsonb;
+BEGIN
+  PERFORM vv.access_hook(0::oid);
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT vv.tag(s) FROM vv.t WHERE i%3=0' INTO p;
+    IF coalesce((p->0->'Plan'->>'Vector UDF Calls')::int,0)<2 THEN
+      RAISE EXCEPTION 'scalar vector calls disabled by object hook: %',p;
+    END IF;
+  END LOOP;
+  PERFORM vv.access_hook('vv.tag(text)'::regprocedure::oid);
+  FOREACH mode IN ARRAY ARRAY['off','force'] LOOP
+    PERFORM set_config('vexec.mode',mode,true);
+    BEGIN
+      EXECUTE 'SELECT vv.tag(s) FROM vv.t';
+      RAISE EXCEPTION 'function execution hook was bypassed';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+  END LOOP;
+  PERFORM vv.access_hook(NULL);
+END $$;
 DROP SCHEMA vv CASCADE;
 RESET client_min_messages;
 RESET max_parallel_workers_per_gather;

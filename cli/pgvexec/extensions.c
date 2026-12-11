@@ -42,17 +42,34 @@ bool extension_profile(Extensions *e, const char *profile)
     if (!strcmp(profile,"base")) return true;
     if (!strcmp(profile,"vector")) return extension_request(e,"vector");
     if (!strcmp(profile,"gis")) return extension_request(e,"postgis");
+    if (!strcmp(profile,"ml")) return extension_request(e,"plpython3u");
     if (!strcmp(profile,"full")) return extension_request(e,"vector") && extension_request(e,"postgis") &&
         extension_request(e,"pg_trgm") && extension_request(e,"hstore") && extension_request(e,"pgcrypto");
-    fprintf(stderr,"pgvexec: unknown profile: %s (expected base, vector, gis or full)\n",profile);
+    fprintf(stderr,"pgvexec: unknown profile: %s (expected base, vector, gis, ml or full)\n",profile);
     return false;
+}
+
+bool model_request(Extensions *e, const char *path)
+{
+    char *resolved=*path ? realpath(path,NULL) : NULL;
+    struct stat st;
+    if (!resolved || stat(resolved,&st) || !S_ISREG(st.st_mode) || access(resolved,R_OK)) {
+        fprintf(stderr,"pgvexec: model must be a readable regular file: %s\n",path);
+        free(resolved); return false;
+    }
+    if (strchr(resolved,'\n') || strchr(resolved,'\r')) {
+        fputs("pgvexec: model path must not contain a newline\n",stderr);
+        free(resolved); return false;
+    }
+    free(e->model); e->model=resolved;
+    return true;
 }
 
 void extensions_free(Extensions *e)
 {
     for (size_t i=0; i<e->sql.count; i++) free(e->sql.items[i]);
     for (size_t i=0; i<e->preload.count; i++) free(e->preload.items[i]);
-    free(e->sql.items); free(e->preload.items); memset(e,0,sizeof(*e));
+    free(e->sql.items); free(e->preload.items); free(e->model); memset(e,0,sizeof(*e));
 }
 
 /* Query the selected PostgreSQL installation, rather than the build host's.
@@ -104,18 +121,25 @@ static bool load_config(Runtime *r)
     }
     FILE *f=fdopen(fd,"r");
     if (!f) { close(fd); return false; }
-    char line[256]; bool ok=fgets(line,sizeof(line),f) && !strcmp(line,"pgvexec extensions 1\n");
+    char line[8192];
+    bool header=fgets(line,sizeof(line),f)!=NULL;
+    bool version2=header && !strcmp(line,"pgvexec extensions 2\n");
+    bool ok=header && (version2 || !strcmp(line,"pgvexec extensions 1\n"));
     while (ok && fgets(line,sizeof(line),f)) {
         char *nl=strchr(line,'\n');
         if (!nl) { ok=false; break; }
         *nl=0;
         if (!strncmp(line,"extension ",10)) ok=extension_request(&r->extensions,line+10);
         else if (!strncmp(line,"preload ",8)) ok=extension_preload(&r->extensions,line+8);
+        else if (version2 && !strncmp(line,"model ",6) && line[6]=='/') {
+            /* A command-line model can replace an artifact that was removed. */
+            free(r->extensions.model); r->extensions.model=duplicate(line+6);
+        }
         else ok=false;
     }
     if (ferror(f)) ok=false;
     fclose(f);
-    if (!ok) fputs("pgvexec: invalid pgvexec.conf (expected extension/preload entries, format version 1)\n",stderr);
+    if (!ok) fputs("pgvexec: invalid pgvexec.conf (expected extension/preload entries in version 1, or extension/preload/model in version 2)\n",stderr);
     return ok;
 }
 
@@ -126,12 +150,20 @@ bool extensions_prepare(Runtime *r, const Extensions *requested, char **preload)
         !extension_preload(e,"vexec") || !extension_preload(e,"vexec_parquet") || !load_config(r)) return false;
     for (size_t i=0; i<requested->sql.count; i++) if (!extension_request(e,requested->sql.items[i])) return false;
     for (size_t i=0; i<requested->preload.count; i++) if (!extension_preload(e,requested->preload.items[i])) return false;
+    if (requested->model) {
+        if (!model_request(e,requested->model)) return false;
+    } else if (e->model) {
+        char *saved=duplicate(e->model);
+        bool valid=model_request(e,saved);
+        free(saved);
+        if (!valid) return false;
+    }
     char *share=pg_directory(r,"--sharedir"), *lib=pg_directory(r,"--pkglibdir");
     bool ok=share && lib;
     for (size_t i=0; ok && i<e->sql.count; i++) {
         char *control=format("%s/extension/%s.control",share,e->sql.items[i]);
         if (access(control,R_OK)) {
-            fprintf(stderr,"pgvexec: extension '%s' is not installed for %s (missing %s). Install its PostgreSQL 19 package or use the full image.\n",e->sql.items[i],r->bindir,control); ok=false;
+            fprintf(stderr,"pgvexec: extension '%s' is not installed for %s (missing %s). Install its matching PostgreSQL 19 package.\n",e->sql.items[i],r->bindir,control); ok=false;
         }
         free(control);
     }
@@ -177,7 +209,16 @@ bool extensions_activate(Runtime *r, bool readonly)
         }
         if (!ok) { command(r->conn,"ROLLBACK"); return false; }
     }
-    return command(r->conn,"COMMIT");
+    if (!command(r->conn,"COMMIT")) return false;
+    if (r->extensions.model) {
+        const char *path=r->extensions.model;
+        PGresult *q=PQexecParams(r->conn,"SELECT set_config('pgvexec.model_path',$1,false)",1,NULL,&path,NULL,NULL,0);
+        bool ok=PQresultStatus(q)==PGRES_TUPLES_OK;
+        if (!ok) fprintf(stderr,"pgvexec: model setup: %s",PQerrorMessage(r->conn));
+        PQclear(q);
+        if (!ok) return false;
+    }
+    return true;
 }
 
 bool extensions_save(Runtime *r, bool readonly)
@@ -188,9 +229,10 @@ bool extensions_save(Runtime *r, bool readonly)
     FILE *f=fd>=0 ? fdopen(fd,"w") : NULL;
     bool ok=f!=NULL;
     if (f) {
-        fputs("pgvexec extensions 1\n",f);
+        fputs("pgvexec extensions 2\n",f);
         for (size_t i=0; i<r->extensions.sql.count; i++) fprintf(f,"extension %s\n",r->extensions.sql.items[i]);
         for (size_t i=0; i<r->extensions.preload.count; i++) fprintf(f,"preload %s\n",r->extensions.preload.items[i]);
+        if (r->extensions.model) fprintf(f,"model %s\n",r->extensions.model);
         ok=!ferror(f) && fflush(f)==0 && fsync(fd)==0;
         if (fclose(f)) ok=false;
     } else if (fd>=0) close(fd);

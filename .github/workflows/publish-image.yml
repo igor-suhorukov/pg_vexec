@@ -38,6 +38,8 @@ jobs:
       arm64-parquet: ${{ steps.push.outputs.arm64-parquet }}
       amd64-full: ${{ steps.push.outputs.amd64-full }}
       arm64-full: ${{ steps.push.outputs.arm64-full }}
+      amd64-ml: ${{ steps.push.outputs.amd64-ml }}
+      arm64-ml: ${{ steps.push.outputs.arm64-ml }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,11 +70,22 @@ jobs:
             --build-arg BASE_IMAGE=pg-vexec:ci-parquet \
             --tag pg-vexec:ci-full - < docker/simple/Dockerfile.full
 
+      - name: Build the ML image with PL/Python and scikit-learn
+        run: |
+          git archive "$GITHUB_SHA" | docker build --platform "linux/$ARCH" \
+            --file docker/simple/Dockerfile.ml \
+            --build-arg BASE_IMAGE=pg-vexec:ci-parquet \
+            --tag pg-vexec:ci-ml -
+
       - name: Start PostgreSQL and test the images
         run: |
           bash .github/scripts/test-image.sh pg-vexec:ci
           bash .github/scripts/test-image.sh pg-vexec:ci-parquet vexec_parquet
           bash .github/scripts/test-image.sh pg-vexec:ci-full vexec_parquet full
+          bash .github/scripts/test-image.sh pg-vexec:ci-ml vexec_parquet ml
+          docker run --rm --network none --user postgres --entrypoint python3 \
+            -v "$PWD:/src:ro" pg-vexec:ci-ml -B \
+            /src/test/cli/test_cli.py /usr/lib/postgresql/19/bin/pgvexec
 
       - name: Push the tested architecture images
         id: push
@@ -80,7 +93,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for suffix in '' '-parquet' '-full'; do
+          for suffix in '' '-parquet' '-full' '-ml'; do
             ref="ghcr.io/${GITHUB_REPOSITORY,,}:sha-$GITHUB_SHA$suffix-$ARCH"
             docker tag "pg-vexec:ci$suffix" "$ref"
             docker push "$ref"
@@ -93,7 +106,7 @@ jobs:
     needs: build
     strategy:
       matrix:
-        suffix: ['', '-parquet', '-full']
+        suffix: ['', '-parquet', '-full', '-ml']
     runs-on: ubuntu-24.04
     permissions:
       packages: write

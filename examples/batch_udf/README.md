@@ -478,7 +478,11 @@ Install NumPy, scikit-learn and joblib in the Python environment used by
 `plpython3u`. Run [sklearn_train.py](sklearn_train.py) in that environment,
 outside the UDF, to create `/tmp/vexec-sklearn-v1.joblib` on the database
 server's filesystem. The PostgreSQL operating-system user must be able to
-read the file. For deployment, use a versioned model path in both SQL files.
+read the file. To select another model without changing the UDF, use
+`SET pgvexec.model_path='/models/score-v1.joblib'` in the SQL session, or
+the CLI's `--model FILE`. An unset or empty setting uses the example's
+`/tmp/vexec-sklearn-v1.joblib` default. Each worker caches the selected model
+and reloads it when the path changes. Deploy a new version under a new path.
 Load only trusted joblib artifacts and keep the training and server package
 versions the same. [scikit-learn model persistence](https://scikit-learn.org/stable/model_persistence.html)
 
@@ -495,8 +499,8 @@ psql -v ON_ERROR_STOP=1 -f examples/batch_udf/check_sklearn.sql
 `vexec.batch_value`. Its PL/Python worker receives two SQL arrays as Python
 lists, builds an `n_samples × 2` NumPy matrix and calls `model.predict()` once
 for the rows with both features present. It returns one value per input row,
-with NULL in positions missing either feature. The trained pipeline is loaded
-into the worker's `SD` cache once per backend. The function also works with
+with NULL in positions missing either feature. The selected pipeline is kept
+in the worker's `SD` cache until the model path changes. The function also works with
 `vexec.mode = off`, when the worker receives singleton arrays.
 
 [sklearn_buffers.sql](sklearn_buffers.sql) defines
@@ -534,6 +538,8 @@ The check passed with Python 3.12.10, scikit-learn 1.9.1, NumPy 2.5.4,
 SciPy 1.18.1 and joblib 1.6.0. This verifies the saved pipeline above;
 other estimators and preprocessing steps need their own checks against the
 scalar UDF contract.
+The ML image's checks also passed with Python 3.13.5, scikit-learn 1.4.2,
+NumPy 2.2.4, SciPy 1.15.3 and joblib 1.4.2, with Parquet preloaded.
 
 Each connection has its own model cache. Both examples use
 `PARALLEL RESTRICTED` to run inference in the leader. They run on the CPU;
@@ -541,6 +547,9 @@ Each connection has its own model cache. Both examples use
 `predict()` or a fitted transform whose result for a row is independent of
 the other rows in the batch. Training, `partial_fit()` and batch-dependent
 transforms do not satisfy the scalar UDF contract.
+
+For CSV/Parquet inference from the shell, including a prepared ML Docker
+image and persistent workspaces, see [CLI ML inference](../../cli/pgvexec/README.md#ml-inference-from-files).
 
 ## Table functions
 

@@ -39,7 +39,8 @@ void print_help(FILE *out)
           "Additional options:\n"
           "  --pg-bindir DIR         PostgreSQL binaries (or PGVEXEC_BINDIR)\n"
           "  --extension NAME       Enable an installed extension (repeatable)\n"
-          "  --profile NAME         base, vector, gis or full (repeatable)\n"
+          "  --profile NAME         base, vector, gis, ml or full (repeatable)\n"
+          "  --model FILE           Model artifact; sets pgvexec.model_path\n"
           "  --preload LIB          Preload an installed library (repeatable)\n"
           "  --list-extensions      List available/enabled extensions and integration\n"
           "  --parquet TABLE=PATH    Attach external Parquet without importing it\n"
@@ -77,7 +78,7 @@ typedef struct { char *name; const char *value; } Argument;
 
 static bool takes_value(const char *n)
 {
-    const char *names[] = {"c", "s", "cmd", "init", "separator", "newline", "nullvalue", "insert", "pg-bindir", "parquet", "read-json", "read-jsonl", "read-csv", "read-tsv", "schema", "null", "output-format", "write-parquet", "input-header", "extension", "profile", "preload", NULL};
+    const char *names[] = {"c", "s", "cmd", "init", "separator", "newline", "nullvalue", "insert", "pg-bindir", "parquet", "read-json", "read-jsonl", "read-csv", "read-tsv", "schema", "null", "output-format", "write-parquet", "input-header", "extension", "profile", "preload", "model", NULL};
     for (int i = 0; names[i]; i++) if (!strcmp(n, names[i])) return true;
     return false;
 }
@@ -126,7 +127,8 @@ int main(int argc, char **argv)
             args[count++] = (Argument){name, value};
             if ((!strcmp(name,"extension") && !extension_request(&shell.requested,value)) ||
                 (!strcmp(name,"profile") && !extension_profile(&shell.requested,value)) ||
-                (!strcmp(name,"preload") && !extension_preload(&shell.requested,value))) { result=2; goto done; }
+                (!strcmp(name,"preload") && !extension_preload(&shell.requested,value)) ||
+                (!strcmp(name,"model") && !model_request(&shell.requested,value))) { result=2; goto done; }
             if (!strcmp(name, "pg-bindir")) bindir = value;
             if (!strcmp(name, "init")) init = value;
             if (!strcmp(name, "no-init")) no_init = true;
@@ -159,7 +161,7 @@ int main(int argc, char **argv)
         const char *v = args[i].value;
         if (!strcmp(n, "c") || !strcmp(n, "s") || !strcmp(n, "cmd")) run_text(&shell, v);
         else if (!strcmp(n,"list-extensions")) extensions_list(&shell);
-        else if (!strcmp(n,"extension") || !strcmp(n,"profile") || !strcmp(n,"preload")) { /* Applied before startup. */ }
+        else if (!strcmp(n,"extension") || !strcmp(n,"profile") || !strcmp(n,"preload") || !strcmp(n,"model")) { /* Applied before startup. */ }
         else if (!strcmp(n, "header")) shell.headers = true;
         else if (!strcmp(n, "noheader")) shell.headers = false;
         else if (!strcmp(n, "bail")) shell.bail = true;

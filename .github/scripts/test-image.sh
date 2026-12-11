@@ -62,3 +62,23 @@ if [[ "$extra_extension" == vexec_parquet ]]; then
     --parquet readings=/tmp/pgvexec-ci.parquet -csv -noheader -c 'SELECT sum(value) FROM readings')
   test "$parquet_sum" = 42
 fi
+if [[ "$profile" == ml ]]; then
+  docker exec --user postgres "$container" python3 /opt/pgvexec/examples/sklearn_train.py
+  docker exec --user postgres "$container" pgvexec -no-init /tmp/ml-workspace \
+    --profile ml --model /tmp/vexec-sklearn-v1.joblib -bail \
+    -c '.read /opt/pgvexec/examples/sklearn_buffers.sql'
+  printf '%s\n' 'id,x,y' '1,3,1' '2,,4' '3,5,2' | \
+    docker exec -i --user postgres "$container" pgvexec -no-init /tmp/ml-workspace \
+      --schema 'id integer, x double precision, y double precision' \
+      --read-csv samples=- --write-parquet /tmp/ml-predictions.parquet \
+      -c 'SELECT id, sklearn_predict_buffers(x,y) AS score FROM samples'
+  valid=$(docker exec --user postgres "$container" pgvexec -no-init \
+    --parquet scores=/tmp/ml-predictions.parquet -csv -noheader \
+    -c 'SELECT count(*)=3 AND count(score)=2 AND bool_and((score IS NULL)=(id=2))
+               AND bool_and(abs(score-CASE id WHEN 1 THEN 5 WHEN 3 THEN 8 END)<1e-9)
+        FROM scores')
+  test "$valid" = t
+  "${psql[@]}" -c 'CREATE EXTENSION plpython3u' \
+    -f /opt/pgvexec/examples/sklearn.sql -f /opt/pgvexec/examples/sklearn_buffers.sql \
+    -f /opt/pgvexec/examples/check_sklearn.sql
+fi

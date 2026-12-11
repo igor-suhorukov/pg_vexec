@@ -35,9 +35,11 @@ pgvexec --extension pgvector -csv -c \
 ```
 
 Build with `make cli`; see the CLI guide for installation requirements,
-stdin, persistent workspaces, extension profiles (`vector`, `gis`, `full`)
+stdin, persistent workspaces, extension profiles (`vector`, `gis`, `ml`, `full`)
 and compatibility details. `--list-extensions` shows available and enabled
 extensions, including compatibility with their vexec packs.
+For scikit-learn inference, use `--profile ml --model FILE` with the
+[CLI ML examples](cli/pgvexec/README.md#ml-inference-from-files).
 
 ## Quick start with Docker
 
@@ -49,9 +51,10 @@ Linux on AMD64 and ARM64.
 | `19` | Run analytical queries on ordinary PostgreSQL tables. |
 | `19-parquet` | Also read or write Parquet data on local storage or Amazon S3. |
 | `19-full` | Parquet and CLI profiles with pgvector, PostGIS, pg_trgm, hstore and pgcrypto. |
+| `19-ml` | Parquet, PL/Python, NumPy, SciPy, scikit-learn and joblib for batch inference. |
 
 These tags follow the project's `main` branch. To keep a deployment on a
-specific release, use its Git tag, adding `-parquet` or `-full` for those images.
+specific release, use its Git tag, adding `-parquet`, `-full` or `-ml` for those images.
 
 With Docker installed, run the following in a terminal. Replace the password
 and use `19-parquet` on the first line if you want Parquet support.
@@ -170,8 +173,8 @@ the new library and restarting PostgreSQL. For the complete native CPU/CUDA
 implementation, an in-database PyTorch example, and the batch contract, see
 [Batch UDFs](examples/batch_udf/README.md).
 
-For CPU inference with scikit-learn, the examples load a trained
-`StandardScaler` + `LinearRegression` pipeline once per backend and call
+For CPU inference with scikit-learn, the examples cache a trained
+`StandardScaler` + `LinearRegression` pipeline in each backend and call
 `predict()` on a batch. Both SQL-array and numeric-buffer functions preserve
 NULLs. [scikit-learn examples](examples/batch_udf/README.md#scikit-learn)
 
@@ -267,7 +270,7 @@ list available operations, run `CREATE EXTENSION vexec;` in your database.
 
 - See how the extension works with PostgreSQL and the Apache Cloudberry port in the [architecture overview](doc/vectorized-postgresql-extension.md).
 - Compare query timings across configurations in the [ClickBench and TPC-H measurements](doc/vectorized-postgresql-extension.md#measurements).
-- To build a Docker image yourself, use the [base image Dockerfile](docker/simple/Dockerfile.base), [Parquet image Dockerfile](docker/simple/Dockerfile.execparquet), or [full image Dockerfile](docker/simple/Dockerfile.full).
+- To build a Docker image yourself, use the [base image Dockerfile](docker/simple/Dockerfile.base), [Parquet image Dockerfile](docker/simple/Dockerfile.execparquet), [full image Dockerfile](docker/simple/Dockerfile.full), or [ML image Dockerfile](docker/simple/Dockerfile.ml).
 
 ## License
 

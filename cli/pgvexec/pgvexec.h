@@ -12,7 +12,7 @@
 
 #define PGVEXEC_VERSION "0.1.0"
 typedef struct { char **items; size_t count; } Names;
-typedef struct { Names sql, preload; } Extensions;
+typedef struct { Names sql, preload; char *model; } Extensions;
 typedef struct {
     char *data, *work, *root, *bindir;
     int lockfd;
@@ -43,6 +43,7 @@ bool runtime_close(Runtime *r);
 bool extension_request(Extensions *e, const char *name);
 bool extension_preload(Extensions *e, const char *name);
 bool extension_profile(Extensions *e, const char *profile);
+bool model_request(Extensions *e, const char *path);
 void extensions_free(Extensions *e);
 bool extensions_prepare(Runtime *r, const Extensions *requested, char **preload);
 bool extensions_activate(Runtime *r, bool readonly);

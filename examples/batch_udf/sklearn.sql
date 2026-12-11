@@ -7,8 +7,11 @@ LANGUAGE plpython3u STABLE PARALLEL RESTRICTED AS $python$
 import joblib
 import numpy as np
 
-if "model" not in SD:
-    SD["model"] = joblib.load("/tmp/vexec-sklearn-v1.joblib")
+path = plpy.execute("SELECT coalesce(nullif(current_setting('pgvexec.model_path', true), ''), "
+                    "'/tmp/vexec-sklearn-v1.joblib') AS path")[0]["path"]
+if SD.get("model_path") != path:
+    SD["model"] = joblib.load(path)
+    SD["model_path"] = path
 
 # Keep missing features out of the estimator and preserve their result slots.
 rows = [i for i in range(len(xs)) if xs[i] is not None and ys[i] is not None]

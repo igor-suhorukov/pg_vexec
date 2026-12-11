@@ -6,6 +6,8 @@
 #include "nodes/parsenodes.h"
 #include "port/pg_bswap.h"
 #include "catalog/pg_type_d.h"
+#include "catalog/pg_proc_d.h"
+#include "catalog/objectaccess.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "varatt.h"
@@ -16,6 +18,41 @@
 
 PG_FUNCTION_INFO_V1(vexec_test_vector_tag);
 PG_FUNCTION_INFO_V1(vexec_test_vector_roll);
+PG_FUNCTION_INFO_V1(vexec_test_vector_access_hook);
+
+static object_access_hook_type previous_vector_access_hook;
+static Oid denied_vector_function;
+
+static void
+vector_access_hook(ObjectAccessType access, Oid classid, Oid objectid, int subid, void *arg)
+{
+	if (previous_vector_access_hook)
+		previous_vector_access_hook(access, classid, objectid, subid, arg);
+	if (access == OAT_FUNCTION_EXECUTE && classid == ProcedureRelationId && objectid == denied_vector_function)
+		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE), errmsg("vector fixture function access denied")));
+}
+
+/* OID zero installs a transparent hook; NULL restores the previous hook. */
+Datum
+vexec_test_vector_access_hook(PG_FUNCTION_ARGS)
+{
+	if (PG_ARGISNULL(0))
+	{
+		if (object_access_hook == vector_access_hook)
+			object_access_hook = previous_vector_access_hook;
+		denied_vector_function = InvalidOid;
+	}
+	else
+	{
+		if (object_access_hook != vector_access_hook)
+		{
+			previous_vector_access_hook = object_access_hook;
+			object_access_hook = vector_access_hook;
+		}
+		denied_vector_function = PG_GETARG_OID(0);
+	}
+	PG_RETURN_VOID();
+}
 
 Datum
 vexec_test_vector_tag(PG_FUNCTION_ARGS)

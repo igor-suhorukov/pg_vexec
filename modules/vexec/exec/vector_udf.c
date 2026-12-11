@@ -25,7 +25,7 @@ vexec_vector_function(PG_FUNCTION_ARGS)
 }
 
 static void *
-companion(Oid fn, char kind, bool table, const char *suffix)
+companion(Oid fn, char kind, bool table, const char *suffix, bool scalar_expr)
 {
 	HeapTuple	tuple;
 	Form_pg_proc proc;
@@ -34,7 +34,11 @@ companion(Oid fn, char kind, bool table, const char *suffix)
 	char	   *library;
 	char	   *symbol;
 
-	if (fn < FirstNormalObjectId || object_access_hook)
+	/* vexec_compile_top initializes the original scalar FuncExpr through
+	 * ExecInitExpr/Qual, including ACL and object-access checks, before binding.
+	 * A relation hook (such as Parquet's) must not disable that scalar kernel.
+	 * Other callback roles retain the conservative object-hook fallback. */
+	if (fn < FirstNormalObjectId || (object_access_hook && !scalar_expr))
 		return NULL;
 	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
 	if (!HeapTupleIsValid(tuple))
@@ -68,15 +72,15 @@ companion(Oid fn, char kind, bool table, const char *suffix)
 const VexecTableOps *
 vexec_table_bind(Oid fn)
 {
-	const VexecTableOps *(*describe)(void) = (const VexecTableOps *(*)(void)) companion(fn, PROKIND_FUNCTION, true, "vexec_table_v1");
+	const VexecTableOps *(*describe)(void) = (const VexecTableOps *(*)(void)) companion(fn, PROKIND_FUNCTION, true, "vexec_table_v1", false);
 
 	return describe ? describe() : NULL;
 }
 
 static const VexecVectorKernels *
-bind_columns(Oid fn, bool arrow, const char *suffix)
+bind_columns(Oid fn, bool arrow, const char *suffix, bool scalar_expr)
 {
-	const VexecVectorOps *(*describe)(void) = (const VexecVectorOps *(*)(void)) companion(fn, PROKIND_FUNCTION, false, suffix);
+	const VexecVectorOps *(*describe)(void) = (const VexecVectorOps *(*)(void)) companion(fn, PROKIND_FUNCTION, false, suffix, scalar_expr);
 	const VexecVectorOps *ops;
 
 	if (!describe)
@@ -91,27 +95,27 @@ bind_columns(Oid fn, bool arrow, const char *suffix)
 }
 
 const VexecVectorKernels *
-vexec_vector_bind(Oid fn, bool arrow)
+vexec_vector_bind(Oid fn, bool arrow, bool scalar_expr)
 {
-	return bind_columns(fn, arrow, "vexec_v1");
+	return bind_columns(fn, arrow, "vexec_v1", scalar_expr);
 }
 
 const VexecVectorKernels *
 vexec_combine_bind(Oid fn, bool arrow)
 {
-	return bind_columns(fn, arrow, "vexec_combine_v1");
+	return bind_columns(fn, arrow, "vexec_combine_v1", false);
 }
 
 const VexecVectorKernels *
 vexec_deserial_bind(Oid fn, bool arrow)
 {
-	return bind_columns(fn, arrow, "vexec_deserial_v1");
+	return bind_columns(fn, arrow, "vexec_deserial_v1", false);
 }
 
 const VexecWindowStreamOps *
 vexec_window_stream_bind(Oid fn)
 {
-	const VexecWindowStreamOps *(*describe)(void) = companion(fn, PROKIND_WINDOW, false, "vexec_window_v1");
+	const VexecWindowStreamOps *(*describe)(void) = companion(fn, PROKIND_WINDOW, false, "vexec_window_v1", false);
 	const VexecWindowStreamOps *ops = describe ? describe() : NULL;
 
 	return ops && ops->state_size && ops->postgres && ops->arrow ? ops : NULL;
@@ -121,7 +125,7 @@ VexecFinalKernel
 vexec_state_output_bind(Oid fn, bool arrow, bool serialize)
 {
 	const VexecFinalOps *(*describe)(void) = companion(fn, PROKIND_FUNCTION, false,
-		serialize ? "vexec_serial_v1" : "vexec_final_v1");
+		serialize ? "vexec_serial_v1" : "vexec_final_v1", false);
 	const VexecFinalOps *ops = describe ? describe() : NULL;
 
 	return ops ? (arrow ? ops->arrow : ops->postgres) : NULL;

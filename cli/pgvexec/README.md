@@ -105,7 +105,8 @@ the workspace's saved selections:
 | `base` | None | None |
 | `vector` | `vector`, `vexec_pgvector` | `vexec_pgvector` |
 | `gis` | `postgis`, `vexec_postgis` | `vexec_postgis` |
-| `full` | Both profiles, `pg_trgm`, `hstore`, `pgcrypto` | Both packs |
+| `ml` | `plpython3u` | None |
+| `full` | `vector` and `gis` profiles, `pg_trgm`, `hstore`, `pgcrypto` | Both packs |
 
 Every profile includes `vexec` and `vexec_parquet`. Selecting `pgvector` or
 `vector` automatically selects `vexec_pgvector`; selecting `postgis`
@@ -114,6 +115,9 @@ Other extensions use `CREATE EXTENSION ... CASCADE` to install their declared
 SQL dependencies. The CLI never downloads binaries or upgrades existing
 extension versions during a query. Missing control files or preload
 libraries fail before `initdb`/PostgreSQL startup and before reading stdin.
+The `ml` profile enables PL/Python; its Python packages are supplied by the
+ML image or installed separately in the server's Python environment. Combine
+`--profile full --profile ml` to enable both sets.
 
 For an extension that requires its own `shared_preload_libraries` entry, add
 `--preload LIBRARY`, for example `--preload auto_explain`. This option is also
@@ -173,6 +177,90 @@ pgvexec_full -csv -c "SELECT '[1,2]'::vector"
 This function reads files from the current directory and writes results to
 stdout. For persistent workspaces or file exports, provide a writable mount
 with permissions for the image's `postgres` user.
+
+## ML inference from files
+
+Use `--profile ml` to enable PL/Python and `--model FILE` to select a trained
+model. The model option resolves a readable regular file to an absolute path
+and sets `pgvexec.model_path` before init scripts, imports and commands,
+regardless of where the flag appears. UDFs read this setting to load the
+artifact and expose predictions through their SQL signatures.
+
+The [scikit-learn examples](../../examples/batch_udf/README.md#scikit-learn)
+load a saved `StandardScaler` + `LinearRegression` pipeline and cache it in
+PL/Python's `SD`. Prepare the model in the server's Python environment, then
+run this from the repository root:
+
+```sh
+python3 examples/batch_udf/sklearn_train.py ./score-v1.joblib
+pgvexec --profile ml --model ./score-v1.joblib -bail \
+  -cmd '.read examples/batch_udf/sklearn_buffers.sql' \
+  --parquet samples=features.parquet --write-parquet predictions.parquet \
+  -c 'SELECT id, sklearn_predict_buffers(x::double precision,y::double precision) AS score
+      FROM samples'
+```
+
+SQL prepares the features and the worker invokes `predict()` once per batch
+with valid features. Missing features produce NULL predictions. Use `-csv`
+or `-json` for text output, or `--read-csv samples=-` to read piped CSV. The
+CLI's `-batch` flag controls prompts; vector batch size is set with SQL
+`SET vexec.batch_rows=1024` (supported limits: 1024, 2048 and 4096).
+
+For a persistent workspace, install the UDF once. The extension selection
+and model path are restored on later invocations:
+
+```sh
+pgvexec ./ml-workspace --profile ml --model ./score-v1.joblib -bail \
+  -c '.read examples/batch_udf/sklearn_buffers.sql'
+pgvexec ./ml-workspace --parquet samples=features.parquet -csv \
+  -c 'SELECT id, sklearn_predict_buffers(x::double precision,y::double precision) AS score
+      FROM samples'
+```
+
+`--model` overrides the saved path and saves the new selection after setup
+succeeds. With `-readonly`, the override applies to the invocation without
+rewriting the workspace configuration. `.open` restores the target's saved
+model; an explicit `--model` follows each `.open`. Older version-1 workspace
+configurations remain readable and are saved as version 2 on a writable open.
+The model file remains external to the workspace. If it is removed, select
+an existing file with `--model` to open that workspace again.
+
+Each CLI invocation starts a new PostgreSQL process and loads its own model
+cache. Process many files together with a Parquet glob or run several SQL
+commands in one invocation to reuse that cache. Within a session,
+`SET pgvexec.model_path='/models/score-v2.joblib'` changes the example's model
+on its next call. Deploy a new artifact under a new path to refresh the
+cache. Load trusted joblib artifacts built with the same package versions.
+
+### ML Docker image
+
+Build the [ML image](../../docker/simple/Dockerfile.ml) on the matching
+Parquet image. It includes PL/Python, Debian's NumPy, SciPy, scikit-learn and
+joblib packages, plus the SQL and training examples in `/opt/pgvexec/examples`.
+The build prints their versions. Training in this image keeps them consistent
+with inference. BLAS/OpenMP use one thread by default; override
+`OPENBLAS_NUM_THREADS` and `OMP_NUM_THREADS` when appropriate.
+
+```sh
+docker build -f docker/simple/Dockerfile.ml -t pg_vexec:19-ml .
+
+# Train as the host user so the resulting file belongs to that user.
+docker run --rm --user "$(id -u):$(id -g)" --entrypoint python3 \
+  -v "$PWD:/work" -w /work pg_vexec:19-ml \
+  /opt/pgvexec/examples/sklearn_train.py /work/score-v1.joblib
+
+# Export on stdout, letting the host shell create the output file.
+docker run --rm --user postgres --entrypoint pgvexec \
+  -v "$PWD:/work:ro" -w /work pg_vexec:19-ml \
+  --profile ml --model /work/score-v1.joblib -bail \
+  -cmd '.read /opt/pgvexec/examples/sklearn_buffers.sql' \
+  --parquet samples=features.parquet --write-parquet - \
+  -c 'SELECT id, sklearn_predict_buffers(x::double precision,y::double precision) AS score
+      FROM samples' > predictions.parquet
+```
+
+The `postgres` user must be able to read the mounted directory, input files
+and model. Use the same image digest for training and inference.
 
 ## Temporary and persistent workspaces
 
@@ -240,6 +328,7 @@ argument is SQL to execute and exit.
 | `-readonly` | Default SQL transactions to read-only |
 | `-help`, `-version` | Print help/version without starting PostgreSQL |
 | `--pg-bindir DIR` | PostgreSQL executable directory |
+| `--model FILE` | Set the model artifact path before startup SQL; saved with persistent workspaces |
 | `--parquet TABLE=PATH` | Attach an external Parquet source as a temporary table |
 | `--read-json TABLE=PATH` | Read a JSON object or array of objects into an inferred temporary table |
 | `--read-jsonl TABLE=PATH` | Read JSONL/NDJSON objects into an inferred temporary table |

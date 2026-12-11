@@ -144,7 +144,7 @@ bind_transition(Aggref *agg, AggSplit split, Oid sfunc, Oid state, VexecAggTrans
 		return false;
 	if (sfunc < FirstNormalObjectId || !vexec_kernel_permitted(sfunc))
 		return false;
-	vector = vexec_vector_bind(sfunc, vexec_layout_config().format == VEXEC_FORMAT_ARROW);
+	vector = vexec_vector_bind(sfunc, vexec_layout_config().format == VEXEC_FORMAT_ARROW, false);
 	if (vector && vector->transition)
 	{
 		if (t)
