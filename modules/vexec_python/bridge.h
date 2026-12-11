@@ -6,7 +6,7 @@
 
 typedef enum PythonRole
 {
-	PY_SCALAR, PY_TRANSITION, PY_FINAL, PY_WINDOW, PY_TABLE
+	PY_SCALAR, PY_TRANSITION, PY_GROUPED, PY_FINAL, PY_WINDOW, PY_TABLE
 } PythonRole;
 
 /* Lazily initialized by the PL/Python transform with the GIL held. */
@@ -26,6 +26,7 @@ typedef struct BorrowedCall
 	VexecVectorOutput *outputs;			/* table destinations in SQL order */
 	int noutputs, capacity;
 	const VexecFinalBatch *final;
+	const VexecVectorGroups *groups;
 	struct varlena **varlena_states;
 	PythonState *state;
 	const char *mode;

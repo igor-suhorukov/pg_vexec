@@ -780,3 +780,18 @@ are reported by the combining stage. A normal Gather or partition exchange
 can copy the serialized bytes between PostgreSQL processes. The direct
 interface removes packing into SQL arrays and unpacking callback results at
 the UDF boundary. [C implementations used by the regression test](../../modules/vexec_test/vector_test.c)
+
+### Updating several groups in one PL/Python call
+
+Declare a numeric transition with its normal SQL signature using
+`'$libdir/vexec_python', 'vexec_python_grouped_transition'` and
+`SUPPORT vexec.vector_function`. Its same-name PL/Python overload takes
+`(b vexec.batch_view) RETURNS void` with the batch view transform. For selected
+ordinal `i`, group `g = b['group_ids'][i]` (zero when the field is None)
+owns `b['states']['values'][g]` and `b['states']['nulls'][g]`. Both state
+views are writable, with one slot per participating group. Read input
+columns in selection order and set the NULL flag when updating a state.
+The state type must be a supported pass-by-value numeric type. PostgreSQL
+applies STRICT and seeds a strict state without an initial value before the
+batch call. Ordinary plans call the same worker with a single input and
+group. Keep borrowed arrays and group-state views within the call.

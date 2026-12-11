@@ -21,6 +21,7 @@ PG_FUNCTION_INFO_V1(batch_view_in);
 PG_FUNCTION_INFO_V1(batch_view_out);
 PG_FUNCTION_INFO_V1(vexec_python_scalar);
 PG_FUNCTION_INFO_V1(vexec_python_transition);
+PG_FUNCTION_INFO_V1(vexec_python_grouped_transition);
 
 static const BorrowedCall *current_call;
 static uint32 generation;
@@ -82,7 +83,7 @@ vexec_python_bind(Oid wrapper, PythonRole role, FmgrInfo *info)
 	if (!HeapTupleIsValid(decl) || !OidIsValid(view))
 		elog(ERROR, "missing vexec_python declaration");
 	proc = (Form_pg_proc) GETSTRUCT(decl);
-	if (role == PY_TRANSITION && (proc->pronargs < 2 || proc->proargtypes.values[0] != proc->prorettype ||
+	if ((role == PY_TRANSITION || role == PY_GROUPED) && (proc->pronargs < 2 || proc->proargtypes.values[0] != proc->prorettype ||
 					  get_typtype(proc->prorettype) == TYPTYPE_PSEUDO))
 		ereport(ERROR, (errcode(ERRCODE_INVALID_FUNCTION_DEFINITION),
 						errmsg("transition requires a concrete state type matching its result")));
@@ -247,6 +248,40 @@ transition(const VexecVectorBatch *batch, VexecVectorGroups *groups)
 	return true;
 }
 
+/* Python borrows one group index per selected row and the live group-state
+ * handles. Numeric Datums are written through their typed, strided fields. */
+static bool
+grouped_transition(const VexecVectorBatch *batch, VexecVectorGroups *groups)
+{
+	Oid type = get_func_rettype(batch->function);
+	int width = vexec_python_width(type);
+	FmgrInfo worker;
+	VexecFinalBatch states = {.state_type = type, .states = groups->states, .nrows = groups->count};
+	BorrowedCall call = {.batch = batch, .final = &states, .groups = groups};
+
+	if (!get_typbyval(type))
+		elog(ERROR, "grouped Python transition requires a by-value numeric state");
+	if (!vexec_python_inputs(batch))
+		return false;
+	vexec_python_bind(batch->function, PY_GROUPED, &worker);
+	vexec_python_invoke(&worker, &call, NULL, 0);
+	for (int g = 0; g < groups->count; g++)
+	{
+		NullableDatum *s = &groups->states[g];
+		char *value = (char *) &s->value;
+
+#ifdef WORDS_BIGENDIAN
+		value += sizeof(Datum) - width;
+#endif
+		s->value = s->isnull ? (Datum) 0 : fetch_att(value, true, width);
+	}
+	return true;
+}
+
+static const VexecVectorOps grouped_ops = {VEXEC_VECTOR_ABI_V1, sizeof(VexecVectorOps),
+	{NULL, grouped_transition, 0}, {NULL, grouped_transition, 0}};
+VEXEC_VECTOR_FUNCTION(vexec_python_grouped_transition, grouped_ops)
+
 static const VexecVectorOps scalar_ops = {VEXEC_VECTOR_ABI_V1, sizeof(VexecVectorOps),
 	{scalar, NULL, 0}, {scalar, NULL, 0}};
 static const VexecVectorOps transition_ops = {VEXEC_VECTOR_ABI_V1, sizeof(VexecVectorOps),
@@ -255,7 +290,7 @@ VEXEC_VECTOR_FUNCTION(vexec_python_scalar, scalar_ops)
 VEXEC_VECTOR_FUNCTION(vexec_python_transition, transition_ops)
 
 static Datum
-singleton(FunctionCallInfo fcinfo, bool aggregate)
+singleton(FunctionCallInfo fcinfo, PythonRole role)
 {
 	VexecVectorBatch batch = {0};
 	VexecVectorOutput out = {0};
@@ -263,7 +298,7 @@ singleton(FunctionCallInfo fcinfo, bool aggregate)
 	uint64 *values = palloc0_array(uint64, PG_NARGS());
 	uint64 bits = 0, missing = 0, valid = 1, answer = 0;
 	Oid *types;
-	int nargs, first = aggregate ? 1 : 0;
+	int nargs, first = role == PY_SCALAR ? 0 : 1;
 	Oid result = get_func_signature(fcinfo->flinfo->fn_oid, &types, &nargs);
 	FmgrInfo info;
 
@@ -294,8 +329,20 @@ singleton(FunctionCallInfo fcinfo, bool aggregate)
 				memcpy(&values[i], PG_GETARG_POINTER(i), width);
 		}
 	}
-	vexec_python_bind(batch.function, aggregate ? PY_TRANSITION : PY_SCALAR, &info);
-	if (aggregate)
+	if (role == PY_GROUPED)
+	{
+		NullableDatum state;
+		VexecVectorGroups groups = {.count = 1, .states = &state};
+		if (nargs < 2)
+			elog(ERROR, "grouped transition requires state and input");
+		state = fcinfo->args[0];
+		if (!grouped_transition(&batch, &groups))
+			elog(ERROR, "unsupported grouped transition inputs");
+		fcinfo->isnull = state.isnull;
+		return state.value;
+	}
+	vexec_python_bind(batch.function, role, &info);
+	if (role == PY_TRANSITION)
 	{
 		NullableDatum state = invoke(&info, &batch, NULL, &fcinfo->args[0]);
 
@@ -310,13 +357,13 @@ singleton(FunctionCallInfo fcinfo, bool aggregate)
 Datum
 vexec_python_scalar(PG_FUNCTION_ARGS)
 {
-	return singleton(fcinfo, false);
+	return singleton(fcinfo, PY_SCALAR);
 }
 
 Datum
 vexec_python_transition(PG_FUNCTION_ARGS)
 {
-	return singleton(fcinfo, true);
+	return singleton(fcinfo, PY_TRANSITION);
 }
 
 void
@@ -347,4 +394,10 @@ vexec_python_result(FunctionCallInfo fcinfo, const VexecVectorOutput *out)
 	if (!get_typbyval(out->type))
 		return datumCopy(PointerGetDatum(out->values), false, out->width);
 	return fetch_att(out->values, true, out->width);
+}
+
+Datum
+vexec_python_grouped_transition(PG_FUNCTION_ARGS)
+{
+	return singleton(fcinfo, PY_GROUPED);
 }

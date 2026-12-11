@@ -127,11 +127,11 @@ state_dict(PythonState *state)
  * Slicing a typed memoryview changes its stride and keeps the underlying
  * memory borrowed. The other field and the padding are outside the slice. */
 static PyObject *
-state_field(const char *field, int nrows, int width, const char *fmt)
+state_field(const char *field, int nrows, int width, const char *fmt, bool writable)
 {
 	Size stride = sizeof(NullableDatum);
 	Size bytes = nrows ? (Size) (nrows - 1) * stride + width : 0;
-	PyObject *raw = view(field, bytes, fmt, false);
+	PyObject *raw = view(field, bytes, fmt, writable);
 	PyObject *step = PyLong_FromSize_t(stride / width);
 	PyObject *slice = step ? PySlice_New(NULL, NULL, step) : NULL;
 	PyObject *result = raw && slice ? PyObject_GetItem(raw, slice) : NULL;
@@ -180,7 +180,7 @@ state_values(const BorrowedCall *call)
 #ifdef WORDS_BIGENDIAN
 	values += sizeof(Datum) - width;
 #endif
-	return state_field(values, f->nrows, width, format(f->state_type));
+	return state_field(values, f->nrows, width, format(f->state_type), call->groups != NULL);
 }
 
 static PyObject *
@@ -191,7 +191,7 @@ state_column(const BorrowedCall *call)
 
 	if (dict && (!put(dict, "values", state_values(call)) ||
 				 !put(dict, "nulls", state_field((const char *) &f->states[0].isnull,
-												 f->nrows, sizeof(bool), "?"))))
+												 f->nrows, sizeof(bool), "?", call->groups != NULL))))
 		Py_CLEAR(dict);
 	return dict;
 }
@@ -250,6 +250,8 @@ batch_view_to_python(PG_FUNCTION_ARGS)
 		 PyDict_SetItemString(dict, "output", Py_None) < 0) ||
 		(call->outputs && !put(dict, "outputs", output_columns(call))) ||
 		(call->final && !put(dict, "states", state_column(call))) ||
+		(call->groups && !put(dict, "group_ids", view(call->groups->ids,
+													(Size) b->count * sizeof(int), "i", false))) ||
 		(call->state && !put(dict, "state", state_dict(call->state))) ||
 		(call->mode && (!put(dict, "mode", PyUnicode_FromString(call->mode)) ||
 						!put(dict, "position", PyLong_FromLongLong(call->position)))) ||

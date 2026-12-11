@@ -36,6 +36,27 @@ LANGUAGE C STRICT IMMUTABLE SUPPORT vexec.vector_function;
 CREATE FUNCTION size_of_state(bytea) RETURNS int AS '$libdir/vexec_python','vexec_python_final'
 LANGUAGE C STRICT IMMUTABLE SUPPORT vexec.vector_function;
 CREATE AGGREGATE first_size(text) (SFUNC=keep,STYPE=text,FINALFUNC=size_of_state);
+CREATE FUNCTION grouped(b vexec.batch_view) RETURNS void LANGUAGE plpython3u IMMUTABLE
+TRANSFORM FOR TYPE vexec.batch_view AS $$
+a, = b['inputs']
+values, nulls = b['states']['values'], b['states']['nulls']
+ids = b['group_ids']
+if ids is not None:
+    GD['grouped_multiple'] = True
+rows = b['rows'] if b['rows'] is not None else range(b['first'],b['first']+b['count'])
+for i,r in enumerate(rows):
+    g = ids[i] if ids is not None else 0
+    j = r if a['slots'] is None else a['slots'][i]
+    if j >= 0 and (a['validity'] is None or a['validity'][j//64] >> (j%64) & 1):
+        values[g] = (0 if nulls[g] else values[g]) - a['values'][j*a['stride']]
+        nulls[g] = False
+$$;
+CREATE FUNCTION grouped(int,int) RETURNS int AS '$libdir/vexec_python','vexec_python_grouped_transition'
+LANGUAGE C IMMUTABLE SUPPORT vexec.vector_function;
+CREATE AGGREGATE negative_sum(int) (SFUNC=grouped,STYPE=int);
+CREATE FUNCTION saw_groups() RETURNS bool LANGUAGE plpython3u AS $$
+return GD.get('grouped_multiple',False)
+$$;
 CREATE FUNCTION frame_sum(b vexec.batch_view) RETURNS void LANGUAGE plpython3u IMMUTABLE
 TRANSFORM FOR TYPE vexec.batch_view AS $$
 a, = b['inputs']
@@ -118,6 +139,11 @@ BEGIN
   PERFORM set_config('vexec.mode',mode,true);
   FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
    PERFORM set_config('vexec.batch_format',fmt,true);
+   EXECUTE 'CREATE TEMP TABLE grouped_result AS SELECT k,negative_sum(x) v FROM samples GROUP BY k';
+   IF EXISTS (SELECT FROM grouped_result JOIN (SELECT k,-sum(x) ref FROM samples GROUP BY k) s USING(k)
+              WHERE v IS DISTINCT FROM ref) OR (mode='force' AND NOT saw_groups())
+     THEN RAISE EXCEPTION 'incorrect grouped Python transition for % %',mode,fmt; END IF;
+   DROP TABLE grouped_result;
    q := 'SELECT k,doubled(x) v FROM samples GROUP BY k';
    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) '||q INTO p;
    IF mode='force' AND coalesce((p->0->'Plan'->>'Vector FINALFUNC Calls')::int,0)=0
