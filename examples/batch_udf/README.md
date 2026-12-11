@@ -644,9 +644,11 @@ on the worker. The same worker can process one row in ordinary SQL execution.
 
 The Python argument is a dictionary. Its numeric values and bitmaps are
 typed, native-endian `memoryview` objects over executor memory in either
-layout. Supported column types are `smallint`, `integer`, `bigint`, `real`
-and `double precision`. An aggregate worker receives the ordinary PL/Python
-representation of its SQL state and a selection belonging to one group.
+layout. The numeric column types are `smallint`, `integer`, `bigint`,
+`real` and `double precision`. Aggregate transitions also accept SQL `text`
+input columns. With `vexec_python_transition`, the worker receives the
+ordinary PL/Python representation of its SQL state and the selected rows
+of one group.
 
 | Field | How to use it |
 | --- | --- |
@@ -798,6 +800,52 @@ through tuple slots by the frame path. `Frame Gather Bytes` counts value
 buffers assembled for encoding. `Frame Bytes Written` counts encoded
 frames before the partition store adds its record header. These counters
 describe the reporting participant. [C implementations used by the regression test](../../modules/vexec_test/vector_test.c)
+
+### Reading a text column in a PL/Python aggregate
+
+Both `vexec_python_transition` and `vexec_python_grouped_transition` accept
+`text` inputs in `vexec.batch_view` and `vexec.raw_batch_view`. Call
+`col['text_at'](i)` with the selected ordinal, from zero to `b['count'] - 1`.
+The accessor applies the batch selection, join indices, dictionary codes,
+and NULL bitmap. It returns `None` for SQL NULL and a read-only byte
+`memoryview` for a value, including a zero-length view for an empty string.
+For example, this aggregate sums byte lengths in the server encoding.
+
+```sql
+CREATE FUNCTION add_octets(s bigint, b vexec.batch_view) RETURNS bigint
+LANGUAGE plpython3u IMMUTABLE TRANSFORM FOR TYPE vexec.batch_view AS $$
+text_at = b['inputs'][0]['text_at']
+total = s
+for i in range(b['count']):
+    value = text_at(i)
+    if value is not None:
+        total += len(value)
+return total
+$$;
+
+CREATE FUNCTION add_octets(bigint, text) RETURNS bigint
+AS '$libdir/vexec_python', 'vexec_python_transition'
+LANGUAGE C IMMUTABLE SUPPORT vexec.vector_function;
+
+CREATE AGGREGATE total_octets(text)
+  (SFUNC = add_octets, STYPE = bigint, INITCOND = '0');
+```
+
+`col['layout']` identifies the physical representation as `datum`, `view`
+or `offsets`. The accessor borrows the individual value's bytes directly.
+PostgreSQL fetches or decompresses selected toasted Datums when necessary.
+Decoding into a Python `str` is optional and allocates a string. Retaining
+the accessor, the returned memoryview, or a derived view after the worker
+returns is an error.
+
+A `raw_batch_view` worker can call `col['text_buffers']()` once to borrow
+the entire physical Arrow column. For `offsets` it returns
+`(offsets, data)` with native int32 byte offsets and one byte buffer.
+Value slot `j` is the slice `data[offsets[j]:offsets[j + 1]]`. For
+`view` it returns `(records, *data_buffers)` with the 16-byte Arrow
+StringView records, including their inline values. For `datum` it returns
+`None`. Apply the selection, `row_validity`, and any join or dictionary
+indices before reading a slot from these read-only buffers.
 
 ### Updating several groups in one PL/Python call
 

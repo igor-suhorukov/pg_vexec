@@ -101,29 +101,153 @@ normalized_slots(const VexecVectorBatch *b, const VexecVectorInput *arg)
 	return slots;
 }
 
-static PyObject *
-resolve_slots(PyObject *self, PyObject *unused)
+static const VexecVectorBatch *
+active_batch(PyObject *key, int *index)
 {
 	unsigned long long token;
-	int index;
 	const BorrowedCall *call;
 
-	if (!PyArg_ParseTuple(self, "Ki", &token, &index))
+	if (!PyArg_ParseTuple(key, "Ki", &token, index))
 		return NULL;
 	call = vexec_python_active(token);
 	if (!call)
-		return PyErr_Format(PyExc_RuntimeError, "batch view is outside its originating call");
-	return normalized_slots(call->batch, &call->batch->args[index]);
+	{
+		PyErr_SetString(PyExc_RuntimeError, "batch view is outside its originating call");
+		return NULL;
+	}
+	return call->batch;
+}
+
+static PyObject *
+resolve_slots(PyObject *key, PyObject *unused)
+{
+	int index;
+	const VexecVectorBatch *b = active_batch(key, &index);
+
+	return b ? normalized_slots(b, &b->args[index]) : NULL;
+}
+
+/* A selected ordinal works for group subsets as well as joined, constant
+ * and dictionary inputs. No array of Python strings or per-row views is
+ * constructed. All returned views share storage with the active call. */
+static PyObject *
+text_at(PyObject *key, PyObject *ordinal)
+{
+	Py_ssize_t i = PyNumber_AsSsize_t(ordinal, PyExc_IndexError);
+	int index, slot, size;
+	const VexecVectorBatch *b;
+	const VexecVectorInput *arg;
+	const VexecColumn *c;
+	const char *data;
+
+	if (i == -1 && PyErr_Occurred())
+		return NULL;
+	b = active_batch(key, &index);
+	if (!b)
+		return NULL;
+	if (i < 0 || i >= b->count)
+		return PyErr_Format(PyExc_IndexError, "text_at index outside the selected rows");
+	arg = &b->args[index];
+	slot = vexec_vector_slot(arg, vexec_vector_row(b, (int) i));
+	if (slot < 0)
+		Py_RETURN_NONE;
+	c = vexec_vector_values(arg);
+	switch (c->layout)
+	{
+		case VEXEC_DATUM:
+			{
+				const struct varlena *v = (const struct varlena *)
+					DatumGetPointer(((const Datum *) c->values)[slot]);
+
+				data = VARDATA_ANY(v);
+				size = VARSIZE_ANY_EXHDR(v);
+				break;
+			}
+		case VEXEC_OFFSETS:
+			{
+				const int32 *offsets = c->values;
+
+				size = offsets[slot + 1] - offsets[slot];
+				data = size ? (const char *) c->buffers[0] + offsets[slot] : "";
+				break;
+			}
+		case VEXEC_VIEW:
+			{
+				const VexecVectorView *v = &((const VexecVectorView *) c->values)[slot];
+
+				size = v->inlined.size;
+				data = size <= (int) sizeof(v->inlined.data) ? v->inlined.data :
+					(const char *) c->buffers[v->ref.buffer_index] + v->ref.offset;
+				break;
+			}
+		default:
+			return PyErr_Format(PyExc_RuntimeError, "unsupported text input layout");
+	}
+	return PyMemoryView_FromMemory((char *) data, size, PyBUF_READ);
+}
+
+/* Physical Arrow indices address the dictionary entries for a dictionary
+ * and the sole value for a constant. Expose the buffers only on demand. */
+static PyObject *
+text_buffers(PyObject *key, PyObject *unused)
+{
+	int index, n, payloads;
+	const VexecVectorBatch *b = active_batch(key, &index);
+	const VexecVectorInput *arg;
+	const VexecColumn *c;
+	PyObject *result, *metadata;
+
+	if (!b)
+		return NULL;
+	arg = &b->args[index];
+	c = vexec_vector_values(arg);
+	if (c->layout == VEXEC_DATUM)
+		Py_RETURN_NONE;
+	n = vexec_python_value_count(arg);
+	payloads = c->layout == VEXEC_OFFSETS ? 1 : c->nbuffers;
+	result = PyTuple_New(1 + payloads);
+	if (!result)
+		return NULL;
+	if (c->layout == VEXEC_OFFSETS)
+		metadata = view(c->values, ((Size) n + 1) * sizeof(int32), "i", false);
+	else
+		metadata = view(c->values, (Size) n * sizeof(VexecVectorView), "B", false);
+	if (!metadata)
+	{
+		Py_DECREF(result);
+		return NULL;
+	}
+	PyTuple_SET_ITEM(result, 0, metadata);
+	for (int j = 0; j < payloads; j++)
+	{
+		int64 bytes = c->layout == VEXEC_OFFSETS ? ((const int32 *) c->values)[n] : c->buffer_sizes[j];
+		PyObject *data = PyMemoryView_FromMemory(bytes ? (char *) c->buffers[j] : "",
+												bytes, PyBUF_READ);
+
+		if (!data)
+		{
+			Py_DECREF(result);
+			return NULL;
+		}
+		PyTuple_SET_ITEM(result, j + 1, data);
+	}
+	return result;
 }
 
 static PyMethodDef resolve_method = {"resolve_slots", resolve_slots, METH_NOARGS,
 	"Resolve selected logical rows to value slots for this invocation."};
 
+static PyMethodDef text_method = {"text_at", text_at, METH_O,
+	"Borrow the bytes at a selected ordinal, or None for SQL NULL."};
+
+static PyMethodDef buffers_method = {"text_buffers", text_buffers, METH_NOARGS,
+	"Borrow physical Arrow text buffers for this invocation, or None for PostgreSQL Datums."};
+
 static PyObject *
-slot_resolver(const BorrowedCall *call, int index)
+column_method(const BorrowedCall *call, int index, PyMethodDef *definition)
 {
 	PyObject *key = Py_BuildValue("(Ki)", (unsigned long long) call->token, index);
-	PyObject *method = key ? PyCFunction_New(&resolve_method, key) : NULL;
+	PyObject *method = key ? PyCFunction_New(definition, key) : NULL;
 
 	Py_XDECREF(key);
 	return method;
@@ -137,10 +261,22 @@ input_column(const BorrowedCall *call, int index, bool physical)
 	const VexecColumn *c = &arg->column;
 	const VexecColumn *src = vexec_vector_values(arg);
 	int length = c->encoding == VEXEC_CONST ? 1 : arg->length;
-	int nvalues = c->encoding == VEXEC_DICT ? c->ndictionary : length;
-	PyObject *dict = column(arg->type, nvalues, src->width, src->stride, src->values,
-							src->validity, false);
+	int nvalues = vexec_python_value_count(arg);
+	PyObject *dict;
 
+	if (arg->type == TEXTOID)
+	{
+		const char *layout = src->layout == VEXEC_DATUM ? "datum" :
+							 src->layout == VEXEC_OFFSETS ? "offsets" : "view";
+
+		dict = PyDict_New();
+		if (dict && (!put(dict, "layout", PyUnicode_FromString(layout)) ||
+					 !put(dict, "text_at", column_method(call, index, &text_method)) ||
+					 (physical && !put(dict, "text_buffers", column_method(call, index, &buffers_method)))))
+			Py_CLEAR(dict);
+	}
+	else
+		dict = column(arg->type, nvalues, src->width, src->stride, src->values, src->validity, false);
 	if (!dict)
 		return NULL;
 	if (physical)
@@ -153,10 +289,10 @@ input_column(const BorrowedCall *call, int index, bool physical)
 			!put(dict, "codes", view(c->codes, (Size) length * sizeof(int32), "i", false)) ||
 			!put(dict, "row_validity", view(c->validity, (Size) ((length + 63) / 64) * sizeof(uint64),
 										   "Q", false)) ||
-			!put(dict, "resolve_slots", slot_resolver(call, index)))
+			!put(dict, "resolve_slots", column_method(call, index, &resolve_method)))
 			Py_CLEAR(dict);
 	}
-	else if (!put(dict, "slots", normalized_slots(b, arg)))
+	else if (arg->type != TEXTOID && !put(dict, "slots", normalized_slots(b, arg)))
 		Py_CLEAR(dict);
 	return dict;
 }

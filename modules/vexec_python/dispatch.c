@@ -14,6 +14,7 @@
 #include "utils/datum.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
+#include "varatt.h"
 #include "bridge.h"
 
 PG_MODULE_MAGIC;
@@ -194,17 +195,100 @@ invoke(FmgrInfo *worker, const VexecVectorBatch *batch, VexecVectorOutput *out,
 	return vexec_python_invoke(worker, &call, state, state ? 1 : 0);
 }
 
+static bool
+numeric_input(const VexecVectorInput *arg)
+{
+	const VexecColumn *c = vexec_vector_values(arg);
+	int width = vexec_python_width(arg->type);
+
+	return c->layout == VEXEC_FIXED && c->width == width &&
+		c->stride >= width && c->stride % width == 0;
+}
+
 bool
 vexec_python_inputs(const VexecVectorBatch *b)
 {
 	for (int i = 0; i < b->nargs; i++)
-	{
-		const VexecColumn *c = vexec_vector_values(&b->args[i]);
-		int width = vexec_python_width(b->args[i].type);
-
-		if (c->layout != VEXEC_FIXED || c->width != width ||
-			c->stride < width || c->stride % width)
+		if (!numeric_input(&b->args[i]))
 			return false;
+	return true;
+}
+
+/* Detoast before entering the interpreter. Inline Datums keep their original
+ * storage. Copy the pointer column only on the first required detoast, and
+ * fetch a dictionary value at most once across all groups of this batch. */
+static Datum *
+detoast_selected(const VexecVectorBatch *batch, const VexecVectorInput *arg)
+{
+	const VexecColumn *c = vexec_vector_values(arg);
+	const Datum *values = c->values;
+	Datum *flat = NULL;
+
+	for (int i = 0; i < batch->count; i++)
+	{
+		int slot = vexec_vector_slot(arg, vexec_vector_row(batch, i));
+		struct varlena *v;
+
+		if (slot < 0)
+			continue;
+		v = (struct varlena *) DatumGetPointer(values[slot]);
+		if (VARATT_IS_EXTERNAL(v) || VARATT_IS_COMPRESSED(v))
+		{
+			if (!flat)
+			{
+				int n = vexec_python_value_count(arg);
+
+				flat = palloc_array(Datum, n);
+				memcpy(flat, values, sizeof(Datum) * n);
+				values = flat;
+			}
+			flat[slot] = PointerGetDatum(PG_DETOAST_DATUM_PACKED(values[slot]));
+		}
+	}
+	return flat;
+}
+
+static bool
+transition_inputs(const VexecVectorBatch *batch, VexecVectorBatch *prepared)
+{
+	VexecVectorInput *args = NULL;
+
+	*prepared = *batch;
+	for (int i = 0; i < batch->nargs; i++)
+	{
+		const VexecVectorInput *arg = &batch->args[i];
+		const VexecColumn *c = vexec_vector_values(arg);
+		Datum *flat;
+
+		if (arg->type != TEXTOID)
+		{
+			if (!numeric_input(arg))
+				return false;
+			continue;
+		}
+		if (c->layout == VEXEC_VIEW || (c->layout == VEXEC_OFFSETS && !(c->flags & VEXEC_COL_LENGTHS)))
+			continue;
+		if (c->layout != VEXEC_DATUM)
+			return false;
+		flat = detoast_selected(batch, arg);
+		if (!flat)
+			continue;
+		if (!args)
+		{
+			args = palloc_array(VexecVectorInput, batch->nargs);
+			memcpy(args, batch->args, batch->nargs * sizeof(*args));
+			prepared->args = args;
+		}
+		if (arg->column.encoding == VEXEC_DICT)
+		{
+			VexecColumn *dict = palloc(sizeof(*dict));
+
+			*dict = *c;
+			dict->values = flat;
+			args[i].column.dictionary = dict;
+		}
+		else
+			args[i].column.values = flat;
 	}
 	return true;
 }
@@ -229,9 +313,11 @@ transition(const VexecVectorBatch *batch, VexecVectorGroups *groups)
 {
 	FmgrInfo info;
 	int *offsets = NULL, *rows = NULL;
+	VexecVectorBatch prepared;
 
-	if (!vexec_python_inputs(batch))
+	if (!transition_inputs(batch, &prepared))
 		return false;
+	batch = &prepared;
 	vexec_python_bind(batch->function, PY_TRANSITION, &info);
 	if (groups->ids)
 	{
@@ -275,11 +361,12 @@ grouped_transition(const VexecVectorBatch *batch, VexecVectorGroups *groups)
 	int width = vexec_python_width(type);
 	FmgrInfo worker;
 	VexecFinalBatch states = {.state_type = type, .states = groups->states, .nrows = groups->count};
-	BorrowedCall call = {.batch = batch, .final = &states, .groups = groups};
+	VexecVectorBatch prepared;
+	BorrowedCall call = {.batch = &prepared, .final = &states, .groups = groups};
 
 	if (!get_typbyval(type))
 		elog(ERROR, "grouped Python transition requires a by-value numeric state");
-	if (!vexec_python_inputs(batch))
+	if (!transition_inputs(batch, &prepared))
 		return false;
 	vexec_python_bind(batch->function, PY_GROUPED, &worker);
 	vexec_python_invoke(&worker, &call, NULL, 0);
@@ -330,15 +417,22 @@ singleton(FunctionCallInfo fcinfo, PythonRole role)
 	for (int i = first; i < nargs; i++)
 	{
 		VexecVectorInput *arg = &inputs[i - first];
-		int width = vexec_python_width(types[i]);
+		int width;
 
 		arg->type = types[i];
 		arg->length = 1;
-		arg->column.layout = VEXEC_FIXED;
 		arg->column.encoding = VEXEC_FLAT;
+		arg->column.validity = PG_ARGISNULL(i) ? &missing : &valid;
+		if (role != PY_SCALAR && types[i] == TEXTOID)
+		{
+			arg->column.layout = VEXEC_DATUM;
+			arg->column.values = &fcinfo->args[i].value;
+			continue;
+		}
+		width = vexec_python_width(types[i]);
+		arg->column.layout = VEXEC_FIXED;
 		arg->column.stride = arg->column.width = width;
 		arg->column.values = &values[i];
-		arg->column.validity = PG_ARGISNULL(i) ? &missing : &valid;
 		if (!PG_ARGISNULL(i))
 		{
 			if (get_typbyval(types[i]))
@@ -347,26 +441,20 @@ singleton(FunctionCallInfo fcinfo, PythonRole role)
 				memcpy(&values[i], PG_GETARG_POINTER(i), width);
 		}
 	}
-	if (role == PY_GROUPED)
+	if (role != PY_SCALAR)
 	{
 		NullableDatum state;
 		VexecVectorGroups groups = {.count = 1, .states = &state};
+
 		if (nargs < 2)
-			elog(ERROR, "grouped transition requires state and input");
+			elog(ERROR, "transition requires state and input");
 		state = fcinfo->args[0];
-		if (!grouped_transition(&batch, &groups))
-			elog(ERROR, "unsupported grouped transition inputs");
+		if (!(role == PY_GROUPED ? grouped_transition(&batch, &groups) : transition(&batch, &groups)))
+			elog(ERROR, "unsupported Python transition inputs");
 		fcinfo->isnull = state.isnull;
 		return state.value;
 	}
 	vexec_python_bind(batch.function, role, &info);
-	if (role == PY_TRANSITION)
-	{
-		NullableDatum state = invoke(&info, &batch, NULL, &fcinfo->args[0]);
-
-		fcinfo->isnull = state.isnull;
-		return state.value;
-	}
 	vexec_python_one_output(result, &out, &answer, &bits);
 	invoke(&info, &batch, &out, NULL);
 	return vexec_python_result(fcinfo, &out);

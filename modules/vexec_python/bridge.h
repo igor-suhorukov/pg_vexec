@@ -35,6 +35,15 @@ typedef struct BorrowedCall
 	bool exclude_current;
 } BorrowedCall;
 
+/* Number of physical entries in vexec_vector_values(arg). */
+static inline int
+vexec_python_value_count(const VexecVectorInput *arg)
+{
+	if (arg->column.encoding == VEXEC_DICT)
+		return arg->column.ndictionary;
+	return arg->column.encoding == VEXEC_CONST ? 1 : arg->length;
+}
+
 extern const BorrowedCall *vexec_python_current(uint32 token);
 extern const BorrowedCall *vexec_python_active(uint64 token);
 extern int	vexec_python_width(Oid type);
