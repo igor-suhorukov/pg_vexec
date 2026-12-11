@@ -769,6 +769,7 @@ extern uint32 vexec_agg_topk_bound(VexecNode *node);
 extern uint32 vexec_repart_topk_bound(VexecNode *node);
 extern void vexec_agg_deal(VexecNode *node, int npartitions,
 						   int (*deal) (void *arg, uint32 hash), void *arg);
+extern bool vexec_agg_frame_shapes(VexecNode *node, VexecBatch *wire);
 extern int	vexec_agg_dealt_partition(VexecNode *node);
 extern void vexec_agg_allow_freeze(VexecNode *node);
 

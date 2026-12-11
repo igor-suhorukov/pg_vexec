@@ -85,6 +85,7 @@ extern VEXEC_API bytea *vexec_frame_rows(VexecFrameWriter *w, const int *rows, i
  * of the caller's own around the frame, as VecRepartition's partitions hold
  * them (exec/vecrepart.c).
  */
+extern int64 vexec_frame_gather_bytes(const VexecFrameWriter *w);
 extern VEXEC_API char *vexec_frame_rows_after(VexecFrameWriter *w, const int *rows, int nrows,
 											  Size prefix, Size *len);
 

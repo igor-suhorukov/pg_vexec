@@ -8579,8 +8579,7 @@ next_out_group(VexecAggState *s)
 
 static VexecBatch *state_output_batch(VexecAggState *s);
 
-/* Row consumers (including a repartition's outgoing frames) share the
- * same directly produced column while it is live. */
+/* Row consumers read from the directly produced column while it is live. */
 static TupleTableSlot *
 next_state_output_row(VexecAggState *s)
 {
@@ -8619,12 +8618,6 @@ next_dealt_batch(VexecAggState *s)
 		TupleTableSlot *slot;
 
 		ResetExprContext(econtext);
-		if (s->output_kernels)
-		{
-			slot = next_state_output_row(s);
-			hash = s->last_hash;
-		}
-		else
 		{
 			char *g = next_out_group(s);
 
@@ -8701,6 +8694,22 @@ vexec_agg_deal(VexecNode *node, int npartitions, int (*deal) (void *arg, uint32 
 	s->dealt_out = -1;
 	s->deal_rest = 0;
 	MemoryContextSwitchTo(old);
+}
+
+/* A direct state producer has fixed output shapes for the lifetime of the
+ * plan. Give every reader its wire schema before any participant writes. */
+bool
+vexec_agg_frame_shapes(VexecNode *node, VexecBatch *wire)
+{
+	VexecAggState *s = (VexecAggState *) node;
+
+	if (!s->output_kernels || s->topn)
+		return false;
+	Assert(wire->ncols == s->noutcols + 1);
+	for (int c = 0; c < s->noutcols; c++)
+		if (s->output_kernels[c])
+			vexec_type_shape(wire->types[c], &node->layout, &wire->cols[c].shape);
+	return true;
 }
 
 /* X9: the partition whose groups the batch handed up last holds. */

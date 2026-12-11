@@ -264,6 +264,9 @@ typedef struct VexecRepartState
 	VexecType **ftypes;			/* the frames' columns */
 	VexecFrameWriter *fw;
 	VexecFrameReader *fr;
+	VexecBatch *direct_frame;	/* borrowed state columns and group hashes */
+	int64 frame_bytes;
+	int64 frame_slot_rows;
 	VexecBatch *frame_in;		/* a frame read back */
 	int		   *allrows;		/* 0, 1, ...: a batch's rows */
 	MemoryContext framecxt;		/* a frame being written */
@@ -506,8 +509,10 @@ frames_begin(VexecRepartState *s, VexecType **types)
 		s->allrows[i] = i;
 	s->framecxt = AllocSetContextCreate(mcxt, "VecRepartition frame", ALLOCSET_DEFAULT_SIZES);
 
-	empty = vexec_batch_create(s->framecxt, natts + 1, s->ftypes);
-	vexec_batch_begin_rows(empty);
+	empty = vexec_batch_create(mcxt, natts + 1, s->ftypes);
+	vexec_batch_begin_rows_limit(empty, 1);
+	if (vexec_agg_frame_shapes((VexecNode *) s->child, empty))
+		s->direct_frame = empty;
 	vexec_frame_begin(s->fw, empty, &schema, &schema_frame);
 	if (vexec_frame_decode(s->fr, VARDATA(schema_frame), VARSIZE(schema_frame) - VARHDRSZ,
 						   s->frame_in))
@@ -935,7 +940,44 @@ write_frame_rows(VexecRepartState *s, int p, int first, int n)
 	memset(rec, 0, REPART_FRAME_PREFIX);
 	*(uint32 *) rec = (uint32) (REPART_FRAME_PREFIX + len);
 	sts_puttuple(s->parts[p], &nrows, (MinimalTuple) rec);
+	s->frame_bytes += len;
 	pfree(rec);
+}
+
+/* Gather only row indices before encoding. Keep per-partition input order
+ * and finish every frame before the next child batch invalidates its data. */
+static void
+write_state_frames(VexecRepartState *s, VexecBatch *b)
+{
+	VexecBatch *wire = s->direct_frame;
+	const uint32 *hashes = vexec_agg_batch_hashes((VexecNode *) s->child);
+	int parts = s->shared->npartitions;
+	int *ends = palloc0_array(int, parts);
+	int *partition = palloc_array(int, b->nrows);
+	uint64 schema;
+	bytea *schema_frame;
+
+	wire->nrows = b->nrows;
+	memcpy(wire->cols, b->cols, b->ncols * sizeof(VexecVec));
+	wire->cols[b->ncols].values = (void *) hashes;
+	wire->cols[b->ncols].nvalues = b->nrows;
+	vexec_frame_begin(s->fw, wire, &schema, &schema_frame);
+	for (int r = 0; r < b->nrows; r++)
+	{
+		partition[r] = hash_partition(s, hashes[r]);
+		ends[partition[r]]++;
+	}
+	for (int p = 1; p < parts; p++)
+		ends[p] += ends[p-1];
+	for (int r = b->nrows - 1; r >= 0; r--)
+		s->allrows[--ends[partition[r]]] = r;
+	for (int p = 0; p < parts; p++)
+	{
+		int n = (p+1 < parts ? ends[p+1] : b->nrows) - ends[p];
+
+		if (n)
+			write_frame_rows(s, p, ends[p], n);
+	}
 }
 
 /*
@@ -949,15 +991,22 @@ write_frames(VexecRepartState *s)
 	VexecNode  *child = (VexecNode *) s->child;
 	VexecBatch *b;
 
-	vexec_agg_deal(child, s->shared->npartitions, deal_partition, s);
+	if (!s->direct_frame)
+		vexec_agg_deal(child, s->shared->npartitions, deal_partition, s);
 	while ((b = vexec_next_batch(s->child)) != NULL)
 	{
 		MemoryContext old = MemoryContextSwitchTo(s->framecxt);
 		uint64		schema;
 		bytea	   *schema_frame;
 
-		vexec_frame_begin(s->fw, b, &schema, &schema_frame);
-		write_frame_rows(s, vexec_agg_dealt_partition(child), 0, b->nrows);
+		if (s->direct_frame)
+			write_state_frames(s, b);
+		else
+		{
+			s->frame_slot_rows += b->nrows;
+			vexec_frame_begin(s->fw, b, &schema, &schema_frame);
+			write_frame_rows(s, vexec_agg_dealt_partition(child), 0, b->nrows);
+		}
 		MemoryContextSwitchTo(old);
 		MemoryContextReset(s->framecxt);
 	}
@@ -1836,6 +1885,12 @@ repart_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyText("Input", s->child_batches ? "batches" : "rows", es);
 		ExplainPropertyText("Partition Format", s->pack_ok ? "packed groups" :
 							s->frames ? "frames" : "tuples", es);
+	}
+	if (es->analyze && es->verbose && s->frames && !s->pack_ok)
+	{
+		ExplainPropertyInteger("Frame Preparation Slot Rows", NULL, s->frame_slot_rows, es);
+		ExplainPropertyInteger("Frame Gather Bytes", NULL, vexec_frame_gather_bytes(s->fw), es);
+		ExplainPropertyInteger("Frame Bytes Written", NULL, s->frame_bytes, es);
 	}
 	vexec_node_explain_properties(&s->node, ancestors, es);
 	if (es->analyze && s->npartitions > 0)

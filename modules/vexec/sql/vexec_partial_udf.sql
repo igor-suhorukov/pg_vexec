@@ -125,6 +125,8 @@ BEGIN
   PERFORM set_config('vexec.batch_format',fmt,true);
   EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) '||q INTO p;
   IF p::text NOT LIKE '%VecRepartition%' THEN RAISE EXCEPTION 'expected partition exchange: %',p; END IF;
+  IF NOT EXISTS (SELECT FROM jsonb_path_query(p,'strict $.**."Frame Preparation Slot Rows"') n WHERE n::text='0')
+    THEN RAISE EXCEPTION 'expected direct state frames: %',p; END IF;
   EXECUTE 'CREATE TEMP TABLE actual AS '||q;
   IF EXISTS (SELECT FROM actual a FULL JOIN (SELECT h,sum(x) n FROM samples GROUP BY h) r USING(h)
              WHERE a.h IS NULL OR r.h IS NULL OR a.n IS DISTINCT FROM r.n)

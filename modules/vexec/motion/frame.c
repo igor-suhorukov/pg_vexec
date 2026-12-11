@@ -80,6 +80,7 @@ struct VexecFrameWriter
 	VexecVec  **cols;			/* its columns, flat */
 	VexecShape *shapes;
 	FrameSchema *schema;
+	int64 gathered;
 };
 
 struct VexecFrameReader
@@ -690,6 +691,14 @@ vexec_frame_rows_after(VexecFrameWriter *w, const int *rows, int nrows, Size pre
 	return message_bytes(frame_message(w, rows, nrows), w->schema->hash, prefix, len);
 }
 
+/* Bytes of value buffers gathered ahead of IPC encoding, excluding
+ * validity, offsets and allocator padding. */
+int64
+vexec_frame_gather_bytes(const VexecFrameWriter *w)
+{
+	return w->gathered;
+}
+
 /* The record batch message of the batch's rows rows[0 .. nrows). */
 static const VexecIpcMessage *
 frame_message(VexecFrameWriter *w, const int *rows, int nrows)
@@ -708,7 +717,20 @@ frame_message(VexecFrameWriter *w, const int *rows, int nrows)
 
 	for (i = 0; i < w->ncols; i++)
 	{
-		out_column(w->scratch, w->cols[i], rows, nrows, all, &outs[i]);
+		const VexecVec *v = w->cols[i];
+		ColOut *c = &outs[i];
+
+		out_column(w->scratch, v, rows, nrows, all, c);
+
+		if (v->shape.layout == VEXEC_VIEW)
+			w->gathered += sizeof(VexecView) * nrows + c->sizes[0];
+		else if (v->shape.layout == VEXEC_DATUM ||
+				 (v->shape.layout == VEXEC_OFFSETS && c->bufs[1] != v->values))
+			w->gathered += ((const int32 *) c->bufs[1])[nrows];
+		else if (!all && v->shape.layout == VEXEC_BIT_BOOL)
+			w->gathered += (nrows + 7) / 8;
+		else if (!all && v->shape.layout != VEXEC_OFFSETS)
+			w->gathered += (int64) nrows * v->shape.stride;
 		children[i] = &outs[i].arr;
 	}
 	memset(&array, 0, sizeof(array));
