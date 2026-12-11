@@ -2,6 +2,7 @@
 /* Direct UDF ABI fixtures. No vexec executor structures are used here. */
 #include "postgres.h"
 #include "fmgr.h"
+#include "nodes/parsenodes.h"
 #include "catalog/pg_type_d.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -382,3 +383,34 @@ finish_internal_sum(const VexecFinalBatch *batch, VexecVectorOutput *out)
 
 static const VexecFinalOps sum_finals = {finish_internal_sum, finish_internal_sum};
 VEXEC_FINAL_FUNCTION(vexec_test_agg_child_final, sum_finals)
+
+static Size
+frame_counter_size(int options, int preceding)
+{
+	return sizeof(int64);
+}
+
+static void
+stream_frame_sizes(const VexecVectorBatch *input, int options, int preceding,
+				   void *state, VexecVectorOutput *out)
+{
+	int64 *count = state;
+
+	for (int i = 0; i < input->count; i++)
+	{
+		int row = vexec_vector_row(input, i);
+		int64 size = ++*count;
+
+		if (preceding >= 0)
+			size = Min(size, (int64) preceding + 1);
+		if (options & FRAMEOPTION_EXCLUDE_CURRENT_ROW)
+			size--;
+		((int64 *) out->values)[row] = size;
+		vexec_vector_valid(out, row);
+	}
+}
+
+static const VexecWindowStreamOps stream_sizes = {
+	frame_counter_size, stream_frame_sizes, stream_frame_sizes
+};
+VEXEC_WINDOW_STREAM_FUNCTION(vexec_test_frame_size, stream_sizes)

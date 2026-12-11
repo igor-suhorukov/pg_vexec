@@ -562,3 +562,25 @@ VecAgg uses this path for catalog transition states when all aggregate
 outputs have compatible one-argument finalizers. Direct arguments,
 FINALFUNC_EXTRA and partial serialization retain PostgreSQL's finalization
 rules. EXPLAIN ANALYZE reports `Vector FINALFUNC Calls`.
+
+### Streaming native window functions
+
+Declare a PostgreSQL `LANGUAGE C WINDOW` function with
+`SUPPORT vexec.vector_function`. Export a `VEXEC_WINDOW_STREAM_FUNCTION`
+companion from the same library. Its `state_size(frame_options, preceding)`
+returns the bytes of private state required per partition or `SIZE_MAX` to
+decline the frame. The executor zeroes that state at each partition boundary.
+The PostgreSQL and Arrow callbacks receive selected rows in window order and
+write their answers at the corresponding logical indices in the output vector.
+
+`VecWindowFunction` borrows columns from a batch-producing child. A PostgreSQL
+Sort can also supply ordered tuples, which the adapter collects into batches.
+The direct interface handles `ROWS` frames ending at the current row, starting
+at the current row, a constant preceding offset, or unbounded preceding.
+A callback can support `EXCLUDE CURRENT ROW`. Other frames use the ordinary
+window implementation. EXPLAIN ANALYZE reports `Borrowed Input Batches` and
+`Window Kernel Calls`.
+
+Saving an input or output pointer, or any view of it, after a callback returns
+is an error. This applies even when the next callback belongs to the same
+partition. Copy values needed by the next call into the partition state.

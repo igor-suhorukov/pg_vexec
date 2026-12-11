@@ -261,6 +261,8 @@ extern Path *vexec_agg_kept_device(VexecPlanState *ps, RelOptInfo *rel);
 
 /* join.c */
 extern bool vexec_is_vector_path(Path *path);
+extern void vexec_consider_udf_window(PlannerInfo *, RelOptInfo *, VexecPlanState *);
+extern void vexec_udf_window_finish(CustomScan *);
 extern void vexec_stream_window_finish(CustomScan *scan);
 extern void vexec_consider_stream_window(PlannerInfo *root, RelOptInfo *rel, VexecPlanState *ps);
 extern Path *vexec_packed_sort_path(PlannerInfo *root, Path *path);

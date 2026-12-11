@@ -1601,7 +1601,10 @@ vexec_create_upper_paths(PlannerInfo *root, UpperRelationKind stage,
 		vexec_consider_pair_count(root, input_rel, output_rel, (GroupPathExtraData *) extra, ps);
 	}
 	else if (ps != NULL && stage == UPPERREL_WINDOW)
+	{
+		vexec_consider_udf_window(root, output_rel, ps);
 		vexec_consider_stream_window(root, output_rel, ps);
+	}
 	else if (ps != NULL && stage == UPPERREL_ORDERED)
 		vexec_consider_sort(root, input_rel, output_rel, ps, upper_target(root, "ORDER BY"));
 	else if (ps != NULL && stage == UPPERREL_FINAL)

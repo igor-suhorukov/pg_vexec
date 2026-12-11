@@ -1075,6 +1075,8 @@ finish_walker(Plan *plan)
 					if (list_length(scan_tlist) == list_length(cscan->custom_scan_tlist))
 						cscan->custom_scan_tlist = scan_tlist;
 				}
+				else if (cscan->methods == vexec_udf_window_methods())
+					vexec_udf_window_finish(cscan);
 				else if (cscan->methods == vexec_stream_window_methods())
 					vexec_stream_window_finish(cscan);
 				else if ((cscan->methods == vexec_repart_methods() ||

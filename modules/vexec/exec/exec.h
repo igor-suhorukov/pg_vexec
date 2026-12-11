@@ -588,6 +588,7 @@ extern const CustomScanMethods *vexec_spatial_count_methods(void);
 extern const CustomScanMethods *vexec_pair_count_methods(void);
 extern const CustomScanMethods *vexec_index_reuse_methods(void);
 extern const CustomScanMethods *vexec_set_project_methods(void);
+extern const CustomScanMethods *vexec_udf_window_methods(void);
 extern const CustomScanMethods *vexec_table_methods(void);
 extern const CustomScanMethods *vexec_series_methods(void);
 extern double vexec_hash_build_bytes(double rows, int width, int ncols, int nkeys);

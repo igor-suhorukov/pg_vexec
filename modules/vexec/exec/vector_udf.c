@@ -87,6 +87,15 @@ vexec_vector_bind(Oid fn, bool arrow)
 	return arrow ? &ops->arrow : &ops->postgres;
 }
 
+const VexecWindowStreamOps *
+vexec_window_stream_bind(Oid fn)
+{
+	const VexecWindowStreamOps *(*describe)(void) = companion(fn, PROKIND_WINDOW, false, "vexec_window_v1");
+	const VexecWindowStreamOps *ops = describe ? describe() : NULL;
+
+	return ops && ops->state_size && ops->postgres && ops->arrow ? ops : NULL;
+}
+
 VexecFinalKernel
 vexec_final_bind(Oid fn, bool arrow)
 {

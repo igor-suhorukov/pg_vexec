@@ -50,6 +50,24 @@ typedef struct VexecWindowFrame
 typedef void (*VexecWindowEvaluate) (const VexecVectorBatch *input,
 									 const VexecWindowFrame *frames, int count,
 									 VexecVectorOutput *out);
+/* Direct causal ROWS windows. Return SIZE_MAX from state_size to use the
+ * standard WINDOW function for this frame. preceding=-1 denotes unbounded.
+ * The executor zeroes state for a new partition and retains it across calls.
+ * step receives rows from one partition in order, and writes at logical row
+ * indices. Both layout callbacks must be pure, total and synchronous.
+ * Saving any borrowed buffer or derived view after return is an error. */
+typedef void (*VexecWindowStep)(const VexecVectorBatch *, int frame_options,
+								int preceding, void *state, VexecVectorOutput *);
+typedef struct VexecWindowStreamOps
+{
+	Size (*state_size)(int frame_options, int preceding);
+	VexecWindowStep postgres, arrow;
+} VexecWindowStreamOps;
+
+#define VEXEC_WINDOW_STREAM_FUNCTION(symbol, descriptor) \
+	VEXEC_VECTOR_LINKAGE PGDLLEXPORT const VexecWindowStreamOps *symbol##_vexec_window_v1(void); \
+	PGDLLEXPORT const VexecWindowStreamOps *symbol##_vexec_window_v1(void) { return &(descriptor); }
+
 typedef struct VexecWindowAPI
 {
 	void		(*visit) (FunctionCallInfo fcinfo, const VexecWindowSpec *spec,

@@ -38,6 +38,7 @@ OBJS = \
 	exec/batch_agg.o \
 	exec/vector_udf.o \
 	exec/window_aggregate.o \
+	exec/direct_window.o \
 	exec/window_udf.o \
 	exec/device.o \
 	exec/methods.o \
@@ -134,7 +135,7 @@ REGRESS = vexec_settings vexec_oracle vexec_explain vexec_layouts vexec_ipc vexe
 REGRESS += vexec_series
 REGRESS += vexec_buffer_udf
 REGRESS += vexec_table_udf
-REGRESS += vexec_within_group vexec_window_aggregate
+REGRESS += vexec_within_group vexec_window_aggregate vexec_direct_window
 REGRESS += vexec_batch_udf vexec_batch_agg vexec_vector_udf vexec_ordered_udf
 REGRESS += vexec_lazyexprs
 REGRESS += vexec_arithmetic

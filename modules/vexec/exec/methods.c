@@ -112,6 +112,7 @@ vexec_exec_install(void)
 	RegisterCustomScanMethods(vexec_set_project_methods());
 	RegisterCustomScanMethods(vexec_series_methods());
 	RegisterCustomScanMethods(vexec_table_methods());
+	RegisterCustomScanMethods(vexec_udf_window_methods());
 	RegisterCustomScanMethods(vexec_index_reuse_methods());
 	RegisterCustomScanMethods(vexec_stream_window_methods());
 }
@@ -210,7 +211,7 @@ vexec_is_vector_node(Plan *plan)
 		cscan->methods == &insert_methods || cscan->methods == &ingest_methods ||
 		cscan->methods == &motion_send_methods || cscan->methods == &motion_recv_methods ||
 		cscan->methods == vexec_set_project_methods() || cscan->methods == vexec_series_methods() ||
-		cscan->methods == vexec_table_methods();
+		cscan->methods == vexec_table_methods() || cscan->methods == vexec_udf_window_methods();
 }
 
 /* Whether a plan state is one of vexec's vector nodes'. */
