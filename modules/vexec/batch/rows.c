@@ -183,6 +183,46 @@ vexec_vec_set_null(VexecBatch *batch, VexecVec *v, int row)
 	vexec_bit_clear(v->validity, row);
 }
 
+/* Store one PostgreSQL value in a preallocated build-shape column. */
+void
+vexec_vec_write_build(VexecBatch *batch, VexecVec *v, int row, Datum d, bool isnull)
+{
+	const VexecType *type = v->type;
+
+	if (isnull)
+	{
+		vexec_vec_set_null(batch, v, row);
+		if (v->shape.layout == VEXEC_DATUM)
+			((Datum *) v->values)[row] = (Datum) 0;
+	}
+	else
+	{
+		if (v->validity)
+			vexec_bit_set(v->validity, row);
+		switch (v->shape.layout)
+		{
+			case VEXEC_BYTE_BOOL:
+				((uint8 *) v->values)[row] = DatumGetBool(d) ? 1 : 0;
+				break;
+			case VEXEC_FIXED:
+				{
+					char	   *p = (char *) v->values + (Size) row * v->shape.stride;
+
+					if (type->typbyval)
+						store_att_byval(p, d, type->typlen);
+					else
+						memcpy(p, DatumGetPointer(d), type->typlen);
+					break;
+				}
+			case VEXEC_DATUM:
+				((Datum *) v->values)[row] = vexec_varlena_copy(batch, type, d);
+				break;
+			default:
+				elog(ERROR, "unexpected build layout %d", v->shape.layout);
+		}
+	}
+}
+
 /* Append a row of values, one per column, as a slot holds them. */
 void
 vexec_batch_add_values(VexecBatch *batch, const Datum *values, const bool *isnull)
@@ -198,42 +238,8 @@ vexec_batch_add_values(VexecBatch *batch, const Datum *values, const bool *isnul
 	for (i = 0; i < batch->ncols; i++)
 	{
 		VexecVec   *v = &batch->cols[i];
-		const VexecType *type = v->type;
 
-		if (isnull[i])
-		{
-			vexec_vec_set_null(batch, v, row);
-			if (v->shape.layout == VEXEC_DATUM)
-				((Datum *) v->values)[row] = (Datum) 0;
-		}
-		else
-		{
-			Datum		d = values[i];
-
-			if (v->validity)
-				vexec_bit_set(v->validity, row);
-			switch (v->shape.layout)
-			{
-				case VEXEC_BYTE_BOOL:
-					((uint8 *) v->values)[row] = DatumGetBool(d) ? 1 : 0;
-					break;
-				case VEXEC_FIXED:
-					{
-						char	   *p = (char *) v->values + (Size) row * v->shape.stride;
-
-						if (type->typbyval)
-							store_att_byval(p, d, type->typlen);
-						else
-							memcpy(p, DatumGetPointer(d), type->typlen);
-						break;
-					}
-				case VEXEC_DATUM:
-					((Datum *) v->values)[row] = vexec_varlena_copy(batch, type, d);
-					break;
-				default:
-					elog(ERROR, "unexpected build layout %d", v->shape.layout);
-			}
-		}
+		vexec_vec_write_build(batch, v, row, values[i], isnull[i]);
 		v->nvalues = row + 1;
 	}
 	batch->nrows = row + 1;

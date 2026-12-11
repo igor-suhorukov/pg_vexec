@@ -8753,19 +8753,27 @@ state_output_batch(VexecAggState *s)
 		!s->boutput && !s->counts && !s->topk && !(s->dev && s->dev->stream))
 		while (n < vexec_batch_rows && s->next_made < s->nmade)
 			groups[n++] = next_group(s);
-	vexec_batch_begin_rows_limit(out, n);
+	out->room = out->nrows = n;
+	out->filling = true;
+	for (int c = 0; c < s->noutcols; c++)
+	{
+		VexecShape shape;
+
+		if (s->output_kernels[c])
+			continue;
+		vexec_type_build_shape(out->types[c], &shape);
+		vexec_vec_init(out, &out->cols[c], &shape, n);
+	}
 	for (int j = 0; j < n; j++)
 	{
 		ExecClearTuple(slot);
 		for (int c = 0; c < s->noutcols; c++)
-		{
-			if (s->output_kernels[c])
-				slot->tts_isnull[c] = true;
-			else
+			if (!s->output_kernels[c])
+			{
 				group_column(s, groups[j], c, slot);
-		}
+				vexec_vec_write_build(out, &out->cols[c], j, slot->tts_values[c], slot->tts_isnull[c]);
+			}
 		s->outhash[j] = *(uint32 *) groups[j];
-		vexec_batch_add_values(out, slot->tts_values, slot->tts_isnull);
 	}
 	for (int c = 0; c < s->noutcols; c++)
 	{
