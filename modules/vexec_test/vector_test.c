@@ -2,6 +2,7 @@
 /* Direct UDF ABI fixtures. No vexec executor structures are used here. */
 #include "postgres.h"
 #include "fmgr.h"
+#include "funcapi.h"
 #include "nodes/parsenodes.h"
 #include "port/pg_bswap.h"
 #include "catalog/pg_type_d.h"
@@ -667,3 +668,41 @@ static const VexecVectorOps selective_ops = {VEXEC_VECTOR_ABI_V2, sizeof(VexecVe
 	{selective_identity, NULL, VEXEC_VECTOR_SCALAR_ROW_REPLAY},
 	{selective_identity, NULL, VEXEC_VECTOR_SCALAR_ROW_REPLAY}};
 VEXEC_VECTOR_FUNCTION(vexec_test_selective, selective_ops)
+
+PG_FUNCTION_INFO_V1(vexec_test_struct_field);
+Datum
+vexec_test_struct_field(PG_FUNCTION_ARGS)
+{
+	bool null;
+	Datum d = GetAttributeByNum(PG_GETARG_HEAPTUPLEHEADER(0), 2, &null);
+	fcinfo->isnull = null;
+	return d;
+}
+
+static bool
+struct_field(const VexecVectorBatch *batch, VexecVectorOutput *out)
+{
+	const VexecVectorInput *arg = &batch->args[0];
+	const VexecVectorInput *field;
+
+	if (arg->column.layout != VEXEC_STRUCT || arg->column.width < 2)
+		return false;
+	field = &arg->children[0][1];
+	for (int i = 0; i < batch->count; i++)
+	{
+		int row = vexec_vector_row(batch, i);
+		int parent = vexec_vector_slot(arg, row);
+		int slot = parent >= 0 ? vexec_vector_slot(field, parent) : -1;
+
+		if (slot >= 0)
+		{
+			((int32 *) out->values)[row] = ((const int32 *) field->column.values)[slot];
+			vexec_vector_valid(out, row);
+		}
+	}
+	return true;
+}
+
+static const VexecVectorOps field_ops = {VEXEC_VECTOR_ABI_V2, sizeof(VexecVectorOps),
+	{struct_field, NULL, VEXEC_VECTOR_INPUT_STRUCT}, {struct_field, NULL, VEXEC_VECTOR_INPUT_STRUCT}};
+VEXEC_VECTOR_FUNCTION(vexec_test_struct_field, field_ops)

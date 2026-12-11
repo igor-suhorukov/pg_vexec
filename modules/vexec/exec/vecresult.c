@@ -142,6 +142,20 @@ result_begin(CustomScanState *css, EState *estate, int eflags)
 	if (s->batches)
 		node->vec_child = (VexecNode *) s->child;
 	node->row_input = !s->batches;
+	vexec_result_request_nested(node);
+}
+
+void
+vexec_result_request_nested(VexecNode *node)
+{
+	VexecResultState *s = (VexecResultState *) node;
+
+	if (!s->batches)
+		return;
+	if (!s->nchildren)
+		vexec_node_parent_nested(node, (VexecNode *) s->child, NULL);
+	for (int i = 0; i < s->nchildren; i++)
+		vexec_node_parent_nested(node, (VexecNode *) s->children[i], NULL);
 }
 
 /*

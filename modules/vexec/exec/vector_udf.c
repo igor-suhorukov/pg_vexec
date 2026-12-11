@@ -167,7 +167,14 @@ borrow_column(VexecBatch *work, const VexecVec *v, VexecVectorInput *input)
 		c->ndictionary = dict->length;
 		c->codes = v->codes;
 	}
-	if (VEXEC_NESTED_LAYOUT(c->layout))
+	if (c->layout == VEXEC_STRUCT)
+	{
+		VexecVectorInput *fields = vexec_batch_alloc0(work, c->width * sizeof(*fields));
+		for (int i = 0; i < c->width; i++)
+			borrow_column(work, &v->children[0][i], &fields[i]);
+		input->children[0] = fields;
+	}
+	else if (VEXEC_NESTED_LAYOUT(c->layout))
 		for (int i = 0; i < (c->layout == VEXEC_MAP ? 2 : 1); i++)
 		{
 			VexecVectorInput *child = vexec_batch_alloc0(work, sizeof(*child));

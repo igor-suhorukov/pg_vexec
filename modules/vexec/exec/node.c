@@ -58,6 +58,7 @@
 
 #include "cb_explain.h"
 #include "vexec_kernels.h"
+#include "vexec_vector.h"
 
 #include "vexec.h"
 #include "pg_otel_probe_api.h"
@@ -716,6 +717,18 @@ nested_use_walk(const VexecExpr *e, const VexecExpr *parent, int argno, int col,
 		if (parent->kind == VE_CALL && parent->kernel != NULL && parent->kernel->nested_layout != 0 &&
 			parent->kernel->nested_arg == argno)
 			want = parent->kernel->nested_layout;
+		if (parent->kind == VE_VECTOR_UDF)
+		{
+			uint32 flags = parent->vector->flags;
+
+			if ((flags & VEXEC_VECTOR_INPUT_LIST) && OidIsValid(get_element_type(e->type->basetype)))
+				want = VEXEC_LIST;
+			else if ((flags & VEXEC_VECTOR_INPUT_STRUCT) && type_is_rowtype(e->type->basetype))
+				want = VEXEC_STRUCT;
+			else if ((flags & VEXEC_VECTOR_INPUT_MAP) &&
+					 (e->type->basetype == JSONBOID || strcmp(e->type->name, "hstore") == 0))
+				want = VEXEC_MAP;
+		}
 		*use = want == 0 || (*use > 0 && *use != want) ? -1 : want;
 		return;
 	}
@@ -732,6 +745,14 @@ vexec_node_nested_use(VexecNode *node, int col)
 		nested_use_walk(node->quals[q].eager, NULL, 0, col, &use);
 	for (int q = 0; q < node->ntargets && use >= 0; q++)
 		nested_use_walk(node->targets[q].eager, NULL, 0, col, &use);
+	for (int q = 0; node->out_nested && q < node->ntargets && use >= 0; q++)
+	{
+		const VexecExpr *e = node->targets[q].eager;
+		int requested = node->out_nested[q];
+
+		if (requested && e && e->kind == VE_VAR && e->col == col)
+			use = use && use != requested ? -1 : requested;
+	}
 	return use;
 }
 
@@ -756,6 +777,8 @@ vexec_node_parent_nested(VexecNode *parent, VexecNode *child, const bool *exclud
 			child->out_nested = MemoryContextAllocZero(child->mcxt, Max(child->ntargets, 1));
 		child->out_nested[c] = (uint8) use;
 	}
+	if (child->css.methods == vexec_result_exec_methods() && child->out_nested)
+		vexec_result_request_nested(child);
 }
 
 /* The layouts that hold a value's bytes, which a scan may keep (VC14). */

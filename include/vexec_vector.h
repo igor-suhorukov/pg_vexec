@@ -111,6 +111,11 @@ vexec_vector_valid(VexecVectorOutput *out, int row)
  * selected rows. Variable-length offsets must still describe all slots.
  * Returning false or throwing discards the whole call as in v1. */
 #define VEXEC_VECTOR_SCALAR_ROW_REPLAY 2U
+/* Accept these physical inputs whenever available. A source can still
+ * supply ordinary storage. STRUCT fields occupy children[0][0..width). */
+#define VEXEC_VECTOR_INPUT_LIST   4U
+#define VEXEC_VECTOR_INPUT_MAP    8U
+#define VEXEC_VECTOR_INPUT_STRUCT 16U
 typedef struct VexecSelectiveOutput
 {
 	VexecVectorOutput output;

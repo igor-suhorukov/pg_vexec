@@ -362,7 +362,8 @@ typedef struct VexecScanState
 	 * types, two a column
 	 */
 	uint8	   *nested_asked;
-	VexecType **nested_types;
+	VexecType ***nested_types;
+	int *nested_count;
 } VexecScanState;
 
 static bool scan_fetch(VexecNode *node);
@@ -1585,23 +1586,27 @@ static void
 nested_column(VexecScanState *s, const VexecSourceBatch *sb, int j, VexecVec *v)
 {
 	VexecBatch *in = s->node.in;
-	int			nkids = v->shape.layout == VEXEC_MAP ? 2 : 1;
+	bool record = v->shape.layout == VEXEC_STRUCT;
+	int nkids = s->nested_count ? s->nested_count[j] : 0;
 	const int32 *off = (const int32 *) v->values;
 	VexecNestedSource *ns;
 
 	if (s->src->minor < 15 || s->nested_asked == NULL || s->nested_asked[j] != v->shape.layout ||
-		sb->children == NULL || sb->nested_datum == NULL || v->encoding != VEXEC_FLAT || off == NULL)
+		(!record && !sb->children) || !sb->nested_datum || v->encoding != VEXEC_FLAT ||
+		!v->values || (record && v->shape.width != nkids))
 		elog(ERROR, "vexec: the batch source \"%s\" gave a nested column it was not asked for, or one without its children",
 			 s->src->name);
+	if (record)
+		v->children[0] = vexec_batch_alloc0(in, nkids * sizeof(VexecVec));
 	for (int k = 0; k < nkids; k++)
 	{
-		const VexecColumn *cc = sb->children[2 * j + k];
-		VexecVec   *cv = vexec_batch_alloc0(in, sizeof(VexecVec));
+		const VexecColumn *cc = record ? &((const VexecColumn *) v->values)[k] : sb->children[2*j+k];
+		VexecVec *cv = record ? &v->children[0][k] : vexec_batch_alloc0(in, sizeof(VexecVec));
 
 		if (cc == NULL || cc->encoding != VEXEC_FLAT || VEXEC_NESTED_LAYOUT(cc->layout))
 			elog(ERROR, "vexec: the batch source \"%s\" gave a nested column whose child is not flat",
 				 s->src->name);
-		cv->type = s->nested_types[2 * j + k];
+		cv->type = s->nested_types[j][k];
 		cv->shape.layout = cc->layout;
 		cv->shape.arrow_values = cc->arrow_values;
 		cv->shape.scale = cc->scale;
@@ -1610,14 +1615,15 @@ nested_column(VexecScanState *s, const VexecSourceBatch *sb, int j, VexecVec *v)
 		vexec_shape_normalize(&cv->shape);
 		cv->encoding = VEXEC_FLAT;
 		cv->flags = vexec_trust_source_text && (cc->flags & VEXEC_COL_TEXT_WHOLE) ? VEXEC_VEC_TEXT_WHOLE : 0;
-		cv->nvalues = sb->nrows > 0 ? off[sb->nrows] : 0;
+		cv->nvalues = record ? sb->nrows : (sb->nrows > 0 ? off[sb->nrows] : 0);
 		cv->validity = (uint64 *) cc->validity;
 		cv->values = (void *) cc->values;
 		cv->buffers = (char **) cc->buffers;
 		cv->buffer_sizes = (int64 *) cc->buffer_sizes;
 		cv->nbuffers = cc->nbuffers;
 		cv->datums = (Datum *) cc->datums;
-		v->children[k] = cv;
+		if (!record)
+			v->children[k] = cv;
 	}
 	ns = vexec_batch_alloc(in, sizeof(VexecNestedSource));
 	ns->datum = sb->nested_datum;
@@ -1637,7 +1643,8 @@ ask_nested(VexecScanState *s, uint8 *layouts)
 	VexecNode  *node = &s->node;
 
 	s->nested_asked = palloc0(Max(s->nattrs, 1));
-	s->nested_types = palloc0(sizeof(VexecType *) * 2 * Max(s->nattrs, 1));
+	s->nested_types = palloc0_array(VexecType **, s->nattrs);
+	s->nested_count = palloc0_array(int, s->nattrs);
 	for (int j = 0; j < s->nattrs; j++)
 	{
 		int			col = s->spec_cols[j];
@@ -1648,28 +1655,48 @@ ask_nested(VexecScanState *s, uint8 *layouts)
 			(node->jfilter != NULL && col == node->jfilter_col))
 			continue;
 		use = vexec_node_nested_use(node, col);
-		/* an output a vector parent's kernels alone read nested, as it is (vexec_node_parent_nested()) */
-		for (int q = 0; q < node->ntargets && use >= 0 && node->out_nested != NULL; q++)
-		{
-			const VexecExpr *e = node->targets[q].eager;
-
-			if (node->out_nested[q] != 0 && e != NULL && e->kind == VE_VAR && e->col == col)
-				use = use > 0 && use != node->out_nested[q] ? -1 : node->out_nested[q];
-		}
 		if (use <= 0)
 			continue;
-		if (use == VEXEC_LIST)
+		if (use == VEXEC_STRUCT)
+		{
+			TupleDesc desc;
+			bool dropped = false;
+
+			if (s->src->minor < 21 || t->basetype == RECORDOID)
+				continue;
+			desc = lookup_rowtype_tupdesc(t->basetype, -1);
+			s->nested_count[j] = desc->natts;
+			s->nested_types[j] = palloc_array(VexecType *, desc->natts);
+			for (int k = 0; k < desc->natts; k++)
+			{
+				Form_pg_attribute a = TupleDescAttr(desc, k);
+				if (a->attisdropped)
+				{
+					dropped = true;
+					break;
+				}
+				s->nested_types[j][k] = vexec_type_make(a->atttypid, a->atttypmod, a->attcollation);
+			}
+			ReleaseTupleDesc(desc);
+			if (dropped || !s->nested_count[j])
+				continue;
+		}
+		else if (use == VEXEC_LIST)
 		{
 			Oid			elem = get_element_type(t->basetype);
 
 			if (!OidIsValid(elem))
 				continue;
-			s->nested_types[2 * j] = vexec_type_make(elem, t->basetypmod, t->collation);
+			s->nested_count[j] = 1;
+			s->nested_types[j] = palloc_array(VexecType *, 1);
+			s->nested_types[j][0] = vexec_type_make(elem, t->basetypmod, t->collation);
 		}
 		else
 		{
-			s->nested_types[2 * j] = vexec_type_make(TEXTOID, -1, DEFAULT_COLLATION_OID);
-			s->nested_types[2 * j + 1] = vexec_type_make(TEXTOID, -1, DEFAULT_COLLATION_OID);
+			s->nested_count[j] = 2;
+			s->nested_types[j] = palloc_array(VexecType *, 2);
+			s->nested_types[j][0] = vexec_type_make(TEXTOID, -1, DEFAULT_COLLATION_OID);
+			s->nested_types[j][1] = vexec_type_make(TEXTOID, -1, DEFAULT_COLLATION_OID);
 		}
 		s->nested_asked[j] = (uint8) use;
 		layouts[j] = (uint8) use;

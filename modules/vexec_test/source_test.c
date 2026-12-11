@@ -104,6 +104,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/tuplestore.h"
+#include "utils/typcache.h"
 #include "utils/varlena.h"
 #include "varatt.h"
 
@@ -287,6 +288,7 @@ typedef struct Out
 	ItemPointerData *tids;
 	Unit	   *unit;			/* what its DATUM columns point into */
 	bool		retained;
+	int ncols;
 	int			pos;			/* its rows of the unit */
 	int			n;
 	int			steps;			/* VC2: the steps handed */
@@ -370,6 +372,20 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 			att->attlen > 0 ? VEXEC_FIXED :
 			att->attlen == -1 && text_offsets ? VEXEC_OFFSETS : VEXEC_DATUM;
 		st->dict[i] = dictionaries && (spec->flags & VEXEC_SRC_DICT) != 0 && att->attlen == -1;
+		if (spec->layouts && spec->layouts[i] == VEXEC_STRUCT)
+		{
+			TupleDesc fields = lookup_rowtype_tupdesc(att->atttypid, -1);
+			bool supported = true;
+
+			for (int k = 0; k < fields->natts; k++)
+				supported &= TupleDescAttr(fields, k)->atttypid == INT4OID;
+			ReleaseTupleDesc(fields);
+			if (supported)
+			{
+				st->layouts[i] = VEXEC_STRUCT;
+				st->dict[i] = false;
+			}
+		}
 	}
 	st->ncols = spec->ncolumns;
 	if ((spec->flags & VEXEC_SRC_STEPS) &&
@@ -787,6 +803,16 @@ next_out(SrcState *st)
 	return st->out;
 }
 
+static Datum
+test_nested_datum(void *owner, int col, int row, bool *isnull)
+{
+	Out *out = owner;
+	int i = (out->pos + row) * out->ncols + col;
+
+	*isnull = out->unit->nulls[i];
+	return out->unit->values[i];
+}
+
 /* Column i of a batch's rows of its unit (src_next(), src_next_rest()), in out's memory */
 static void
 fill_column(SrcState *st, Out *out, int i)
@@ -824,6 +850,38 @@ fill_column(SrcState *st, Out *out, int i)
 		c->codes = u->codes[i] + pos;
 		c->dictionary = &u->dicts[i]->values;
 		c->ndictionary = u->dicts[i]->nvalues;
+	}
+	else if (c->layout == VEXEC_STRUCT)
+	{
+		TupleDesc desc = lookup_rowtype_tupdesc(att->atttypid, -1);
+		VexecColumn *fields = palloc0_array(VexecColumn, desc->natts);
+
+		c->values = fields;
+		c->width = desc->natts;
+		for (int k = 0; k < desc->natts; k++)
+		{
+			int32 *values = palloc0_array(int32, n);
+			uint64 *valid = palloc0_array(uint64, (n + 63)/64);
+
+			fields[k].layout = VEXEC_FIXED;
+			fields[k].width = fields[k].stride = sizeof(int32);
+			fields[k].values = values;
+			fields[k].validity = valid;
+			for (int r = 0; r < n; r++)
+			{
+				bool null;
+				Datum d = test_nested_datum(out, i, r, &null);
+
+				if (!null)
+					d = GetAttributeByNum(DatumGetHeapTupleHeader(d), k+1, &null);
+				if (!null)
+				{
+					values[r] = DatumGetInt32(d);
+					valid[r/64] |= UINT64CONST(1) << (r%64);
+				}
+			}
+		}
+		ReleaseTupleDesc(desc);
 	}
 	else if (c->layout == VEXEC_DATUM)
 	{
@@ -905,6 +963,7 @@ src_next(void *arg, VexecSourceBatch *batch)
 	out->unit = u;
 	out->pos = st->pos;
 	out->n = n;
+	out->ncols = st->ncols;
 	out->steps = 1;
 	old = MemoryContextSwitchTo(out->cxt);
 	out->columns = palloc0(sizeof(VexecColumn) * Max(st->ncols, 1));
@@ -925,6 +984,7 @@ src_next(void *arg, VexecSourceBatch *batch)
 	batch->visible = NULL;
 	batch->tids = st->tids ? out->tids : NULL;
 	batch->columns = out->columns;
+	batch->nested_datum = test_nested_datum;
 	batch->owner = out;
 	return true;
 }

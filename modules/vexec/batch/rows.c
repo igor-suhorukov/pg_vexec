@@ -435,6 +435,7 @@ vexec_vec_datum(VexecBatch *batch, const VexecVec *v, int row, bool *isnull)
 				vexec_vec_value_bytes(v, row, &p, &len);
 				return bytes_as_datum(batch, v->type, p, len);
 			}
+		case VEXEC_STRUCT:
 		case VEXEC_LIST:
 		case VEXEC_MAP:
 			{

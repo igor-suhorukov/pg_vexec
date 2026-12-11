@@ -405,6 +405,11 @@ vexec_shape_normalize(VexecShape *shape)
 {
 	switch (shape->layout)
 	{
+		case VEXEC_STRUCT:
+			shape->stride = 0;
+			shape->arrow_values = false;
+			shape->scale = 0;
+			break;
 		case VEXEC_FIXED:
 			shape->scale = 0;
 			break;
@@ -450,6 +455,8 @@ vexec_layout_name(int layout)
 			return "list";
 		case VEXEC_MAP:
 			return "map";
+		case VEXEC_STRUCT:
+			return "struct";
 	}
 	return "?";
 }

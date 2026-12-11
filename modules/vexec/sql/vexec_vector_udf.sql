@@ -128,6 +128,22 @@ REVOKE SELECT ON vv.t FROM vv_reader;
 REVOKE USAGE ON SCHEMA vv FROM vv_reader;
 DROP ROLE vv_reader;
 SET client_min_messages=warning;
+CREATE TYPE vv.pair AS (a int,b int);
+CREATE FUNCTION vv.field(vv.pair) RETURNS int AS '$libdir/vexec_test','vexec_test_struct_field'
+LANGUAGE C IMMUTABLE STRICT SUPPORT vexec.vector_function;
+CREATE TABLE vv.records (id int, v vv.pair) USING vexec_test_am;
+INSERT INTO vv.records SELECT i, CASE WHEN i%7<>0 THEN ROW(i,nullif(i%17,0))::vv.pair END
+ FROM generate_series(1,4096) i;
+SET vexec.mode=force;
+DO $$
+DECLARE p jsonb; q text := 'SELECT vv.field(v) FROM vv.records';
+BEGIN
+ EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) '||q INTO p;
+ IF NOT EXISTS (SELECT FROM jsonb_path_query(p,'strict $.**."Vector UDF Rows"') n WHERE n::text::int>0)
+   THEN RAISE EXCEPTION 'missing borrowed struct: %',p; END IF;
+ IF EXISTS (SELECT FROM vv.records WHERE vv.field(v) IS DISTINCT FROM CASE WHEN id%7<>0 THEN nullif(id%17,0) END)
+   THEN RAISE EXCEPTION 'incorrect borrowed composite field'; END IF;
+END $$;
 DROP SCHEMA vv CASCADE;
 RESET client_min_messages;
 RESET max_parallel_workers_per_gather;

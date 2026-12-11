@@ -46,7 +46,7 @@
 
 #define VEXEC_SOURCE_RENDEZVOUS	"vexec/source_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_SOURCE_MINOR		20	/* 1: aggregate; 2: set_keys; 3:
+#define VEXEC_SOURCE_MINOR		21	/* 1: aggregate; 2: set_keys; 3:
 									 * dictionary_id, estimate_ex; 4:
 									 * fetch_columns, ordering, a fetch's
 									 * price; 5: columns in steps; 6:
@@ -66,7 +66,7 @@
 									 * estimate's raw bytes and parallel
 									 * units; 19: count(*) under a scan's
 									 * qual by aggregate(); 20: TID fetch
-									 * locality */
+									 * locality; 21: flat fields of a named composite */
 
 /*
  * How a column holds its values (§3.4).  A format -- PostgreSQL's or
@@ -91,11 +91,15 @@ typedef enum VexecLayout
 								 * bytes */
 	VEXEC_LIST,					/* from minor version 15: Arrow's list,
 								 * int32 offsets into its elements */
-	VEXEC_MAP					/* from minor version 15: Arrow's map, int32
+	VEXEC_MAP,					/* from minor version 15: Arrow's map, int32
 								 * offsets into its keys and values */
+	VEXEC_STRUCT				/* width flat VexecColumn fields at values, in
+								 * SQL attribute order, each of nrows rows.
+								 * Parent validity is independent of fields.
+								 * Requires nested_datum for row consumers. */
 } VexecLayout;
 
-#define VEXEC_NUM_LAYOUTS	(VEXEC_MAP + 1)
+#define VEXEC_NUM_LAYOUTS	(VEXEC_STRUCT + 1)
 
 /* How a column's rows map to its values (§3.4.3). */
 typedef enum VexecEncoding

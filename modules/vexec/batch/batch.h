@@ -170,7 +170,7 @@ typedef struct VexecNestedSource
 } VexecNestedSource;
 
 /* The nested layouts (vexec_source.h): a scan's input columns alone have them */
-#define VEXEC_NESTED_LAYOUT(l)	((l) == VEXEC_LIST || (l) == VEXEC_MAP)
+#define VEXEC_NESTED_LAYOUT(l)	((l) == VEXEC_LIST || (l) == VEXEC_MAP || (l) == VEXEC_STRUCT)
 
 /*
  * A column of a batch.  The source contract's VexecColumn, with what vexec
