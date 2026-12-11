@@ -222,6 +222,11 @@ output_columns(const BorrowedCall *call)
 	return cols;
 }
 
+/* The read-only frame view has eight native ints per output. */
+StaticAssertDecl(sizeof(VexecWindowFrame) == 8*sizeof(int) &&
+				 offsetof(VexecWindowFrame, spans) == 2*sizeof(int) &&
+				 offsetof(VexecWindowSpan, end) == sizeof(int), "window frame buffer layout");
+
 Datum
 batch_view_to_python(PG_FUNCTION_ARGS)
 {
@@ -253,6 +258,9 @@ batch_view_to_python(PG_FUNCTION_ARGS)
 		(call->groups && !put(dict, "group_ids", view(call->groups->ids,
 													(Size) b->count * sizeof(int), "i", false))) ||
 		(call->state && !put(dict, "state", state_dict(call->state))) ||
+		(call->frames && (!put(dict, "frames", view(call->frames,
+											(Size) call->capacity * sizeof(*call->frames), "i", false)) ||
+						   !put(dict, "frame_count", PyLong_FromLong(call->capacity)))) ||
 		(call->mode && (!put(dict, "mode", PyUnicode_FromString(call->mode)) ||
 						!put(dict, "position", PyLong_FromLongLong(call->position)))) ||
 		(call->mode && strcmp(call->mode, "stream") == 0 &&

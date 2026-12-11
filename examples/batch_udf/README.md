@@ -795,3 +795,17 @@ The state type must be a supported pass-by-value numeric type. PostgreSQL
 applies STRICT and seeds a strict state without an initial value before the
 batch call. Ordinary plans call the same worker with a single input and
 group. Keep borrowed arrays and group-state views within the call.
+
+### Evaluating overlapping frames in PL/Python
+
+Use the window entry point `vexec_python_window_frames` with the same SQL
+and worker signatures as `vexec_python_window`. Implement `mode == 'frames'`
+and the ordinary `'frame'` mode. When WindowAgg can evaluate several frames
+safely, all frames share the input columns. For output slot `i` from zero to
+`frame_count - 1`, the read-only integer view `frames` holds eight integers
+starting at `8*i`. The first is the current input row, the second the number
+of spans (0 to 3), followed by pairs of inclusive start and exclusive end
+indices in the input. Write the result at output slot `i`. The partition
+position of that output is `position+i`. PostgreSQL applies peer boundaries
+and exclusions. When a frame exceeds the chunk budget or lookahead cannot
+preserve demand order, the worker receives ordinary frame chunks.

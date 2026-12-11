@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef VEXEC_PYTHON_BRIDGE_H
 #define VEXEC_PYTHON_BRIDGE_H
-#include "vexec_vector.h"
+#include "vexec_window.h"
 #include "utils/memutils.h"
 
 typedef enum PythonRole
@@ -27,6 +27,7 @@ typedef struct BorrowedCall
 	int noutputs, capacity;
 	const VexecFinalBatch *final;
 	const VexecVectorGroups *groups;
+	const VexecWindowFrame *frames;
 	struct varlena **varlena_states;
 	PythonState *state;
 	const char *mode;

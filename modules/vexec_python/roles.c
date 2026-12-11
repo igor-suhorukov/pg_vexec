@@ -12,6 +12,7 @@
 
 PG_FUNCTION_INFO_V1(vexec_python_final);
 PG_FUNCTION_INFO_V1(vexec_python_window);
+PG_FUNCTION_INFO_V1(vexec_python_window_frames);
 PG_FUNCTION_INFO_V1(vexec_python_table);
 
 static void
@@ -167,6 +168,49 @@ vexec_python_window(PG_FUNCTION_ARGS)
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(memory);
 	return vexec_python_result(fcinfo, &out);
+}
+
+/* The C evaluate callback has no opaque argument. Save the partition
+ * position across nested SPI executions, including PostgreSQL errors. */
+static int64 frames_position;
+
+static void
+evaluate_frames(const VexecVectorBatch *input, const VexecWindowFrame *frames,
+				int count, VexecVectorOutput *out)
+{
+	BorrowedCall call = {.batch = input, .frames = frames, .output = out,
+		.capacity = count, .position = frames_position, .mode = "frames"};
+	FmgrInfo worker;
+
+	if (!vexec_python_inputs(input))
+		elog(ERROR, "Python frame worker requires fixed-width numeric inputs");
+	vexec_python_check_output(out);
+	vexec_python_bind(input->function, PY_WINDOW, &worker);
+	vexec_python_invoke(&worker, &call, NULL, 0);
+}
+
+Datum
+vexec_python_window_frames(PG_FUNCTION_ARGS)
+{
+	int64 saved = frames_position;
+	Datum result;
+	bool evaluated;
+
+	if (!WindowObjectIsValid(PG_WINDOW_OBJECT()))
+		elog(ERROR, "Python window function requires an OVER clause");
+	frames_position = WinGetCurrentPosition(PG_WINDOW_OBJECT());
+	PG_TRY();
+	{
+		evaluated = vexec_window_evaluate(fcinfo, evaluate_frames, &result);
+	}
+	PG_FINALLY();
+	{
+		frames_position = saved;
+	}
+	PG_END_TRY();
+	if (evaluated)
+		return result;
+	return vexec_python_window(fcinfo);
 }
 
 typedef struct PythonTable

@@ -91,6 +91,30 @@ s['total'] = total
 $$;
 CREATE FUNCTION frame_sum(int) RETURNS bigint AS '$libdir/vexec_python','vexec_python_window'
 LANGUAGE C WINDOW IMMUTABLE SUPPORT vexec.vector_function;
+CREATE FUNCTION frame_lengths(b vexec.batch_view) RETURNS void LANGUAGE plpython3u IMMUTABLE
+TRANSFORM FOR TYPE vexec.batch_view AS $$
+out = b['output']
+if b['mode'] == 'frames':
+    f = b['frames']
+    assert f.readonly
+    if b['frame_count'] > 1:
+        GD['multiple_frames'] = True
+    for i in range(b['frame_count']):
+        j = 8*i
+        assert 0 <= f[j] < b['nrows']
+        out['values'][i*out['stride']] = sum(f[j+3+2*k]-f[j+2+2*k] for k in range(f[j+1]))
+        out['validity'][i//64] |= 1 << (i%64)
+else:
+    s = b['state']
+    s['n'] = s.get('n',0)+b['count']
+    out['values'][0] = s['n']
+    out['validity'][0] = 1
+$$;
+CREATE FUNCTION frame_lengths(int) RETURNS bigint AS '$libdir/vexec_python','vexec_python_window_frames'
+LANGUAGE C WINDOW IMMUTABLE SUPPORT vexec.vector_function;
+CREATE FUNCTION saw_frames() RETURNS bool LANGUAGE plpython3u AS $$
+return GD.get('multiple_frames',False)
+$$;
 CREATE FUNCTION series(n int, b vexec.batch_view) RETURNS int LANGUAGE plpython3u IMMUTABLE
 TRANSFORM FOR TYPE vexec.batch_view AS $$
 s = b['state']
@@ -174,6 +198,11 @@ BEGIN
     EXECUTE 'SELECT count(*) FROM ('||q||') s WHERE i IS DISTINCT FROM v' INTO got;
     IF got<>0 THEN RAISE EXCEPTION 'incorrect directly borrowed inputs'; END IF;
    END IF;
+   q := ' FROM samples WINDOW w AS (PARTITION BY k ORDER BY i GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)';
+   EXECUTE 'CREATE TEMP TABLE actual AS SELECT i,frame_lengths(x) OVER w v'||q;
+   EXECUTE 'SELECT count(*) FROM actual JOIN (SELECT i,count(*) OVER w ref'||q||') r USING(i) WHERE v IS DISTINCT FROM ref' INTO got;
+   IF got<>0 OR (mode='force' AND NOT saw_frames()) THEN RAISE EXCEPTION 'incorrect frame batch'; END IF;
+   DROP TABLE actual;
    -- One PostgreSQL frame spans multiple worker calls.
    EXECUTE 'SELECT frame_sum(x) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM samples LIMIT 1' INTO got;
    IF got IS DISTINCT FROM (SELECT sum(x) FROM samples) THEN RAISE EXCEPTION 'incomplete frame'; END IF;
