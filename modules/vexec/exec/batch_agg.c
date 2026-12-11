@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Optional batch entry points for the SFUNC of a PostgreSQL aggregate. */
+/* Optional batch entry points for aggregate transitions and their inputs. */
 #include "postgres.h"
 
 #include "access/transam.h"
@@ -229,12 +229,14 @@ vexec_window_batch_possible(Aggref *agg, Oid sfunc, Oid state)
 bool
 vexec_agg_batch_bind(Aggref *agg, AggSplit split, VexecAggTrans *t, AggState *aggstate)
 {
-	Oid sfunc, state;
+	Oid sfunc, state, decoder = InvalidOid;
+	bool combining = DO_AGGSPLIT_COMBINE(split);
 
 	if (t)
 	{
 		sfunc = t->pertrans->transfn_oid;
 		state = t->pertrans->aggtranstype;
+		decoder = t->pertrans->deserialfn_oid;
 	}
 	else
 	{
@@ -244,9 +246,29 @@ vexec_agg_batch_bind(Aggref *agg, AggSplit split, VexecAggTrans *t, AggState *ag
 		if (!HeapTupleIsValid(at))
 			return false;
 		a = (Form_pg_aggregate) GETSTRUCT(at);
-		sfunc = a->aggtransfn;
+		sfunc = combining ? a->aggcombinefn : a->aggtransfn;
 		state = a->aggtranstype;
+		if (DO_AGGSPLIT_DESERIALIZE(split) && state == INTERNALOID)
+			decoder = a->aggdeserialfn;
 		ReleaseSysCache(at);
+	}
+	if (combining)
+	{
+		bool arrow = vexec_layout_config().format == VEXEC_FORMAT_ARROW;
+		const VexecVectorKernels *combine = vexec_combine_bind(sfunc, arrow);
+		const VexecVectorKernels *decode = vexec_deserial_bind(decoder, arrow);
+
+		if ((!combine || !combine->transition) && (!decode || !decode->scalar))
+			return false;
+		if (t)
+		{
+			t->vector = combine && combine->transition ? combine : NULL;
+			t->deserial = decode && decode->scalar ? decode : NULL;
+			t->batchfn = t->pertrans->transfn_fcinfo;
+			if (OidIsValid(decoder))
+				t->decoded_type = vexec_type_make(INTERNALOID, -1, InvalidOid);
+		}
+		return true;
 	}
 	return bind_transition(agg, split, sfunc, state, t, aggstate);
 }
@@ -322,7 +344,47 @@ advance_vector_row(VexecAggTrans *t, AggState *aggstate, AggStatePerGroup group,
 
 	for (int i = 0; i < t->nargs; i++)
 		values[i] = vexec_vec_datum(work, args[i], row, &nulls[i]);
-	vexec_aggtrans_advance(t, aggstate, group, values, nulls);
+	if (t->decoded_type && args[0]->type == t->decoded_type)
+	{
+		/* Already decoded. PostgreSQL disallows strict internal combines. */
+		FunctionCallInfo call = t->pertrans->transfn_fcinfo;
+
+		call->args[1] = (NullableDatum) {values[0], nulls[0]};
+		vexec_agg_invoke(aggstate, t->pertrans, group, call);
+	}
+	else
+		vexec_aggtrans_advance(t, aggstate, group, values, nulls);
+}
+
+/* A declared transition and a combiner use the same state ownership rules. */
+static bool
+invoke_groups(VexecAggTrans *t, AggState *agg, const VexecVectorBatch *batch,
+			  VexecVectorGroups *groups, AggStatePerGroup *live)
+{
+	AggStatePerTrans pt = t->pertrans;
+	MemoryContext old;
+	bool accepted;
+
+	groups->memory = agg->curaggcontext->ecxt_per_tuple_memory;
+	groups->fcinfo = pt->transfn_fcinfo;
+	agg->curpertrans = pt;
+	agg->current_set = 0;
+	old = MemoryContextSwitchTo(agg->tmpcontext->ecxt_per_tuple_memory);
+	accepted = t->vector->transition(batch, groups);
+	MemoryContextSwitchTo(old);
+	if (accepted)
+	{
+		for (int i = 0; i < groups->count; i++)
+		{
+			NullableDatum state = groups->states[i];
+
+			vexec_agg_store(agg, pt, live[i], state.isnull ? (Datum) 0 : state.value, state.isnull);
+		}
+		t->batch_calls++;
+		t->batch_rows += batch->count;
+	}
+	agg->curpertrans = NULL;
+	return accepted;
 }
 
 /* Number groups in order of their first selected row. Only group numbers,
@@ -343,8 +405,6 @@ advance_vector(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 	VexecVectorGroups g = {0};
 	AggStatePerTrans pt = t->pertrans;
 	int			n = 0;
-	bool		accepted;
-	MemoryContext old;
 
 	Assert(capacity > 0);
 	g.states = vexec_batch_alloc(work, sizeof(NullableDatum) * limit);
@@ -395,25 +455,108 @@ advance_vector(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 	batch.nrows = nrows;
 	vexec_vector_selection(&batch, rows, n);
 	g.ids = g.count > 1 ? ids : NULL;
-	g.memory = aggstate->curaggcontext->ecxt_per_tuple_memory;
-	g.fcinfo = pt->transfn_fcinfo;
-	aggstate->curpertrans = pt;
-	aggstate->current_set = 0;
-	old = MemoryContextSwitchTo(aggstate->tmpcontext->ecxt_per_tuple_memory);
-	accepted = t->vector->transition(&batch, &g);
+	if (!invoke_groups(t, aggstate, &batch, &g, live))
+		for (int i = 0; i < n; i++)
+			advance_vector_row(t, aggstate, live[ids ? ids[i] : 0], work, args, rows[i]);
+}
+
+/* Decode wire values directly into a column of borrowed internal pointers.
+ * Its storage lasts through combination; the combiner owns retained state. */
+static void
+advance_serialized(VexecAggTrans *t, AggState *agg, VexecBatch *work,
+				   char **groups, Size off, char *plain, const uint64 *take,
+				   int nrows, VexecVec **args)
+{
+	AggStatePerTrans pt = t->pertrans;
+	VexecShape shape = {VEXEC_DATUM};
+	VexecVec decoded = {.type = t->decoded_type};
+	VexecVec *states[] = {&decoded};
+	VexecVectorOutput out = {0};
+	VexecVectorBatch input = {0};
+	int *rows = vexec_batch_alloc(work, nrows * sizeof(int));
+	int count = 0;
+	MemoryContext old;
+	bool accepted;
+
+	VEXEC_FOREACH_ROW(take, nrows, row)
+		if (!pt->deserialfn.fn_strict || !vexec_vec_isnull(args[0], row))
+			rows[count++] = row;
+	if (!count)
+		return;
+
+	if (!t->deserial)
+	{
+		/* An ordinary decoder may throw. Combine each decoded value before
+		 * decoding the next, preserving PostgreSQL's error order. */
+		uint64 valid;
+		Datum value;
+		NullableDatum state;
+		VexecVectorGroups group = {.count = 1, .states = &state};
+
+		decoded.shape = shape;
+		decoded.encoding = VEXEC_FLAT;
+		decoded.nvalues = 1;
+		decoded.values = &value;
+		decoded.validity = &valid;
+		input.function = pt->transfn_oid;
+		input.collation = pt->aggCollation;
+		input.nargs = input.count = input.nrows = 1;
+		input.args = vexec_vector_inputs(work, states, 1);
+		for (int i = 0; i < count; i++)
+		{
+			int row = rows[i];
+			AggStatePerGroup live = (AggStatePerGroup) (groups ? groups[row] + off : plain);
+			NullableDatum d;
+
+			d.value = vexec_vec_datum(work, args[0], row, &d.isnull);
+			d = vexec_agg_deserialize(agg, pt, d);
+			value = d.value;
+			valid = !d.isnull;
+			state = (NullableDatum) {live->transValue, live->transValueIsNull};
+			if (!invoke_groups(t, agg, &input, &group, &live))
+				advance_vector_row(t, agg, live, work, states, 0);
+		}
+		return;
+	}
+
+	vexec_vec_init(work, &decoded, &shape, nrows);
+	vexec_vector_output(work, &decoded, &out);
+	input.function = pt->deserialfn_oid;
+	input.collation = pt->aggCollation;
+	input.nargs = 1;
+	input.args = vexec_vector_inputs(work, args, 1);
+	input.nrows = nrows;
+	vexec_vector_selection(&input, rows, count);
+	old = MemoryContextSwitchTo(work->mcxt);
+	accepted = t->deserial->scalar(&input, &out);
 	MemoryContextSwitchTo(old);
 	if (accepted)
 	{
-		for (int i = 0; i < g.count; i++)
-			vexec_agg_store(aggstate, pt, live[i], g.states[i].isnull ? (Datum) 0 : g.states[i].value,
-							g.states[i].isnull);
-		t->batch_calls++;
-		t->batch_rows += n;
+		t->deserial_calls++;
+		if (t->vector)
+		{
+			if (count != vexec_bits_count(take, nrows))
+			{
+				uint64 *selected = vexec_bitmap_alloc(work, nrows, false);
+
+				for (int i = 0; i < count; i++)
+					vexec_bit_set(selected, rows[i]);
+				take = selected;
+			}
+			advance_vector(t, agg, work, groups, off, plain, take, nrows, states);
+			return;
+		}
+		args = states;
 	}
-	else
-		for (int i = 0; i < n; i++)
-			advance_vector_row(t, aggstate, live[ids ? ids[i] : 0], work, args, rows[i]);
-	aggstate->curpertrans = NULL;
+	/* Decoder declined: replay the original pair on the wire column.
+	 * Decoder alone accepted: call ordinary combine on the decoded column. */
+	for (int i = 0; i < count; i++)
+	{
+		int row = rows[i];
+		AggStatePerGroup group = (AggStatePerGroup) (groups ? groups[row] + off : plain);
+
+		advance_vector_row(t, agg, group, work, args, row);
+	}
 }
 
 void
@@ -425,6 +568,11 @@ vexec_agg_batch_advance(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 	char	   *current = NULL;
 	int			n = 0;
 
+	if (t->decoded_type)
+	{
+		advance_serialized(t, aggstate, work, groups, off, plain, rows, nrows, args);
+		return;
+	}
 	if (t->vector)
 	{
 		advance_vector(t, aggstate, work, groups, off, plain, rows, nrows, args);

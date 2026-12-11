@@ -73,10 +73,10 @@ vexec_table_bind(Oid fn)
 	return describe ? describe() : NULL;
 }
 
-const VexecVectorKernels *
-vexec_vector_bind(Oid fn, bool arrow)
+static const VexecVectorKernels *
+bind_columns(Oid fn, bool arrow, const char *suffix)
 {
-	const VexecVectorOps *(*describe)(void) = (const VexecVectorOps *(*)(void)) companion(fn, PROKIND_FUNCTION, false, "vexec_v1");
+	const VexecVectorOps *(*describe)(void) = (const VexecVectorOps *(*)(void)) companion(fn, PROKIND_FUNCTION, false, suffix);
 	const VexecVectorOps *ops;
 
 	if (!describe)
@@ -85,6 +85,24 @@ vexec_vector_bind(Oid fn, bool arrow)
 	if (!ops || ops->version != VEXEC_VECTOR_ABI_V1 || ops->size < sizeof(VexecVectorOps))
 		return NULL;
 	return arrow ? &ops->arrow : &ops->postgres;
+}
+
+const VexecVectorKernels *
+vexec_vector_bind(Oid fn, bool arrow)
+{
+	return bind_columns(fn, arrow, "vexec_v1");
+}
+
+const VexecVectorKernels *
+vexec_combine_bind(Oid fn, bool arrow)
+{
+	return bind_columns(fn, arrow, "vexec_combine_v1");
+}
+
+const VexecVectorKernels *
+vexec_deserial_bind(Oid fn, bool arrow)
+{
+	return bind_columns(fn, arrow, "vexec_deserial_v1");
 }
 
 const VexecWindowStreamOps *
@@ -97,9 +115,10 @@ vexec_window_stream_bind(Oid fn)
 }
 
 VexecFinalKernel
-vexec_final_bind(Oid fn, bool arrow)
+vexec_state_output_bind(Oid fn, bool arrow, bool serialize)
 {
-	const VexecFinalOps *(*describe)(void) = companion(fn, PROKIND_FUNCTION, false, "vexec_final_v1");
+	const VexecFinalOps *(*describe)(void) = companion(fn, PROKIND_FUNCTION, false,
+		serialize ? "vexec_serial_v1" : "vexec_final_v1");
 	const VexecFinalOps *ops = describe ? describe() : NULL;
 
 	return ops ? (arrow ? ops->arrow : ops->postgres) : NULL;

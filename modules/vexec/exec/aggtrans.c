@@ -831,11 +831,15 @@ set_kind(VexecAggTrans *t, VexecAggKind kind, const char *name, Size size)
  */
 static void choose_minmax(VexecAggTrans *t, Oid fn, Oid argtype);
 
-/*
- * A combining stage's kind (C1): by the aggregate's transition function,
- * whose states the combine function adds, so that the kind knows what they
- * hold and how they start; the input, its partial state's type.
- */
+/* Specialized built-in states assume their original wire format. */
+static bool
+custom_wire(AggSplit split, Oid serial, Oid deserial)
+{
+	return (DO_AGGSPLIT_SERIALIZE(split) && serial >= FirstNormalObjectId) ||
+		(DO_AGGSPLIT_DESERIALIZE(split) && deserial >= FirstNormalObjectId);
+}
+
+/* A combining stage's kind (C1), by the function that created its states. */
 static void
 choose_combine_kind(VexecAggTrans *t, Oid transfn, Oid combinefn, Oid transtype,
 					Oid collation, AggSplit split, Oid argtype)
@@ -1054,6 +1058,10 @@ vexec_aggtrans_choose(VexecAggTrans *t, AggSplit split, Oid argtype, int32 argty
 		set_kind(t, VEXEC_AGG_DISTINCT_INT2, "smallint distinct bitmap", sizeof(Int2Distinct));
 		return;
 	}
+	/* Specialized internal states encode a built-in wire format. Preserve
+	 * the actual PostgreSQL state for a user serializer or deserializer. */
+	if (custom_wire(split, t->pertrans->serialfn_oid, t->pertrans->deserialfn_oid))
+		return;
 	if (DO_AGGSPLIT_COMBINE(split))
 		choose_combine_kind(t, aggregate_transfn(t->aggref->aggfnoid),
 							t->pertrans->transfn_oid, t->pertrans->aggtranstype,
@@ -1077,6 +1085,15 @@ vexec_agg_vectorized(Oid aggfnoid, AggSplit split, Oid argtype, const char **nam
 	if (!HeapTupleIsValid(tup))
 		elog(ERROR, "cache lookup failed for aggregate %u", aggfnoid);
 	aggform = (Form_pg_aggregate) GETSTRUCT(tup);
+	if (custom_wire(split, aggform->aggserialfn, aggform->aggdeserialfn))
+	{
+		ReleaseSysCache(tup);
+		if (packed_width)
+			*packed_width = -1;
+		if (name)
+			*name = t.kindname;
+		return false;
+	}
 	if (DO_AGGSPLIT_COMBINE(split))
 	{
 		/* its input is the state, serialized where it is internal */
@@ -1125,7 +1142,8 @@ vexec_agg_device_ok(Oid aggfnoid, AggSplit split, Oid argtype, int32 argtypmod, 
 	if (!HeapTupleIsValid(tup))
 		return false;
 	aggform = (Form_pg_aggregate) GETSTRUCT(tup);
-	choose_kind(&t, aggform->aggtransfn, aggform->aggtranstype, collation, split, argtype);
+	if (!custom_wire(split, aggform->aggserialfn, aggform->aggdeserialfn))
+		choose_kind(&t, aggform->aggtransfn, aggform->aggtranstype, collation, split, argtype);
 	t.user_combine = OidIsValid(aggform->aggcombinefn) && aggform->aggcombinefn >= FirstNormalObjectId;
 	ReleaseSysCache(tup);
 	if (OidIsValid(argtype))
@@ -1165,7 +1183,8 @@ vexec_agg_device_result(Oid aggfnoid, AggSplit split, Oid argtype, int32 argtypm
 	if (!HeapTupleIsValid(tup))
 		return false;
 	aggform = (Form_pg_aggregate) GETSTRUCT(tup);
-	choose_kind(&t, aggform->aggtransfn, aggform->aggtranstype, collation, split, argtype);
+	if (!custom_wire(split, aggform->aggserialfn, aggform->aggdeserialfn))
+		choose_kind(&t, aggform->aggtransfn, aggform->aggtranstype, collation, split, argtype);
 	t.user_combine = OidIsValid(aggform->aggcombinefn) && aggform->aggcombinefn >= FirstNormalObjectId;
 	final = OidIsValid(aggform->aggfinalfn);
 	ReleaseSysCache(tup);
@@ -1250,6 +1269,25 @@ vexec_aggtrans_init(VexecAggTrans *t, AggState *aggstate, void *state)
  * ---------------------------------------------------------------------
  */
 
+/* The caller applies strictness to the wire value before invoking this.
+ * The second SQL argument is non-NULL and contains a null C pointer. */
+NullableDatum
+vexec_agg_deserialize(AggState *aggstate, AggStatePerTrans pt, NullableDatum wire)
+{
+	FunctionCallInfo ds = pt->deserialfn_fcinfo;
+	MemoryContext old;
+	NullableDatum result;
+
+	ds->args[0] = wire;
+	ds->args[1] = (NullableDatum) {PointerGetDatum(NULL), false};
+	ds->isnull = false;
+	old = MemoryContextSwitchTo(aggstate->tmpcontext->ecxt_per_tuple_memory);
+	result.value = FunctionCallInvoke(ds);
+	result.isnull = ds->isnull;
+	MemoryContextSwitchTo(old);
+	return result;
+}
+
 /*
  * A transition through fmgr, as the steps ExecBuildAggTrans() emits for an
  * aggregate without ORDER BY or DISTINCT run it (execExpr.c:3700-3960,
@@ -1276,19 +1314,9 @@ fmgr_advance(VexecAggTrans *t, AggState *aggstate, AggStatePerGroup pergroup,
 
 	if (OidIsValid(pertrans->deserialfn_oid))
 	{
-		FunctionCallInfo ds = pertrans->deserialfn_fcinfo;
-
 		if (pertrans->deserialfn.fn_strict && nulls[0])
 			return;
-		ds->args[0].value = args[0];
-		ds->args[0].isnull = nulls[0];
-		ds->args[1].value = PointerGetDatum(NULL);
-		ds->args[1].isnull = false;
-		ds->isnull = false;
-		old = MemoryContextSwitchTo(aggstate->tmpcontext->ecxt_per_tuple_memory);
-		fcinfo->args[1].value = FunctionCallInvoke(ds);
-		fcinfo->args[1].isnull = ds->isnull;
-		MemoryContextSwitchTo(old);
+		fcinfo->args[1] = vexec_agg_deserialize(aggstate, pertrans, fcinfo->args[1]);
 	}
 
 	if (pertrans->transfn.fn_strict)

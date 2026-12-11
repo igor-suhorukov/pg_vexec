@@ -489,7 +489,7 @@ count_vector_aggs(List *aggrefs, AggSplit split, List **names)
 		else if (vexec_agg_batch_bind(aggref, split, NULL, NULL))
 		{
 			n++;
-			name = "batch SFUNC";
+			name = DO_AGGSPLIT_COMBINE(split) ? "batch combine" : "batch SFUNC";
 		}
 		if (names)
 			*names = lappend(*names, (char *) (name ? name : "fmgr"));
@@ -3863,10 +3863,15 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 			Path	   *gather;
 			double		pgroups;
 			double		total_groups;
+			int			ncombine = 0;
 			List	   *gexprs = get_sortgrouplist_exprs(groupclause, root->processed_tlist);
 			AggClauseCosts pcosts;
 			AggClauseCosts fcosts;
 
+			foreach_node(Aggref, ref, as.aggrefs)
+				if (ref->aggfnoid >= FirstNormalObjectId &&
+					vexec_agg_batch_bind(ref, AGGSPLIT_FINAL_DESERIAL, NULL, NULL))
+					ncombine++;
 			pgroups = strategy == AGG_PLAIN ? 1 :
 				Min(estimate_num_groups(root, gexprs, pinput->rows, NULL, NULL), pinput->rows);
 			MemSet(&pcosts, 0, sizeof(AggClauseCosts));
@@ -3895,7 +3900,7 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 								   AGGSPLIT_FINAL_DESERIAL, groupclause, having, &fcosts,
 								   strategy == AGG_PLAIN ? 1 : numgroups);
 			vexec_cost_agg(root, &frow->path, gather, false, list_length(vgroupclause),
-						   nkeys_kernel, 0, strategy == AGG_PLAIN ? 1 : numgroups, &fcost);
+						   nkeys_kernel, ncombine, strategy == AGG_PLAIN ? 1 : numgroups, &fcost);
 			finfo.split = AGGSPLIT_FINAL_DESERIAL;
 			newpaths = lappend(newpaths, agg_path(root, output_rel, gather,
 												  output_rel->reltarget, &finfo, &fcost));
@@ -3918,7 +3923,7 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 				erow = create_agg_path(root, output_rel, repart, output_rel->reltarget, strategy,
 									   AGGSPLIT_FINAL_DESERIAL, groupclause, having, &fcosts, each);
 				vexec_cost_agg(root, &erow->path, repart, true, list_length(vgroupclause),
-							   nkeys_kernel, 0, each, &ecost);
+							   nkeys_kernel, ncombine, each, &ecost);
 				einfo.numgroups = each;
 				pfinal = agg_path(root, output_rel, repart, output_rel->reltarget, &einfo, &ecost);
 				split_shape_price(pfinal, repart, split_shape(newpaths));	/* W3 */

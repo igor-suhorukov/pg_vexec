@@ -143,9 +143,23 @@ typedef struct VexecVectorOps
 #define VEXEC_VECTOR_LINKAGE extern
 #endif
 
+#define VEXEC_COLUMN_FUNCTION(symbol, suffix, descriptor) \
+	VEXEC_VECTOR_LINKAGE PGDLLEXPORT const VexecVectorOps *symbol##suffix(void); \
+	PGDLLEXPORT const VexecVectorOps *symbol##suffix(void) { return &(descriptor); }
+
 #define VEXEC_VECTOR_FUNCTION(symbol, descriptor) \
-	VEXEC_VECTOR_LINKAGE PGDLLEXPORT const VexecVectorOps *symbol##_vexec_v1(void); \
-	PGDLLEXPORT const VexecVectorOps *symbol##_vexec_v1(void) { return &(descriptor); }
+	VEXEC_COLUMN_FUNCTION(symbol, _vexec_v1, descriptor)
+
+/* COMBINEFUNC uses transition with one partial-state column. Deserialized
+ * internal states are borrowed Datum pointers. Own any state retained in a
+ * group, including when the incoming state is the group's first value.
+ * DESERIALFUNC uses scalar: bytea column -> INTERNALOID / VEXEC_DATUM
+ * output. Allocate decoded objects in out->memory. It must be pure and
+ * total, declining malformed/unsupported input for ordered scalar replay. */
+#define VEXEC_COMBINE_FUNCTION(symbol, descriptor) \
+	VEXEC_COLUMN_FUNCTION(symbol, _vexec_combine_v1, descriptor)
+#define VEXEC_DESERIAL_FUNCTION(symbol, descriptor) \
+	VEXEC_COLUMN_FUNCTION(symbol, _vexec_deserial_v1, descriptor)
 
 /* A FINALFUNC companion borrows read-only group states. A strict finalizer
  * receives only non-NULL states in rows (NULL means all rows). Write each
@@ -163,8 +177,14 @@ typedef struct VexecFinalOps
 {
 	VexecFinalKernel postgres, arrow;
 } VexecFinalOps;
+#define VEXEC_STATE_OUTPUT_FUNCTION(symbol, suffix, descriptor) \
+	VEXEC_VECTOR_LINKAGE PGDLLEXPORT const VexecFinalOps *symbol##suffix(void); \
+	PGDLLEXPORT const VexecFinalOps *symbol##suffix(void) { return &(descriptor); }
 #define VEXEC_FINAL_FUNCTION(symbol, descriptor) \
-	VEXEC_VECTOR_LINKAGE PGDLLEXPORT const VexecFinalOps *symbol##_vexec_final_v1(void); \
-	PGDLLEXPORT const VexecFinalOps *symbol##_vexec_final_v1(void) { return &(descriptor); }
+	VEXEC_STATE_OUTPUT_FUNCTION(symbol, _vexec_final_v1, descriptor)
+/* SERIALFUNC uses the same read-only state handles and strict row selection
+ * as FINALFUNC, writing PostgreSQL's serialized bytea in the output layout. */
+#define VEXEC_SERIAL_FUNCTION(symbol, descriptor) \
+	VEXEC_STATE_OUTPUT_FUNCTION(symbol, _vexec_serial_v1, descriptor)
 
 #endif

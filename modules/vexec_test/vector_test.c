@@ -3,6 +3,7 @@
 #include "postgres.h"
 #include "fmgr.h"
 #include "nodes/parsenodes.h"
+#include "port/pg_bswap.h"
 #include "catalog/pg_type_d.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -414,3 +415,217 @@ static const VexecWindowStreamOps stream_sizes = {
 	frame_counter_size, stream_frame_sizes, stream_frame_sizes
 };
 VEXEC_WINDOW_STREAM_FUNCTION(vexec_test_frame_size, stream_sizes)
+
+/* A bytea carrying an eight-byte sum in network byte order. Test scalar
+ * and column encoders against one another by registering roles separately. */
+PG_FUNCTION_INFO_V1(vexec_test_combine);
+PG_FUNCTION_INFO_V1(vexec_test_serialize);
+PG_FUNCTION_INFO_V1(vexec_test_deserialize);
+PG_FUNCTION_INFO_V1(vexec_test_combine_int8);
+PG_FUNCTION_INFO_V1(vexec_test_wire_error);
+
+/* Verify that a built-in transition still dispatches the declared codec. */
+Datum
+vexec_test_wire_error(PG_FUNCTION_ARGS)
+{
+	ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("test wire function called")));
+	PG_RETURN_NULL();
+}
+
+static NullableDatum
+combine_sum(MemoryContext memory, NullableDatum left, uint64 right)
+{
+	uint64 *sum;
+
+	if (left.isnull)
+	{
+		sum = MemoryContextAllocZero(memory, sizeof(*sum));
+		left = (NullableDatum) {PointerGetDatum(sum), false};
+	}
+	else
+		sum = (uint64 *) DatumGetPointer(left.value);
+	*sum += right;
+	return left;
+}
+
+Datum
+vexec_test_combine(PG_FUNCTION_ARGS)
+{
+	MemoryContext memory;
+	NullableDatum state = fcinfo->args[0];
+
+	if (!AggCheckCallContext(fcinfo, &memory))
+		elog(ERROR, "combine outside aggregate");
+	if (!PG_ARGISNULL(1))
+		state = combine_sum(memory, state, *(uint64 *) PG_GETARG_POINTER(1));
+	fcinfo->isnull = state.isnull;
+	return state.value;
+}
+
+static bool
+combine_states(const VexecVectorBatch *batch, VexecVectorGroups *groups)
+{
+	const VexecVectorInput *arg = &batch->args[0];
+	const Datum *states = arg->column.values;
+
+	if (arg->type != INTERNALOID || arg->column.layout != VEXEC_DATUM)
+		elog(ERROR, "internal combine expected a column of decoded states");
+	/* Decline this fixture value before mutating any group. */
+	for (int i = 0; i < batch->count; i++)
+	{
+		int slot = vexec_vector_slot(arg, vexec_vector_row(batch, i));
+
+		if (slot >= 0 && *(uint64 *) DatumGetPointer(states[slot]) == 41)
+			return false;
+	}
+	for (int i = 0; i < batch->count; i++)
+	{
+		int slot = vexec_vector_slot(arg, vexec_vector_row(batch, i));
+		int id = groups->ids ? groups->ids[i] : 0;
+
+		if (slot >= 0)
+			groups->states[id] = combine_sum(groups->memory, groups->states[id],
+											 *(uint64 *) DatumGetPointer(states[slot]));
+	}
+	return true;
+}
+
+Datum
+vexec_test_serialize(PG_FUNCTION_ARGS)
+{
+	bytea *wire = palloc(VARHDRSZ + sizeof(uint64));
+	uint64 value = pg_hton64(*(uint64 *) PG_GETARG_POINTER(0));
+
+	SET_VARSIZE(wire, VARHDRSZ + sizeof(value));
+	memcpy(VARDATA(wire), &value, sizeof(value));
+	PG_RETURN_BYTEA_P(wire);
+}
+
+static void
+serialize_states(const VexecFinalBatch *batch, VexecVectorOutput *out)
+{
+	char *data = NULL;
+	int32 *offsets = NULL;
+	int next = 0;
+
+	if (out->type != BYTEAOID)
+		elog(ERROR, "serializer expected bytea destination");
+	if (out->layout == VEXEC_OFFSETS)
+	{
+		data = out->reserve_bytes(out, batch->count * sizeof(uint64));
+		offsets = out->values;
+	}
+	for (int i = 0; i < batch->count; i++)
+	{
+		int row = batch->rows ? batch->rows[i] : i;
+		uint64 value;
+		char *dest;
+
+		if (batch->states[row].isnull)
+			elog(ERROR, "strict serializer received NULL");
+		value = pg_hton64(*(uint64 *) DatumGetPointer(batch->states[row].value));
+		if (offsets)
+		{
+			while (next <= row)
+				offsets[next++] = i * sizeof(value);
+			dest = data + i * sizeof(value);
+		}
+		else if (out->layout == VEXEC_VIEW)
+		{
+			VexecVectorView *v = &((VexecVectorView *) out->values)[row];
+
+			v->inlined.size = sizeof(value);
+			dest = v->inlined.data;
+		}
+		else
+		{
+			bytea *wire = MemoryContextAlloc(out->memory, VARHDRSZ + sizeof(value));
+
+			SET_VARSIZE(wire, VARHDRSZ + sizeof(value));
+			((Datum *) out->values)[row] = PointerGetDatum(wire);
+			dest = VARDATA(wire);
+		}
+		memcpy(dest, &value, sizeof(value));
+		vexec_vector_valid(out, row);
+	}
+	if (offsets)
+		while (next <= batch->nrows)
+			offsets[next++] = batch->count * sizeof(uint64);
+}
+
+Datum
+vexec_test_deserialize(PG_FUNCTION_ARGS)
+{
+	bytea *wire = PG_GETARG_BYTEA_PP(0);
+	uint64 *state = palloc(sizeof(*state));
+
+	if (PG_ARGISNULL(1) || PG_GETARG_POINTER(1) != NULL ||
+		VARSIZE_ANY_EXHDR(wire) != sizeof(*state))
+		elog(ERROR, "invalid sum deserialization");
+	memcpy(state, VARDATA_ANY(wire), sizeof(*state));
+	*state = pg_ntoh64(*state);
+	PG_RETURN_POINTER(state);
+}
+
+static bool
+deserialize_states(const VexecVectorBatch *batch, VexecVectorOutput *out)
+{
+	const VexecVectorInput *arg = &batch->args[0];
+	uint64 *states = MemoryContextAlloc(out->memory, sizeof(uint64) * batch->count);
+
+	for (int i = 0; i < batch->count; i++)
+	{
+		int row = vexec_vector_row(batch, i);
+		int len;
+		const char *bytes;
+
+		if (vexec_vector_slot(arg, row) < 0)
+			elog(ERROR, "strict deserializer received NULL");
+		bytes = tag_input(arg, row, &len);
+		if (len != sizeof(uint64))
+			return false;
+		memcpy(&states[i], bytes, sizeof(uint64));
+		states[i] = pg_ntoh64(states[i]);
+		if (states[i] == 37)
+			return false;	/* replay the original serialized input */
+		((Datum *) out->values)[row] = PointerGetDatum(&states[i]);
+		vexec_vector_valid(out, row);
+	}
+	return true;
+}
+
+Datum
+vexec_test_combine_int8(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_INT64(PG_GETARG_INT64(0) + PG_GETARG_INT64(1));
+}
+
+static bool
+combine_int8(const VexecVectorBatch *batch, VexecVectorGroups *groups)
+{
+	const VexecVectorInput *arg = &batch->args[0];
+	const int64 *values = vexec_vector_values(arg)->values;
+
+	for (int i = 0; i < batch->count; i++)
+	{
+		int slot = vexec_vector_slot(arg, vexec_vector_row(batch, i));
+		NullableDatum *state = &groups->states[groups->ids ? groups->ids[i] : 0];
+
+		if (slot < 0 || state->isnull)
+			elog(ERROR, "strict combine received NULL");
+		state->value = Int64GetDatum(DatumGetInt64(state->value) + values[slot]);
+	}
+	return true;
+}
+
+static const VexecVectorOps sum_combines = {VEXEC_VECTOR_ABI_V1, sizeof(VexecVectorOps),
+	{NULL, combine_states, 0}, {NULL, combine_states, 0}};
+static const VexecVectorOps int8_combines = {VEXEC_VECTOR_ABI_V1, sizeof(VexecVectorOps),
+	{NULL, combine_int8, 0}, {NULL, combine_int8, 0}};
+static const VexecVectorOps sum_decoders = {VEXEC_VECTOR_ABI_V1, sizeof(VexecVectorOps),
+	{deserialize_states, NULL, 0}, {deserialize_states, NULL, 0}};
+static const VexecFinalOps sum_encoders = {serialize_states, serialize_states};
+VEXEC_COMBINE_FUNCTION(vexec_test_combine, sum_combines)
+VEXEC_COMBINE_FUNCTION(vexec_test_combine_int8, int8_combines)
+VEXEC_DESERIAL_FUNCTION(vexec_test_deserialize, sum_decoders)
+VEXEC_SERIAL_FUNCTION(vexec_test_serialize, sum_encoders)

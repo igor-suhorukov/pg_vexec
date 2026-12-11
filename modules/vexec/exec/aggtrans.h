@@ -116,6 +116,9 @@ typedef struct VexecAggTrans
 	Aggref	   *aggref;			/* the first aggregate of this state */
 	VexecAggKind kind;
 	const VexecVectorKernels *vector; /* direct transition over borrowed columns */
+	const VexecVectorKernels *deserial; /* bytea column to temporary internal states */
+	VexecType  *decoded_type;	/* internal, when combining serialized states */
+	int64		deserial_calls;
 	FunctionCallInfo batchfn;	/* optional batch implementation of SFUNC */
 	int64		batch_calls;
 	int64		batch_rows;
@@ -195,6 +198,7 @@ extern bool vexec_integer_distinct(const Aggref *agg, Oid type);
 extern bool vexec_window_batch_possible(Aggref *, Oid sfunc, Oid state);
 extern bool vexec_agg_batch_bind(Aggref *aggref, AggSplit split, VexecAggTrans *t,
 								 AggState *aggstate);
+extern NullableDatum vexec_agg_deserialize(AggState *, AggStatePerTrans, NullableDatum wire);
 extern void vexec_agg_store(AggState *aggstate, AggStatePerTrans pertrans,
 							AggStatePerGroup group, Datum value, bool isnull);
 extern void vexec_agg_invoke(AggState *aggstate, AggStatePerTrans pertrans,

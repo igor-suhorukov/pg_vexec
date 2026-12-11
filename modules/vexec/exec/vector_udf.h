@@ -11,7 +11,9 @@ extern struct WindowAggState *vexec_window_owner(FunctionCallInfo fcinfo);
 extern void vexec_visit_window_args(FunctionCallInfo, int first, int filter, const VexecWindowSpec *, VexecWindowConsume, void *);
 
 extern const VexecWindowStreamOps *vexec_window_stream_bind(Oid fn);
-extern VexecFinalKernel vexec_final_bind(Oid fn, bool arrow);
+extern VexecFinalKernel vexec_state_output_bind(Oid fn, bool arrow, bool serialize);
+extern const VexecVectorKernels *vexec_combine_bind(Oid fn, bool arrow);
+extern const VexecVectorKernels *vexec_deserial_bind(Oid fn, bool arrow);
 extern const VexecTableOps *vexec_table_bind(Oid fn);
 extern void vexec_table_install(void);
 

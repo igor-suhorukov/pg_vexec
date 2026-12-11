@@ -657,3 +657,51 @@ and handles sparse inputs by logical index. NumPy ufuncs can likewise accept
 a view of the output with `out=`. Frameworks that allocate their own output
 require an explicit copy to that destination. GPU inference also requires
 host/device transfers. [PyTorch direct-buffer example](pytorch_views.sql)
+
+### Direct partial aggregation functions
+
+Use PostgreSQL's ordinary `CREATE FUNCTION` and `CREATE AGGREGATE`
+declarations for parallel aggregation. Add `SUPPORT vexec.vector_function`
+to each C function that supplies a vector implementation. The companion
+symbol is specific to its role, so the same SQL function can also have a
+separate scalar or transition companion. Each role can be registered
+independently. Ordinary PostgreSQL plans use the row functions. A vector
+combiner or deserializer can decline a batch for row-by-row evaluation.
+The wire representation must be identical on both paths.
+
+```sql
+CREATE FUNCTION merge_states(internal, internal) RETURNS internal
+AS '$libdir/my_udfs', 'merge_states'
+LANGUAGE C IMMUTABLE PARALLEL SAFE SUPPORT vexec.vector_function;
+CREATE FUNCTION encode_state(internal) RETURNS bytea
+AS '$libdir/my_udfs', 'encode_state'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE SUPPORT vexec.vector_function;
+CREATE FUNCTION decode_state(bytea, internal) RETURNS internal
+AS '$libdir/my_udfs', 'decode_state'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE SUPPORT vexec.vector_function;
+
+CREATE AGGREGATE total_readings(integer) (
+  SFUNC = add_reading, STYPE = internal, FINALFUNC = finish_total,
+  COMBINEFUNC = merge_states, SERIALFUNC = encode_state,
+  DESERIALFUNC = decode_state, PARALLEL = SAFE
+);
+```
+
+| SQL role | C declaration and buffer ownership |
+| --- | --- |
+| `SERIALFUNC` | Export `VEXEC_SERIAL_FUNCTION(symbol, ops)` with `VexecFinalOps`. Its pure, total callback reads the selected group states in `VexecFinalBatch` and writes the final `bytea` column to `VexecVectorOutput`. For a Datum result allocate each `bytea` in `out->memory`. Arrow views and offsets use the output's value and auxiliary buffers. |
+| `DESERIALFUNC` | Export `VEXEC_DESERIAL_FUNCTION(symbol, ops)` with `VexecVectorOps.scalar` for each supported layout. Read the selected wire values from the single `bytea` input. Write decoded state pointers to `((Datum *) out->values)[row]` and mark non-NULL rows valid. Allocate the objects in `out->memory`, which lasts through the subsequent combine. Return false for unsupported or malformed input so the ordinary functions can evaluate the original rows in order. |
+| `COMBINEFUNC` | Export `VEXEC_COMBINE_FUNCTION(symbol, ops)` with `VexecVectorOps.transition`. The input is one column of partial SQL states, or a `VEXEC_DATUM` column of decoded pointers for `internal`. Update the selected groups in input order. Allocate new retained internal states in `groups->memory`. A callback returning false must leave the groups and their contents intact. |
+
+Ordinary PostgreSQL strictness and initial-state rules apply. A strict
+deserializer skips NULL wire inputs. An `internal` combiner must be
+non-strict and handle a NULL incoming state. Saving a borrowed wire buffer
+or decoded state pointer in a group after return is an error. Copy any
+contents the next call needs into group-owned memory.
+
+In `EXPLAIN (ANALYZE, VERBOSE)`, `Vector SERIALFUNC Calls` is reported by the
+partial producer. `Vector DESERIALFUNC Calls` and `Vector COMBINEFUNC Calls`
+are reported by the combining stage. A normal Gather or partition exchange
+can copy the serialized bytes between PostgreSQL processes. The direct
+interface removes packing into SQL arrays and unpacking callback results at
+the UDF boundary. [C implementations used by the regression test](../../modules/vexec_test/vector_test.c)
