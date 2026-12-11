@@ -8751,10 +8751,27 @@ state_output_batch(VexecAggState *s)
 	vexec_batch_reset(out);
 	groups = vexec_batch_alloc(out, sizeof(char *) * vexec_batch_rows);
 	groups[0] = group;
-	if (!s->scalar_serializer && s->strategy == AGG_HASHED && !s->sorted &&
-		!s->boutput && !s->counts && !s->topk && !(s->dev && s->dev->stream))
-		while (n < vexec_batch_rows && s->next_made < s->nmade)
-			groups[n++] = next_group(s);
+	/* Only drain the current table or sorted generation. The next
+	 * next_out_group() is allowed to free all the states collected here. */
+	if (!s->scalar_serializer)
+	{
+		if (s->boutput)
+		{
+			while (n < vexec_batch_rows && (group = next_bgroup(s)) != NULL)
+				groups[n++] = group;
+		}
+		else if (s->sorted)
+		{
+			while (n < vexec_batch_rows && s->next_made < s->nmade)
+				groups[n++] = s->made[s->next_made++];
+		}
+		else if (s->strategy == AGG_HASHED && !s->counts && !s->topk &&
+				 !(s->dev && s->dev->stream))
+		{
+			while (n < vexec_batch_rows && s->next_made < s->nmade)
+				groups[n++] = next_group(s);
+		}
+	}
 	out->room = out->nrows = n;
 	out->filling = true;
 	for (int c = 0; c < s->noutcols; c++)

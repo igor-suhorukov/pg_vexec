@@ -118,6 +118,7 @@ END $$;
 RESET max_parallel_workers;
 SET vexec.enable_repartition=on;
 SET vexec.cpu_tuple_factor=0.1;
+SET vexec.partial_agg_limit=100;
 DO $$
 DECLARE p jsonb; fmt text; q text := 'SELECT h,all_direct(x) AS n FROM samples GROUP BY h';
 BEGIN
@@ -127,6 +128,10 @@ BEGIN
   IF p::text NOT LIKE '%VecRepartition%' THEN RAISE EXCEPTION 'expected partition exchange: %',p; END IF;
   IF NOT EXISTS (SELECT FROM jsonb_path_query(p,'strict $.**."Frame Preparation Slot Rows"') n WHERE n::text='0')
     THEN RAISE EXCEPTION 'expected direct state frames: %',p; END IF;
+  IF NOT EXISTS (SELECT FROM jsonb_path_query(p,'strict $.**."Table Frozen At"')) OR
+     NOT EXISTS (SELECT FROM jsonb_path_query(p,'strict $.**."Vector SERIALFUNC Calls"') n
+                 WHERE n::text::int BETWEEN 1 AND 400) THEN
+    RAISE EXCEPTION 'expected the frozen table to serialize groups in batches: %',p; END IF;
   EXECUTE 'CREATE TEMP TABLE actual AS '||q;
   IF EXISTS (SELECT FROM actual a FULL JOIN (SELECT h,sum(x) n FROM samples GROUP BY h) r USING(h)
              WHERE a.h IS NULL OR r.h IS NULL OR a.n IS DISTINCT FROM r.n)
