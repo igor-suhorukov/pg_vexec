@@ -930,6 +930,9 @@ SELECT vexec_check('SELECT s FROM vco WHERE s COLLATE vexec_ci NOT IN (''a'', ''
  ("") | (Ab) | (ab) | (ä)
 (1 row)
 
+COPY (SELECT vexec_check($$SELECT count(*) FILTER (WHERE '' = s),
+    count(*) FILTER (WHERE 'ä' <> s), count(*) FILTER (WHERE s IS DISTINCT FROM 'Ab') FROM vco$$)) TO STDOUT;
+(1,7,8)
 -- bpchar's trailing blanks
 CREATE TABLE vbp (c char(6), v varchar(6));
 INSERT INTO vbp VALUES ('ab', 'ab'), ('ab  ', 'ab  '), ('ab c', 'ab c'), ('', ''), (NULL, NULL);

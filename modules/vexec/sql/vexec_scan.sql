@@ -317,6 +317,8 @@ SELECT vexec_check('SELECT s FROM vco WHERE s COLLATE vexec_und IN (''a'', ''B''
 SELECT vexec_check('SELECT s FROM vco WHERE s COLLATE vexec_ci IN (''a'', ''B'', ''x1'', ''x2'', ''x3'', ''x4'', ''x5'', ''x6'', ''x7'')');
 SELECT vexec_check('SELECT s FROM vco WHERE s COLLATE vexec_ci NOT IN (''a'', ''B'', ''x1'', ''x2'', ''x3'', ''x4'', ''x5'', ''x6'', ''x7'')');
 
+COPY (SELECT vexec_check($$SELECT count(*) FILTER (WHERE '' = s),
+    count(*) FILTER (WHERE 'ä' <> s), count(*) FILTER (WHERE s IS DISTINCT FROM 'Ab') FROM vco$$)) TO STDOUT;
 -- bpchar's trailing blanks
 CREATE TABLE vbp (c char(6), v varchar(6));
 INSERT INTO vbp VALUES ('ab', 'ab'), ('ab  ', 'ab  '), ('ab c', 'ab c'), ('', ''), (NULL, NULL);

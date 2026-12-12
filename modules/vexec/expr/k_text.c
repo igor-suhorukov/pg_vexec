@@ -269,6 +269,29 @@ text_eq_const_offsets(VexecKernelCall *kc)
 	}
 }
 
+/* As for offsets, a constant text value only needs decoding once. */
+static void
+text_eq_const(VexecKernelCall *kc)
+{
+	const TextCall *tc = kc->call->extra;
+	bool		ne = tc->info.op == TOP_NE;
+	int			ci = kc->args[0]->encoding == VEXEC_CONST ? 0 : 1;
+	const VexecVec *col = kc->args[1 - ci];
+	const char *c;
+	int			clen;
+
+	bytes_at(kc->args[ci], 0, &c, &clen);
+	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
+	{
+		const char *p;
+		int			len;
+
+		bytes_at(col, i, &p, &len);
+		vexec_result_bit(kc->result, i,
+						 (len == clen && memcmp(p, c, clen) == 0) != ne);
+	}
+}
+
 static bool
 text_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 {
@@ -284,9 +307,9 @@ text_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 		const VexecVec *col = args[0]->encoding == VEXEC_CONST ? args[1] : args[0];
 		const VexecVec *cst = args[0]->encoding == VEXEC_CONST ? args[0] : args[1];
 
-		if (col->encoding == VEXEC_FLAT && col->shape.layout == VEXEC_OFFSETS &&
-			col->nbuffers == 1 && !vexec_vec_isnull(cst, 0))
-			v->fn = text_eq_const_offsets;
+		if (col->encoding == VEXEC_FLAT && !vexec_vec_isnull(cst, 0))
+			v->fn = col->shape.layout == VEXEC_OFFSETS && col->nbuffers == 1 ?
+				text_eq_const_offsets : text_eq_const;
 	}
 	return true;
 }
