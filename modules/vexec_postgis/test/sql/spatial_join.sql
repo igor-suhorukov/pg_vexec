@@ -491,6 +491,15 @@ BEGIN
 END $$;
 SELECT pg_temp.line_extent() AS indexed_extent;
 SELECT tree,prepared,agrees FROM pg_temp.check_pairs('TABLE local_pairs');
+-- An empty target still emits one virtual row per match, including duplicates.
+CREATE FUNCTION pg_temp.count_only() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT count(*) FROM local_pairs' INTO p;
+  p := jsonb_path_query_first(p,'$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin")');
+  RETURN (p->>'Actual Rows')::numeric > 0 AND (p->>'Joined Tuples Formed')::int = 0;
+END $$;
+SELECT pg_temp.count_only() AS no_payload, agrees FROM pg_temp.check_pairs('SELECT count(*) FROM local_pairs');
 SET work_mem='1MB';
 SELECT pg_temp.line_extent() AS tight_budget;
 RESET work_mem;

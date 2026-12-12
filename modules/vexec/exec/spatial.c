@@ -91,7 +91,8 @@ typedef struct SpatialState
 				build_key;
 	TupleTableSlot *probe,
 			   *build,
-			   *keys;
+			   *keys,
+			   *empty_result;
 	int			build_key_index;
 	MemoryContext tuples;
 	BufFile	   *spill;
@@ -1400,6 +1401,8 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 	s->build_key = lsecond_int(scan->custom_private);
 	s->jointype = lthird_int(scan->custom_private);
 	s->can_partition = list_nth_int(scan->custom_private, 3);
+	if (scan->scan.plan.targetlist == NIL)
+		s->empty_result = css->ss.ps.ps_ResultTupleSlot;
 	s->disk_probe = ExecInitExtraTupleSlot(estate, ExecGetResultType(outerPlanState(css)), &TTSOpsMinimalTuple);
 	if (!guard && s->reader && list_length(f->args) == 2)
 	{
@@ -1594,6 +1597,9 @@ spatial_exec(CustomScanState *css)
 					if (s->jointype == JOIN_ANTI)
 						continue;
 				}
+				/* count(*) needs the match, but none of its payload. */
+				if (s->empty_result)
+					return ExecStoreVirtualTuple(ExecClearTuple(s->empty_result));
 				if (!key_loaded || row->spill_key)
 					load_build_tuple(s, row);
 				scan = spatial_tuple(s, s->jointype == JOIN_SEMI ? NULL : s->probe);
@@ -1614,6 +1620,8 @@ spatial_exec(CustomScanState *css)
 
 				if (row->matched)
 					continue;
+				if (s->empty_result)
+					return ExecStoreVirtualTuple(ExecClearTuple(s->empty_result));
 				load_build_tuple(s, row);
 				scan = spatial_tuple(s, NULL);
 				return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo) : scan;
