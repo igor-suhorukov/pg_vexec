@@ -48,6 +48,7 @@
 #define LEAF_ROWS 8
 #define HIT_BATCH 64
 #define PREPARE_AFTER_VISITS 2
+#define MIN_PROBE_HITS 4
 /* Give up on join-only prefilters if no initial sample resolves a pair. */
 #define MAX_UNDECIDED 32
 
@@ -119,6 +120,11 @@ typedef struct SpatialState
 				build_done;
 	VexecPrepareSpatialKey prepare_build;
 	int			undecided;
+	VexecPrepareSpatialKey prepare_probe;
+	MemoryContext probe_context;
+	VexecPreparedPredicate probe_test;
+	void	   *probe_state;
+	uint64		prepared_probes;
 } SpatialState;
 
 static VexecJoinBoxReader
@@ -891,6 +897,31 @@ pack_tree(SpatialState *s)
 		s->tree[i] = box_union(s->tree[2 * i], s->tree[2 * i + 1]);
 }
 
+/* One probe can span multiple candidate batches and calls of spatial_exec.
+ * Its state lives until the next probe, never in the per-pair context. */
+static void
+prepare_probe_key(SpatialState *s)
+{
+	MemoryContext old;
+	int k = s->probe_key - 1;
+
+	if (s->keys->tts_isnull[k] || s->prepare_budget <= ALLOCSET_SMALL_INITSIZE)
+		return;
+	MemoryContextReset(s->probe_context);
+	old = MemoryContextSwitchTo(s->probe_context);
+	s->probe_test = s->prepare_probe(s->keys->tts_values[k], s->prepare_budget, &s->probe_state);
+	MemoryContextSwitchTo(old);
+	if (s->probe_test && MemoryContextMemAllocated(s->probe_context, true) <= s->prepare_budget)
+		s->prepared_probes++;
+	else
+	{
+		MemoryContextReset(s->probe_context);
+		s->probe_test = NULL;
+		if (!s->prepared_tests)
+			s->undecided++;
+	}
+}
+
 /* Traverse left to right and suspend at a leaf when the candidate buffer
  * fills. Exact checks consume these positions only as the parent asks for
  * matches, including when LIMIT stops partway through the batch. */
@@ -898,6 +929,7 @@ static void
 next_candidates(SpatialState *s)
 {
 	int node = s->walk_node;
+	bool first_batch = node == 1 && !s->leaf_offset;
 
 	s->next_hit = s->nhits = 0;
 	while (node)
@@ -935,6 +967,8 @@ done:
 	s->walk_node = node;
 	s->candidate_batches += s->nhits > 0;
 	s->candidates += s->nhits;
+	if (s->prepare_probe && first_batch && s->nhits >= MIN_PROBE_HITS && s->undecided < MAX_UNDECIDED)
+		prepare_probe_key(s);
 }
 
 /* Keep retained geometry and edge indexes for this build block only. */
@@ -1182,6 +1216,9 @@ next_partition:
 				 index_bytes - (int64) 2 * (s->nparts - s->part) * (BLCKSZ + 256));
 	bytes = 0;
 	payload_budget = budget;
+	/* Keep room for one reusable probe even when build payloads spill. */
+	if (s->prepare_probe)
+		payload_budget -= Min(budget / 32, 64 * 1024);
 
 	ExecClearTuple(s->build);
 	if (s->spill)
@@ -1311,6 +1348,8 @@ next_partition:
 		s->build_done = true;
 	}
 	s->prepare_budget = budget - bytes;
+	if (s->prepare_probe && s->prepare_budget > ALLOCSET_SMALL_INITSIZE)
+		s->probe_context = AllocSetContextCreate(s->tuples, "prepared spatial probe", ALLOCSET_SMALL_SIZES);
 	pack_tree(s);
 	s->blocks_built++;
 	if (s->nparts)
@@ -1361,6 +1400,10 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 				int32 typmod = TupleDescAttr(build, s->build_key - 1)->atttypmod;
 
 				s->prepare_build = pack->spatial_key(binding.decl, s->build_arg, typmod, s->probe_typmod);
+				if (!s->prepare_build)
+					s->prepare_probe = pack->spatial_key(binding.decl, 1 - s->build_arg, s->probe_typmod, typmod);
+				if (s->prepare_probe)
+					s->binding.pack = NULL;	/* prepare only one side */
 			}
 		}
 	}
@@ -1474,12 +1517,28 @@ spatial_exec(CustomScanState *css)
 				if (!row->test && s->prepare_build && !s->prepared_tests)
 					s->undecided++;
 			}
-			if (row->test && s->undecided < MAX_UNDECIDED)
+			if ((row->test || s->probe_test) && s->undecided < MAX_UNDECIDED)
 			{
-				int k = s->probe_key - 1;
+				int k;
+				VexecPreparedPredicate test;
+				void *state;
 
+				if (row->test)
+				{
+					k = s->probe_key - 1;
+					test = row->test;
+					state = row->prepared;
+				}
+				else
+				{
+					load_build_key(s, row);
+					key_loaded = true;
+					k = s->build_key_index;
+					test = s->probe_test;
+					state = s->probe_state;
+				}
 				old = MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
-				decided = !s->keys->tts_isnull[k] && row->test(row->prepared, s->keys->tts_values[k], &match);
+				decided = !s->keys->tts_isnull[k] && test(state, s->keys->tts_values[k], &match);
 				MemoryContextSwitchTo(old);
 				if (decided)
 				{
@@ -1487,7 +1546,7 @@ spatial_exec(CustomScanState *css)
 					if (!match)
 						continue;
 				}
-				else if (s->prepare_build && !s->prepared_tests)
+				else if ((s->prepare_build || s->prepare_probe) && !s->prepared_tests)
 					s->undecided++;
 			}
 			if (!decided)
@@ -1556,6 +1615,7 @@ spatial_exec(CustomScanState *css)
 			continue;
 		}
 		s->next_hit = s->nhits = 0;
+		s->probe_test = NULL;
 		old = MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
 		matchable = s->nparts || probe_bounds(s, s->probe, &box);
 		MemoryContextSwitchTo(old);
@@ -1625,6 +1685,8 @@ spatial_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		}
 		if (s->prepared_tests)
 			ExplainPropertyUInteger("Prepared Predicate Tests", NULL, s->prepared_tests, es);
+		if (s->prepared_probes)
+			ExplainPropertyUInteger("Prepared Probe Rows", NULL, s->prepared_probes, es);
 		if (s->prepared_rows)
 		{
 			ExplainPropertyUInteger("Prepared Build Rows", NULL, s->prepared_rows, es);

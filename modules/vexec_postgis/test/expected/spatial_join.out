@@ -631,3 +631,29 @@ tree|prepared|rechecked|agrees
 t|t|t|t
 (1 row)
 RESET vexec.batch_format;
+-- A semi join packs the roads. Each of two cells spans several batches.
+-- A third probe has one candidate outside its triangle. It must not use
+-- an earlier cell's test. A hole in areas also requires native evaluation.
+INSERT INTO roads SELECT i,'SRID=4326;LINESTRING(21 1,22 2)' FROM generate_series(1,300) i;
+INSERT INTO roads SELECT i,'SRID=4326;LINESTRING(41 1,42 2)' FROM generate_series(1,300) i;
+INSERT INTO areas VALUES (100,'SRID=4326;POLYGON((0 10,0 12,2 10,0 10))');
+INSERT INTO roads VALUES (100,'SRID=4326;LINESTRING(1.5 11.5,2 12)');
+ANALYZE roads;
+ANALYZE areas;
+CREATE TEMP VIEW road_hits AS SELECT r.id FROM roads r WHERE EXISTS
+  (SELECT FROM areas a WHERE ST_Intersects(r.g,a.g));
+SELECT tree,prepared,checks>0 AS rechecked,agrees FROM pg_temp.check_pairs('TABLE road_hits');
+tree|prepared|rechecked|agrees
+t|t|t|t
+(1 row)
+CREATE FUNCTION pg_temp.probe_batches() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE road_hits' INTO p;
+  p := jsonb_path_query_first(p,'$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin")');
+  RETURN (p->>'Prepared Probe Rows')::int >= 2 AND (p->>'Prepared Predicate Tests')::int >= 600;
+END $$;
+SELECT pg_temp.probe_batches() AS reused_probes;
+reused_probes
+t
+(1 row)

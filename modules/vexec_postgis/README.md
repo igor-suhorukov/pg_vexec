@@ -85,14 +85,18 @@ Compare `Box Candidates` and `Joined Tuples Formed` in EXPLAIN ANALYZE to
 see how many candidate pairs avoided copying the projected attributes.
 
 For `ST_Intersects` between a 2-D LineString and a Polygon or Geometry
-column, a repeated build polygon can use a prepared edge index. A strictly
+column, a repeated polygon can use a prepared edge index. A strictly
 interior endpoint proves intersection. The fast path requires one simple
 shell that winds once around its box centre, an open line, finite XY values
 and geometries of at most 1 MiB each. PostGIS checks the remaining cases,
 including lines whose endpoints both lie outside the polygon. The executor
-uses spare block memory and stops trying this shortcut if the first 32
-attempts decide no pairs. EXPLAIN ANALYZE counts the hits under
-`Prepared Predicate Tests`.
+uses spare block memory for build polygons. If it packs the lines instead,
+it prepares a probe polygon once when the first batch has at least four
+candidates and reuses that index across batches. It reserves at most 64 KiB
+from the payload budget for this case and can also use unspent block memory.
+The executor stops trying this shortcut if the first 32 attempts decide no
+pairs. EXPLAIN ANALYZE reports `Prepared Build Rows` or `Prepared Probe Rows`
+and counts the hits under `Prepared Predicate Tests`.
 
 `SpatialBoxJoin` also supports inner joins, `EXISTS`, and `NOT EXISTS` with these
 PostGIS predicates on columns declaring the same positive SRID.
