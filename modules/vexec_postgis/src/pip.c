@@ -277,6 +277,85 @@ gs_point_inside(const GsPolygon *poly, double x, double y, bool *inside)
 	return true;
 }
 
+/* Line intersections go through GEOS in PostGIS. Require a simple shell
+ * before using the winding test here. If every edge turns through a strict
+ * angle in the same direction around the box centre, and the ring winds
+ * just once, the angular sectors of nonadjacent edges are disjoint. */
+bool
+gs_simple_shell(const GsPolygon *poly, const GsInfo *box)
+{
+	const Ring *ring = poly->rings;
+	double x = (box->xmin + box->xmax) * 0.5;
+	double y = (box->ymin + box->ymax) * 0.5;
+	int direction = 0;
+	int turns = 0;
+	XY a;
+
+	if (poly->nrings != 1 || ring->stride != sizeof(XY))
+		return false;
+	a = vertex(ring->points, 0, sizeof(XY));
+	for (int i = 1; i <= poly->ranges[ring->root].last; i++)
+	{
+		XY b = vertex(ring->points, i, sizeof(XY));
+		double u = (a.x - x) * (b.y - y);
+		double v = (b.x - x) * (a.y - y);
+		double det = u - v;
+		int sign = det > 0 ? 1 : -1;
+
+		if (!isfinite(det) || fabs(det) <= 8 * DBL_EPSILON * (fabs(u) + fabs(v)) + DBL_MIN ||
+			(direction && sign != direction))
+			return false;
+		direction = sign;
+		if ((sign > 0 && a.y <= y && y < b.y) || (sign < 0 && b.y <= y && y < a.y))
+			turns++;
+		a = b;
+	}
+	return turns == 1;
+}
+
+/* A strictly interior endpoint proves intersection. Two outside endpoints
+ * say nothing about the intervening segments. Reject an entire line with
+ * nonfinite coordinates, even if its first point would have matched. */
+bool
+gs_line_hits_shell(const GsPolygon *poly, const GsInfo *box, Datum value)
+{
+	struct varlena *v;
+	const char *p;
+	Size len, offset;
+	uint32 n;
+	XY a, b;
+	bool inside;
+
+	if (toast_raw_datum_size(value) > GS_PREPARED_LIMIT)
+		return false;
+	v = PG_DETOAST_DATUM_PACKED(value);
+	p = VARDATA_ANY(v);
+	len = VARSIZE_ANY_EXHDR(v);
+	if (len < 4 || memcmp(p, box->srid, 3) || (p[3] != 0x40 && p[3] != 0x44))
+		return false;
+	offset = 4 + ((p[3] & 4) ? 4 * sizeof(float) : 0);
+	if (len < offset + 8 || read_count(p + offset) != GS_LINE)
+		return false;
+	n = read_count(p + offset + 4);
+	offset += 8;
+	if (n < 2 || n > (len - offset) / sizeof(XY) || len - offset != n * sizeof(XY))
+		return false;
+	p += offset;
+	a = vertex(p, 0, sizeof(XY));
+	b = vertex(p, n - 1, sizeof(XY));
+	if (a.x == b.x && a.y == b.y)
+		return false;
+	for (uint32 i = 0; i < n; i++)
+	{
+		XY pt = vertex(p, i, sizeof(XY));
+
+		if (!isfinite(pt.x) || !isfinite(pt.y))
+			return false;
+	}
+	return (gs_point_inside(poly, a.x, a.y, &inside) && inside) ||
+		(gs_point_inside(poly, b.x, b.y, &inside) && inside);
+}
+
 /* Only point-like bodies reach the full detoast below. A prefix suffices
  * for this gate, including all supported dimensional and solid headers. */
 static const char *

@@ -125,7 +125,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			15
+#define VEXEC_KERNELS_MINOR			16
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -160,6 +160,10 @@ typedef struct VexecKernelDecl
 /* Prepared evaluation of a strict binary Boolean prefilter with a SQL
  * literal on either side. Return false when the row needs ordered redo. */
 typedef bool (*VexecPreparedPredicate) (void *state, Datum value, bool *result);
+
+/* Own any retained bytes in the caller's context, within budget. A NULL
+ * return declines preparation. A false test leaves the pair to ExecQual. */
+typedef VexecPreparedPredicate (*VexecPrepareSpatialKey) (Datum key, Size budget, void **state);
 
 /* Minor 10. Pack-owned, fixed-size decoded values. decode must never raise
  * and must retain no pointers into its transient input or scratch context.
@@ -337,6 +341,10 @@ typedef struct VexecKernelPack
 	bool (*pair_safe) (const VexecKernelDecl *decl, const void *decoded);
 	const VexecSetProjection *set_projection;
 	const VexecDecodedFieldOps *decoded_fields;
+	/* Minor 16. Select a join-only prefilter once using both input types.
+	 * key_arg is the SQL argument index of the key that will be retained. */
+	VexecPrepareSpatialKey (*spatial_key) (const VexecKernelDecl *decl, int key_arg,
+										   int32 key_typmod, int32 other_typmod);
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */

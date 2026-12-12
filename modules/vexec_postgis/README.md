@@ -54,8 +54,8 @@ prefilter decides exactly where PostGIS does, and no more.
 For an inner join on `ST_Intersects(a.geom, b.geom)`, `vexec.mode=auto`
 can choose a `SpatialBoxJoin` in place of repeated GiST probes. It packs
 one input into a temporary bounding-box tree and scans the other input.
-PostGIS evaluates the original predicate on every candidate pair, including
-pairs the geometry reader cannot prune. The tree is built in blocks sized
+PostGIS evaluates the original predicate on every candidate pair that
+the pack cannot decide. The tree is built in blocks sized
 from `work_mem`. For a fully consumed join that exceeds one block, the
 planner compares rescanning the probe input with partitioning both inputs
 in temporary files. It costs temporary I/O and the estimated number of
@@ -83,6 +83,16 @@ its build blocks, spilled rows, and exact predicate tests. The tree returns
 candidate positions in batches of up to 64. Only matches form joined tuples.
 Compare `Box Candidates` and `Joined Tuples Formed` in EXPLAIN ANALYZE to
 see how many candidate pairs avoided copying the projected attributes.
+
+For `ST_Intersects` between a 2-D LineString and a Polygon or Geometry
+column, a repeated build polygon can use a prepared edge index. A strictly
+interior endpoint proves intersection. The fast path requires one simple
+shell that winds once around its box centre, an open line, finite XY values
+and geometries of at most 1 MiB each. PostGIS checks the remaining cases,
+including lines whose endpoints both lie outside the polygon. The executor
+uses spare block memory and stops trying this shortcut if the first 32
+attempts decide no pairs. EXPLAIN ANALYZE counts the hits under
+`Prepared Predicate Tests`.
 
 `SpatialBoxJoin` also supports inner joins, `EXISTS`, and `NOT EXISTS` with these
 PostGIS predicates on columns declaring the same positive SRID.

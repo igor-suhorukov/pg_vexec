@@ -428,3 +428,28 @@ SELECT pg_temp.spatial_plan('TABLE early_semi') AS uses_tree, count(*) AS matche
 SELECT 1 AS first_match FROM anti_probes p WHERE 10 / p.id > 0 AND EXISTS
   (SELECT FROM anti_keys a WHERE ST_Intersects(a.g,p.g)) LIMIT 1;
 RESET seq_page_cost;
+-- Only a strictly interior endpoint of an open XY line proves a hit.
+-- Repeat keys in both directions, with duplicates and scalar rechecks.
+SET work_mem='16MB';
+CREATE TEMP TABLE roads(id int, g geometry(LineString,4326));
+INSERT INTO roads
+SELECT i,ST_SetSRID(ST_MakeLine(ST_Point(20*(1+i%64)+1,1),ST_Point(20*(1+i%64)+9,9)),4326)
+FROM generate_series(1,2000) i;
+INSERT INTO roads VALUES
+  (-1,NULL),(-2,'SRID=4326;LINESTRING EMPTY'),
+  (-3,'SRID=4326;LINESTRING(19 4,29 4)'), -- passes through
+  (-4,'SRID=4326;LINESTRING(19 0,20 0)'), -- vertex
+  (-5,'SRID=4326;LINESTRING(19 9,20 8,20.5 8)'), -- edge
+  (-6,'SRID=4326;LINESTRING(19 7.5,20.1 9)'), -- boxes only
+  (-7,'SRID=4326;LINESTRING(19 7,21 7,19 7)'),
+  (-8,'SRID=4326;LINESTRING(19 0,21 1)'),
+  (-8,'SRID=4326;LINESTRING(19 0,21 1)');
+INSERT INTO roads SELECT 0,'SRID=4326;LINESTRING(3 3,4 4)' FROM generate_series(1,32);
+INSERT INTO roads SELECT 1,ST_Segmentize('SRID=4326;LINESTRING(21 1,29 9)'::geometry,0.005);
+ANALYZE roads;
+SELECT tree,prepared,checks>0 AS rechecked,agrees FROM pg_temp.check_pairs(
+  'SELECT a.id AS aid,r.id AS rid FROM areas a JOIN roads r ON ST_Intersects(a.g,r.g)');
+SET vexec.batch_format=arrow;
+SELECT tree,prepared,checks>0 AS rechecked,agrees FROM pg_temp.check_pairs(
+  'SELECT a.id AS aid,r.id AS rid FROM areas a JOIN roads r ON ST_Intersects(r.g,a.g)');
+RESET vexec.batch_format;

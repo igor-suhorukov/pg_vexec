@@ -48,6 +48,8 @@
 #define LEAF_ROWS 8
 #define HIT_BATCH 64
 #define PREPARE_AFTER_VISITS 2
+/* Give up on join-only prefilters if no initial sample resolves a pair. */
+#define MAX_UNDECIDED 32
 
 typedef struct SpatialRow
 {
@@ -115,6 +117,8 @@ typedef struct SpatialState
 	bool		block_ready,
 				probed,
 				build_done;
+	VexecPrepareSpatialKey prepare_build;
+	int			undecided;
 } SpatialState;
 
 static VexecJoinBoxReader
@@ -943,7 +947,10 @@ prepare_build_row(SpatialState *s, SpatialRow *row, Datum value)
 
 	ctx = AllocSetContextCreate(s->tuples, "prepared spatial join row", ALLOCSET_SMALL_SIZES);
 	old = MemoryContextSwitchTo(ctx);
-	row->test = pack->prepare_join(s->binding.decl, s->build_arg, value, s->prepare_budget, &row->prepared);
+	if (s->prepare_build)
+		row->test = s->prepare_build(value, s->prepare_budget, &row->prepared);
+	else
+		row->test = pack->prepare_join(s->binding.decl, s->build_arg, value, s->prepare_budget, &row->prepared);
 	MemoryContextSwitchTo(old);
 	used = MemoryContextMemAllocated(ctx, true);
 	if (row->test && used <= s->prepare_budget)
@@ -1210,7 +1217,11 @@ next_partition:
 		matchable = s->nparts ? row->box.xmin <= row->box.xmax : slot_box(s, slot, s->build_key, &row->box);
 		row->test = NULL;
 		row->visits_to_prepare = 0;
-		if (matchable && s->binding.pack && budget - bytes > ALLOCSET_SMALL_INITSIZE)
+		/* For type-selected keys, defer even inspecting the value until
+		 * reuse. Only spend space left after keeping projected tuples. */
+		if (matchable && s->prepare_build)
+			row->visits_to_prepare = PREPARE_AFTER_VISITS;
+		else if (matchable && s->binding.pack && budget - bytes > ALLOCSET_SMALL_INITSIZE)
 		{
 			bool isnull;
 			Datum key_value = slot_getattr(slot, s->build_key, &isnull);
@@ -1336,13 +1347,21 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 		Var *first = linitial_node(Var, f->args);
 		TupleDesc desc = ExecGetResultType(outerPlanState(css));
 
-		if (vexec_declared_find(f->funcid, &binding) &&
-			VEXEC_KERNEL_PACK_HAS(binding.pack, prepare_join) && binding.pack->prepare_join &&
-			binding.pack->estimate_prepared)
+		if (vexec_declared_find(f->funcid, &binding))
 		{
-			s->binding = binding;
+			const VexecKernelPack *pack = binding.pack;
+
+			if (VEXEC_KERNEL_PACK_HAS(pack, prepare_join) && pack->prepare_join && pack->estimate_prepared)
+				s->binding = binding;
 			s->build_arg = first->varattno > desc->natts ? 0 : 1;
 			s->probe_typmod = TupleDescAttr(desc, s->probe_key - 1)->atttypmod;
+			if (pack->minor >= 16 && VEXEC_KERNEL_PACK_HAS(pack, spatial_key) && pack->spatial_key)
+			{
+				TupleDesc build = ExecGetResultType(innerPlanState(css));
+				int32 typmod = TupleDescAttr(build, s->build_key - 1)->atttypmod;
+
+				s->prepare_build = pack->spatial_key(binding.decl, s->build_arg, typmod, s->probe_typmod);
+			}
 		}
 	}
 	s->build = ExecInitExtraTupleSlot(estate, ExecGetResultType(innerPlanState(css)), &TTSOpsMinimalTuple);
@@ -1447,19 +1466,20 @@ spatial_exec(CustomScanState *css)
 			if (row->matched)
 				continue;
 			if (row->visits_to_prepare && --row->visits_to_prepare == 0 &&
-				s->prepare_budget > ALLOCSET_SMALL_INITSIZE)
+				s->prepare_budget > ALLOCSET_SMALL_INITSIZE && s->undecided < MAX_UNDECIDED)
 			{
 				load_build_key(s, row);
 				key_loaded = true;
 				prepare_build_row(s, row, s->keys->tts_values[s->build_key_index]);
+				if (!row->test && s->prepare_build && !s->prepared_tests)
+					s->undecided++;
 			}
-			if (row->test)
+			if (row->test && s->undecided < MAX_UNDECIDED)
 			{
-				bool isnull;
-				Datum value = slot_getattr(s->probe, s->probe_key, &isnull);
+				int k = s->probe_key - 1;
 
 				old = MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
-				decided = !isnull && row->test(row->prepared, value, &match);
+				decided = !s->keys->tts_isnull[k] && row->test(row->prepared, s->keys->tts_values[k], &match);
 				MemoryContextSwitchTo(old);
 				if (decided)
 				{
@@ -1467,6 +1487,8 @@ spatial_exec(CustomScanState *css)
 					if (!match)
 						continue;
 				}
+				else if (s->prepare_build && !s->prepared_tests)
+					s->undecided++;
 			}
 			if (!decided)
 			{
