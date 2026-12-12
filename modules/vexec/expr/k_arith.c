@@ -10,7 +10,7 @@
  * remainder -- and raise where the divisor is zero or the result does not
  * fit the function's result type, INT_MIN / -1 among them
  * (PG19:src/backend/utils/adt/int.c, int8.c).  The kernels compute sums and
- * products in 128 bits and divide in 64 bits after guarding INT64_MIN/-1,
+ * products in 128 bits and guard INT64_MIN/-1 before division,
  * and mark the rows PostgreSQL would raise on;
  * unary minus and abs likewise.  The casts that narrow mark the values that
  * do not fit, as int84() and its kind raise "out of range".
@@ -318,20 +318,67 @@ PREFIX##_fc(VexecKernelCall *kc) \
 	LOOP(kc, AO_MOD, sizeof(TYPE), -1, 0); \
 }
 
+/*
+ * Exact division of signed w-bit integers by a batch constant |d| >= 2.
+ * Set p = floor(log2(|d|-1)), S = 2^(w+p), m = floor(S/|d|)+1.
+ * Then |x| * m / S exceeds |x/d| by at most 1/2^(p+1) <= 1/|d|.
+ * Equality requires both a power-of-two divisor and the minimum dividend,
+ * hence an exact multiple. Otherwise even the largest fractional part
+ * cannot round up. For nonzero x the excess is strictly positive, so a
+ * signed high product and arithmetic shift need just +1 if negative.
+ * m < 2^w, so the signed double-width product always fits.
+ */
+#define INT_DIV(PREFIX, LOOP, TYPE, WIDE) \
+ARITH_OTHER_ENCODINGS(PREFIX, LOOP, AO_DIV, sizeof(TYPE)) \
+static void \
+PREFIX##_fc(VexecKernelCall *kc) \
+{ \
+	ARITH_INPUTS(TYPE, TYPE); \
+	TYPE *out = kc->result->values; \
+	TYPE d = b[0]; \
+	uint64 mag = d < 0 ? 0 - (uint64) d : (uint64) d; \
+ \
+	if (mag >= 2) \
+	{ \
+		const int bits = sizeof(TYPE) * CHAR_BIT; \
+		int shift = pg_leftmost_one_pos64(mag - 1); \
+		WIDE m = ((WIDE) 1 << (bits + shift)) / (WIDE) mag + 1; \
+ \
+		if (d < 0) \
+			m = -m; \
+		for (int i = 0; i < n; i++) \
+		{ \
+			TYPE hi = (a[i] * m) >> bits; \
+ \
+			out[i] = (hi >> shift) + (hi < 0); \
+		} \
+	} \
+	else if (d == 1) \
+		memcpy(out, a, n * sizeof(TYPE)); \
+	else if (d == -1) \
+		LOOP(kc, AO_NEG, sizeof(TYPE), -1, 0); \
+	else \
+		LOOP(kc, AO_DIV, sizeof(TYPE), -1, 0); \
+}
+
 #define ARITH_BASIC(PREFIX, LOOP, WIDTH) \
 ARITH_ENCODINGS(PREFIX##_add, LOOP, AO_ADD, WIDTH) \
 ARITH_ENCODINGS(PREFIX##_sub, LOOP, AO_SUB, WIDTH) \
-ARITH_ENCODINGS(PREFIX##_mul, LOOP, AO_MUL, WIDTH) \
-ARITH_ENCODINGS(PREFIX##_div, LOOP, AO_DIV, WIDTH)
+ARITH_ENCODINGS(PREFIX##_mul, LOOP, AO_MUL, WIDTH)
 
 ARITH_BASIC(i2_fast, int2_int2_arith_loop, 2)
+INT_DIV(i2_fast_div, int2_int2_arith_loop, int16, int32)
 INT_MOD(i2_fast_mod, int2_int2_arith_loop, int16)
 ARITH_BASIC(i4_fast, int4_int4_arith_loop, 4)
+INT_DIV(i4_fast_div, int4_int4_arith_loop, int32, int64)
 INT_MOD(i4_fast_mod, int4_int4_arith_loop, int32)
 ARITH_BASIC(i8_fast, int8_int8_arith_loop, 8)
+INT_DIV(i8_fast_div, int8_int8_arith_loop, int64, int128)
 INT_MOD(i8_fast_mod, int8_int8_arith_loop, int64)
 ARITH_BASIC(f4_fast, float4_arith_loop, 4)
+ARITH_ENCODINGS(f4_fast_div, float4_arith_loop, AO_DIV, 4)
 ARITH_BASIC(f8_fast, float8_float8_arith_loop, 8)
+ARITH_ENCODINGS(f8_fast_div, float8_float8_arith_loop, AO_DIV, 8)
 
 /* Keep store_int's range check and failure bitmap, with both widths
  * known to the compiler for flat bigint narrowing casts. */
