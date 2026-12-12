@@ -1,0 +1,6 @@
+before,after,cpu,pairs,layout,mode,city,query,rows,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,before_plan,after_plan,sha256
+/tmp/se,/tmp/se,7,31,postgres,auto,berlin,graph,569,0.364,0.34,6.59,0.357,0.37,0.333,0.348,Sort Bitmap Heap Scan Bitmap Index Scan,Sort VecBitmapHeapScan Bitmap Index Scan,7623ddd79a755c17b55d0a85aa6da1185c6ac204619fa343d47f66c0ab7d987b
+/tmp/se,/tmp/se,7,31,postgres,auto,berlin,filter,3745,1.633,0.816,50.03,1.618,1.647,0.796,0.826,Seq Scan,VecScan,3cadd53e40d151e79d7e7b3541ac2c53caffa28b892ada0a095f0e7cfd917952
+/tmp/se,/tmp/se,7,31,postgres,auto,berlin,rect,3983,1.445,0.605,58.13,1.438,1.482,0.597,0.61,Seq Scan,VecScan,5d77775bec3c4c68b4fb889658c034dd9204bc4f586ea9bd45b1d8fce3394e98
+/tmp/se,/tmp/se,7,31,postgres,auto,berlin,pairs,5320,36.815,2.967,91.94,36.202,37.572,2.871,3.04,SpatialBoxJoin Seq Scan Seq Scan,SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan,bc38262ef9c2a2cd882f85c59b37eb1b08177e365e7c07027b5776daa812b14f
+/tmp/se,/tmp/se,7,31,postgres,auto,berlin,assignment,5292,39.059,4.511,88.45,38.771,39.934,4.398,4.581,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet Seq Scan,Aggregate Unique Sort Append SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan ProjectSet VecScan,c4b73c6968b712493745cf673f2213b5c5d3fd1d47011be29ae901685191a8a5

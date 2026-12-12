@@ -1,0 +1,10 @@
+before,after,cpu,pairs,layout,mode,city,query,rows,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,before_plan,after_plan,sha256
+/tmp/s0,/tmp/s1,7,23,postgres,force,berlin,graph,569,0.73,0.412,43.56,0.71,0.752,0.383,0.422,VecSort VecBitmapHeapScan Bitmap Index Scan,VecSort VecBitmapHeapScan Bitmap Index Scan,7623ddd79a755c17b55d0a85aa6da1185c6ac204619fa343d47f66c0ab7d987b
+/tmp/s0,/tmp/s1,7,23,postgres,force,berlin,filter,3745,1.881,0.808,57.04,1.851,1.913,0.772,0.824,VecScan,VecScan,3cadd53e40d151e79d7e7b3541ac2c53caffa28b892ada0a095f0e7cfd917952
+/tmp/s0,/tmp/s1,7,23,postgres,force,berlin,rect,3983,1.63,0.589,63.87,1.615,1.643,0.572,0.597,VecScan,VecScan,5d77775bec3c4c68b4fb889658c034dd9204bc4f586ea9bd45b1d8fce3394e98
+/tmp/s0,/tmp/s1,7,23,postgres,force,moscow_sample,graph,8484,14.666,11.908,18.81,12.84,16.762,9.954,13.992,VecSort VecScan,VecSort VecScan,80a02a7c93ec041e60323ee72fb6161be28d1ca6025d921392030ad05e447630
+/tmp/s0,/tmp/s1,7,23,postgres,force,moscow_sample,filter,22126,12.493,5.736,54.09,12.447,13.333,5.659,6.724,VecScan,VecScan,7e49217cb25321ad6427cf8a1d4eb4435dce2dc46393c449c2cccedac7bbc3c3
+/tmp/s0,/tmp/s1,7,23,postgres,force,moscow_sample,rect,24465,10.306,3.982,61.36,10.265,10.35,3.952,3.997,VecScan,VecScan,f6ebfb8f82b9b1014293c46aaf520d22d0fbbf111ea9d262a1e0220812ec1277
+/tmp/s0,/tmp/s1,7,23,postgres,force,thailand,graph,6684,9.167,7.19,21.57,9.121,9.284,7.099,7.288,VecSort VecBitmapHeapScan Bitmap Index Scan,VecSort VecBitmapHeapScan Bitmap Index Scan,ee37109e7950fafea87116f87331dc7000fd2af37bafa5bea94595668076d9e6
+/tmp/s0,/tmp/s1,7,23,postgres,force,thailand,filter,8988,13.708,8.398,38.74,13.535,13.98,8.189,8.647,VecScan,VecScan,9d5d4a3d18783b1a857904a5ee33ab2005d05a59208db447d4c9f834ba636112
+/tmp/s0,/tmp/s1,7,23,postgres,force,thailand,rect,9728,10.515,6.468,38.49,10.329,10.679,6.337,6.6,VecScan,VecScan,7ef67683cbfda02901e8596e86385b1746706a938e4291863baa349aa1938b9a

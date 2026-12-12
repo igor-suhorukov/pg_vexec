@@ -1,0 +1,10 @@
+before,after,cpu,pairs,layout,mode,city,query,rows,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,before_plan,after_plan,sha256
+/tmp/sd,/tmp/se,7,31,arrow,auto,berlin,graph,569,0.403,0.411,-1.99,0.38,0.412,0.392,0.417,Sort Bitmap Heap Scan Bitmap Index Scan,Sort Bitmap Heap Scan Bitmap Index Scan,7623ddd79a755c17b55d0a85aa6da1185c6ac204619fa343d47f66c0ab7d987b
+/tmp/sd,/tmp/se,7,31,arrow,auto,berlin,filter,3745,1.673,1.691,-1.08,1.644,1.721,1.668,1.711,Seq Scan,Seq Scan,3cadd53e40d151e79d7e7b3541ac2c53caffa28b892ada0a095f0e7cfd917952
+/tmp/sd,/tmp/se,7,31,arrow,auto,berlin,rect,3983,1.452,1.481,-2.0,1.441,1.467,1.467,1.495,Seq Scan,Seq Scan,5d77775bec3c4c68b4fb889658c034dd9204bc4f586ea9bd45b1d8fce3394e98
+/tmp/sd,/tmp/se,7,31,arrow,auto,moscow_sample,graph,8484,9.924,9.28,6.49,9.649,12.493,9.15,12.049,Sort VecScan,Sort Seq Scan,80a02a7c93ec041e60323ee72fb6161be28d1ca6025d921392030ad05e447630
+/tmp/sd,/tmp/se,7,31,arrow,auto,moscow_sample,filter,22126,5.927,11.194,-88.86,5.746,6.115,11.141,11.314,VecScan,Seq Scan,7e49217cb25321ad6427cf8a1d4eb4435dce2dc46393c449c2cccedac7bbc3c3
+/tmp/sd,/tmp/se,7,31,arrow,auto,moscow_sample,rect,24465,4.351,9.366,-115.26,4.324,4.578,9.341,9.396,VecScan,Seq Scan,f6ebfb8f82b9b1014293c46aaf520d22d0fbbf111ea9d262a1e0220812ec1277
+/tmp/sd,/tmp/se,7,31,arrow,auto,thailand,graph,6684,10.326,9.458,8.41,9.891,11.044,9.251,10.338,Sort VecBitmapHeapScan Bitmap Index Scan,Sort VecBitmapHeapScan Bitmap Index Scan,ee37109e7950fafea87116f87331dc7000fd2af37bafa5bea94595668076d9e6
+/tmp/sd,/tmp/se,7,31,arrow,auto,thailand,filter,8988,12.274,12.781,-4.13,11.83,13.686,12.24,13.407,VecScan,Seq Scan,9d5d4a3d18783b1a857904a5ee33ab2005d05a59208db447d4c9f834ba636112
+/tmp/sd,/tmp/se,7,31,arrow,auto,thailand,rect,9728,11.754,10.194,13.27,10.595,16.147,9.039,12.248,VecScan,Seq Scan,7ef67683cbfda02901e8596e86385b1746706a938e4291863baa349aa1938b9a

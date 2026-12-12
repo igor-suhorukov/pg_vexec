@@ -1,0 +1,3 @@
+before,after,cpu,pairs,layout,mode,city,query,rows,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,before_plan,after_plan,sha256
+/tmp/s0,/tmp/s1,7,9,postgres,auto,moscow,graph,270830,303.772,193.231,36.39,299.16,313.653,190.296,199.614,Sort VecBitmapHeapScan Bitmap Index Scan,Sort VecBitmapHeapScan Bitmap Index Scan,fbb91978c557c062c4e5a14846ae340a5ab7c5591d72e5f060b467c798c5e047
+/tmp/s0,/tmp/s1,7,9,postgres,auto,moscow,filter,701074,422.942,249.836,40.93,400.718,430.256,246.891,260.789,Seq Scan,VecScan,fa4c525472f7832b550e4d1c042b0eca0003cb76b38bf91d5d94f2ba585cac52

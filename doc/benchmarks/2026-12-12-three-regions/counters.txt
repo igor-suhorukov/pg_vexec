@@ -1,0 +1,21 @@
+0
+0c97392ca34122b2d8bfc4b72a1d8655b965c07180fec27b7f58b82b65a7e0a8  pg0/lib/postgresql/vexec.so
+49ecf7ee2d042707e097e699606cdd44aaa472b2549bc3d3850dbab5b17479ef  pg0/lib/postgresql/postgis-3.so
+Box Candidates: 10033 Joined Tuples Formed: 5320 Prepared Predicate Tests: 5554 Exact Predicate Tests: 4479
+Box Candidates: 48421 Joined Tuples Formed: 38977 Prepared Predicate Tests: 40715 Exact Predicate Tests: 7706
+Box Candidates: 1538527 Joined Tuples Formed: 1235520 Prepared Predicate Tests: 1290563 Exact Predicate Tests: 247964
+Box Candidates: 29459 Joined Tuples Formed: 25713 Prepared Predicate Tests: 28088 Exact Predicate Tests: 1371
+1
+0c97392ca34122b2d8bfc4b72a1d8655b965c07180fec27b7f58b82b65a7e0a8  pg1/lib/postgresql/vexec.so
+49ecf7ee2d042707e097e699606cdd44aaa472b2549bc3d3850dbab5b17479ef  pg1/lib/postgresql/postgis-3.so
+Box Candidates: 10033 Joined Tuples Formed: 5320 Prepared Predicate Tests: 5554 Exact Predicate Tests: 4479
+Box Candidates: 48421 Joined Tuples Formed: 38977 Prepared Predicate Tests: 40715 Exact Predicate Tests: 7706
+Box Candidates: 1538527 Joined Tuples Formed: 1235520 Prepared Predicate Tests: 1290562 Exact Predicate Tests: 247965
+Box Candidates: 29459 Joined Tuples Formed: 25713 Prepared Predicate Tests: 28088 Exact Predicate Tests: 1371
+d
+0c97392ca34122b2d8bfc4b72a1d8655b965c07180fec27b7f58b82b65a7e0a8  pgd/lib/postgresql/vexec.so
+49ecf7ee2d042707e097e699606cdd44aaa472b2549bc3d3850dbab5b17479ef  pgd/lib/postgresql/postgis-3.so
+Box Candidates: 10033 Joined Tuples Formed: 5320 Prepared Predicate Tests: 9529 Exact Predicate Tests: 504
+Box Candidates: 48421 Joined Tuples Formed: 38977 Prepared Predicate Tests: 48047 Exact Predicate Tests: 374
+Box Candidates: 1538527 Joined Tuples Formed: 1235520 Prepared Predicate Tests: 1527033 Exact Predicate Tests: 11494
+Box Candidates: 29459 Joined Tuples Formed: 25713 Prepared Predicate Tests: 28110 Exact Predicate Tests: 1349
