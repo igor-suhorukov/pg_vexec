@@ -11,6 +11,12 @@ BEGIN
   FOREACH q IN ARRAY ARRAY[
    'SELECT i FROM generate_series(1,10001) i',
    'SELECT i FROM generate_series(10001,1,-3) i',
+   'SELECT i FROM generate_series(-8191,8192,4) i',
+   'SELECT i FROM generate_series(8192::bigint,-8192,-4) i',
+   'SELECT i FROM generate_series(2147483647,-2147483647-1,-2147483647-1) i',
+   'SELECT i FROM generate_series(''-9223372036854775808''::bigint,9223372036854775807,9223372036854775807) i',
+   'SELECT i FROM generate_series(9223372036854775807,''-9223372036854775808''::bigint,''-9223372036854775808''::bigint) i',
+   'SELECT i FROM generate_series(9223372036854767615,9223372036854775807,2) i',
    'SELECT i FROM generate_series(2147483646,2147483647) i',
    'SELECT i FROM generate_series(-2147483647-1,-2147483647-1,-1) i',
    'SELECT i FROM generate_series(9223372036854775806::bigint,9223372036854775807::bigint) i',

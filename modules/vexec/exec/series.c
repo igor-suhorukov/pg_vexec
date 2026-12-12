@@ -2,7 +2,6 @@
 /* Streaming integer generate_series: no FunctionScan tuplestore.  Arguments
  * are evaluated on first demand, including the native NULL/zero-step rules. */
 #include "postgres.h"
-#include "common/int.h"
 #include "catalog/pg_type_d.h"
 #include "commands/explain_format.h"
 #include "executor/executor.h"
@@ -30,6 +29,51 @@ typedef struct SeriesState
 	MemoryContext arguments;
 	bool native_mode;
 } SeriesState;
+
+/*
+ * Fill one fixed-width column directly. Count steps before adding the
+ * inclusive endpoint: a full int8 range has 2^64 values. Unsigned distance
+ * and stride also handle a step of INT64_MIN. Every value we store is
+ * between current and stop, even when the unsigned induction wraps at zero.
+ */
+static void
+series_fill(SeriesState *s, VexecBatch *b)
+{
+	uint64		start = (uint64) s->current;
+	uint64		step = (uint64) s->step;
+	uint64		steps;
+	int			n = b->room;
+
+	if (s->step > 0)
+		steps = ((uint64) s->stop - start) / step;
+	else
+		steps = (start - (uint64) s->stop) / (0 - step);
+	if (steps < (uint64) n)
+	{
+		n = (int) steps + 1;
+		s->done = true;
+	}
+	else
+		s->current = (int64) (start + n * step);
+
+	if (s->type == INT4OID)
+	{
+		int32	   *out = b->cols[0].values;
+		uint32		x = (uint32) start;
+
+		for (int i = 0; i < n; i++, x += (uint32) step)
+			out[i] = (int32) x;
+	}
+	else
+	{
+		int64	   *out = b->cols[0].values;
+		uint64		x = start;
+
+		for (int i = 0; i < n; i++, x += step)
+			out[i] = (int64) x;
+	}
+	b->nrows = b->cols[0].nvalues = n;
+}
 
 static bool
 series_fetch(VexecNode *node)
@@ -66,25 +110,13 @@ series_fetch(VexecNode *node)
 		if (!s->done && values[2] == 0)
 			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("step size cannot equal zero")));
 		s->current = values[0]; s->stop = values[1]; s->step = values[2];
+		if (s->step > 0 ? s->current > s->stop : s->current < s->stop)
+			s->done = true;
 	}
 	if (s->done) return false;
 	vexec_batch_reset(b);
 	vexec_batch_begin_rows(b);
-	while (b->nrows < b->room)
-	{
-		Datum value;
-		bool null = false;
-		int64 next;
-		if (s->step > 0 ? s->current > s->stop : s->current < s->stop)
-		{ s->done = true; break; }
-		value = s->type == INT4OID ? Int32GetDatum((int32) s->current) : Int64GetDatum(s->current);
-		vexec_batch_add_values(b, &value, &null);
-		if (pg_add_s64_overflow(s->current, s->step, &next) ||
-			(s->type == INT4OID && (next < PG_INT32_MIN || next > PG_INT32_MAX)))
-		{ s->done = true; break; }
-		s->current = next;
-	}
-	if (!b->nrows) return false;
+	series_fill(s, b);
 	vexec_batch_apply_config(b, &node->layout);
 	node->ran = true;
 	node->stats.batches++;
