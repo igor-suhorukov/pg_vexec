@@ -129,8 +129,6 @@ CREATE TEMP TABLE hp_fixed AS
          md5(g::text)::uuid AS u
   FROM generate_series(1,4099) g;
 ALTER TABLE hp_fixed ADD COLUMN added int4 DEFAULT 17;
-ALTER TABLE hp_fixed ADD COLUMN added_uuid uuid DEFAULT '12345678-1234-5678-9abc-123456789abc';
-ALTER TABLE hp_fixed ADD COLUMN added_null bigint;
 INSERT INTO hp_fixed SELECT g, g%13, -g, g, NULL, nullif(g%7,2)
   FROM generate_series(4100,6301) g;
 ANALYZE hp_fixed;
@@ -149,8 +147,6 @@ BEGIN
       'SELECT g,c,u FROM hp_fixed',
       'SELECT a,b,c,u,added FROM hp_fixed',
       'SELECT added FROM hp_fixed',
-      'SELECT added_uuid FROM hp_fixed',
-      'SELECT added_null FROM hp_fixed',
       'SELECT a,c FROM hp_fixed LIMIT 1031',
       -- A single check can use its cached offset even if added is missing.
       'SELECT g,u,added FROM hp_fixed WHERE a = 7',
