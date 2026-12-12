@@ -483,10 +483,16 @@ like_anchor_matches(const LikePart *part, const char *p)
 {
 	if (part->len == 1)
 		return *p == *part->data;
-	/* A different first pair also rules out any longer anchor. */
-	if (memcmp(p, part->data, 2) != 0)
+	/* For short anchors the first and last word cover the entire
+	 * segment. They may overlap, but neither reads past its end. */
+	if (part->len <= 4)
+		return memcmp(p, part->data, 2) == 0 &&
+			memcmp(p + (part->len - 2), part->data + (part->len - 2), 2) == 0;
+	if (memcmp(p, part->data, 4) != 0)
 		return false;
-	return part->len == 2 || memcmp(p + 2, part->data + 2, part->len - 2) == 0;
+	if (part->len <= 8)
+		return memcmp(p + (part->len - 4), part->data + (part->len - 4), 4) == 0;
+	return memcmp(p + 4, part->data + 4, part->len - 4) == 0;
 }
 
 /* Reserve anchored ends first so they cannot overlap. Taking the earliest

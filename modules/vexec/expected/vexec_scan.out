@@ -1185,6 +1185,15 @@ COPY (SELECT vexec_check($$SELECT
     count(*) FILTER (WHERE s LIKE '%aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa%')
     FROM vtail$$)) TO STDOUT;
 (0,1,101)
+-- Fixed-width comparisons that overlap, touch, or leave a remainder.
+COPY (SELECT vexec_check($$SELECT
+    count(*) FILTER (WHERE s LIKE 'aaaa%aaaa'),
+    count(*) FILTER (WHERE s LIKE 'aaaaa%bbbbb'),
+    count(*) FILTER (WHERE s LIKE 'aabaa%aaaaa'),
+    count(*) FILTER (WHERE s LIKE 'aaaaaaaa%bbbbbbbb'),
+    count(*) FILTER (WHERE s LIKE 'aaaaaaaab%bbbbbbbbb')
+    FROM vtail$$)) TO STDOUT;
+(1,1,0,1,0)
 DROP TABLE vtail;
 SET vexec.batch_varlena_layout = offsets;
 SELECT vexec_check('SELECT count(*) FROM vlk WHERE s LIKE ''%needle%''');
