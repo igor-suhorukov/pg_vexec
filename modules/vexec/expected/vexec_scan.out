@@ -226,6 +226,11 @@ BEGIN
   SET LOCAL vexec.batch_rows=1024;
   FOREACH q IN ARRAY ARRAY[
     'SELECT id,(i2+1) IS NULL, i4 IS NOT NULL, t IS NULL, i8 IS NULL FROM vs',
+    'SELECT id,i2 IS DISTINCT FROM i4, i4 IS NOT DISTINCT FROM i2,
+       t IS DISTINCT FROM v, f8 IS NOT DISTINCT FROM 0::float8 FROM vs',
+    'SELECT id,CASE WHEN id%3<>0 THEN nullif(i2,7::int2) IS DISTINCT FROM
+       nullif(i2,9::int2) END FROM vs WHERE id%5<>0',
+    'SELECT a FROM edge1025 WHERE a>1 AND (1/(a-1)) IS DISTINCT FROM 0',
     'SELECT count(*) FILTER (WHERE nullif(a,64) IS NOT NULL) FROM edge1025',
     'SELECT a,CASE WHEN a=1 THEN true ELSE (1/(a-1)) IS NULL END FROM edge1025',
     'SELECT (1/(a-1)) IS NULL FROM edge1025']

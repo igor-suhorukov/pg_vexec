@@ -1939,6 +1939,20 @@ eval_distinct(VexecEval *ev, VexecExpr *e, const uint64 *active)
 		eq = call_rows(ev, e, args, both, NULL);
 
 	/* distinct: exactly one NULL, or both valid and not equal */
+	if (eq->shape.layout == VEXEC_BIT_BOOL && eq->encoding == VEXEC_FLAT &&
+		args[0]->encoding != VEXEC_JOIN_INDEXED && args[1]->encoding != VEXEC_JOIN_INDEXED)
+	{
+		/* The equality result is private to this step. Its bits outside
+		 * both are unspecified, including those for two NULL inputs. */
+		truth = eq->values;
+		for (int w = 0; w < VEXEC_WORDS(ev->nrows); w++)
+		{
+			uint64		one_null = valid_word(args[0], w) ^ valid_word(args[1], w);
+
+			truth[w] = (live[w] & one_null) | (both[w] & ~truth[w]);
+		}
+		return bool_register(ev, truth, NULL);
+	}
 	truth = vexec_bitmap_alloc(ev->work, ev->nrows, false);
 	for (r = 0; r < ev->nrows; r++)
 	{
