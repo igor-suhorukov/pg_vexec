@@ -1359,6 +1359,13 @@ SELECT vexec_check('SELECT ts::date FROM vdt');
  ("11-24-4713 BC") | () | (-infinity) | (01-01-1970) | (01-01-2000) | (01-10-294247) | (12-31-294276) | (infinity)
 (1 row)
 
+-- Microseconds on both sides of midnight, including negative exact days.
+CREATE TEMP TABLE vday AS
+SELECT i, timestamp '2000-01-01' + i * interval '1 microsecond' AS t
+FROM unnest(ARRAY[-86400000001,-86400000000,-86399999999,-1,0,1,86399999999,86400000000]) i;
+COPY (SELECT vexec_check('SELECT i,t::date FROM vday')) TO STDOUT;
+(-1,12-31-1999) | (-86399999999,12-31-1999) | (-86400000000,12-31-1999) | (-86400000001,12-30-1999) | (0,01-01-2000) | (1,01-01-2000) | (86399999999,01-01-2000) | (86400000000,01-02-2000)
+DROP TABLE vday;
 SELECT vexec_check('SELECT extract(year FROM d), extract(dow FROM d), extract(julian FROM d) FROM vdt');
                                                                         vexec_check                                                                         
 ------------------------------------------------------------------------------------------------------------------------------------------------------------

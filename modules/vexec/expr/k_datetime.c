@@ -9,7 +9,7 @@
  *						date past timestamp's range marked, where
  *						date_timestamp() raises "date out of range for
  *						timestamp" (PG19:src/backend/utils/adt/date.c)
- *	date(timestamp)		timestamp2date_safe(), likewise
+ *	date(timestamp)		whole days since PostgreSQL's epoch, rounded down
  *	extract(f, date)	extract_date()'s fields (date.c), an integer each:
  *						the scaled layout at scale 0
  *	extract(f, timestamp)	timestamp_part_common()'s (timestamp.c): an
@@ -189,6 +189,20 @@ float8_to_ts(VexecKernelCall *kc)
 	}
 }
 
+/*
+ * The day part of timestamp2tm() without the calendar or clock fields.
+ * Even INT64_MAX microseconds is less than 107 million days.  C division
+ * truncates towards zero, so move negative values one microsecond towards
+ * zero before subtracting a day.  This keeps exact midnights unchanged.
+ */
+static inline DateADT
+timestamp_day(Timestamp t)
+{
+	int			negative = t < 0;
+
+	return (DateADT) ((t + negative) / USECS_PER_DAY - negative);
+}
+
 static void
 ts_to_date(VexecKernelCall *kc)
 {
@@ -197,12 +211,16 @@ ts_to_date(VexecKernelCall *kc)
 
 	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
 	{
-		ErrorSaveContext escontext = {T_ErrorSaveContext};
 		Timestamp	t = ((const Timestamp *) v->values)[vexec_arg_row(v, i)];
 
-		out[i] = timestamp2date_safe(t, (Node *) &escontext);
-		if (escontext.error_occurred)
+		if (TIMESTAMP_IS_NOBEGIN(t))
+			DATE_NOBEGIN(out[i]);
+		else if (TIMESTAMP_IS_NOEND(t))
+			DATE_NOEND(out[i]);
+		else if (unlikely(t < MIN_TIMESTAMP))
 			vexec_fail(kc, i);
+		else
+			out[i] = timestamp_day(t);
 	}
 }
 

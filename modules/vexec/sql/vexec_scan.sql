@@ -430,6 +430,12 @@ SELECT vexec_check('SELECT d FROM vdt WHERE d < ts');
 SELECT vexec_check('SELECT d FROM vdt WHERE d = ''2000-01-01''::timestamp');
 SELECT vexec_check('SELECT d::timestamp FROM vdt');
 SELECT vexec_check('SELECT ts::date FROM vdt');
+-- Microseconds on both sides of midnight, including negative exact days.
+CREATE TEMP TABLE vday AS
+SELECT i, timestamp '2000-01-01' + i * interval '1 microsecond' AS t
+FROM unnest(ARRAY[-86400000001,-86400000000,-86399999999,-1,0,1,86399999999,86400000000]) i;
+COPY (SELECT vexec_check('SELECT i,t::date FROM vday')) TO STDOUT;
+DROP TABLE vday;
 SELECT vexec_check('SELECT extract(year FROM d), extract(dow FROM d), extract(julian FROM d) FROM vdt');
 SELECT vexec_check('SELECT extract(year FROM ts), extract(second FROM ts), extract(epoch FROM ts) FROM vdt');
 SELECT vexec_check('SELECT date_part(''month'', ts), date_part(''epoch'', ts), date_part(''decade'', ts) FROM vdt');
