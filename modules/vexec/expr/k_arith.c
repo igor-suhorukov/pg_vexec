@@ -323,38 +323,6 @@ DEFINE_MASKED_MOD(masked_i8, int64, _mm256_set1_epi64x, _mm256_cmpgt_epi64,
 #endif
 
 /*
- * For |d| = 2^k, masking returns the nonnegative residue. Bias a negative
- * dividend by |d|-1 before masking and undo the bias for SQL's truncation
- * toward zero. The bias fits even for the minimum divisor, whose magnitude
- * we compute unsigned. Zero stays on the normal failure path.
- */
-#define INT_MOD(PREFIX, LOOP, TYPE, MASK_FN) \
-ARITH_OTHER_ENCODINGS(PREFIX, LOOP, AO_MOD, sizeof(TYPE)) \
-static void \
-PREFIX##_fc(VexecKernelCall *kc) \
-{ \
-	ARITH_INPUTS(TYPE, TYPE); \
-	TYPE *out = kc->result->values; \
-	TYPE d = b[0]; \
-	uint64 mag = d < 0 ? 0 - (uint64) d : (uint64) d; \
- \
-	if (mag != 0 && (mag & (mag - 1)) == 0) \
-	{ \
-		TYPE mask = (TYPE) (mag - 1); \
-		int i = MASKED_MOD(MASK_FN, a, out, n, mask); \
- \
-		for (; i < n; i++) \
-		{ \
-			TYPE bias = -(a[i] < 0) & mask; \
- \
-			out[i] = ((a[i] + bias) & mask) - bias; \
-		} \
-		return; \
-	} \
-	LOOP(kc, AO_MOD, sizeof(TYPE), -1, 0); \
-}
-
-/*
  * Exact division of signed w-bit integers by a batch constant |d| >= 2.
  * Set p = floor(log2(|d|-1)), S = 2^(w+p), m = floor(S/|d|)+1.
  * Then |x| * m / S exceeds |x/d| by at most 1/2^(p+1) <= 1/|d|.
@@ -367,17 +335,36 @@ PREFIX##_fc(VexecKernelCall *kc) \
  * For bigint, multiplying by a signed 65-bit factor costs extra multiplies.
  * Since m > 2^(w-1), m - 2^w fits a signed word. Add x back to the high
  * product and apply the divisor sign to the quotient, which cannot be MIN.
+ *
+ * For |d| = 2^k, masking returns the nonnegative residue. Bias a negative
+ * dividend by |d|-1 before masking and undo the bias for SQL's truncation
+ * toward zero. The bias fits even for the minimum divisor, whose magnitude
+ * we compute unsigned. Zero stays on the normal failure path.
  */
-#define INT_DIV(PREFIX, LOOP, TYPE, WIDE) \
-ARITH_OTHER_ENCODINGS(PREFIX, LOOP, AO_DIV, sizeof(TYPE)) \
-static void \
-PREFIX##_fc(VexecKernelCall *kc) \
+#define INT_DIVMOD(PREFIX, LOOP, TYPE, WIDE, MASK_FN) \
+ARITH_OTHER_ENCODINGS(PREFIX##_div, LOOP, AO_DIV, sizeof(TYPE)) \
+ARITH_OTHER_ENCODINGS(PREFIX##_mod, LOOP, AO_MOD, sizeof(TYPE)) \
+static pg_always_inline void \
+PREFIX##_constant(VexecKernelCall *kc, bool modulo) \
 { \
 	ARITH_INPUTS(TYPE, TYPE); \
 	TYPE *out = kc->result->values; \
 	TYPE d = b[0]; \
 	uint64 mag = d < 0 ? 0 - (uint64) d : (uint64) d; \
  \
+	if (modulo && mag != 0 && (mag & (mag - 1)) == 0) \
+	{ \
+		TYPE mask = (TYPE) (mag - 1); \
+		int i = MASKED_MOD(MASK_FN, a, out, n, mask); \
+ \
+		for (; i < n; i++) \
+		{ \
+			TYPE bias = -(a[i] < 0) & mask; \
+ \
+			out[i] = ((a[i] + bias) & mask) - bias; \
+		} \
+		return; \
+	} \
 	if (mag >= 2) \
 	{ \
 		const int bits = sizeof(TYPE) * CHAR_BIT; \
@@ -385,27 +372,23 @@ PREFIX##_fc(VexecKernelCall *kc) \
 		WIDE m = ((WIDE) 1 << (bits + shift)) / (WIDE) mag + 1; \
  \
 		if (sizeof(TYPE) == 8) \
+			m -= (WIDE) 1 << bits; \
+		else if (d < 0) \
+			m = -m; \
+		for (int i = 0; i < n; i++) \
 		{ \
-			TYPE factor = (TYPE) (m - ((WIDE) 1 << bits)); \
-			int sign = d < 0 ? -1 : 1; \
+			TYPE x = a[i]; \
+			TYPE hi; \
+			TYPE q; \
  \
-			for (int i = 0; i < n; i++) \
-			{ \
-				TYPE hi = (TYPE) (((WIDE) a[i] * factor) >> bits) + a[i]; \
- \
-				out[i] = sign * ((hi >> shift) + (hi < 0)); \
-			} \
-		} \
-		else \
-		{ \
-			if (d < 0) \
-				m = -m; \
-			for (int i = 0; i < n; i++) \
-			{ \
-				TYPE hi = (a[i] * m) >> bits; \
- \
-				out[i] = (hi >> shift) + (hi < 0); \
-			} \
+			if (sizeof(TYPE) == 8) \
+				hi = (TYPE) (((WIDE) x * (TYPE) m) >> bits) + x; \
+			else \
+				hi = (x * m) >> bits; \
+			q = (hi >> shift) + (hi < 0); \
+			if (sizeof(TYPE) == 8) \
+				q *= d < 0 ? -1 : 1; \
+			out[i] = modulo ? x - q * d : q; \
 		} \
 	} \
 	else if (d == 1) \
@@ -413,7 +396,16 @@ PREFIX##_fc(VexecKernelCall *kc) \
 	else if (d == -1) \
 		LOOP(kc, AO_NEG, sizeof(TYPE), -1, 0); \
 	else \
-		LOOP(kc, AO_DIV, sizeof(TYPE), -1, 0); \
+		for (int i = 0; i < n; i++) \
+			vexec_fail(kc, i); \
+} \
+static void PREFIX##_div_fc(VexecKernelCall *kc) \
+{ \
+	PREFIX##_constant(kc, false); \
+} \
+static void PREFIX##_mod_fc(VexecKernelCall *kc) \
+{ \
+	PREFIX##_constant(kc, true); \
 }
 
 #define ARITH_BASIC(PREFIX, LOOP, WIDTH) \
@@ -422,14 +414,11 @@ ARITH_ENCODINGS(PREFIX##_sub, LOOP, AO_SUB, WIDTH) \
 ARITH_ENCODINGS(PREFIX##_mul, LOOP, AO_MUL, WIDTH)
 
 ARITH_BASIC(i2_fast, int2_int2_arith_loop, 2)
-INT_DIV(i2_fast_div, int2_int2_arith_loop, int16, int32)
-INT_MOD(i2_fast_mod, int2_int2_arith_loop, int16, masked_i2)
+INT_DIVMOD(i2_fast, int2_int2_arith_loop, int16, int32, masked_i2)
 ARITH_BASIC(i4_fast, int4_int4_arith_loop, 4)
-INT_DIV(i4_fast_div, int4_int4_arith_loop, int32, int64)
-INT_MOD(i4_fast_mod, int4_int4_arith_loop, int32, masked_i4)
+INT_DIVMOD(i4_fast, int4_int4_arith_loop, int32, int64, masked_i4)
 ARITH_BASIC(i8_fast, int8_int8_arith_loop, 8)
-INT_DIV(i8_fast_div, int8_int8_arith_loop, int64, int128)
-INT_MOD(i8_fast_mod, int8_int8_arith_loop, int64, masked_i8)
+INT_DIVMOD(i8_fast, int8_int8_arith_loop, int64, int128, masked_i8)
 ARITH_BASIC(f4_fast, float4_arith_loop, 4)
 ARITH_ENCODINGS(f4_fast_div, float4_arith_loop, AO_DIV, 4)
 ARITH_BASIC(f8_fast, float8_float8_arith_loop, 8)

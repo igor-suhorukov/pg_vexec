@@ -97,6 +97,9 @@ BEGIN
       'SELECT a2%(-32768)::int2 FROM arith_edges',
       'SELECT a4%(-2147483648)::int4 FROM arith_edges',
       'SELECT a8%(-9223372036854775808)::int8 FROM arith_edges',
+      'SELECT a2%(-32767)::int2 FROM arith_edges',
+      'SELECT a4%2147483647 FROM arith_edges',
+      'SELECT a8%(-9223372036854775807)::int8 FROM arith_edges',
       'SELECT a4%0 FROM arith_edges',
       'SELECT a2/(-32768)::int2 FROM arith_edges',
       'SELECT a4/(-2147483648)::int4 FROM arith_edges',
@@ -219,6 +222,7 @@ DO $$
 DECLARE q text; mode text; actual text; call text; expected text[]; n int;
 BEGIN
   FOREACH q IN ARRAY ARRAY[
+    'PREPARE arith_params(integer,integer) AS SELECT ARRAY[sum(a4/$1),sum(a4%$2)]::text FROM arith_input',
     'PREPARE arith_params(integer,integer) AS SELECT ARRAY[sum($1+$2)::text,sum($1-$2)::text,sum($1*$2)::text,sum($1/$2)::text,sum($1%$2)::text]::text FROM arith_input',
     'PREPARE arith_params(real,real) AS SELECT ARRAY[sum($1+$2)::text,sum($1-$2)::text,sum($1*$2)::text,sum($1/$2)::text]::text FROM arith_input',
     'PREPARE arith_params(float8,float8) AS SELECT ARRAY[sum($1+$2)::text,sum($1-$2)::text,sum($1*$2)::text,sum($1/$2)::text]::text FROM arith_input'
