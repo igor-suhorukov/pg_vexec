@@ -155,11 +155,18 @@ and applies the original predicate. The planner also prices individual index
 fetches for table sources that report their cost.
 
 For an unfiltered line–polygon intersection, the planner can also use
-`SpatialExtentFilter` when a single GiST search is cheaper than scanning
-the polygon input and the full polygon build is estimated to fit in one
+`SpatialExtentFilter` when one index search costs less than scanning the
+polygon input and the full polygon build is estimated to fit in one
 in-memory block. The executor scans the visible lines to compute the
-search box, including lines added since ANALYZE. This helps when a
-regional set of ways touches a small part of a global cell index.
+search box, including lines added since ANALYZE.
+
+For both point and line extents, the polygon lookup can use a GiST or
+SP-GiST index whose leading key supports the pack's 2-D `&&` operator.
+Partial indexes and ND-only operator classes are ineligible. Look for
+`Extent Index` and `Extent Index Searches` in EXPLAIN ANALYZE. On the
+[OSM fixture](../../doc/benchmarks/2026-12-12-geo-indexes/README.md),
+using an existing SP-GiST index saved 41.5% on the way–cell join.
+GiST still gave the fastest result on that fixture.
 
 To compare every pair and the loader’s grouped, ordered cell arrays on an existing OSM import, run
 this command from the module directory. Both tables must be on the search path. The benchmark keeps the session’s parallel and JIT settings and alternates native and automatic plans. Inputs without `h3_3_multi_regions` run the pair comparison alone.

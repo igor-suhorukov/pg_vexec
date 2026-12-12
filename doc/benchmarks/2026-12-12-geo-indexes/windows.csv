@@ -1,0 +1,31 @@
+socket,cpu,rounds,order,index,index_bytes,window,rows,median_ms,p10,p90,plan,rechecks_removed,local_blocks
+/tmp/sk,6,23,random,none,0,city,23,4.507,3.908,5.206,Seq Scan,0,8512
+/tmp/sk,6,23,random,gist,1712128,city,23,0.044,0.039,0.049,Index Scan,0,28
+/tmp/sk,6,23,random,spgist,1941504,city,23,0.044,0.035,0.054,Index Scan,0,34
+/tmp/sk,6,23,random,brin16,40960,city,23,5.31,4.167,6.176,Bitmap Heap Scan Bitmap Index Scan,0,8516
+/tmp/sk,6,23,random,brin128,24576,city,23,5.364,4.264,6.053,Bitmap Heap Scan Bitmap Index Scan,0,8514
+/tmp/sk,6,23,random,none,0,region,889,5.326,4.564,6.723,Seq Scan,0,8512
+/tmp/sk,6,23,random,gist,1712128,region,889,0.906,0.832,0.98,Bitmap Heap Scan Bitmap Index Scan,0,855
+/tmp/sk,6,23,random,spgist,1941504,region,889,0.987,0.905,1.086,Bitmap Heap Scan Bitmap Index Scan,0,907
+/tmp/sk,6,23,random,brin16,40960,region,889,6.212,5.644,7.328,Bitmap Heap Scan Bitmap Index Scan,0,8516
+/tmp/sk,6,23,random,brin128,24576,region,889,6.326,5.944,7.308,Bitmap Heap Scan Bitmap Index Scan,0,8514
+/tmp/sk,6,23,random,none,0,broad,19634,18.429,16.937,19.856,Seq Scan,0,8512
+/tmp/sk,6,23,random,gist,1712128,broad,19634,21.971,17.254,23.949,VecBitmapHeapScan Bitmap Index Scan,0,8230
+/tmp/sk,6,23,random,spgist,1941504,broad,19634,22.569,17.941,24.404,VecBitmapHeapScan Bitmap Index Scan,0,8923
+/tmp/sk,6,23,random,brin16,40960,broad,19634,18.775,16.599,20.223,Seq Scan,0,8512
+/tmp/sk,6,23,random,brin128,24576,broad,19634,20.872,17.384,23.294,Seq Scan,0,8512
+/tmp/sk,6,23,geometry,none,0,city,23,3.485,3.459,3.643,Seq Scan,0,8512
+/tmp/sk,6,23,geometry,gist,1712128,city,23,0.037,0.036,0.04,Index Scan,0,16
+/tmp/sk,6,23,geometry,spgist,2146304,city,23,0.041,0.039,0.047,Index Scan,0,60
+/tmp/sk,6,23,geometry,brin16,40960,city,23,0.064,0.062,0.068,Bitmap Heap Scan Bitmap Index Scan,0,36
+/tmp/sk,6,23,geometry,brin128,24576,city,23,0.261,0.254,0.269,Bitmap Heap Scan Bitmap Index Scan,0,514
+/tmp/sk,6,23,geometry,none,0,region,889,3.881,3.846,4.123,Seq Scan,0,8512
+/tmp/sk,6,23,geometry,gist,1712128,region,889,0.553,0.543,0.623,Bitmap Heap Scan Bitmap Index Scan,0,210
+/tmp/sk,6,23,geometry,spgist,2146304,region,889,0.567,0.553,0.617,Bitmap Heap Scan Bitmap Index Scan,0,309
+/tmp/sk,6,23,geometry,brin16,40960,region,889,0.582,0.57,0.646,Bitmap Heap Scan Bitmap Index Scan,0,292
+/tmp/sk,6,23,geometry,brin128,24576,region,889,0.66,0.651,0.776,Bitmap Heap Scan Bitmap Index Scan,0,514
+/tmp/sk,6,23,geometry,none,0,broad,19634,16.576,15.588,17.997,Seq Scan,0,8512
+/tmp/sk,6,23,geometry,gist,1712128,broad,19634,15.146,14.409,16.657,VecBitmapHeapScan Bitmap Index Scan,0,4251
+/tmp/sk,6,23,geometry,spgist,2146304,broad,19634,15.42,14.734,16.606,VecBitmapHeapScan Bitmap Index Scan,0,5124
+/tmp/sk,6,23,geometry,brin16,40960,broad,19634,15.092,14.208,16.353,Bitmap Heap Scan Bitmap Index Scan,0,4516
+/tmp/sk,6,23,geometry,brin128,24576,broad,19634,15.932,15.032,17.49,Bitmap Heap Scan Bitmap Index Scan,0,5378

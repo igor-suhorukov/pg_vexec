@@ -390,7 +390,10 @@ extent_index_path(PlannerInfo *root, CustomPath *filtered, RelOptInfo *polygons,
 		int strategy;
 		Cost cost;
 
-		if (idx->relam != GIST_AM_OID || !idx->amhasgettuple || idx->indpred ||
+		/* GiST and SP-GiST both support a tuple scan. Require the exact
+		 * pack-certified overlap operator in this key's own opfamily. */
+		if ((idx->relam != GIST_AM_OID && idx->relam != SPGIST_AM_OID) ||
+			!idx->amhasgettuple || idx->indpred ||
 			idx->indexkeys[0] != polygon->varattno || idx->indexcollations[0] != op->inputcollid)
 			continue;
 		strategy = get_op_opfamily_strategy(op->opno, idx->opfamily[0]);

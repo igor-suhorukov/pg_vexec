@@ -493,6 +493,23 @@ SELECT pg_temp.line_extent() AS indexed_extent;
 SELECT tree,prepared,agrees FROM pg_temp.check_pairs('TABLE local_pairs');
 SET work_mem='1MB';
 SELECT pg_temp.line_extent() AS tight_budget;
+SET work_mem='16MB';
+-- Require the same 2-D operator in the chosen index. Neither a partial
+-- index nor an ND overlap can supply this unrestricted runtime search.
+DROP INDEX extent_cell_g_idx;
+CREATE INDEX partial_cell ON extent_cell USING spgist(g) WHERE id < 0;
+CREATE INDEX nd_cell ON extent_cell USING spgist(g spgist_geometry_ops_nd);
+SELECT pg_temp.line_extent() AS unsuitable_index;
+CREATE INDEX sp_cell ON extent_cell USING spgist(g);
+SELECT pg_temp.line_extent() AS spgist_extent;
+SELECT tree,prepared,agrees FROM pg_temp.check_pairs('TABLE local_pairs');
+SET vexec.mode=off;
+CREATE TEMP TABLE sp_reference AS TABLE regional_counts;
+SET vexec.mode=auto;
+SELECT NOT EXISTS ((TABLE regional_counts EXCEPT ALL TABLE sp_reference)
+  UNION ALL (TABLE sp_reference EXCEPT ALL TABLE regional_counts)) AS spgist_points;
+SET work_mem='1MB';
+SELECT pg_temp.line_extent() AS spgist_tight_budget;
 RESET work_mem;
 -- One interval per four-vertex triangle, plus a component with split ranges.
 SET work_mem='16MB';
