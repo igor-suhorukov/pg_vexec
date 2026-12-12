@@ -1401,13 +1401,12 @@ past_bound(VexecHeapReader *hr, HeapTupleHeader tup, uint32 len)
  * the offsets for that tuple. The general walk can create a validity
  * bitmap midway through a page, so subsequent rows still set their bits.
  */
-static pg_noinline void
-read_cached_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
+static pg_always_inline void
+read_cached_width(VexecHeapReader *hr, VexecBatch *in, int row, int take, int ncols)
 {
 	HeapScanDesc scan = hr->scan;
 	Page		page = BufferGetPage(scan->rs_cbuf);
 	int			attno = hr->maxattr;
-	int			ncols = hr->ncols;
 	int			off[MAX_CACHED_COLUMNS];
 
 	Assert(ncols > 0 && ncols <= MAX_CACHED_COLUMNS);
@@ -1437,6 +1436,19 @@ read_cached_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 				vexec_bit_set(v->validity, row);
 		}
 	}
+}
+
+/* Dispatch once per page so the compiler can unroll the column loop for
+ * common narrow projections. Keep the same tuple checks in every case. */
+static pg_noinline void
+read_cached_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
+{
+	if (hr->ncols == 1)
+		read_cached_width(hr, in, row, take, 1);
+	else if (hr->ncols == 2)
+		read_cached_width(hr, in, row, take, 2);
+	else
+		read_cached_width(hr, in, row, take, hr->ncols);
 }
 
 /*
