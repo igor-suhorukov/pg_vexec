@@ -71,15 +71,20 @@ contains_rows_with(const VexecVec *v, const uint64 *active, int nrows, const cha
 		const int32 *off = (const int32 *) v->values;
 		const char *buf = v->buffers[0];
 		int			first = vexec_bits_next(active, nrows, 0);
-		int			last = first;
+		int			w = VEXEC_WORDS(nrows) - 1;
+		int			last;
 		int			row;
 		const char *pos;
 		const char *end;
 
 		if (first < 0)
 			return;
-		for (int r = first; r >= 0; r = vexec_bits_next(active, nrows, r + 1))
-			last = r;
+		/* The first hit guarantees a nonempty word. Skip trailing empty
+		 * words instead of walking every selected row to find the end. */
+		while (active[w] == 0)
+			w--;
+		last = w * 64 + pg_leftmost_one_pos64(active[w]);
+		Assert(last < nrows);
 		row = first;
 		pos = buf + off[first];
 		end = buf + off[last + 1];

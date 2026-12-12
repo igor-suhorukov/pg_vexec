@@ -380,6 +380,9 @@ SET vexec.batch_varlena_layout = offsets;
 SELECT vexec_check('SELECT count(*) FROM vlk WHERE s LIKE ''%needle%''');
 SELECT vexec_check('SELECT count(*) FROM vlk WHERE s LIKE ''%google%''');
 SELECT vexec_check('SELECT count(*) FROM vlk WHERE s LIKE ''%gle%'' OR s LIKE ''%oog%''');
+-- The last selected row precedes several empty words.
+COPY (SELECT vexec_check('SELECT count(*) FILTER (WHERE CASE WHEN id IN (1,64,65) THEN s LIKE ''%needle%'' END)
+    FROM vlk')) TO STDOUT;
 SELECT vexec_check('SELECT sum(id) FROM vlk WHERE s NOT LIKE ''%dle%'' AND id % 3 = 0');
 RESET vexec.batch_varlena_layout;
 RESET vexec.enable_prefilter;

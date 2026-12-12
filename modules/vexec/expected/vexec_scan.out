@@ -1171,6 +1171,10 @@ SELECT vexec_check('SELECT count(*) FROM vlk WHERE s LIKE ''%gle%'' OR s LIKE ''
  (556)
 (1 row)
 
+-- The last selected row precedes several empty words.
+COPY (SELECT vexec_check('SELECT count(*) FILTER (WHERE CASE WHEN id IN (1,64,65) THEN s LIKE ''%needle%'' END)
+    FROM vlk')) TO STDOUT;
+(2)
 SELECT vexec_check('SELECT sum(id) FROM vlk WHERE s NOT LIKE ''%dle%'' AND id % 3 = 0');
  vexec_check 
 -------------
