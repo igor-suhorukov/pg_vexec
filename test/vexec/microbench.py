@@ -38,6 +38,8 @@ QUERIES = {
     "bool_agg": "SELECT bool_and(b>0),bool_or(b=27) FROM vexec_bench_input",
     "minmax": "SELECT min(id),max(id) FROM vexec_bench_input",
     "minmax_i2": "SELECT min(b),max(b) FROM vexec_bench_input",
+    "minmax_f4": "SELECT min(f4),max(f4) FROM vexec_bench_input",
+    "minmax_f8": "SELECT min(f8),max(f8) FROM vexec_bench_input",
     "series_min": "SELECT min(i),max(i) FROM generate_series(1,{rows}) i",
     "series_i8": "SELECT sum(i),avg(i) FROM generate_series(1::bigint,{rows}::bigint) i",
     "series_down": "SELECT sum(i) FROM generate_series({rows}::bigint*3,1,-3) i",

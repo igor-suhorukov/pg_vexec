@@ -2359,7 +2359,7 @@ fixed_datum(const VexecAggTrans *t, const VexecVec *v, int i)
  * already excludes NULLs. Sparse words and the last partial word read only
  * selected values, including for expressions computed on a subset of rows.
  */
-#define DEFINE_MINMAX_ROWS(NAME, TYPE, GET, SET, INIT, LARGER) \
+#define DEFINE_MINMAX_ROWS(NAME, TYPE, GET, SET, INIT, PICK) \
 static void \
 NAME(MinMaxState *s, const VexecVec *v, const uint64 *rows, int nrows) \
 { \
@@ -2380,7 +2380,7 @@ NAME(MinMaxState *s, const VexecVec *v, const uint64 *rows, int nrows) \
 			{ \
 				TYPE		x = p[j]; \
 				\
-				best = (LARGER) ? Max(best, x) : Min(best, x); \
+				best = PICK(best, x); \
 			} \
 			any = true; \
 		} \
@@ -2391,7 +2391,7 @@ NAME(MinMaxState *s, const VexecVec *v, const uint64 *rows, int nrows) \
 			{ \
 				TYPE		x = values[base + pg_rightmost_one_pos64(word)]; \
 				\
-				best = (LARGER) ? Max(best, x) : Min(best, x); \
+				best = PICK(best, x); \
 			} \
 		} \
 	} \
@@ -2400,14 +2400,23 @@ NAME(MinMaxState *s, const VexecVec *v, const uint64 *rows, int nrows) \
 	s->any = any; \
 }
 
-DEFINE_MINMAX_ROWS(min_int2_rows, int16, DatumGetInt16, Int16GetDatum, PG_INT16_MAX, false)
-DEFINE_MINMAX_ROWS(max_int2_rows, int16, DatumGetInt16, Int16GetDatum, PG_INT16_MIN, true)
-DEFINE_MINMAX_ROWS(min_int4_rows, int32, DatumGetInt32, Int32GetDatum, PG_INT32_MAX, false)
-DEFINE_MINMAX_ROWS(max_int4_rows, int32, DatumGetInt32, Int32GetDatum, PG_INT32_MIN, true)
-DEFINE_MINMAX_ROWS(min_int8_rows, int64, DatumGetInt64, Int64GetDatum, PG_INT64_MAX, false)
-DEFINE_MINMAX_ROWS(max_int8_rows, int64, DatumGetInt64, Int64GetDatum, PG_INT64_MIN, true)
-DEFINE_MINMAX_ROWS(min_oid_rows, Oid, DatumGetObjectId, ObjectIdGetDatum, PG_UINT32_MAX, false)
-DEFINE_MINMAX_ROWS(max_oid_rows, Oid, DatumGetObjectId, ObjectIdGetDatum, 0, true)
+DEFINE_MINMAX_ROWS(min_int2_rows, int16, DatumGetInt16, Int16GetDatum, PG_INT16_MAX, Min)
+DEFINE_MINMAX_ROWS(max_int2_rows, int16, DatumGetInt16, Int16GetDatum, PG_INT16_MIN, Max)
+DEFINE_MINMAX_ROWS(min_int4_rows, int32, DatumGetInt32, Int32GetDatum, PG_INT32_MAX, Min)
+DEFINE_MINMAX_ROWS(max_int4_rows, int32, DatumGetInt32, Int32GetDatum, PG_INT32_MIN, Max)
+DEFINE_MINMAX_ROWS(min_int8_rows, int64, DatumGetInt64, Int64GetDatum, PG_INT64_MAX, Min)
+DEFINE_MINMAX_ROWS(max_int8_rows, int64, DatumGetInt64, Int64GetDatum, PG_INT64_MIN, Max)
+DEFINE_MINMAX_ROWS(min_oid_rows, Oid, DatumGetObjectId, ObjectIdGetDatum, PG_UINT32_MAX, Min)
+DEFINE_MINMAX_ROWS(max_oid_rows, Oid, DatumGetObjectId, ObjectIdGetDatum, 0, Max)
+
+/*
+ * PostgreSQL orders NaN above +Infinity and takes the new value on a tie.
+ * Keep the comparisons in row order so even the sign of zero is preserved.
+ */
+DEFINE_MINMAX_ROWS(min_float4_rows, float4, DatumGetFloat4, Float4GetDatum, get_float4_nan(), float4_min)
+DEFINE_MINMAX_ROWS(max_float4_rows, float4, DatumGetFloat4, Float4GetDatum, -get_float4_infinity(), float4_max)
+DEFINE_MINMAX_ROWS(min_float8_rows, float8, DatumGetFloat8, Float8GetDatum, get_float8_nan(), float8_min)
+DEFINE_MINMAX_ROWS(max_float8_rows, float8, DatumGetFloat8, Float8GetDatum, -get_float8_infinity(), float8_max)
 
 #undef DEFINE_MINMAX_ROWS
 
@@ -2415,11 +2424,15 @@ static void
 batch_minmax(VexecAggTrans *t, char **groups, Size off, char *plain,
 			 const uint64 *rows, int nrows, const VexecVec *v)
 {
-	if (groups == NULL && (t->cmp == VEXEC_CMP_INT || t->cmp == VEXEC_CMP_UINT))
+	if (groups == NULL)
 	{
 		MinMaxState *s = (MinMaxState *) plain;
 
-		if (t->cmp == VEXEC_CMP_UINT)
+		if (t->cmp == VEXEC_CMP_FLOAT4)
+			(t->larger ? max_float4_rows : min_float4_rows)(s, v, rows, nrows);
+		else if (t->cmp == VEXEC_CMP_FLOAT8)
+			(t->larger ? max_float8_rows : min_float8_rows)(s, v, rows, nrows);
+		else if (t->cmp == VEXEC_CMP_UINT)
 			(t->larger ? max_oid_rows : min_oid_rows)(s, v, rows, nrows);
 		else if (t->width == 2)
 			(t->larger ? max_int2_rows : min_int2_rows)(s, v, rows, nrows);
