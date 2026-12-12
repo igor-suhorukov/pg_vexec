@@ -426,6 +426,11 @@ static void PREFIX##_mod_fc(VexecKernelCall *kc) \
 	TYPE d = b[0]; \
 	uint64 mag = d < 0 ? 0 - (uint64) d : (uint64) d; \
  \
+	if (mag == 1) \
+	{ \
+		memset(out, 0, n * sizeof(TYPE)); \
+		return; \
+	} \
 	if (mag != 0 && (mag & (mag - 1)) == 0) \
 	{ \
 		TYPE mask = (TYPE) (mag - 1); \
