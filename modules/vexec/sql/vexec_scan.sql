@@ -438,6 +438,7 @@ COPY (SELECT vexec_check('SELECT i,t::date FROM vday')) TO STDOUT;
 COPY (SELECT vexec_check('SELECT extract(isoyear FROM t), date_part(''week'',t),
     extract(year FROM t), date_part(''month'',t), extract(day FROM t) FROM vday')) TO STDOUT;
 COPY (SELECT vexec_check('SELECT date_part(''dow'',t), extract(isodow FROM t) FROM vday')) TO STDOUT;
+COPY (SELECT vexec_check('SELECT extract(doy FROM t::date), date_part(''doy'',t) FROM vday')) TO STDOUT;
 DROP TABLE vday;
 -- The last representable day and the first one past the limit.
 CREATE TEMP TABLE vcast_dates (d date);

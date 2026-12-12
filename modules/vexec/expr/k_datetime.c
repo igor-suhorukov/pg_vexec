@@ -269,7 +269,7 @@ calendar_field(int val, int julian)
 		case DTK_DAY:
 			return mday;
 		case DTK_DOY:
-			return date2j(year, mon, mday) - date2j(year, 1, 1) + 1;
+			return julian - date2j(year, 1, 1) + 1;
 	}
 	return 0;
 }
