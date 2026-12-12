@@ -1366,6 +1366,14 @@ FROM unnest(ARRAY[-86400000001,-86400000000,-86399999999,-1,0,1,86399999999,8640
 COPY (SELECT vexec_check('SELECT i,t::date FROM vday')) TO STDOUT;
 (-1,12-31-1999) | (-86399999999,12-31-1999) | (-86400000000,12-31-1999) | (-86400000001,12-30-1999) | (0,01-01-2000) | (1,01-01-2000) | (86399999999,01-01-2000) | (86400000000,01-02-2000)
 DROP TABLE vday;
+-- The last representable day and the first one past the limit.
+CREATE TEMP TABLE vcast_dates (d date);
+INSERT INTO vcast_dates VALUES ('294276-12-31'), ('294277-01-01'), ('infinity'), ('-infinity'), (NULL);
+COPY (SELECT vexec_check('SELECT d::timestamp FROM vcast_dates WHERE d <> ''294277-01-01''')) TO STDOUT;
+("Sun Dec 31 00:00:00 294276") | (-infinity) | (infinity)
+COPY (SELECT vexec_check('SELECT d::timestamp FROM vcast_dates')) TO STDOUT;
+ERROR 22008: date out of range for timestamp
+DROP TABLE vcast_dates;
 SELECT vexec_check('SELECT extract(year FROM d), extract(dow FROM d), extract(julian FROM d) FROM vdt');
                                                                         vexec_check                                                                         
 ------------------------------------------------------------------------------------------------------------------------------------------------------------

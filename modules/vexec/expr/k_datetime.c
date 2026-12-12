@@ -47,7 +47,6 @@
 
 #include "catalog/pg_type.h"
 #include "datatype/timestamp.h"
-#include "nodes/miscnodes.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/scansup.h"
 #include "utils/date.h"
@@ -142,12 +141,18 @@ date_to_ts(VexecKernelCall *kc)
 
 	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
 	{
-		ErrorSaveContext escontext = {T_ErrorSaveContext};
 		DateADT		d = ((const DateADT *) v->values)[vexec_arg_row(v, i)];
 
-		out[i] = date2timestamp_safe(d, (Node *) &escontext);
-		if (escontext.error_occurred)
+		/* Same epoch and lower bound. Check before multiplying the days. */
+		if (DATE_IS_NOBEGIN(d))
+			TIMESTAMP_NOBEGIN(out[i]);
+		else if (DATE_IS_NOEND(d))
+			TIMESTAMP_NOEND(out[i]);
+		else if (unlikely(d >= TIMESTAMP_END_JULIAN - POSTGRES_EPOCH_JDATE ||
+						  d < DATETIME_MIN_JULIAN - POSTGRES_EPOCH_JDATE))
 			vexec_fail(kc, i);
+		else
+			out[i] = d * USECS_PER_DAY;
 	}
 }
 

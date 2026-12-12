@@ -436,6 +436,12 @@ SELECT i, timestamp '2000-01-01' + i * interval '1 microsecond' AS t
 FROM unnest(ARRAY[-86400000001,-86400000000,-86399999999,-1,0,1,86399999999,86400000000]) i;
 COPY (SELECT vexec_check('SELECT i,t::date FROM vday')) TO STDOUT;
 DROP TABLE vday;
+-- The last representable day and the first one past the limit.
+CREATE TEMP TABLE vcast_dates (d date);
+INSERT INTO vcast_dates VALUES ('294276-12-31'), ('294277-01-01'), ('infinity'), ('-infinity'), (NULL);
+COPY (SELECT vexec_check('SELECT d::timestamp FROM vcast_dates WHERE d <> ''294277-01-01''')) TO STDOUT;
+COPY (SELECT vexec_check('SELECT d::timestamp FROM vcast_dates')) TO STDOUT;
+DROP TABLE vcast_dates;
 SELECT vexec_check('SELECT extract(year FROM d), extract(dow FROM d), extract(julian FROM d) FROM vdt');
 SELECT vexec_check('SELECT extract(year FROM ts), extract(second FROM ts), extract(epoch FROM ts) FROM vdt');
 SELECT vexec_check('SELECT date_part(''month'', ts), date_part(''epoch'', ts), date_part(''decade'', ts) FROM vdt');
