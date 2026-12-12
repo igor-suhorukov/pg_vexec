@@ -1061,15 +1061,26 @@ static VexecVec *
 eval_nulltest(VexecEval *ev, VexecExpr *e, const uint64 *active)
 {
 	VexecVec   *a = vexec_eval(ev, e->args[0], active);
-	uint64	   *truth = vexec_bitmap_alloc(ev->work, ev->nrows, false);
-	int			r;
+	bool		want_null = e->testtype == IS_NULL;
+	uint64	   *truth;
 
-	for (r = 0; r < ev->nrows; r++)
+	/* An indexed join column's validity is in its base row order. */
+	if (a->encoding == VEXEC_JOIN_INDEXED)
 	{
-		bool		isnull = vexec_vec_isnull(a, r);
-
-		if (e->testtype == IS_NULL ? isnull : !isnull)
-			vexec_bit_set(truth, r);
+		truth = vexec_bitmap_alloc(ev->work, ev->nrows, false);
+		for (int r = 0; r < ev->nrows; r++)
+			if (vexec_vec_isnull(a, r) == want_null)
+				vexec_bit_set(truth, r);
+	}
+	else if (a->validity == NULL || a->encoding == VEXEC_CONST)
+		truth = vexec_bitmap_alloc(ev->work, ev->nrows, vexec_vec_isnull(a, 0) == want_null);
+	else
+	{
+		/* Flat vectors and dictionary codes have one validity bit per
+		 * input row. Start with all rows to mask off the last word's tail. */
+		truth = vexec_bitmap_alloc(ev->work, ev->nrows, true);
+		for (int w = 0; w < VEXEC_WORDS(ev->nrows); w++)
+			truth[w] &= want_null ? ~a->validity[w] : a->validity[w];
 	}
 	return bool_register(ev, truth, NULL);
 }

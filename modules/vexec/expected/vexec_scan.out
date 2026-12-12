@@ -218,6 +218,39 @@ SELECT vexec_check('SELECT id, i2 > 0, b AND i2 > 0, b OR i2 > 0 FROM vs WHERE i
  (1,,,) | (2,f,f,f) | (3,f,f,f) | (64,,,)
 (1 row)
 
+-- NULL tests on a nullable expression, constants and both sides of a
+-- word boundary. A failing child still goes through ordered replay.
+DO $$
+DECLARE q text; fmt text; ref text; nulls bigint; present bigint;
+BEGIN
+  SET LOCAL vexec.batch_rows=1024;
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT id,(i2+1) IS NULL, i4 IS NOT NULL, t IS NULL, i8 IS NULL FROM vs',
+    'SELECT count(*) FILTER (WHERE nullif(a,64) IS NOT NULL) FROM edge1025',
+    'SELECT a,CASE WHEN a=1 THEN true ELSE (1/(a-1)) IS NULL END FROM edge1025',
+    'SELECT (1/(a-1)) IS NULL FROM edge1025']
+  LOOP
+    ref := vexec_run(q,'off','postgres');
+    FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+      IF vexec_run(q,'force',fmt) IS DISTINCT FROM ref THEN
+        RAISE EXCEPTION 'null test mismatch in % for %',fmt,q;
+      END IF;
+    END LOOP;
+  END LOOP;
+  SET LOCAL vexec.mode=force;
+  SET LOCAL plan_cache_mode=force_generic_plan;
+  EXECUTE 'PREPARE null_param(int) AS SELECT count(*) FILTER (WHERE $1 IS NULL),
+     count(*) FILTER (WHERE $1 IS NOT NULL) FROM edge1025';
+  EXECUTE 'EXECUTE null_param(NULL)' INTO nulls,present;
+  IF nulls IS DISTINCT FROM '1025' OR present IS DISTINCT FROM '0' THEN
+    RAISE EXCEPTION 'NULL parameter mask differs';
+  END IF;
+  EXECUTE 'EXECUTE null_param(7)' INTO nulls,present;
+  IF nulls IS DISTINCT FROM '0' OR present IS DISTINCT FROM '1025' THEN
+    RAISE EXCEPTION 'non-NULL parameter mask differs';
+  END IF;
+  EXECUTE 'DEALLOCATE null_param';
+END $$;
 -- ANY and ALL, NULL elements, empty arrays
 SELECT vexec_check('SELECT count(*) FROM vs WHERE i4 IN (1, 2, 3, NULL)');
  vexec_check 
