@@ -1368,6 +1368,8 @@ COPY (SELECT vexec_check('SELECT i,t::date FROM vday')) TO STDOUT;
 COPY (SELECT vexec_check('SELECT extract(isoyear FROM t), date_part(''week'',t),
     extract(year FROM t), date_part(''month'',t), extract(day FROM t) FROM vday')) TO STDOUT;
 (1999,52,1999,12,30) | (1999,52,1999,12,31) | (1999,52,1999,12,31) | (1999,52,1999,12,31) | (1999,52,2000,1,1) | (1999,52,2000,1,1) | (1999,52,2000,1,1) | (1999,52,2000,1,2)
+COPY (SELECT vexec_check('SELECT date_part(''dow'',t), extract(isodow FROM t) FROM vday')) TO STDOUT;
+(0,7) | (4,4) | (5,5) | (5,5) | (5,5) | (6,6) | (6,6) | (6,6)
 DROP TABLE vday;
 -- The last representable day and the first one past the limit.
 CREATE TEMP TABLE vcast_dates (d date);

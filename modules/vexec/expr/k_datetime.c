@@ -240,6 +240,12 @@ calendar_field(int val, int julian)
 				mday;
 	int64		r;
 
+	/* The weekday only needs the day number. Sunday is 0 or ISO 7. */
+	if (val == DTK_DOW || val == DTK_ISODOW)
+	{
+		r = j2day(julian);
+		return (val == DTK_ISODOW && r == 0) ? 7 : r;
+	}
 	j2date(julian, &year, &mon, &mday);
 	switch (val)
 	{
@@ -262,10 +268,6 @@ calendar_field(int val, int julian)
 			return mon;
 		case DTK_DAY:
 			return mday;
-		case DTK_DOW:
-		case DTK_ISODOW:
-			r = j2day(date2j(year, mon, mday));
-			return (val == DTK_ISODOW && r == 0) ? 7 : r;
 		case DTK_DOY:
 			return date2j(year, mon, mday) - date2j(year, 1, 1) + 1;
 	}

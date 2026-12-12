@@ -437,6 +437,7 @@ FROM unnest(ARRAY[-86400000001,-86400000000,-86399999999,-1,0,1,86399999999,8640
 COPY (SELECT vexec_check('SELECT i,t::date FROM vday')) TO STDOUT;
 COPY (SELECT vexec_check('SELECT extract(isoyear FROM t), date_part(''week'',t),
     extract(year FROM t), date_part(''month'',t), extract(day FROM t) FROM vday')) TO STDOUT;
+COPY (SELECT vexec_check('SELECT date_part(''dow'',t), extract(isodow FROM t) FROM vday')) TO STDOUT;
 DROP TABLE vday;
 -- The last representable day and the first one past the limit.
 CREATE TEMP TABLE vcast_dates (d date);
