@@ -3,6 +3,10 @@
 These experiments compare pg_vexec at `05d7595` with `46d40be` on unmodified
 PostgreSQL 19.0, commit `29552d60514c85a069245110f3754f21ea8be32e`.
 
+The [follow-up measurements](../2026-12-12-fixed-columns/README.md)
+cover the later scan, arithmetic and text changes against the same
+starting build, including the controls that slowed down here.
+
 ## When this helps
 
 Check for a column divided by a constant, bucketing with `id % 128`, or
@@ -56,7 +60,7 @@ negations still set the row failure bits for evaluation by PostgreSQL.
 ## Method
 
 The host was an AMD Ryzen 9 9955HX3D with GCC 14.2 and the default
-PostgreSQL optimization flags. The parent tests used a build without ICU,
+PostgreSQL optimization flags. The first eight parent tests used a build without ICU,
 readline or zlib. Combined tests used ICU, libxml, LZ4, Zstandard and zlib
 without readline. Both servers in a pair shared the PostgreSQL executable
 and loaded separate extension libraries. Each used UTF-8 with the C locale,
