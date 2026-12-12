@@ -163,6 +163,28 @@ SELECT agg_check('SELECT count(*), sum(u), avg(u), max(t) FROM at WHERE u IS NUL
 SELECT agg_check($$SELECT k, count(*) FILTER (WHERE bo), sum(n) FILTER (WHERE id > 50),
        avg(f) FILTER (WHERE t IS NULL), min(t) FILTER (WHERE s > 3), max(b) FILTER (WHERE false)
 FROM at GROUP BY k$$);
+-- Empty words and batches, a decisive last bit and a later argument error.
+CREATE TEMP TABLE agg_flags AS SELECT id,
+  CASE WHEN id>4096 THEN id=8193 END AS flag FROM at WHERE id<=8193 ORDER BY id;
+DO $$
+DECLARE fmt text; q text;
+BEGIN
+  SET LOCAL vexec.batch_rows=4096;
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    q := 'SELECT bool_or(flag),bool_and(flag),bool_or(id=8193),every(id<8193),
+            bool_or(flag) FILTER (WHERE id<8193),bool_and(flag) FILTER (WHERE id=8193),
+            bool_or(flag) FILTER (WHERE id<=4096),bool_and(flag) FILTER (WHERE id<=4096)
+          FROM agg_flags';
+    IF agg_check(q) <> 'same, VecAgg' THEN
+      RAISE EXCEPTION 'boolean aggregate mismatch in %',fmt;
+    END IF;
+    IF agg_error('SELECT bool_or(1/(id-8193)=0) FROM agg_flags') <> 'both ERROR 22012: division by zero' THEN
+      RAISE EXCEPTION 'boolean aggregate lost argument error in %',fmt;
+    END IF;
+  END LOOP;
+END $$;
+DROP TABLE agg_flags;
 -- aggregates through fmgr, beside the vectorized ones
 SELECT agg_check($$SELECT k, count(*), json_agg(s)::text, array_agg(id)::text IS NOT NULL,
        string_agg(t, ',') IS NOT NULL, max(d), bit_or(id), sum(id)

@@ -35,6 +35,7 @@ QUERIES = {
     "group_int": "SELECT id%{groups} AS k,sum(id) FROM vexec_bench_input GROUP BY 1",
     "filter_agg": "SELECT count(*) FILTER (WHERE b <= 15),sum(id) FILTER (WHERE b > 15) "
                   "FROM vexec_bench_input",
+    "bool_agg": "SELECT bool_and(b>0),bool_or(b=27) FROM vexec_bench_input",
     "minmax": "SELECT min(id),max(id) FROM vexec_bench_input",
     "minmax_i2": "SELECT min(b),max(b) FROM vexec_bench_input",
     "series_min": "SELECT min(i),max(i) FROM generate_series(1,{rows}) i",

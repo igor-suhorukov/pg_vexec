@@ -2493,6 +2493,51 @@ batch_offset(char **groups, Size off, char *plain, const uint64 *rows, int nrows
 	}
 }
 
+/*
+ * All arguments have been evaluated. Only the transition can stop early:
+ * one false settles AND and one true settles OR. Leave the state empty
+ * until a non-NULL row passes the filter.
+ */
+static void
+plain_bool(BoolState *s, bool is_and, const uint64 *rows, int nrows, const VexecVec *v)
+{
+	if (!s->any)
+	{
+		if (!vexec_bits_any(rows, nrows))
+			return;
+		s->any = true;
+		s->value = is_and;
+	}
+	if (s->value != is_and)
+		return;
+	if (v->shape.layout == VEXEC_BIT_BOOL)
+	{
+		const uint64 *bits = v->values;
+
+		for (int w = 0; w < VEXEC_WORDS(nrows); w++)
+		{
+			if (rows[w] & (is_and ? ~bits[w] : bits[w]))
+			{
+				s->value = !is_and;
+				return;
+			}
+		}
+	}
+	else
+	{
+		const uint8 *bytes = v->values;
+
+		VEXEC_FOREACH_ROW(rows, nrows, i)
+		{
+			if ((bytes[i] != 0) != is_and)
+			{
+				s->value = !is_and;
+				return;
+			}
+		}
+	}
+}
+
 static void
 batch_bool(VexecAggTrans *t, char **groups, Size off, char *plain,
 		   const uint64 *rows, int nrows, const VexecVec *v)
@@ -2642,6 +2687,14 @@ vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 			batch_text(t, aggstate, groups, off, plain, take, nrows, arg);
 		else
 			batch_by_datum(t, aggstate, work, groups, off, plain, take, nrows, arg);
+		return;
+	}
+
+	/* Consume packed booleans before flat_arg expands them to bytes. */
+	if (t->kind == VEXEC_AGG_BOOL && groups == NULL && arg->encoding == VEXEC_FLAT &&
+		(arg->shape.layout == VEXEC_BIT_BOOL || arg->shape.layout == VEXEC_BYTE_BOOL))
+	{
+		plain_bool((BoolState *) plain, t->is_and, take, nrows, arg);
 		return;
 	}
 
