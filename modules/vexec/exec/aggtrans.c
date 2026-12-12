@@ -1510,6 +1510,17 @@ text_bytes(Datum d, const char **p, int *len)
 	*len = VARSIZE_ANY_EXHDR(vl);
 }
 
+/* varstr_cmp() under C: the bytes, then the length. */
+static inline int
+text_cmp_c(const char *a, int alen, const char *b, int blen)
+{
+	int			c = memcmp(a, b, Min(alen, blen));
+
+	if (c == 0 && alen != blen)
+		c = alen < blen ? -1 : 1;
+	return c;
+}
+
 /*
  * text_larger() and text_smaller(): the state stays where it compares
  * above (below) the new value, which takes ties.  A tie between the same
@@ -1528,12 +1539,7 @@ minmax_text(VexecAggTrans *t, AggState *aggstate, MinMaxState *s, const char *p,
 	{
 		text_bytes(s->value, &sp, &slen);
 		if (t->c_collation)
-		{
-			/* varstr_cmp() under C: the bytes, then the length */
-			c = memcmp(sp, p, Min(slen, len));
-			if (c == 0 && slen != len)
-				c = slen < len ? -1 : 1;
-		}
+			c = text_cmp_c(sp, slen, p, len);
 		else
 			c = varstr_cmp(sp, slen, p, len, t->collation);
 		if (t->larger ? c > 0 : c < 0)
@@ -2455,26 +2461,69 @@ batch_minmax(VexecAggTrans *t, char **groups, Size off, char *plain,
 	}
 }
 
+/* DATUM values may need detoasting. Views and offsets already hold bytes. */
+static inline int
+text_at(const VexecVec *v, int i, const char **p)
+{
+	Size		len;
+
+	if (v->shape.layout == VEXEC_DATUM)
+	{
+		int			l;
+
+		text_bytes(((const Datum *) v->values)[i], p, &l);
+		return l;
+	}
+	vexec_vec_value_bytes(v, i, p, &len);
+	return (int) len;
+}
+
+/*
+ * Under C, compare borrowed bytes while the batch and detoasted values are
+ * live. Only the batch winner may need a persistent copy. Keep this loop
+ * out of the dispatch function shared with the other transitions.
+ */
+static pg_noinline void
+plain_text_c(VexecAggTrans *t, AggState *aggstate, MinMaxState *s,
+			 const uint64 *rows, int nrows, const VexecVec *v)
+{
+	const char *best = NULL;
+	int			bestlen = -1;
+
+	VEXEC_FOREACH_ROW(rows, nrows, i)
+	{
+		const char *p;
+		int			len = text_at(v, i, &p);
+
+		if (bestlen >= 0)
+		{
+			int			c = text_cmp_c(best, bestlen, p, len);
+
+			if (t->larger ? c >= 0 : c <= 0)
+				continue;
+		}
+		best = p;
+		bestlen = len;
+	}
+	if (bestlen >= 0)
+		minmax_text(t, aggstate, s, best, bestlen);
+}
+
 static void
 batch_text(VexecAggTrans *t, AggState *aggstate, char **groups, Size off, char *plain,
 		   const uint64 *rows, int nrows, const VexecVec *v)
 {
+	if (groups == NULL && t->c_collation)
+	{
+		plain_text_c(t, aggstate, (MinMaxState *) plain, rows, nrows, v);
+		return;
+	}
 	VEXEC_FOREACH_ROW(rows, nrows, i)
 	{
 		const char *p;
-		Size		len;
+		int			len = text_at(v, i, &p);
 
-		if (v->shape.layout == VEXEC_DATUM)
-		{
-			int			l;
-
-			/* a Datum's bytes, detoasted where it is stored compressed */
-			text_bytes(((const Datum *) v->values)[i], &p, &l);
-			len = l;
-		}
-		else
-			vexec_vec_value_bytes(v, i, &p, &len);
-		minmax_text(t, aggstate, STATE(MinMaxState), p, (int) len);
+		minmax_text(t, aggstate, STATE(MinMaxState), p, len);
 	}
 }
 

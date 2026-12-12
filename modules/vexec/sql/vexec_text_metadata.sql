@@ -31,6 +31,10 @@ BEGIN
         FOREACH q IN ARRAY ARRAY[
           'SELECT id,octet_length(t),length(t) FROM '||tab,
           'SELECT sum(octet_length(t)) FROM '||tab,
+          'SELECT min(t COLLATE "C"),max(t COLLATE "C"),
+             min(t COLLATE "C") FILTER (WHERE id%7=0),
+             max(t COLLATE "C") FILTER (WHERE id>4096),
+             min(t COLLATE "C") FILTER (WHERE t IS NULL) FROM '||tab,
           'SELECT id,CASE WHEN id%3=0 THEN octet_length(t) ELSE 7 END FROM '||tab,
           'SELECT id,coalesce(octet_length(t),-1) FROM '||tab||' WHERE id%7=0',
           'SELECT id,octet_length(''abc''::text),octet_length(NULL::text) FROM '||tab,
@@ -41,7 +45,7 @@ BEGIN
           expected:=pg_temp.metadata_answer(q);
           SET LOCAL vexec.mode=force;
           IF expected IS DISTINCT FROM pg_temp.metadata_answer(q) THEN
-            RAISE EXCEPTION 'metadata length mismatch in %/%: %',fmt,layout,q; END IF;
+            RAISE EXCEPTION 'text mismatch in %/%: %',fmt,layout,q; END IF;
         END LOOP;
       END LOOP;
     END LOOP;
