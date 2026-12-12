@@ -579,6 +579,30 @@ walk_step(const VexecHeapReader *hr, const HeapWalkStep *st, const char *tp, uin
 	return off + strlen(tp + off) + 1;
 }
 
+/* Copy a fixed-length attribute without assuming source alignment. */
+static inline void
+copy_fixed(char *dst, const char *p, int len)
+{
+	/* Constant lengths compile to unaligned loads and stores. */
+	switch (len)
+	{
+		case 2:
+			memcpy(dst, p, 2);
+			break;
+		case 4:
+			memcpy(dst, p, 4);
+			break;
+		case 8:
+			memcpy(dst, p, 8);
+			break;
+		case 16:
+			memcpy(dst, p, 16);
+			break;
+		default:
+			memcpy(dst, p, len);
+	}
+}
+
 /* A value the tuple holds at p, written into row `row` of column c. */
 static inline void
 store_value(VexecHeapReader *hr, VexecBatch *in, int c, int row, const char *p,
@@ -597,24 +621,7 @@ store_value(VexecHeapReader *hr, VexecBatch *in, int c, int row, const char *p,
 			{
 				char	   *dst = (char *) v->values + (Size) row * v->shape.stride;
 
-				/* Constant lengths compile to unaligned loads and stores. */
-				switch (v->type->typlen)
-				{
-					case 2:
-						memcpy(dst, p, 2);
-						break;
-					case 4:
-						memcpy(dst, p, 4);
-						break;
-					case 8:
-						memcpy(dst, p, 8);
-						break;
-					case 16:
-						memcpy(dst, p, 16);
-						break;
-					default:
-						memcpy(dst, p, v->type->typlen);
-				}
+				copy_fixed(dst, p, v->type->typlen);
 			}
 			break;
 		case HC_VARLENA_PAGE:
@@ -680,7 +687,7 @@ store_datum(VexecBatch *in, int c, int row, Datum d, bool isnull)
  * The columns a tuple gives, into row `row`: as heap_deform_tuple() reads
  * them, but only those read, and each written into its column.
  */
-static void
+static pg_always_inline void
 deform(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup,
 	   bool page_values)
 {
@@ -1373,6 +1380,53 @@ past_bound(VexecHeapReader *hr, HeapTupleHeader tup, uint32 len)
 	return cmp > 0;
 }
 
+/* Bound the per-page offset array for narrow projections. */
+#define MAX_CACHED_COLUMNS 8
+
+/*
+ * For a few fixed-width columns in the cached prefix, bind the offsets
+ * once per page. A missing attribute or a NULL in the prefix invalidates
+ * the offsets for that tuple. The general walk can create a validity
+ * bitmap midway through a page, so subsequent rows still set their bits.
+ */
+static pg_noinline void
+read_cached_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
+{
+	HeapScanDesc scan = hr->scan;
+	Page		page = BufferGetPage(scan->rs_cbuf);
+	int			attno = hr->maxattr;
+	int			ncols = hr->ncols;
+	int			off[MAX_CACHED_COLUMNS];
+
+	Assert(ncols > 0 && ncols <= MAX_CACHED_COLUMNS);
+	for (int c = 0; c < ncols; c++)
+		off[c] = TupleDescCompactAttr(hr->desc, hr->attrs[c] - 1)->attcacheoff;
+
+	for (int i = 0; i < take; i++, row++)
+	{
+		ItemId		lpp = PageGetItemId(page, scan->rs_vistuples[hr->index + i]);
+		HeapTupleHeader tup = (HeapTupleHeader) PageGetItem(page, lpp);
+
+		Assert(ItemIdIsNormal(lpp));
+		if (unlikely(HeapTupleHeaderGetNatts(tup) < attno ||
+					 ((tup->t_infomask & HEAP_HASNULL) &&
+					  first_null_attr(tup->t_bits, attno) < attno)))
+		{
+			deform(hr, in, row, tup, false);
+			continue;
+		}
+		for (int c = 0; c < ncols; c++)
+		{
+			VexecVec   *v = &in->cols[c];
+			char	   *dst = (char *) v->values + (Size) row * v->shape.stride;
+
+			copy_fixed(dst, (const char *) tup + tup->t_hoff + off[c], v->type->typlen);
+			if (v->validity)
+				vexec_bit_set(v->validity, row);
+		}
+	}
+}
+
 /*
  * The scan's next batch into `in`, whose columns are the reader's, in
  * their build shapes: up to vexec.batch_rows visible rows, from as many
@@ -1383,6 +1437,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 {
 	HeapScanDesc scan = hr->scan;
 	bool		deforms = hr->ncols > 0 || hr->need_tid;
+	bool		cached_columns;
 	int			row = 0;
 	int			dropped = 0;	/* rows the checks dropped */
 	int			limit;
@@ -1416,6 +1471,12 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 	hr->jf_checked = 0;
 	hr->jf_passed = 0;
 
+	cached_columns = hr->ncols > 0 && hr->ncols <= MAX_CACHED_COLUMNS &&
+		hr->walk_start == hr->maxattr && !hr->need_tid &&
+		!hr->checks_now && !hr->jf_now && hr->bound == NULL;
+	for (i = 0; cached_columns && i < hr->ncols; i++)
+		cached_columns = hr->kinds[i] == HC_FIXED;
+
 	while (row < limit)
 	{
 		uint32		take;
@@ -1437,7 +1498,12 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 		}
 
 		take = Min(scan->rs_ntuples - hr->index, (uint32) (limit - row));
-		if (deforms)
+		if (cached_columns)
+		{
+			read_cached_columns(hr, in, row, take);
+			row += take;
+		}
+		else if (deforms)
 		{
 			bool		page_values = hr->any_page_values &&
 				(hr->page_values || hr->npins < hr->maxpins);

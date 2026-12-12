@@ -122,6 +122,39 @@ SET vexec.heap_page_reader = off;
 EXPLAIN (COSTS OFF, VERBOSE) SELECT id, t FROM hp WHERE id < 10;
 RESET vexec.heap_page_reader;
 
+-- A NULL before a cached offset can move later values. The first NULL in
+-- the batch can be followed by ordinary rows. Old rows lack the last column.
+CREATE TEMP TABLE hp_fixed AS
+  SELECT g, nullif(g%17,4)::int2 AS a, g::int8 AS b, nullif(g%31,9) AS c,
+         md5(g::text)::uuid AS u
+  FROM generate_series(1,4099) g;
+ALTER TABLE hp_fixed ADD COLUMN added int4 DEFAULT 17;
+INSERT INTO hp_fixed SELECT g, g%13, -g, g, NULL, nullif(g%7,2)
+  FROM generate_series(4100,6301) g;
+ANALYZE hp_fixed;
+DO $$
+DECLARE fmt text; q text; result text;
+BEGIN
+  SET LOCAL vexec.batch_rows = 1024;
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    FOREACH q IN ARRAY ARRAY[
+      'SELECT a FROM hp_fixed',
+      'SELECT b,c FROM hp_fixed',
+      'SELECT g,c,u FROM hp_fixed',
+      'SELECT a,b,c,u,added FROM hp_fixed',
+      'SELECT added FROM hp_fixed',
+      'SELECT a,c FROM hp_fixed LIMIT 1031'
+    ] LOOP
+      result := heap_check(q);
+      IF result IS DISTINCT FROM 'same, vector scan' THEN
+        RAISE EXCEPTION 'fixed columns in % for %: %',fmt,q,result;
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+DROP TABLE hp_fixed;
+
 -- every column, every type class, NULLs, missing values, dead rows
 SELECT heap_check('SELECT * FROM hp');
 SELECT heap_check('SELECT id, t, c, v, added, added_t FROM hp WHERE id % 7 = 1');
