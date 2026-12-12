@@ -1,0 +1,1116 @@
+experiment,before,after,cpu,layout,mode,query,rows,pairs,plan,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,payload
+filter trials,7642f14,bd973c0,4,arrow,auto,cast24,150000,81,VecAgg VecScan,0.766,0.779,-1.7,0.747,0.785,0.754,0.81,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,cast28,150000,81,VecAgg VecScan,0.778,0.791,-1.7,0.756,0.805,0.767,0.817,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,distinct_null,150000,81,VecAgg VecScan,0.943,0.967,-2.5,0.923,0.966,0.942,0.99,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,div2_7,150000,81,VecAgg VecScan,0.774,0.781,-0.9,0.756,0.789,0.764,0.807,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f4_filter1,150000,81,VecAgg VecScan,0.634,0.647,-2.1,0.626,0.641,0.637,0.657,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f4_filter16,150000,81,VecAgg VecScan,0.656,0.667,-1.7,0.647,0.662,0.659,0.679,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f4_filter32,150000,81,VecAgg VecScan,0.679,0.69,-1.6,0.669,0.685,0.684,0.7,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f4_filter4,150000,81,VecAgg VecScan,0.639,0.653,-2.2,0.633,0.648,0.644,0.662,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f4_filter48,150000,81,VecAgg VecScan,0.732,0.736,-0.5,0.706,1.176,0.717,1.298,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f4_filter63,150000,81,VecAgg VecScan,0.739,0.747,-1.1,0.721,0.861,0.73,0.815,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f4_random,150000,81,VecAgg VecScan,0.795,0.81,-1.9,0.786,0.801,0.799,0.818,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f8_filter16,150000,81,VecAgg VecScan,0.636,0.649,-2.0,0.628,0.642,0.639,0.658,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f8_filter32,150000,81,VecAgg VecScan,0.652,0.663,-1.7,0.643,0.664,0.654,0.679,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f8_filter60,150000,81,VecAgg VecScan,0.68,0.69,-1.5,0.671,0.691,0.681,0.705,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f8_filter63,150000,81,VecAgg VecScan,0.679,0.693,-2.1,0.668,0.688,0.684,0.706,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f8_filter64,150000,81,VecAgg VecScan,0.682,0.697,-2.2,0.675,0.693,0.688,0.71,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f8_filter8,150000,81,VecAgg VecScan,0.629,0.64,-1.7,0.62,0.64,0.631,0.658,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,f8_sparse,150000,81,VecAgg VecScan,0.689,0.698,-1.3,0.679,0.7,0.687,0.709,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,i2_random,150000,81,VecAgg VecScan,0.743,0.755,-1.6,0.731,0.757,0.744,0.772,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,i2_sparse,150000,81,VecAgg VecScan,0.707,0.721,-2.0,0.696,0.718,0.708,0.735,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,mixed_div128,150000,81,VecAgg VecScan,0.814,0.82,-0.7,0.793,0.831,0.799,0.852,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,mod4_1,150000,81,VecAgg VecScan,0.758,0.762,-0.5,0.737,0.772,0.738,0.792,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,null_expr,150000,81,VecAgg VecScan,0.829,0.846,-2.1,0.813,0.844,0.827,0.865,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,signed_div2_1,150000,81,VecAgg VecScan,0.484,0.493,-1.9,0.475,0.503,0.469,0.518,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,sparse_mod,150000,81,VecAgg VecScan,1.242,1.233,0.7,1.22,1.26,1.217,1.251,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,wide_mod128,150000,81,VecAgg VecScan,1.11,1.103,0.6,1.089,1.128,1.087,1.127,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,wide_mod97,150000,81,VecAgg VecScan,1.129,1.126,0.3,1.108,1.149,1.107,1.154,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,point,150000,81,Index Scan,0.002,0.003,-50.0,0.001,0.003,0.001,0.003,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,minmax,150000,81,Result Limit Index Only Scan Limit Index Only Scan,0.008,0.012,-50.0,0.008,0.013,0.008,0.013,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,affine,150000,81,VecAgg VecScan,0.74,0.744,-0.5,0.725,0.758,0.728,0.768,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,integer,150000,81,VecAgg VecScan,1.263,1.269,-0.5,1.242,1.278,1.248,1.302,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,float4,150000,81,VecAgg VecScan,1.089,1.096,-0.6,1.073,1.113,1.073,1.129,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,group_int,150000,81,VecAgg VecScan,1.431,1.438,-0.5,1.408,1.46,1.404,1.46,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,scan_four,150000,81,VecAgg Seq Scan,4.794,4.814,-0.4,4.781,4.806,4.8,4.824,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,series_add,150000,81,VecAgg VecSeries,0.077,0.077,0.0,0.074,0.079,0.074,0.079,ascii
+filter trials,7642f14,bd973c0,4,arrow,auto,series_affine,150000,81,VecAgg VecSeries,0.075,0.078,-4.0,0.074,0.079,0.074,0.079,ascii
+filter trials,7642f14,link order,4,arrow,auto,cast24,150000,81,VecAgg VecScan,0.777,0.77,0.9,0.761,0.802,0.754,0.789,ascii
+filter trials,7642f14,link order,4,arrow,auto,cast28,150000,81,VecAgg VecScan,0.791,0.781,1.3,0.77,0.823,0.765,0.805,ascii
+filter trials,7642f14,link order,4,arrow,auto,distinct_null,150000,81,VecAgg VecScan,0.95,0.946,0.4,0.93,0.974,0.925,0.973,ascii
+filter trials,7642f14,link order,4,arrow,auto,div2_7,150000,81,VecAgg VecScan,0.784,0.78,0.5,0.763,0.812,0.762,0.813,ascii
+filter trials,7642f14,link order,4,arrow,auto,f4_filter1,150000,81,VecAgg VecScan,0.636,0.648,-1.9,0.628,0.644,0.636,0.667,ascii
+filter trials,7642f14,link order,4,arrow,auto,f4_filter16,150000,81,VecAgg VecScan,0.655,0.665,-1.5,0.647,0.666,0.654,0.683,ascii
+filter trials,7642f14,link order,4,arrow,auto,f4_filter32,150000,81,VecAgg VecScan,0.675,0.689,-2.1,0.666,0.684,0.678,0.702,ascii
+filter trials,7642f14,link order,4,arrow,auto,f4_filter4,150000,81,VecAgg VecScan,0.64,0.651,-1.7,0.63,0.646,0.641,0.668,ascii
+filter trials,7642f14,link order,4,arrow,auto,f4_filter48,150000,81,VecAgg VecScan,0.698,0.708,-1.4,0.69,0.706,0.696,0.718,ascii
+filter trials,7642f14,link order,4,arrow,auto,f4_filter63,150000,81,VecAgg VecScan,0.715,0.726,-1.5,0.707,0.723,0.714,0.737,ascii
+filter trials,7642f14,link order,4,arrow,auto,f4_random,150000,81,VecAgg VecScan,0.788,0.804,-2.0,0.779,0.801,0.789,0.813,ascii
+filter trials,7642f14,link order,4,arrow,auto,f8_filter16,150000,81,VecAgg VecScan,0.634,0.652,-2.8,0.628,0.644,0.642,0.663,ascii
+filter trials,7642f14,link order,4,arrow,auto,f8_filter32,150000,81,VecAgg VecScan,0.653,0.666,-2.0,0.645,0.662,0.655,0.677,ascii
+filter trials,7642f14,link order,4,arrow,auto,f8_filter60,150000,81,VecAgg VecScan,0.677,0.691,-2.1,0.666,0.69,0.679,0.706,ascii
+filter trials,7642f14,link order,4,arrow,auto,f8_filter63,150000,81,VecAgg VecScan,0.681,0.697,-2.3,0.672,0.695,0.687,0.71,ascii
+filter trials,7642f14,link order,4,arrow,auto,f8_filter64,150000,81,VecAgg VecScan,0.68,0.696,-2.4,0.667,0.69,0.685,0.708,ascii
+filter trials,7642f14,link order,4,arrow,auto,f8_filter8,150000,81,VecAgg VecScan,0.627,0.64,-2.1,0.616,0.636,0.631,0.656,ascii
+filter trials,7642f14,link order,4,arrow,auto,f8_sparse,150000,81,VecAgg VecScan,0.691,0.711,-2.9,0.681,0.701,0.699,0.725,ascii
+filter trials,7642f14,link order,4,arrow,auto,i2_random,150000,81,VecAgg VecScan,0.741,0.755,-1.9,0.728,0.758,0.744,0.77,ascii
+filter trials,7642f14,link order,4,arrow,auto,i2_sparse,150000,81,VecAgg VecScan,0.708,0.726,-2.5,0.696,0.72,0.713,0.741,ascii
+filter trials,7642f14,link order,4,arrow,auto,mixed_div128,150000,81,VecAgg VecScan,0.825,0.807,2.2,0.801,0.851,0.791,0.833,ascii
+filter trials,7642f14,link order,4,arrow,auto,mod4_1,150000,81,VecAgg VecScan,0.762,0.759,0.4,0.744,0.784,0.739,0.789,ascii
+filter trials,7642f14,link order,4,arrow,auto,null_expr,150000,81,VecAgg VecScan,0.846,0.839,0.8,0.825,0.872,0.82,0.871,ascii
+filter trials,7642f14,link order,4,arrow,auto,signed_div2_1,150000,81,VecAgg VecScan,0.492,0.488,0.8,0.482,0.501,0.478,0.505,ascii
+filter trials,7642f14,link order,4,arrow,auto,sparse_mod,150000,81,VecAgg VecScan,1.233,1.203,2.4,1.209,1.262,1.18,1.237,ascii
+filter trials,7642f14,link order,4,arrow,auto,wide_mod128,150000,81,VecAgg VecScan,1.103,1.073,2.7,1.083,1.135,1.052,1.102,ascii
+filter trials,7642f14,link order,4,arrow,auto,wide_mod97,150000,81,VecAgg VecScan,1.124,1.091,2.9,1.105,1.153,1.075,1.119,ascii
+filter trials,7642f14,link order,4,arrow,auto,point,150000,81,Index Scan,0.002,0.004,-100.0,0.002,0.005,0.002,0.004,ascii
+filter trials,7642f14,link order,4,arrow,auto,minmax,150000,81,Result Limit Index Only Scan Limit Index Only Scan,0.012,0.012,0.0,0.008,0.013,0.008,0.013,ascii
+filter trials,7642f14,link order,4,arrow,auto,affine,150000,81,VecAgg VecScan,0.767,0.749,2.3,0.747,0.787,0.73,0.776,ascii
+filter trials,7642f14,link order,4,arrow,auto,integer,150000,81,VecAgg VecScan,1.29,1.281,0.7,1.269,1.323,1.263,1.308,ascii
+filter trials,7642f14,link order,4,arrow,auto,float4,150000,81,VecAgg VecScan,1.114,1.109,0.4,1.093,1.146,1.086,1.134,ascii
+filter trials,7642f14,link order,4,arrow,auto,group_int,150000,81,VecAgg VecScan,1.445,1.437,0.6,1.419,1.537,1.411,1.535,ascii
+filter trials,7642f14,link order,4,arrow,auto,scan_four,150000,81,VecAgg Seq Scan,5.059,4.831,4.5,5.033,5.096,4.806,4.873,ascii
+filter trials,7642f14,link order,4,arrow,auto,series_add,150000,81,VecAgg VecSeries,0.079,0.08,-1.3,0.075,0.082,0.076,0.082,ascii
+filter trials,7642f14,link order,4,arrow,auto,series_affine,150000,81,VecAgg VecSeries,0.079,0.08,-1.3,0.075,0.081,0.075,0.081,ascii
+filter trials,7642f14,alignment,4,arrow,auto,cast24,150000,81,VecAgg VecScan,0.778,0.786,-1.0,0.755,0.805,0.762,0.813,ascii
+filter trials,7642f14,alignment,4,arrow,auto,cast28,150000,81,VecAgg VecScan,0.794,0.808,-1.8,0.77,0.821,0.788,0.832,ascii
+filter trials,7642f14,alignment,4,arrow,auto,distinct_null,150000,81,VecAgg VecScan,0.958,0.98,-2.3,0.934,0.993,0.96,1.006,ascii
+filter trials,7642f14,alignment,4,arrow,auto,div2_7,150000,81,VecAgg VecScan,0.787,0.791,-0.5,0.768,0.826,0.777,0.829,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f4_filter1,150000,81,VecAgg VecScan,0.639,0.65,-1.7,0.63,0.647,0.639,0.66,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f4_filter16,150000,81,VecAgg VecScan,0.657,0.664,-1.1,0.65,0.664,0.655,0.675,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f4_filter32,150000,81,VecAgg VecScan,0.682,0.69,-1.2,0.672,0.689,0.683,0.698,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f4_filter4,150000,81,VecAgg VecScan,0.641,0.653,-1.9,0.634,0.649,0.643,0.662,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f4_filter48,150000,81,VecAgg VecScan,0.701,0.712,-1.6,0.692,0.709,0.703,0.723,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f4_filter63,150000,81,VecAgg VecScan,0.721,0.73,-1.2,0.713,0.728,0.722,0.739,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f4_random,150000,81,VecAgg VecScan,0.793,0.805,-1.5,0.784,0.804,0.795,0.816,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f8_filter16,150000,81,VecAgg VecScan,0.638,0.648,-1.6,0.628,0.649,0.637,0.663,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f8_filter32,150000,81,VecAgg VecScan,0.658,0.664,-0.9,0.649,0.668,0.655,0.676,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f8_filter60,150000,81,VecAgg VecScan,0.681,0.693,-1.8,0.672,0.691,0.684,0.71,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f8_filter63,150000,81,VecAgg VecScan,0.683,0.694,-1.6,0.673,0.693,0.683,0.707,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f8_filter64,150000,81,VecAgg VecScan,0.683,0.698,-2.2,0.674,0.693,0.686,0.71,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f8_filter8,150000,81,VecAgg VecScan,0.629,0.644,-2.4,0.621,0.639,0.633,0.655,ascii
+filter trials,7642f14,alignment,4,arrow,auto,f8_sparse,150000,81,VecAgg VecScan,0.689,0.714,-3.6,0.68,0.701,0.702,0.728,ascii
+filter trials,7642f14,alignment,4,arrow,auto,i2_random,150000,81,VecAgg VecScan,0.744,0.762,-2.4,0.734,0.757,0.747,0.772,ascii
+filter trials,7642f14,alignment,4,arrow,auto,i2_sparse,150000,81,VecAgg VecScan,0.712,0.725,-1.8,0.7,0.728,0.714,0.736,ascii
+filter trials,7642f14,alignment,4,arrow,auto,mixed_div128,150000,81,VecAgg VecScan,0.833,0.827,0.7,0.805,0.874,0.809,0.853,ascii
+filter trials,7642f14,alignment,4,arrow,auto,mod4_1,150000,81,VecAgg VecScan,0.775,0.776,-0.1,0.75,0.807,0.76,0.812,ascii
+filter trials,7642f14,alignment,4,arrow,auto,null_expr,150000,81,VecAgg VecScan,0.85,0.864,-1.6,0.825,0.885,0.85,0.898,ascii
+filter trials,7642f14,alignment,4,arrow,auto,signed_div2_1,150000,81,VecAgg VecScan,0.49,0.489,0.2,0.479,0.5,0.472,0.517,ascii
+filter trials,7642f14,alignment,4,arrow,auto,sparse_mod,150000,81,VecAgg VecScan,1.247,1.225,1.8,1.219,1.288,1.2,1.258,ascii
+filter trials,7642f14,alignment,4,arrow,auto,wide_mod128,150000,81,VecAgg VecScan,1.116,1.088,2.5,1.085,1.146,1.064,1.131,ascii
+filter trials,7642f14,alignment,4,arrow,auto,wide_mod97,150000,81,VecAgg VecScan,1.136,1.112,2.1,1.111,1.164,1.094,1.146,ascii
+filter trials,7642f14,alignment,4,arrow,auto,point,150000,81,Index Scan,0.002,0.004,-100.0,0.002,0.005,0.002,0.005,ascii
+filter trials,7642f14,alignment,4,arrow,auto,minmax,150000,81,Result Limit Index Only Scan Limit Index Only Scan,0.014,0.014,0.0,0.009,0.014,0.01,0.014,ascii
+filter trials,7642f14,alignment,4,arrow,auto,affine,150000,81,VecAgg VecScan,0.773,0.76,1.7,0.75,0.8,0.739,0.797,ascii
+filter trials,7642f14,alignment,4,arrow,auto,integer,150000,81,VecAgg VecScan,1.293,1.3,-0.5,1.264,1.339,1.278,1.321,ascii
+filter trials,7642f14,alignment,4,arrow,auto,float4,150000,81,VecAgg VecScan,1.117,1.119,-0.2,1.093,1.181,1.101,1.145,ascii
+filter trials,7642f14,alignment,4,arrow,auto,group_int,150000,81,VecAgg VecScan,1.444,1.455,-0.8,1.419,1.485,1.427,1.492,ascii
+filter trials,7642f14,alignment,4,arrow,auto,scan_four,150000,81,VecAgg Seq Scan,4.79,4.798,-0.2,4.779,4.807,4.781,4.814,ascii
+filter trials,7642f14,alignment,4,arrow,auto,series_add,150000,81,VecAgg VecSeries,0.077,0.077,0.0,0.074,0.078,0.074,0.079,ascii
+filter trials,7642f14,alignment,4,arrow,auto,series_affine,150000,81,VecAgg VecSeries,0.077,0.078,-1.3,0.074,0.081,0.074,0.08,ascii
+filter trials,7642f14,two only,4,arrow,auto,cast24,150000,81,VecAgg VecScan,0.76,0.762,-0.3,0.748,0.78,0.746,0.785,ascii
+filter trials,7642f14,two only,4,arrow,auto,cast28,150000,81,VecAgg VecScan,0.782,0.776,0.8,0.762,0.799,0.757,0.8,ascii
+filter trials,7642f14,two only,4,arrow,auto,distinct_null,150000,81,VecAgg VecScan,0.932,0.954,-2.4,0.917,0.957,0.935,0.974,ascii
+filter trials,7642f14,two only,4,arrow,auto,div2_7,150000,81,VecAgg VecScan,0.767,0.768,-0.1,0.753,0.787,0.751,0.791,ascii
+filter trials,7642f14,two only,4,arrow,auto,f4_filter1,150000,81,VecAgg VecScan,0.635,0.626,1.4,0.624,0.645,0.617,0.638,ascii
+filter trials,7642f14,two only,4,arrow,auto,f4_filter16,150000,81,VecAgg VecScan,0.657,0.646,1.7,0.646,0.663,0.636,0.655,ascii
+filter trials,7642f14,two only,4,arrow,auto,f4_filter32,150000,81,VecAgg VecScan,0.679,0.667,1.8,0.669,0.686,0.658,0.676,ascii
+filter trials,7642f14,two only,4,arrow,auto,f4_filter4,150000,81,VecAgg VecScan,0.639,0.63,1.4,0.63,0.646,0.622,0.639,ascii
+filter trials,7642f14,two only,4,arrow,auto,f4_filter48,150000,81,VecAgg VecScan,0.701,0.694,1.0,0.692,0.709,0.686,0.702,ascii
+filter trials,7642f14,two only,4,arrow,auto,f4_filter63,150000,81,VecAgg VecScan,0.721,0.706,2.1,0.711,0.728,0.7,0.715,ascii
+filter trials,7642f14,two only,4,arrow,auto,f4_random,150000,81,VecAgg VecScan,0.793,0.788,0.6,0.784,0.801,0.775,0.798,ascii
+filter trials,7642f14,two only,4,arrow,auto,f8_filter16,150000,81,VecAgg VecScan,0.639,0.636,0.5,0.629,0.649,0.627,0.643,ascii
+filter trials,7642f14,two only,4,arrow,auto,f8_filter32,150000,81,VecAgg VecScan,0.657,0.647,1.5,0.647,0.665,0.64,0.655,ascii
+filter trials,7642f14,two only,4,arrow,auto,f8_filter60,150000,81,VecAgg VecScan,0.682,0.68,0.3,0.673,0.693,0.669,0.686,ascii
+filter trials,7642f14,two only,4,arrow,auto,f8_filter63,150000,81,VecAgg VecScan,0.68,0.682,-0.3,0.676,0.694,0.674,0.688,ascii
+filter trials,7642f14,two only,4,arrow,auto,f8_filter64,150000,81,VecAgg VecScan,0.686,0.677,1.3,0.677,0.696,0.67,0.686,ascii
+filter trials,7642f14,two only,4,arrow,auto,f8_filter8,150000,81,VecAgg VecScan,0.631,0.625,1.0,0.62,0.642,0.616,0.634,ascii
+filter trials,7642f14,two only,4,arrow,auto,f8_sparse,150000,81,VecAgg VecScan,0.692,0.694,-0.3,0.683,0.702,0.685,0.702,ascii
+filter trials,7642f14,two only,4,arrow,auto,i2_random,150000,81,VecAgg VecScan,0.747,0.734,1.7,0.735,0.759,0.724,0.745,ascii
+filter trials,7642f14,two only,4,arrow,auto,i2_sparse,150000,81,VecAgg VecScan,0.712,0.701,1.5,0.702,0.727,0.691,0.709,ascii
+filter trials,7642f14,two only,4,arrow,auto,mixed_div128,150000,81,VecAgg VecScan,0.811,0.806,0.6,0.794,0.835,0.792,0.825,ascii
+filter trials,7642f14,two only,4,arrow,auto,mod4_1,150000,81,VecAgg VecScan,0.757,0.759,-0.3,0.741,0.783,0.745,0.775,ascii
+filter trials,7642f14,two only,4,arrow,auto,null_expr,150000,81,VecAgg VecScan,0.84,0.842,-0.2,0.821,0.856,0.83,0.86,ascii
+filter trials,7642f14,two only,4,arrow,auto,signed_div2_1,150000,81,VecAgg VecScan,0.486,0.482,0.8,0.478,0.5,0.469,0.509,ascii
+filter trials,7642f14,two only,4,arrow,auto,sparse_mod,150000,81,VecAgg VecScan,1.23,1.206,2.0,1.211,1.255,1.184,1.232,ascii
+filter trials,7642f14,two only,4,arrow,auto,wide_mod128,150000,81,VecAgg VecScan,1.094,1.072,2.0,1.073,1.118,1.049,1.107,ascii
+filter trials,7642f14,two only,4,arrow,auto,wide_mod97,150000,81,VecAgg VecScan,1.119,1.092,2.4,1.096,1.143,1.067,1.106,ascii
+filter trials,7642f14,two only,4,arrow,auto,point,150000,81,Index Scan,0.003,0.003,0.0,0.001,0.003,0.001,0.003,ascii
+filter trials,7642f14,two only,4,arrow,auto,minmax,150000,81,Result Limit Index Only Scan Limit Index Only Scan,0.009,0.012,-33.3,0.008,0.013,0.008,0.013,ascii
+filter trials,7642f14,two only,4,arrow,auto,affine,150000,81,VecAgg VecScan,0.742,0.742,0.0,0.729,0.76,0.727,0.759,ascii
+filter trials,7642f14,two only,4,arrow,auto,integer,150000,81,VecAgg VecScan,1.275,1.25,2.0,1.257,1.301,1.229,1.27,ascii
+filter trials,7642f14,two only,4,arrow,auto,float4,150000,81,VecAgg VecScan,1.093,1.1,-0.6,1.075,1.115,1.08,1.118,ascii
+filter trials,7642f14,two only,4,arrow,auto,group_int,150000,81,VecAgg VecScan,1.426,1.438,-0.8,1.406,1.447,1.414,1.46,ascii
+filter trials,7642f14,two only,4,arrow,auto,scan_single4,150000,81,VecAgg VecScan,0.489,0.489,0.0,0.482,0.498,0.482,0.497,ascii
+filter trials,7642f14,two only,4,arrow,auto,scan_single8,150000,81,VecAgg VecScan,0.499,0.5,-0.2,0.49,0.513,0.492,0.511,ascii
+filter trials,7642f14,two only,4,arrow,auto,scan_pair,150000,81,VecAgg VecScan,0.635,0.62,2.4,0.627,0.648,0.611,0.626,ascii
+filter trials,7642f14,two only,4,arrow,auto,scan_three,150000,81,VecAgg VecScan,0.823,0.843,-2.4,0.814,0.839,0.824,0.872,ascii
+filter trials,7642f14,two only,4,arrow,auto,scan_four,150000,81,VecAgg Seq Scan,4.795,4.841,-1.0,4.785,4.806,4.827,4.852,ascii
+filter trials,7642f14,two only,4,arrow,auto,nullable_two,150000,81,VecAgg VecScan,1.059,1.038,2.0,1.042,1.07,1.016,1.056,ascii
+filter trials,7642f14,two only,4,arrow,auto,nullable_last,150000,81,VecAgg VecScan,1.621,1.617,0.2,1.606,1.633,1.605,1.632,ascii
+filter trials,7642f14,two only,4,arrow,auto,sparse_in,150000,81,VecAgg VecScan,1.524,1.53,-0.4,1.486,1.554,1.497,1.577,ascii
+filter trials,7642f14,two only,4,arrow,auto,like_sparse,150000,81,VecAgg VecScan,1.174,1.166,0.7,1.154,1.195,1.146,1.184,ascii
+filter trials,7642f14,two only,4,arrow,auto,series_add,150000,81,VecAgg VecSeries,0.077,0.077,0.0,0.074,0.081,0.073,0.08,ascii
+filter trials,7642f14,two only,4,arrow,auto,series_affine,150000,81,VecAgg VecSeries,0.078,0.077,1.3,0.074,0.079,0.074,0.078,ascii
+filter trials,7642f14,one and two,4,arrow,auto,cast24,150000,81,VecAgg VecScan,0.79,0.704,10.9,0.762,0.811,0.686,0.726,ascii
+filter trials,7642f14,one and two,4,arrow,auto,cast28,150000,81,VecAgg VecScan,0.789,0.714,9.5,0.768,0.818,0.697,0.728,ascii
+filter trials,7642f14,one and two,4,arrow,auto,distinct_null,150000,81,VecAgg VecScan,0.941,0.9,4.4,0.922,0.961,0.881,0.928,ascii
+filter trials,7642f14,one and two,4,arrow,auto,div2_7,150000,81,VecAgg VecScan,0.779,0.711,8.7,0.758,0.798,0.696,0.737,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f4_filter1,150000,81,VecAgg VecScan,0.633,0.629,0.6,0.624,0.646,0.62,0.637,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f4_filter16,150000,81,VecAgg VecScan,0.655,0.652,0.5,0.645,0.664,0.642,0.661,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f4_filter32,150000,81,VecAgg VecScan,0.678,0.673,0.7,0.669,0.686,0.664,0.681,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f4_filter4,150000,81,VecAgg VecScan,0.64,0.636,0.6,0.63,0.649,0.628,0.645,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f4_filter48,150000,81,VecAgg VecScan,0.703,0.699,0.6,0.694,0.712,0.69,0.71,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f4_filter63,150000,81,VecAgg VecScan,0.719,0.718,0.1,0.713,0.728,0.708,0.727,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f4_random,150000,81,VecAgg VecScan,0.795,0.795,0.0,0.785,0.801,0.785,0.802,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f8_filter16,150000,81,VecAgg VecScan,0.636,0.63,0.9,0.626,0.649,0.623,0.638,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f8_filter32,150000,81,VecAgg VecScan,0.656,0.649,1.1,0.646,0.668,0.639,0.658,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f8_filter60,150000,81,VecAgg VecScan,0.679,0.674,0.7,0.67,0.688,0.665,0.684,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f8_filter63,150000,81,VecAgg VecScan,0.678,0.674,0.6,0.671,0.691,0.664,0.683,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f8_filter64,150000,81,VecAgg VecScan,0.682,0.675,1.0,0.67,0.692,0.666,0.684,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f8_filter8,150000,81,VecAgg VecScan,0.628,0.625,0.5,0.62,0.639,0.616,0.635,ascii
+filter trials,7642f14,one and two,4,arrow,auto,f8_sparse,150000,81,VecAgg VecScan,0.688,0.681,1.0,0.675,0.699,0.672,0.692,ascii
+filter trials,7642f14,one and two,4,arrow,auto,i2_random,150000,81,VecAgg VecScan,0.746,0.736,1.3,0.737,0.76,0.726,0.744,ascii
+filter trials,7642f14,one and two,4,arrow,auto,i2_sparse,150000,81,VecAgg VecScan,0.712,0.699,1.8,0.701,0.722,0.689,0.71,ascii
+filter trials,7642f14,one and two,4,arrow,auto,mixed_div128,150000,81,VecAgg VecScan,0.815,0.726,10.9,0.798,0.847,0.712,0.745,ascii
+filter trials,7642f14,one and two,4,arrow,auto,mod4_1,150000,81,VecAgg VecScan,0.756,0.674,10.8,0.737,0.774,0.66,0.683,ascii
+filter trials,7642f14,one and two,4,arrow,auto,null_expr,150000,81,VecAgg VecScan,0.84,0.783,6.8,0.824,0.859,0.768,0.802,ascii
+filter trials,7642f14,one and two,4,arrow,auto,signed_div2_1,150000,81,VecAgg VecScan,0.49,0.4,18.4,0.48,0.505,0.393,0.409,ascii
+filter trials,7642f14,one and two,4,arrow,auto,sparse_mod,150000,81,VecAgg VecScan,1.238,1.208,2.4,1.212,1.287,1.184,1.235,ascii
+filter trials,7642f14,one and two,4,arrow,auto,wide_mod128,150000,81,VecAgg VecScan,1.119,1.085,3.0,1.079,2.142,1.046,2.273,ascii
+filter trials,7642f14,one and two,4,arrow,auto,wide_mod97,150000,81,VecAgg VecScan,1.123,1.097,2.3,1.098,2.115,1.069,1.671,ascii
+filter trials,7642f14,one and two,4,arrow,auto,point,150000,81,Index Scan,0.002,0.004,-100.0,0.002,0.004,0.002,0.004,ascii
+filter trials,7642f14,one and two,4,arrow,auto,minmax,150000,81,Result Limit Index Only Scan Limit Index Only Scan,0.014,0.014,0.0,0.009,0.014,0.01,0.014,ascii
+filter trials,7642f14,one and two,4,arrow,auto,affine,150000,81,VecAgg VecScan,0.756,0.669,11.5,0.736,1.138,0.652,0.873,ascii
+filter trials,7642f14,one and two,4,arrow,auto,integer,150000,81,VecAgg VecScan,1.304,1.267,2.8,1.264,2.511,1.238,2.361,ascii
+filter trials,7642f14,one and two,4,arrow,auto,float4,150000,81,VecAgg VecScan,1.109,1.026,7.5,1.087,1.178,1.005,1.04,ascii
+filter trials,7642f14,one and two,4,arrow,auto,group_int,150000,81,VecAgg VecScan,1.436,1.387,3.4,1.412,1.751,1.366,1.593,ascii
+filter trials,7642f14,one and two,4,arrow,auto,scan_single4,150000,81,VecAgg VecScan,0.492,0.422,14.2,0.483,0.506,0.414,0.433,ascii
+filter trials,7642f14,one and two,4,arrow,auto,scan_single8,150000,81,VecAgg VecScan,0.509,0.428,15.9,0.495,0.546,0.416,0.469,ascii
+filter trials,7642f14,one and two,4,arrow,auto,scan_pair,150000,81,VecAgg VecScan,0.647,0.625,3.4,0.633,0.752,0.613,0.732,ascii
+filter trials,7642f14,one and two,4,arrow,auto,scan_three,150000,81,VecAgg VecScan,0.846,0.83,1.9,0.826,1.047,0.818,1.026,ascii
+filter trials,7642f14,one and two,4,arrow,auto,scan_four,150000,81,VecAgg Seq Scan,5.016,4.862,3.1,4.976,5.154,4.821,5.007,ascii
+filter trials,7642f14,one and two,4,arrow,auto,nullable_two,150000,81,VecAgg VecScan,1.07,1.057,1.2,1.05,1.088,1.038,1.072,ascii
+filter trials,7642f14,one and two,4,arrow,auto,nullable_last,150000,81,VecAgg VecScan,1.638,1.63,0.5,1.626,1.654,1.619,1.642,ascii
+filter trials,7642f14,one and two,4,arrow,auto,sparse_in,150000,81,VecAgg VecScan,1.543,1.526,1.1,1.501,1.594,1.487,1.592,ascii
+filter trials,7642f14,one and two,4,arrow,auto,like_sparse,150000,81,VecAgg VecScan,1.189,1.162,2.3,1.166,1.221,1.148,1.187,ascii
+filter trials,7642f14,one and two,4,arrow,auto,series_add,150000,81,VecAgg VecSeries,0.081,0.081,0.0,0.075,0.083,0.076,0.083,ascii
+filter trials,7642f14,one and two,4,arrow,auto,series_affine,150000,81,VecAgg VecSeries,0.081,0.081,0.0,0.075,0.083,0.076,0.082,ascii
+filter trials,7642f14,one to three,4,arrow,auto,cast24,150000,81,VecAgg VecScan,0.769,0.706,8.2,0.752,0.795,0.69,0.72,ascii
+filter trials,7642f14,one to three,4,arrow,auto,cast28,150000,81,VecAgg VecScan,0.78,0.713,8.6,0.764,0.798,0.699,0.732,ascii
+filter trials,7642f14,one to three,4,arrow,auto,distinct_null,150000,81,VecAgg VecScan,0.937,0.893,4.7,0.921,0.952,0.877,0.902,ascii
+filter trials,7642f14,one to three,4,arrow,auto,div2_7,150000,81,VecAgg VecScan,0.771,0.717,7.0,0.755,0.787,0.703,0.727,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f4_filter1,150000,81,VecAgg VecScan,0.642,0.652,-1.6,0.629,0.648,0.642,0.668,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f4_filter16,150000,81,VecAgg VecScan,0.664,0.672,-1.2,0.653,0.672,0.661,0.686,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f4_filter32,150000,81,VecAgg VecScan,0.683,0.697,-2.0,0.676,0.69,0.686,0.71,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f4_filter4,150000,81,VecAgg VecScan,0.646,0.656,-1.5,0.637,0.656,0.647,0.671,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f4_filter48,150000,81,VecAgg VecScan,0.709,0.722,-1.8,0.699,0.717,0.708,0.735,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f4_filter63,150000,81,VecAgg VecScan,0.727,0.737,-1.4,0.719,0.733,0.724,0.752,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f4_random,150000,81,VecAgg VecScan,0.795,0.808,-1.6,0.787,0.803,0.798,0.82,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f8_filter16,150000,81,VecAgg VecScan,0.644,0.684,-6.2,0.632,0.651,0.656,0.71,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f8_filter32,150000,81,VecAgg VecScan,0.655,0.697,-6.4,0.647,0.664,0.668,0.724,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f8_filter60,150000,81,VecAgg VecScan,0.681,0.727,-6.8,0.674,0.692,0.697,0.756,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f8_filter63,150000,81,VecAgg VecScan,0.685,0.733,-7.0,0.675,0.693,0.698,0.758,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f8_filter64,150000,81,VecAgg VecScan,0.684,0.73,-6.7,0.675,0.692,0.699,0.754,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f8_filter8,150000,81,VecAgg VecScan,0.631,0.681,-7.9,0.622,0.642,0.65,0.703,ascii
+filter trials,7642f14,one to three,4,arrow,auto,f8_sparse,150000,81,VecAgg VecScan,0.69,0.728,-5.5,0.682,0.698,0.706,0.756,ascii
+filter trials,7642f14,one to three,4,arrow,auto,i2_random,150000,81,VecAgg VecScan,0.748,0.764,-2.1,0.736,0.758,0.745,0.797,ascii
+filter trials,7642f14,one to three,4,arrow,auto,i2_sparse,150000,81,VecAgg VecScan,0.712,0.726,-2.0,0.703,0.719,0.712,0.76,ascii
+filter trials,7642f14,one to three,4,arrow,auto,mixed_div128,150000,81,VecAgg VecScan,0.817,0.736,9.9,0.8,0.843,0.723,0.749,ascii
+filter trials,7642f14,one to three,4,arrow,auto,mod4_1,150000,81,VecAgg VecScan,0.754,0.688,8.8,0.739,0.772,0.673,0.708,ascii
+filter trials,7642f14,one to three,4,arrow,auto,null_expr,150000,81,VecAgg VecScan,0.83,0.773,6.9,0.817,0.848,0.76,0.785,ascii
+filter trials,7642f14,one to three,4,arrow,auto,signed_div2_1,150000,81,VecAgg VecScan,0.484,0.404,16.5,0.472,0.492,0.395,0.41,ascii
+filter trials,7642f14,one to three,4,arrow,auto,sparse_mod,150000,81,VecAgg VecScan,1.207,1.187,1.7,1.19,1.221,1.169,1.198,ascii
+filter trials,7642f14,one to three,4,arrow,auto,wide_mod128,150000,81,VecAgg VecScan,1.078,1.058,1.9,1.058,1.096,1.038,1.083,ascii
+filter trials,7642f14,one to three,4,arrow,auto,wide_mod97,150000,81,VecAgg VecScan,1.093,1.076,1.6,1.078,1.106,1.058,1.09,ascii
+filter trials,7642f14,one to three,4,arrow,auto,point,150000,81,Index Scan,0.001,0.003,-200.0,0.001,0.003,0.001,0.003,ascii
+filter trials,7642f14,one to three,4,arrow,auto,minmax,150000,81,Result Limit Index Only Scan Limit Index Only Scan,0.008,0.012,-50.0,0.008,0.013,0.008,0.012,ascii
+filter trials,7642f14,one to three,4,arrow,auto,affine,150000,81,VecAgg VecScan,0.738,0.664,10.0,0.724,0.757,0.65,0.671,ascii
+filter trials,7642f14,one to three,4,arrow,auto,integer,150000,81,VecAgg VecScan,1.263,1.273,-0.8,1.247,1.279,1.258,1.3,ascii
+filter trials,7642f14,one to three,4,arrow,auto,float4,150000,81,VecAgg VecScan,1.092,1.014,7.1,1.074,1.118,0.997,1.021,ascii
+filter trials,7642f14,one to three,4,arrow,auto,group_int,150000,81,VecAgg VecScan,1.426,1.343,5.8,1.407,1.443,1.326,1.357,ascii
+filter trials,7642f14,one to three,4,arrow,auto,scan_single4,150000,81,VecAgg VecScan,0.488,0.43,11.9,0.481,0.497,0.42,0.436,ascii
+filter trials,7642f14,one to three,4,arrow,auto,scan_single8,150000,81,VecAgg VecScan,0.496,0.441,11.1,0.485,0.505,0.431,0.449,ascii
+filter trials,7642f14,one to three,4,arrow,auto,scan_pair,150000,81,VecAgg VecScan,0.633,0.659,-4.1,0.624,0.643,0.633,0.688,ascii
+filter trials,7642f14,one to three,4,arrow,auto,scan_three,150000,81,VecAgg VecScan,0.826,0.82,0.7,0.816,0.84,0.813,0.828,ascii
+filter trials,7642f14,one to three,4,arrow,auto,scan_four,150000,81,VecAgg Seq Scan,4.873,4.799,1.5,4.854,4.905,4.777,4.826,ascii
+filter trials,7642f14,one to three,4,arrow,auto,nullable_two,150000,81,VecAgg VecScan,1.051,1.062,-1.0,1.032,1.066,1.046,1.076,ascii
+filter trials,7642f14,one to three,4,arrow,auto,nullable_last,150000,81,VecAgg VecScan,1.619,1.615,0.2,1.61,1.628,1.6,1.629,ascii
+filter trials,7642f14,one to three,4,arrow,auto,sparse_in,150000,81,VecAgg VecScan,1.573,1.503,4.5,1.541,1.611,1.47,1.53,ascii
+filter trials,7642f14,one to three,4,arrow,auto,like_sparse,150000,81,VecAgg VecScan,1.18,1.213,-2.8,1.16,1.2,1.2,1.235,ascii
+filter trials,7642f14,one to three,4,arrow,auto,series_add,150000,81,VecAgg VecSeries,0.079,0.079,0.0,0.075,0.08,0.075,0.08,ascii
+filter trials,7642f14,one to three,4,arrow,auto,series_affine,150000,81,VecAgg VecSeries,0.079,0.079,0.0,0.075,0.081,0.075,0.08,ascii
+filter trials,7642f14,metadata,4,arrow,auto,cast24,150000,81,VecAgg VecScan,0.769,0.754,2.0,0.749,0.795,0.734,0.78,ascii
+filter trials,7642f14,metadata,4,arrow,auto,cast28,150000,81,VecAgg VecScan,0.78,0.766,1.8,0.757,0.809,0.748,0.785,ascii
+filter trials,7642f14,metadata,4,arrow,auto,distinct_null,150000,81,VecAgg VecScan,0.945,0.948,-0.3,0.924,0.967,0.928,0.967,ascii
+filter trials,7642f14,metadata,4,arrow,auto,div2_7,150000,81,VecAgg VecScan,0.778,0.764,1.8,0.757,0.795,0.751,0.784,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f4_filter1,150000,81,VecAgg VecScan,0.633,0.616,2.7,0.623,0.642,0.605,0.626,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f4_filter16,150000,81,VecAgg VecScan,0.651,0.634,2.6,0.642,0.659,0.626,0.647,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f4_filter32,150000,81,VecAgg VecScan,0.674,0.663,1.6,0.664,0.683,0.651,0.673,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f4_filter4,150000,81,VecAgg VecScan,0.638,0.625,2.0,0.627,0.643,0.614,0.635,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f4_filter48,150000,81,VecAgg VecScan,0.701,0.688,1.9,0.691,0.71,0.676,0.697,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f4_filter63,150000,81,VecAgg VecScan,0.717,0.701,2.2,0.709,0.727,0.688,0.711,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f4_random,150000,81,VecAgg VecScan,0.791,0.781,1.3,0.78,0.802,0.77,0.791,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f8_filter16,150000,81,VecAgg VecScan,0.633,0.625,1.3,0.622,0.642,0.617,0.635,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f8_filter32,150000,81,VecAgg VecScan,0.65,0.641,1.4,0.641,0.663,0.626,0.652,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f8_filter60,150000,81,VecAgg VecScan,0.676,0.669,1.0,0.664,0.689,0.66,0.678,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f8_filter63,150000,81,VecAgg VecScan,0.675,0.671,0.6,0.664,0.694,0.661,0.678,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f8_filter64,150000,81,VecAgg VecScan,0.682,0.67,1.8,0.67,0.693,0.659,0.678,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f8_filter8,150000,81,VecAgg VecScan,0.629,0.622,1.1,0.618,0.637,0.613,0.632,ascii
+filter trials,7642f14,metadata,4,arrow,auto,f8_sparse,150000,81,VecAgg VecScan,0.685,0.683,0.3,0.673,0.698,0.671,0.694,ascii
+filter trials,7642f14,metadata,4,arrow,auto,i2_random,150000,81,VecAgg VecScan,0.741,0.721,2.7,0.728,0.754,0.707,0.733,ascii
+filter trials,7642f14,metadata,4,arrow,auto,i2_sparse,150000,81,VecAgg VecScan,0.707,0.687,2.8,0.697,0.72,0.675,0.697,ascii
+filter trials,7642f14,metadata,4,arrow,auto,mixed_div128,150000,81,VecAgg VecScan,0.812,0.799,1.6,0.792,0.834,0.778,0.82,ascii
+filter trials,7642f14,metadata,4,arrow,auto,mod4_1,150000,81,VecAgg VecScan,0.761,0.749,1.6,0.739,0.78,0.728,0.772,ascii
+filter trials,7642f14,metadata,4,arrow,auto,null_expr,150000,81,VecAgg VecScan,0.842,0.835,0.8,0.814,0.86,0.821,0.855,ascii
+filter trials,7642f14,metadata,4,arrow,auto,signed_div2_1,150000,81,VecAgg VecScan,0.483,0.46,4.8,0.471,0.493,0.451,0.473,ascii
+filter trials,7642f14,metadata,4,arrow,auto,sparse_mod,150000,81,VecAgg VecScan,1.221,1.203,1.5,1.196,1.237,1.178,1.231,ascii
+filter trials,7642f14,metadata,4,arrow,auto,wide_mod128,150000,81,VecAgg VecScan,1.089,1.072,1.6,1.066,1.109,1.042,1.096,ascii
+filter trials,7642f14,metadata,4,arrow,auto,wide_mod97,150000,81,VecAgg VecScan,1.107,1.09,1.5,1.086,1.145,1.064,1.119,ascii
+filter trials,7642f14,metadata,4,arrow,auto,point,150000,81,Index Scan,0.003,0.004,-33.3,0.002,0.004,0.002,0.005,ascii
+filter trials,7642f14,metadata,4,arrow,auto,minmax,150000,81,Result Limit Index Only Scan Limit Index Only Scan,0.01,0.012,-20.0,0.008,0.014,0.01,0.014,ascii
+filter trials,7642f14,metadata,4,arrow,auto,affine,150000,81,VecAgg VecScan,0.752,0.738,1.9,0.734,0.773,0.717,0.766,ascii
+filter trials,7642f14,metadata,4,arrow,auto,integer,150000,81,VecAgg VecScan,1.282,1.252,2.3,1.258,1.306,1.231,1.284,ascii
+filter trials,7642f14,metadata,4,arrow,auto,float4,150000,81,VecAgg VecScan,1.107,1.095,1.1,1.087,1.131,1.073,1.116,ascii
+filter trials,7642f14,metadata,4,arrow,auto,group_int,150000,81,VecAgg VecScan,1.436,1.411,1.7,1.414,1.461,1.387,1.428,ascii
+filter trials,7642f14,metadata,4,arrow,auto,scan_single4,150000,81,VecAgg VecScan,0.493,0.474,3.9,0.483,0.502,0.463,0.484,ascii
+filter trials,7642f14,metadata,4,arrow,auto,scan_single8,150000,81,VecAgg VecScan,0.509,0.494,2.9,0.499,0.52,0.486,0.504,ascii
+filter trials,7642f14,metadata,4,arrow,auto,scan_pair,150000,81,VecAgg VecScan,0.646,0.622,3.7,0.636,0.657,0.613,0.633,ascii
+filter trials,7642f14,metadata,4,arrow,auto,scan_three,150000,81,VecAgg VecScan,0.841,0.804,4.4,0.829,0.856,0.795,0.82,ascii
+filter trials,7642f14,metadata,4,arrow,auto,scan_four,150000,81,VecAgg Seq Scan,4.787,4.824,-0.8,4.768,4.848,4.799,4.993,ascii
+filter trials,7642f14,metadata,4,arrow,auto,nullable_two,150000,81,VecAgg VecScan,1.064,1.043,2.0,1.048,1.079,1.023,1.059,ascii
+filter trials,7642f14,metadata,4,arrow,auto,nullable_last,150000,81,VecAgg VecScan,1.636,1.636,0.0,1.625,1.646,1.628,1.649,ascii
+filter trials,7642f14,metadata,4,arrow,auto,sparse_in,150000,81,VecAgg VecScan,1.616,1.525,5.6,1.565,1.637,1.483,1.561,ascii
+filter trials,7642f14,metadata,4,arrow,auto,like_sparse,150000,81,VecAgg VecScan,1.182,1.161,1.8,1.156,1.22,1.136,1.184,ascii
+filter trials,7642f14,metadata,4,arrow,auto,series_add,150000,81,VecAgg VecSeries,0.077,0.077,0.0,0.074,0.081,0.074,0.081,ascii
+filter trials,7642f14,metadata,4,arrow,auto,series_affine,150000,81,VecAgg VecSeries,0.079,0.079,0.0,0.075,0.081,0.075,0.08,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,scan_single4,150000,71,VecAgg VecScan,0.491,0.422,14.1,0.484,0.502,0.415,0.431,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,scan_single8,150000,71,VecAgg VecScan,0.496,0.423,14.7,0.488,0.52,0.415,0.431,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,scan_pair,150000,71,VecAgg VecScan,0.635,0.615,3.1,0.626,0.645,0.607,0.624,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,scan_three,150000,71,VecAgg VecScan,0.831,0.82,1.3,0.816,0.858,0.811,0.827,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,scan_four,150000,71,VecAgg Seq Scan,4.784,5.085,-6.3,4.77,4.798,5.067,5.101,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,nullable_two,150000,71,VecAgg VecScan,1.041,1.043,-0.2,1.022,1.054,1.028,1.054,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,nullable_last,150000,71,VecAgg VecScan,1.625,1.624,0.1,1.612,1.637,1.615,1.639,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,f4_filter4,150000,71,VecAgg VecScan,0.644,0.638,0.9,0.637,0.655,0.629,0.646,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,f8_filter32,150000,71,VecAgg VecScan,0.656,0.648,1.2,0.647,0.67,0.642,0.657,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,f8_filter64,150000,71,VecAgg VecScan,0.691,0.683,1.2,0.678,0.713,0.675,0.691,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,f8_sparse,150000,71,VecAgg VecScan,0.701,0.687,2.0,0.69,0.714,0.679,0.697,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,affine,150000,71,VecAgg VecScan,0.754,0.674,10.6,0.73,0.787,0.654,0.697,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,distinct_null,150000,71,VecAgg VecScan,0.966,0.908,6.0,0.948,1.003,0.879,0.937,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,null_expr,150000,71,VecAgg VecScan,0.851,0.792,6.9,0.829,0.879,0.768,0.827,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,signed_div2_1,150000,71,VecAgg VecScan,0.485,0.402,17.1,0.466,0.524,0.393,0.411,ascii
+cached widths,bd973c0,9f67a75,5,postgres,auto,like_sparse,150000,71,VecAgg VecScan,1.171,1.161,0.9,1.144,1.205,1.133,1.215,ascii
+cached widths reverse,9f67a75,bd973c0,6,postgres,auto,scan_four,150000,61,VecAgg Seq Scan,5.181,5.017,3.2,5.164,5.198,4.997,5.028,ascii
+cached widths reverse,9f67a75,bd973c0,6,postgres,auto,nullable_two,150000,61,VecAgg VecScan,1.078,1.083,-0.5,1.068,1.1,1.064,1.097,ascii
+cached widths reverse,9f67a75,bd973c0,6,postgres,auto,f8_filter64,150000,61,VecAgg VecScan,0.708,0.73,-3.1,0.698,0.714,0.718,0.751,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,missing,150000,101,VecAgg VecScan,0.896,0.619,30.9,0.89,0.904,0.613,0.625,ascii
+missing trial,7642f14,inline missing,5,arrow,force,missing,150000,101,VecAgg VecScan,0.896,0.619,30.9,0.889,0.902,0.611,0.624,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,missing_two,150000,101,VecAgg VecScan,1.108,1.078,2.7,1.101,1.114,1.072,1.083,ascii
+missing trial,7642f14,inline missing,5,arrow,force,missing_two,150000,101,VecAgg VecScan,1.107,1.077,2.7,1.1,1.115,1.069,1.083,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,missing_three,150000,101,VecAgg VecScan,1.34,1.323,1.3,1.332,1.347,1.314,1.33,ascii
+missing trial,7642f14,inline missing,5,arrow,force,missing_three,150000,101,VecAgg VecScan,1.338,1.322,1.2,1.332,1.345,1.314,1.328,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,nullable_first,150000,101,VecAgg VecScan,0.75,0.689,8.1,0.735,0.762,0.672,0.708,ascii
+missing trial,7642f14,inline missing,5,arrow,force,nullable_first,150000,101,VecAgg VecScan,0.753,0.693,8.0,0.742,0.762,0.676,0.71,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,nullable_second,150000,101,VecAgg VecScan,0.822,0.733,10.8,0.806,0.834,0.715,0.75,ascii
+missing trial,7642f14,inline missing,5,arrow,force,nullable_second,150000,101,VecAgg VecScan,0.82,0.723,11.8,0.809,0.831,0.707,0.742,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,nullable_two,150000,101,VecAgg VecScan,1.046,1.053,-0.7,1.027,1.061,1.034,1.072,ascii
+missing trial,7642f14,inline missing,5,arrow,force,nullable_two,150000,101,VecAgg VecScan,1.047,1.046,0.1,1.025,1.056,1.027,1.066,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,scan_single4,150000,101,VecAgg VecScan,0.49,0.415,15.3,0.482,0.498,0.406,0.422,ascii
+missing trial,7642f14,inline missing,5,arrow,force,scan_single4,150000,101,VecAgg VecScan,0.488,0.413,15.4,0.481,0.498,0.406,0.422,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,scan_single8,150000,101,VecAgg VecScan,0.503,0.422,16.1,0.494,0.515,0.414,0.429,ascii
+missing trial,7642f14,inline missing,5,arrow,force,scan_single8,150000,101,VecAgg VecScan,0.497,0.422,15.1,0.488,0.508,0.414,0.429,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,scan_pair,150000,101,VecAgg VecScan,0.632,0.632,0.0,0.625,0.639,0.62,0.659,ascii
+missing trial,7642f14,inline missing,5,arrow,force,scan_pair,150000,101,VecAgg VecScan,0.633,0.63,0.5,0.626,0.641,0.619,0.652,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,f8_filter64,150000,101,VecAgg VecScan,0.683,0.673,1.5,0.672,0.693,0.659,0.687,ascii
+missing trial,7642f14,inline missing,5,arrow,force,f8_filter64,150000,101,VecAgg VecScan,0.685,0.684,0.1,0.679,0.695,0.667,0.702,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,f4_filter8,150000,101,VecAgg VecScan,0.647,0.636,1.7,0.64,0.656,0.627,0.645,ascii
+missing trial,7642f14,inline missing,5,arrow,force,f4_filter8,150000,101,VecAgg VecScan,0.645,0.636,1.4,0.636,0.652,0.626,0.644,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,f8_sparse,150000,101,VecAgg VecScan,0.691,0.696,-0.7,0.679,0.7,0.679,0.72,ascii
+missing trial,7642f14,inline missing,5,arrow,force,f8_sparse,150000,101,VecAgg VecScan,0.688,0.694,-0.9,0.675,0.7,0.68,0.71,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,i2_filter1,150000,101,VecAgg VecScan,0.633,0.634,-0.2,0.622,0.647,0.615,0.664,ascii
+missing trial,7642f14,inline missing,5,arrow,force,i2_filter1,150000,101,VecAgg VecScan,0.631,0.632,-0.2,0.622,0.641,0.614,0.659,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,scan_four,150000,101,VecAgg Seq Scan,4.758,4.743,0.3,4.742,4.776,4.728,4.762,ascii
+missing trial,7642f14,inline missing,5,arrow,force,scan_four,150000,101,VecAgg VecScan,0.963,0.98,-1.8,0.955,0.973,0.961,1.125,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,scan_three,150000,101,VecAgg VecScan,0.823,0.932,-13.2,0.811,0.837,0.859,0.97,ascii
+missing trial,7642f14,inline missing,5,arrow,force,scan_three,150000,101,VecAgg VecScan,0.822,0.927,-12.8,0.811,0.834,0.861,0.971,ascii
+missing trial,7642f14,inline missing,5,arrow,auto,scan_count,150000,101,VecAgg VecScan,0.141,0.142,-0.7,0.138,0.145,0.138,0.145,ascii
+missing trial,7642f14,inline missing,5,arrow,force,scan_count,150000,101,VecAgg VecScan,0.141,0.142,-0.7,0.137,0.146,0.138,0.145,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,missing,150000,101,VecAgg VecScan,0.89,0.769,13.6,0.884,0.896,0.761,0.776,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,missing,150000,101,VecAgg VecScan,0.894,0.766,14.3,0.887,0.903,0.758,0.773,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,missing_two,150000,101,VecAgg VecScan,1.106,1.247,-12.7,1.097,1.113,1.238,1.252,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,missing_two,150000,101,VecAgg VecScan,1.103,1.226,-11.2,1.096,1.113,1.216,1.232,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,missing_three,150000,101,VecAgg VecScan,1.339,1.57,-17.3,1.331,1.347,1.559,1.578,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,missing_three,150000,101,VecAgg VecScan,1.337,1.559,-16.6,1.328,1.346,1.551,1.569,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,nullable_first,150000,101,VecAgg VecScan,0.752,0.71,5.6,0.738,0.763,0.694,0.72,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,nullable_first,150000,101,VecAgg VecScan,0.75,0.706,5.9,0.738,0.762,0.692,0.717,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,nullable_second,150000,101,VecAgg VecScan,0.821,0.75,8.6,0.804,0.833,0.732,0.76,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,nullable_second,150000,101,VecAgg VecScan,0.821,0.745,9.3,0.804,0.832,0.73,0.754,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,nullable_two,150000,101,VecAgg VecScan,1.05,1.088,-3.6,1.033,1.072,1.068,1.1,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,nullable_two,150000,101,VecAgg VecScan,1.053,1.091,-3.6,1.035,1.069,1.067,1.099,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,scan_single4,150000,101,VecAgg VecScan,0.491,0.442,10.0,0.483,0.5,0.432,0.449,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,scan_single4,150000,101,VecAgg VecScan,0.493,0.445,9.7,0.484,0.503,0.432,0.455,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,scan_single8,150000,101,VecAgg VecScan,0.501,0.42,16.2,0.491,0.514,0.41,0.429,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,scan_single8,150000,101,VecAgg VecScan,0.5,0.42,16.0,0.49,0.513,0.41,0.43,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,scan_pair,150000,101,VecAgg VecScan,0.636,0.645,-1.4,0.627,0.645,0.635,0.653,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,scan_pair,150000,101,VecAgg VecScan,0.634,0.643,-1.4,0.625,0.644,0.633,0.651,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,f8_filter64,150000,101,VecAgg VecScan,0.688,0.704,-2.3,0.675,0.697,0.694,0.714,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,f8_filter64,150000,101,VecAgg VecScan,0.688,0.703,-2.2,0.676,0.697,0.693,0.712,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,f4_filter8,150000,101,VecAgg VecScan,0.646,0.662,-2.5,0.636,0.655,0.653,0.671,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,f4_filter8,150000,101,VecAgg VecScan,0.643,0.662,-3.0,0.635,0.651,0.652,0.671,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,f8_sparse,150000,101,VecAgg VecScan,0.695,0.717,-3.2,0.682,0.706,0.708,0.723,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,f8_sparse,150000,101,VecAgg VecScan,0.693,0.719,-3.8,0.683,0.706,0.707,0.726,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,i2_filter1,150000,101,VecAgg VecScan,0.637,0.642,-0.8,0.627,0.649,0.635,0.652,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,i2_filter1,150000,101,VecAgg VecScan,0.637,0.644,-1.1,0.627,0.649,0.636,0.655,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,scan_four,150000,101,VecAgg Seq Scan,4.763,4.739,0.5,4.748,4.785,4.721,4.762,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,scan_four,150000,101,VecAgg VecScan,0.966,1.022,-5.8,0.958,0.975,1.012,1.043,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,scan_three,150000,101,VecAgg VecScan,0.831,0.877,-5.5,0.823,0.843,0.867,0.89,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,scan_three,150000,101,VecAgg VecScan,0.827,0.876,-5.9,0.817,0.839,0.865,0.886,ascii
+missing trial,7642f14,shared fallback,5,arrow,auto,scan_count,150000,101,VecAgg VecScan,0.145,0.146,-0.7,0.141,0.149,0.141,0.15,ascii
+missing trial,7642f14,shared fallback,5,arrow,force,scan_count,150000,101,VecAgg VecScan,0.144,0.145,-0.7,0.141,0.148,0.14,0.148,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,missing,150000,101,VecAgg VecScan,0.903,0.684,24.3,0.896,0.909,0.677,0.692,ascii
+missing,adb6b36,839c3fb,5,arrow,force,missing,150000,101,VecAgg VecScan,0.902,0.682,24.4,0.896,0.907,0.677,0.689,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,missing_two,150000,101,VecAgg VecScan,1.055,1.045,0.9,1.045,1.062,1.038,1.053,ascii
+missing,adb6b36,839c3fb,5,arrow,force,missing_two,150000,101,VecAgg VecScan,1.052,1.047,0.5,1.044,1.059,1.039,1.052,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,missing_three,150000,101,VecAgg VecScan,1.357,1.417,-4.4,1.35,1.366,1.41,1.426,ascii
+missing,adb6b36,839c3fb,5,arrow,force,missing_three,150000,101,VecAgg VecScan,1.356,1.417,-4.5,1.347,1.363,1.41,1.423,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,nullable_first,150000,101,VecAgg VecScan,0.669,0.678,-1.3,0.659,0.687,0.66,0.691,ascii
+missing,adb6b36,839c3fb,5,arrow,force,nullable_first,150000,101,VecAgg VecScan,0.676,0.687,-1.6,0.667,0.695,0.668,0.702,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,nullable_second,150000,101,VecAgg VecScan,0.723,0.73,-1.0,0.706,0.738,0.708,0.738,ascii
+missing,adb6b36,839c3fb,5,arrow,force,nullable_second,150000,101,VecAgg VecScan,0.721,0.733,-1.7,0.709,0.743,0.709,0.739,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,nullable_two,150000,101,VecAgg VecScan,1.039,1.028,1.1,1.025,1.055,1.011,1.041,ascii
+missing,adb6b36,839c3fb,5,arrow,force,nullable_two,150000,101,VecAgg VecScan,1.039,1.028,1.1,1.025,1.058,1.009,1.038,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,scan_single4,150000,101,VecAgg VecScan,0.424,0.42,0.9,0.416,0.429,0.413,0.426,ascii
+missing,adb6b36,839c3fb,5,arrow,force,scan_single4,150000,101,VecAgg VecScan,0.425,0.421,0.9,0.417,0.433,0.414,0.429,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,scan_single8,150000,101,VecAgg VecScan,0.431,0.425,1.4,0.424,0.439,0.418,0.433,ascii
+missing,adb6b36,839c3fb,5,arrow,force,scan_single8,150000,101,VecAgg VecScan,0.424,0.419,1.2,0.415,0.436,0.41,0.426,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,scan_pair,150000,101,VecAgg VecScan,0.625,0.62,0.8,0.616,0.635,0.613,0.628,ascii
+missing,adb6b36,839c3fb,5,arrow,force,scan_pair,150000,101,VecAgg VecScan,0.626,0.621,0.8,0.618,0.634,0.612,0.627,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,f8_filter64,150000,101,VecAgg VecScan,0.68,0.686,-0.9,0.672,0.69,0.677,0.694,ascii
+missing,adb6b36,839c3fb,5,arrow,force,f8_filter64,150000,101,VecAgg VecScan,0.677,0.687,-1.5,0.667,0.686,0.677,0.695,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,f4_filter8,150000,101,VecAgg VecScan,0.642,0.637,0.8,0.632,0.651,0.629,0.645,ascii
+missing,adb6b36,839c3fb,5,arrow,force,f4_filter8,150000,101,VecAgg VecScan,0.643,0.639,0.6,0.632,0.653,0.63,0.644,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,f8_sparse,150000,101,VecAgg VecScan,0.688,0.691,-0.4,0.68,0.698,0.683,0.701,ascii
+missing,adb6b36,839c3fb,5,arrow,force,f8_sparse,150000,101,VecAgg VecScan,0.69,0.692,-0.3,0.679,0.698,0.682,0.701,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,i2_filter1,150000,101,VecAgg VecScan,0.623,0.625,-0.3,0.612,0.631,0.617,0.635,ascii
+missing,adb6b36,839c3fb,5,arrow,force,i2_filter1,150000,101,VecAgg VecScan,0.623,0.623,0.0,0.613,0.629,0.616,0.634,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,scan_four,150000,101,VecAgg Seq Scan,4.776,4.76,0.3,4.763,4.788,4.75,4.77,ascii
+missing,adb6b36,839c3fb,5,arrow,force,scan_four,150000,101,VecAgg VecScan,0.954,0.959,-0.5,0.947,0.962,0.949,0.974,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,scan_three,150000,101,VecAgg VecScan,0.815,0.819,-0.5,0.806,0.825,0.81,0.833,ascii
+missing,adb6b36,839c3fb,5,arrow,force,scan_three,150000,101,VecAgg VecScan,0.815,0.822,-0.9,0.805,0.824,0.812,0.837,ascii
+missing,adb6b36,839c3fb,5,arrow,auto,scan_count,150000,101,VecAgg VecScan,0.143,0.143,0.0,0.139,0.146,0.138,0.145,ascii
+missing,adb6b36,839c3fb,5,arrow,force,scan_count,150000,101,VecAgg VecScan,0.141,0.141,0.0,0.138,0.144,0.137,0.144,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,missing,150000,101,VecAgg VecScan,0.896,0.684,23.7,0.889,0.903,0.677,0.69,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,missing,150000,101,VecAgg VecScan,0.894,0.68,23.9,0.889,0.9,0.674,0.686,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,missing_two,150000,101,VecAgg VecScan,1.107,1.044,5.7,1.099,1.114,1.035,1.05,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,missing_two,150000,101,VecAgg VecScan,1.105,1.042,5.7,1.099,1.112,1.034,1.051,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,missing_three,150000,101,VecAgg VecScan,1.342,1.307,2.6,1.335,1.347,1.3,1.316,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,missing_three,150000,101,VecAgg VecScan,1.342,1.308,2.5,1.336,1.35,1.301,1.315,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,nullable_first,150000,101,VecAgg VecScan,0.746,0.673,9.8,0.736,0.758,0.661,0.688,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,nullable_first,150000,101,VecAgg VecScan,0.747,0.677,9.4,0.736,0.758,0.66,0.689,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,nullable_second,150000,101,VecAgg VecScan,0.817,0.719,12.0,0.8,0.827,0.701,0.732,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,nullable_second,150000,101,VecAgg VecScan,0.814,0.717,11.9,0.801,0.827,0.701,0.731,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,nullable_two,150000,101,VecAgg VecScan,1.046,1.019,2.6,1.025,1.057,1.0,1.031,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,nullable_two,150000,101,VecAgg VecScan,1.042,1.018,2.3,1.027,1.057,1.0,1.027,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,scan_single4,150000,101,VecAgg VecScan,0.492,0.415,15.7,0.485,0.501,0.408,0.421,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,scan_single4,150000,101,VecAgg VecScan,0.49,0.417,14.9,0.484,0.497,0.41,0.423,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,scan_single8,150000,101,VecAgg VecScan,0.499,0.423,15.2,0.49,0.512,0.413,0.431,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,scan_single8,150000,101,VecAgg VecScan,0.5,0.423,15.4,0.489,0.511,0.413,0.431,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,scan_pair,150000,101,VecAgg VecScan,0.632,0.621,1.7,0.624,0.641,0.614,0.628,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,scan_pair,150000,101,VecAgg VecScan,0.631,0.623,1.3,0.624,0.639,0.615,0.631,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,f8_filter64,150000,101,VecAgg VecScan,0.678,0.676,0.3,0.669,0.688,0.667,0.69,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,f8_filter64,150000,101,VecAgg VecScan,0.682,0.675,1.0,0.673,0.692,0.668,0.69,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,f4_filter8,150000,101,VecAgg VecScan,0.642,0.637,0.8,0.633,0.651,0.629,0.643,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,f4_filter8,150000,101,VecAgg VecScan,0.643,0.639,0.6,0.635,0.652,0.629,0.649,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,f8_sparse,150000,101,VecAgg VecScan,0.686,0.695,-1.3,0.676,0.696,0.683,0.71,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,f8_sparse,150000,101,VecAgg VecScan,0.689,0.692,-0.4,0.679,0.697,0.68,0.701,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,i2_filter1,150000,101,VecAgg VecScan,0.631,0.646,-2.4,0.619,0.644,0.622,0.658,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,i2_filter1,150000,101,VecAgg VecScan,0.631,0.631,0.0,0.622,0.639,0.617,0.657,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,scan_four,150000,101,VecAgg Seq Scan,4.748,4.933,-3.9,4.737,4.763,4.923,4.945,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,scan_four,150000,101,VecAgg VecScan,0.957,0.959,-0.2,0.949,0.968,0.95,0.97,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,scan_three,150000,101,VecAgg VecScan,0.819,0.821,-0.2,0.812,0.833,0.812,0.833,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,scan_three,150000,101,VecAgg VecScan,0.821,0.818,0.4,0.812,0.833,0.81,0.831,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,auto,scan_count,150000,101,VecAgg VecScan,0.141,0.145,-2.8,0.138,0.145,0.139,0.147,ascii
+missing vs baseline,7642f14,839c3fb,5,arrow,force,scan_count,150000,101,VecAgg VecScan,0.141,0.144,-2.1,0.137,0.144,0.139,0.146,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,missing,150000,121,VecAgg VecScan,0.728,0.946,-29.9,0.719,0.739,0.936,0.953,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,missing_two,150000,121,VecAgg VecScan,1.109,1.168,-5.3,1.1,1.121,1.158,1.177,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,missing_three,150000,121,VecAgg VecScan,1.372,1.402,-2.2,1.362,1.381,1.393,1.414,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,scan_single4,150000,121,VecAgg VecScan,0.446,0.51,-14.3,0.435,0.456,0.502,0.518,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,scan_three,150000,121,VecAgg VecScan,0.861,0.86,0.1,0.849,0.873,0.844,0.878,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,scan_four,150000,121,VecAgg Seq Scan,4.99,5.142,-3.0,4.979,5.01,5.117,5.178,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,scan_count,150000,121,VecAgg VecScan,0.15,0.147,2.0,0.145,0.155,0.144,0.153,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,f8_filter64,150000,121,VecAgg VecScan,0.708,0.709,-0.1,0.695,0.721,0.695,0.724,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,f8_sparse,150000,121,VecAgg VecScan,0.726,0.721,0.7,0.714,0.739,0.709,0.736,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,i2_filter1,150000,121,VecAgg VecScan,0.663,0.674,-1.7,0.652,0.675,0.662,0.685,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,i2_filter4,150000,121,VecAgg VecScan,0.666,0.676,-1.5,0.655,0.681,0.665,0.688,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,i4_filter8,150000,121,VecAgg VecScan,0.669,0.68,-1.6,0.659,0.679,0.669,0.692,ascii
+missing reverse,839c3fb,7642f14,6,postgres,auto,f4_filter8,150000,121,VecAgg VecScan,0.667,0.669,-0.3,0.658,0.676,0.661,0.678,ascii
+before missing change,7642f14,adb6b36,4,arrow,auto,missing,150000,201,VecAgg VecScan,0.912,0.911,0.1,0.903,0.927,0.9,0.923,ascii
+before missing change,7642f14,adb6b36,4,arrow,force,missing,150000,201,VecAgg VecScan,0.914,0.912,0.2,0.903,0.927,0.903,0.926,ascii
+before missing change,7642f14,adb6b36,4,arrow,auto,missing_two,150000,201,VecAgg VecScan,1.121,1.064,5.1,1.109,1.14,1.054,1.079,ascii
+before missing change,7642f14,adb6b36,4,arrow,force,missing_two,150000,201,VecAgg VecScan,1.117,1.06,5.1,1.106,1.132,1.048,1.074,ascii
+before missing change,7642f14,adb6b36,4,arrow,auto,missing_three,150000,201,VecAgg VecScan,1.351,1.366,-1.1,1.337,1.374,1.355,1.389,ascii
+before missing change,7642f14,adb6b36,4,arrow,force,missing_three,150000,201,VecAgg VecScan,1.349,1.364,-1.1,1.338,1.376,1.353,1.394,ascii
+before missing change,7642f14,adb6b36,4,arrow,auto,scan_four,150000,201,VecAgg Seq Scan,4.819,4.77,1.0,4.806,4.856,4.758,4.805,ascii
+before missing change,7642f14,adb6b36,4,arrow,force,scan_four,150000,201,VecAgg VecScan,0.966,0.962,0.4,0.956,0.979,0.953,0.969,ascii
+before missing change,7642f14,adb6b36,4,arrow,auto,f8_filter64,150000,201,VecAgg VecScan,0.684,0.685,-0.1,0.673,0.696,0.676,0.694,ascii
+before missing change,7642f14,adb6b36,4,arrow,force,f8_filter64,150000,201,VecAgg VecScan,0.69,0.685,0.7,0.675,0.701,0.676,0.694,ascii
+before missing change,7642f14,adb6b36,4,arrow,auto,scan_single4,150000,201,VecAgg VecScan,0.501,0.431,14.0,0.494,0.508,0.425,0.44,ascii
+before missing change,7642f14,adb6b36,4,arrow,force,scan_single4,150000,201,VecAgg VecScan,0.5,0.432,13.6,0.494,0.51,0.424,0.44,ascii
+before missing change,7642f14,adb6b36,5,arrow,auto,missing,150000,201,VecAgg VecScan,0.896,0.903,-0.8,0.89,0.903,0.895,0.909,ascii
+before missing change,7642f14,adb6b36,5,arrow,force,missing,150000,201,VecAgg VecScan,0.893,0.899,-0.7,0.887,0.9,0.892,0.904,ascii
+before missing change,7642f14,adb6b36,5,arrow,auto,missing_two,150000,201,VecAgg VecScan,1.103,1.051,4.7,1.095,1.11,1.043,1.058,ascii
+before missing change,7642f14,adb6b36,5,arrow,force,missing_two,150000,201,VecAgg VecScan,1.103,1.051,4.7,1.096,1.111,1.043,1.057,ascii
+before missing change,7642f14,adb6b36,5,arrow,auto,missing_three,150000,201,VecAgg VecScan,1.337,1.352,-1.1,1.329,1.344,1.344,1.361,ascii
+before missing change,7642f14,adb6b36,5,arrow,force,missing_three,150000,201,VecAgg VecScan,1.335,1.352,-1.3,1.328,1.344,1.343,1.361,ascii
+before missing change,7642f14,adb6b36,5,arrow,auto,scan_four,150000,201,VecAgg Seq Scan,4.808,4.742,1.4,4.796,4.819,4.732,4.753,ascii
+before missing change,7642f14,adb6b36,5,arrow,force,scan_four,150000,201,VecAgg VecScan,0.961,0.958,0.3,0.951,0.969,0.949,0.968,ascii
+before missing change,7642f14,adb6b36,5,arrow,auto,f8_filter64,150000,201,VecAgg VecScan,0.679,0.678,0.1,0.668,0.691,0.669,0.687,ascii
+before missing change,7642f14,adb6b36,5,arrow,force,f8_filter64,150000,201,VecAgg VecScan,0.684,0.679,0.7,0.674,0.696,0.667,0.691,ascii
+before missing change,7642f14,adb6b36,5,arrow,auto,scan_single4,150000,201,VecAgg VecScan,0.492,0.42,14.6,0.482,0.5,0.41,0.43,ascii
+before missing change,7642f14,adb6b36,5,arrow,force,scan_single4,150000,201,VecAgg VecScan,0.492,0.42,14.6,0.482,0.502,0.409,0.431,ascii
+before missing change,7642f14,adb6b36,6,arrow,auto,missing,150000,201,VecAgg VecScan,0.938,0.96,-2.3,0.93,0.946,0.951,0.967,ascii
+before missing change,7642f14,adb6b36,6,arrow,force,missing,150000,201,VecAgg VecScan,0.94,0.966,-2.8,0.934,0.947,0.958,0.974,ascii
+before missing change,7642f14,adb6b36,6,arrow,auto,missing_two,150000,201,VecAgg VecScan,1.162,1.105,4.9,1.154,1.17,1.097,1.113,ascii
+before missing change,7642f14,adb6b36,6,arrow,force,missing_two,150000,201,VecAgg VecScan,1.163,1.108,4.7,1.155,1.171,1.099,1.116,ascii
+before missing change,7642f14,adb6b36,6,arrow,auto,missing_three,150000,201,VecAgg VecScan,1.404,1.432,-2.0,1.395,1.415,1.421,1.443,ascii
+before missing change,7642f14,adb6b36,6,arrow,force,missing_three,150000,201,VecAgg VecScan,1.4,1.428,-2.0,1.392,1.409,1.418,1.442,ascii
+before missing change,7642f14,adb6b36,6,arrow,auto,scan_four,150000,201,VecAgg Seq Scan,5.044,5.028,0.3,5.022,5.08,5.011,5.044,ascii
+before missing change,7642f14,adb6b36,6,arrow,force,scan_four,150000,201,VecAgg VecScan,1.002,1.004,-0.2,0.992,1.012,0.993,1.019,ascii
+before missing change,7642f14,adb6b36,6,arrow,auto,f8_filter64,150000,201,VecAgg VecScan,0.704,0.704,0.0,0.695,0.715,0.694,0.714,ascii
+before missing change,7642f14,adb6b36,6,arrow,force,f8_filter64,150000,201,VecAgg VecScan,0.705,0.706,-0.1,0.694,0.718,0.696,0.715,ascii
+before missing change,7642f14,adb6b36,6,arrow,auto,scan_single4,150000,201,VecAgg VecScan,0.514,0.452,12.1,0.505,0.523,0.439,0.462,ascii
+before missing change,7642f14,adb6b36,6,arrow,force,scan_single4,150000,201,VecAgg VecScan,0.515,0.449,12.8,0.506,0.523,0.439,0.459,ascii
+before missing change,7642f14,adb6b36,6,postgres,force,constant_sum,50000,501,VecAgg VecSeries,0.028,0.028,0.0,0.025,0.029,0.025,0.03,ascii
+before missing change,7642f14,adb6b36,6,postgres,force,series_mod8_128,50000,501,VecAgg VecSeries,0.047,0.047,0.0,0.042,0.051,0.043,0.051,ascii
+before missing change,7642f14,adb6b36,6,postgres,force,series_div4_10000,50000,501,VecAgg VecSeries,0.04,0.041,-2.5,0.036,0.043,0.036,0.044,ascii
+before missing change,7642f14,adb6b36,6,postgres,force,series_div8_1,50000,501,VecAgg VecSeries,0.045,0.045,0.0,0.04,0.047,0.04,0.048,ascii
+before missing change,7642f14,adb6b36,6,postgres,force,mul8_series,50000,501,VecAgg VecSeries,0.057,0.057,0.0,0.051,0.058,0.051,0.059,ascii
+before missing change,7642f14,adb6b36,6,postgres,force,missing,50000,501,VecAgg VecScan,0.321,0.331,-3.1,0.313,0.328,0.323,0.339,ascii
+before missing change reverse,adb6b36,7642f14,5,postgres,force,constant_sum,1000000,101,VecAgg VecSeries,0.406,0.407,-0.2,0.401,0.412,0.401,0.414,ascii
+before missing change reverse,adb6b36,7642f14,5,postgres,force,series_mod8_128,1000000,101,VecAgg VecSeries,0.712,0.707,0.7,0.7,0.734,0.699,0.736,ascii
+before missing change reverse,adb6b36,7642f14,5,postgres,force,series_div4_10000,1000000,101,VecAgg VecSeries,0.609,0.61,-0.2,0.602,0.619,0.603,0.62,ascii
+before missing change reverse,adb6b36,7642f14,5,postgres,force,series_div8_1,1000000,101,VecAgg VecSeries,0.654,0.654,0.0,0.648,0.663,0.647,0.662,ascii
+before missing change reverse,adb6b36,7642f14,5,postgres,force,mul8_series,1000000,101,VecAgg VecSeries,0.87,0.872,-0.2,0.864,0.88,0.858,0.882,ascii
+before missing change reverse,adb6b36,7642f14,5,postgres,force,missing,1000000,101,VecAgg VecScan,6.624,6.487,2.1,6.403,6.978,6.265,6.842,ascii
+before missing change reverse,adb6b36,7642f14,5,postgres,force,missing_two,1000000,101,VecAgg VecScan,7.331,7.693,-4.9,7.223,7.465,7.579,7.842,ascii
+before missing change reverse,adb6b36,7642f14,5,postgres,force,scan_single4,1000000,101,VecAgg VecScan,6.656,7.31,-9.8,6.244,7.073,6.866,7.593,ascii
+before missing change reverse,adb6b36,7642f14,5,postgres,force,scan_pair,1000000,101,VecAgg VecScan,8.227,8.296,-0.8,7.796,8.682,7.921,8.81,ascii
+before missing change reverse,adb6b36,7642f14,5,postgres,force,scan_four,1000000,101,VecAgg VecScan,9.566,9.457,1.1,8.985,10.283,8.965,10.172,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,point,150000,101,Index Scan,0.003,0.004,-33.3,0.002,0.005,0.002,0.005,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,minmax,150000,101,Result Limit Index Only Scan Limit Index Only Scan,0.012,0.012,0.0,0.008,0.015,0.008,0.015,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,series_min,150000,101,VecAgg VecSeries,0.18,0.18,0.0,0.176,0.182,0.176,0.182,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,series_i8,150000,101,VecAgg VecSeries,0.084,0.084,0.0,0.08,0.085,0.08,0.086,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,series_down,150000,101,VecAgg VecSeries,0.084,0.084,0.0,0.079,0.085,0.08,0.086,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,cast_series,150000,101,VecAgg VecSeries,0.105,0.106,-1.0,0.101,0.107,0.101,0.109,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,null_series,150000,101,VecAgg VecSeries,0.069,0.07,-1.4,0.066,0.071,0.067,0.072,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,series_mod4_n97,150000,101,VecAgg VecSeries,0.102,0.102,0.0,0.098,0.104,0.098,0.104,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,series_mod8_128,150000,101,VecAgg VecSeries,0.119,0.119,0.0,0.114,0.121,0.114,0.12,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,series_mod8_n64,150000,101,VecAgg VecSeries,0.119,0.118,0.8,0.114,0.121,0.114,0.12,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,series_div8_128,150000,101,VecAgg VecSeries,0.19,0.19,0.0,0.185,0.194,0.185,0.194,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,series_div8_7,150000,101,VecAgg VecSeries,0.19,0.19,0.0,0.185,0.192,0.184,0.194,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,auto,mul4_series,150000,101,VecAgg VecSeries,0.078,0.078,0.0,0.074,0.08,0.074,0.079,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,point,150000,101,Index Scan,0.002,0.003,-50.0,0.001,0.003,0.001,0.003,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,series_affine,150000,101,VecAgg VecSeries,0.078,0.078,0.0,0.075,0.081,0.074,0.08,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,minmax,150000,101,Result Limit Index Only Scan Limit Index Only Scan,0.009,0.012,-33.3,0.008,0.013,0.008,0.013,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,constant_i8,150000,101,VecAgg VecSeries,0.074,0.074,0.0,0.069,0.075,0.07,0.075,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,series_mod4_n1,150000,101,VecAgg VecSeries,0.091,0.091,0.0,0.087,0.092,0.087,0.093,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,series_mod8_128,150000,101,VecAgg VecSeries,0.12,0.119,0.8,0.114,0.121,0.113,0.12,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,series_mod8_n64,150000,101,VecAgg VecSeries,0.119,0.118,0.8,0.115,0.121,0.113,0.12,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,series_div4_7,150000,101,VecAgg VecSeries,0.102,0.101,1.0,0.097,0.103,0.097,0.103,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,series_div4_n97,150000,101,VecAgg VecSeries,0.102,0.101,1.0,0.097,0.104,0.097,0.103,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,series_div8_7,150000,101,VecAgg VecSeries,0.191,0.19,0.5,0.186,0.194,0.185,0.193,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,series_sub,150000,101,VecAgg VecSeries,0.077,0.077,0.0,0.074,0.079,0.074,0.079,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,missing,150000,101,VecAgg VecScan,1.0,0.947,5.3,0.991,1.007,0.936,0.959,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,sub8_series,150000,101,VecAgg VecSeries,0.133,0.132,0.8,0.128,0.135,0.128,0.137,ascii
+before missing change reverse,adb6b36,7642f14,7,arrow,auto,mul4_series,150000,101,VecAgg VecSeries,0.078,0.078,0.0,0.074,0.08,0.074,0.08,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,point,50000,101,Index Scan,0.002,0.003,-50.0,0.001,0.003,0.001,0.003,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_affine,50000,101,VecAgg VecSeries,0.033,0.033,0.0,0.029,0.034,0.029,0.034,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_i8,50000,101,VecAgg VecSeries,0.035,0.035,0.0,0.03,0.036,0.031,0.036,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_down,50000,101,VecAgg VecSeries,0.034,0.034,0.0,0.03,0.035,0.03,0.035,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,constant_sum,50000,101,VecAgg VecSeries,0.028,0.027,3.6,0.025,0.028,0.025,0.028,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,constant_avg,50000,101,VecAgg VecScan,0.096,0.098,-2.1,0.089,0.101,0.09,0.101,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,null_series,50000,101,VecAgg VecSeries,0.029,0.029,0.0,0.025,0.03,0.026,0.03,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_mod4_n64,50000,101,VecAgg VecSeries,0.039,0.039,0.0,0.035,0.04,0.035,0.04,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_mod4_n97,50000,101,VecAgg VecSeries,0.041,0.041,0.0,0.037,0.042,0.036,0.042,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_mod8_128,50000,101,VecAgg VecSeries,0.048,0.047,2.1,0.043,0.049,0.042,0.048,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_mod8_n64,50000,101,VecAgg VecSeries,0.047,0.047,0.0,0.043,0.049,0.042,0.048,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_mod8_10000,50000,101,VecAgg VecSeries,0.07,0.071,-1.4,0.066,0.072,0.066,0.072,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_div4_1,50000,101,VecAgg VecSeries,0.037,0.037,0.0,0.033,0.038,0.033,0.039,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_div4_128,50000,101,VecAgg VecSeries,0.04,0.041,-2.5,0.036,0.041,0.036,0.042,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_div4_n64,50000,101,VecAgg VecSeries,0.04,0.041,-2.5,0.036,0.042,0.036,0.042,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_div4_7,50000,101,VecAgg VecSeries,0.037,0.04,-8.1,0.036,0.042,0.036,0.041,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_div4_n97,50000,101,VecAgg VecSeries,0.037,0.04,-8.1,0.036,0.041,0.036,0.041,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_div4_10000,50000,101,VecAgg VecSeries,0.041,0.04,2.4,0.036,0.042,0.036,0.042,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_div8_1,50000,101,VecAgg VecSeries,0.045,0.044,2.2,0.039,0.045,0.039,0.045,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_div8_n1,50000,101,VecAgg VecSeries,0.063,0.064,-1.6,0.059,0.065,0.059,0.065,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_div84,50000,101,VecAgg VecSeries,0.071,0.071,0.0,0.066,0.072,0.066,0.072,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_add,50000,101,VecAgg VecSeries,0.032,0.032,0.0,0.028,0.033,0.028,0.033,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_sub,50000,101,VecAgg VecSeries,0.032,0.032,0.0,0.028,0.033,0.028,0.033,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,series_mul2,50000,101,VecAgg VecSeries,0.057,0.057,0.0,0.053,0.058,0.053,0.058,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,add8_series,50000,101,VecAgg VecSeries,0.052,0.052,0.0,0.047,0.054,0.047,0.053,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,sub8_series,50000,101,VecAgg VecSeries,0.052,0.052,0.0,0.048,0.054,0.047,0.053,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,mul4_series,50000,101,VecAgg VecSeries,0.032,0.033,-3.1,0.029,0.034,0.028,0.033,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,mul8_series,50000,101,VecAgg VecSeries,0.056,0.055,1.8,0.05,0.057,0.05,0.056,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,sparse_eq,50000,101,VecAgg VecScan,0.414,0.412,0.5,0.399,0.42,0.4,0.423,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,i4_filter63,50000,101,VecAgg VecScan,0.252,0.253,-0.4,0.246,0.26,0.245,0.26,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,i4_sparse,50000,101,VecAgg VecScan,0.256,0.255,0.4,0.25,0.266,0.246,0.262,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,f4_filter8,50000,101,VecAgg VecScan,0.228,0.229,-0.4,0.221,0.235,0.22,0.235,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,f4_filter16,50000,101,VecAgg VecScan,0.233,0.233,0.0,0.225,0.241,0.224,0.239,ascii
+before missing change reverse,adb6b36,7642f14,7,postgres,force,f4_random,50000,101,VecAgg VecScan,0.283,0.282,0.4,0.275,0.291,0.272,0.289,ascii
+last field trial,7642f14,all page modes,5,postgres,auto,group,150000,61,VecAgg VecScan,4.375,4.24,3.1,4.284,4.437,4.177,4.335,ascii
+last field trial,7642f14,all page modes,5,postgres,auto,scan_text_pair,150000,61,VecAgg VecScan,2.018,1.882,6.7,2.001,2.067,1.85,1.915,ascii
+last field trial,7642f14,all page modes,5,postgres,auto,scan_four,150000,61,VecAgg Seq Scan,4.734,4.768,-0.7,4.722,4.751,4.754,4.811,ascii
+last field trial,7642f14,all page modes,5,postgres,auto,scan_single4,150000,61,VecAgg VecScan,0.489,0.415,15.1,0.48,0.498,0.405,0.426,ascii
+last field trial,7642f14,all page modes,5,postgres,auto,scan_pair,150000,61,VecAgg VecScan,0.627,0.696,-11.0,0.619,0.633,0.623,0.711,ascii
+last field trial,7642f14,all page modes,5,postgres,auto,missing,150000,61,VecAgg VecScan,0.89,0.689,22.6,0.883,0.897,0.677,0.698,ascii
+last field trial,7642f14,all page modes,5,postgres,auto,nullable_filter,150000,61,VecAgg VecScan,0.958,0.962,-0.4,0.949,0.982,0.941,0.972,ascii
+last field trial,7642f14,all page modes,5,postgres,auto,f8_filter64,150000,61,VecAgg VecScan,0.68,0.697,-2.5,0.669,0.687,0.684,0.761,ascii
+last field trial,7642f14,all page modes,5,postgres,auto,scan_three,150000,61,VecAgg VecScan,0.823,0.856,-4.0,0.812,0.841,0.828,0.904,ascii
+last field trial,7642f14,all page modes,5,postgres,auto,i2_filter1,150000,61,VecAgg VecScan,0.628,0.693,-10.4,0.616,0.635,0.65,0.72,ascii
+last field trial,7642f14,all page modes,5,postgres,auto,like_general,150000,61,VecAgg VecScan,3.232,3.133,3.1,3.187,3.295,3.105,3.196,ascii
+last field trial,7642f14,all page modes,5,postgres,auto,like_sparse,150000,61,VecAgg VecScan,1.157,1.155,0.2,1.12,1.396,1.122,1.314,ascii
+last field trial,7642f14,unroll last,5,postgres,auto,group,150000,61,VecAgg VecScan,4.323,4.184,3.2,4.271,4.444,4.145,4.249,ascii
+last field trial,7642f14,unroll last,5,postgres,auto,scan_text_pair,150000,61,VecAgg VecScan,2.022,1.93,4.5,2.007,2.058,1.919,1.941,ascii
+last field trial,7642f14,unroll last,5,postgres,auto,scan_four,150000,61,VecAgg Seq Scan,4.739,4.768,-0.6,4.722,4.76,4.754,4.793,ascii
+last field trial,7642f14,unroll last,5,postgres,auto,scan_single4,150000,61,VecAgg VecScan,0.488,0.414,15.2,0.479,0.497,0.403,0.421,ascii
+last field trial,7642f14,unroll last,5,postgres,auto,scan_pair,150000,61,VecAgg VecScan,0.63,0.615,2.4,0.622,0.635,0.609,0.623,ascii
+last field trial,7642f14,unroll last,5,postgres,auto,missing,150000,61,VecAgg VecScan,0.889,0.701,21.1,0.883,0.895,0.694,0.707,ascii
+last field trial,7642f14,unroll last,5,postgres,auto,nullable_filter,150000,61,VecAgg VecScan,0.959,0.967,-0.8,0.949,0.98,0.943,0.978,ascii
+last field trial,7642f14,unroll last,5,postgres,auto,f8_filter64,150000,61,VecAgg VecScan,0.682,0.672,1.5,0.671,0.693,0.664,0.683,ascii
+last field trial,7642f14,unroll last,5,postgres,auto,scan_three,150000,61,VecAgg VecScan,0.818,0.989,-20.9,0.81,0.839,0.981,0.999,ascii
+last field trial,7642f14,unroll last,5,postgres,auto,i2_filter1,150000,61,VecAgg VecScan,0.632,0.618,2.2,0.624,0.646,0.611,0.628,ascii
+last field trial,7642f14,unroll last,5,postgres,auto,like_general,150000,61,VecAgg VecScan,3.182,3.077,3.3,3.156,3.224,3.048,3.133,ascii
+last field trial,7642f14,unroll last,5,postgres,auto,like_sparse,150000,61,VecAgg VecScan,1.13,1.141,-1.0,1.11,1.145,1.126,1.158,ascii
+last field trial,7642f14,pin only,5,postgres,auto,group,150000,61,VecAgg VecScan,4.363,4.27,2.1,4.282,4.467,4.213,4.349,ascii
+last field trial,7642f14,pin only,5,postgres,auto,scan_text_pair,150000,61,VecAgg VecScan,2.045,1.909,6.7,1.999,2.067,1.889,1.946,ascii
+last field trial,7642f14,pin only,5,postgres,auto,scan_four,150000,61,VecAgg Seq Scan,4.73,5.012,-6.0,4.716,4.827,5.002,5.026,ascii
+last field trial,7642f14,pin only,5,postgres,auto,scan_single4,150000,61,VecAgg VecScan,0.489,0.414,15.3,0.483,0.495,0.404,0.42,ascii
+last field trial,7642f14,pin only,5,postgres,auto,scan_pair,150000,61,VecAgg VecScan,0.627,0.615,1.9,0.62,0.641,0.604,0.622,ascii
+last field trial,7642f14,pin only,5,postgres,auto,missing,150000,61,VecAgg VecScan,0.889,0.684,23.1,0.884,0.896,0.678,0.691,ascii
+last field trial,7642f14,pin only,5,postgres,auto,nullable_filter,150000,61,VecAgg VecScan,0.971,0.963,0.8,0.947,0.978,0.939,0.976,ascii
+last field trial,7642f14,pin only,5,postgres,auto,f8_filter64,150000,61,VecAgg VecScan,0.672,0.674,-0.3,0.663,0.682,0.666,0.683,ascii
+last field trial,7642f14,pin only,5,postgres,auto,scan_three,150000,61,VecAgg VecScan,0.821,0.89,-8.4,0.809,0.83,0.857,0.903,ascii
+last field trial,7642f14,pin only,5,postgres,auto,i2_filter1,150000,61,VecAgg VecScan,0.623,0.624,-0.2,0.614,0.635,0.615,0.632,ascii
+last field trial,7642f14,pin only,5,postgres,auto,like_general,150000,61,VecAgg VecScan,3.197,3.166,1.0,3.162,3.267,3.132,3.222,ascii
+last field trial,7642f14,pin only,5,postgres,auto,like_sparse,150000,61,VecAgg VecScan,1.127,1.173,-4.1,1.108,1.141,1.148,1.194,ascii
+last field trial,7642f14,pointer only,5,postgres,auto,group,150000,61,VecAgg VecScan,4.344,4.222,2.8,4.294,4.433,4.184,4.277,ascii
+last field trial,7642f14,pointer only,5,postgres,auto,scan_text_pair,150000,61,VecAgg VecScan,2.028,1.926,5.0,2.008,2.075,1.906,1.941,ascii
+last field trial,7642f14,pointer only,5,postgres,auto,scan_four,150000,61,VecAgg Seq Scan,4.735,4.763,-0.6,4.721,4.758,4.753,4.778,ascii
+last field trial,7642f14,pointer only,5,postgres,auto,scan_single4,150000,61,VecAgg VecScan,0.488,0.414,15.2,0.479,0.497,0.402,0.422,ascii
+last field trial,7642f14,pointer only,5,postgres,auto,scan_pair,150000,61,VecAgg VecScan,0.628,0.62,1.3,0.622,0.636,0.61,0.633,ascii
+last field trial,7642f14,pointer only,5,postgres,auto,missing,150000,61,VecAgg VecScan,0.894,0.684,23.5,0.886,0.901,0.676,0.693,ascii
+last field trial,7642f14,pointer only,5,postgres,auto,nullable_filter,150000,61,VecAgg VecScan,0.981,0.966,1.5,0.958,0.996,0.943,0.991,ascii
+last field trial,7642f14,pointer only,5,postgres,auto,f8_filter64,150000,61,VecAgg VecScan,0.694,0.68,2.0,0.681,0.705,0.673,0.69,ascii
+last field trial,7642f14,pointer only,5,postgres,auto,scan_three,150000,61,VecAgg VecScan,0.822,0.885,-7.7,0.811,0.834,0.856,0.902,ascii
+last field trial,7642f14,pointer only,5,postgres,auto,i2_filter1,150000,61,VecAgg VecScan,0.628,0.625,0.5,0.616,0.643,0.617,0.634,ascii
+last field trial,7642f14,pointer only,5,postgres,auto,like_general,150000,61,VecAgg VecScan,3.211,3.112,3.1,3.175,3.247,3.086,3.147,ascii
+last field trial,7642f14,pointer only,5,postgres,auto,like_sparse,150000,61,VecAgg VecScan,1.148,1.2,-4.5,1.127,1.163,1.179,1.219,ascii
+last field trial,7642f14,walk length,5,postgres,auto,group,150000,61,VecAgg VecScan,4.333,4.204,3.0,4.287,4.429,4.169,4.276,ascii
+last field trial,7642f14,walk length,5,postgres,auto,scan_text_pair,150000,61,VecAgg VecScan,2.043,1.927,5.7,2.0,2.068,1.911,1.947,ascii
+last field trial,7642f14,walk length,5,postgres,auto,scan_four,150000,61,VecAgg Seq Scan,4.729,4.725,0.1,4.709,4.753,4.717,4.739,ascii
+last field trial,7642f14,walk length,5,postgres,auto,scan_single4,150000,61,VecAgg VecScan,0.488,0.414,15.2,0.48,0.497,0.405,0.426,ascii
+last field trial,7642f14,walk length,5,postgres,auto,scan_pair,150000,61,VecAgg VecScan,0.629,0.617,1.9,0.622,0.639,0.607,0.631,ascii
+last field trial,7642f14,walk length,5,postgres,auto,missing,150000,61,VecAgg VecScan,0.892,0.693,22.3,0.886,0.9,0.684,0.7,ascii
+last field trial,7642f14,walk length,5,postgres,auto,nullable_filter,150000,61,VecAgg VecScan,0.978,0.97,0.8,0.956,0.984,0.947,0.983,ascii
+last field trial,7642f14,walk length,5,postgres,auto,f8_filter64,150000,61,VecAgg VecScan,0.684,0.673,1.6,0.676,0.693,0.662,0.682,ascii
+last field trial,7642f14,walk length,5,postgres,auto,scan_three,150000,61,VecAgg VecScan,0.818,0.88,-7.6,0.808,0.833,0.839,0.907,ascii
+last field trial,7642f14,walk length,5,postgres,auto,i2_filter1,150000,61,VecAgg VecScan,0.629,0.624,0.8,0.62,0.639,0.611,0.633,ascii
+last field trial,7642f14,walk length,5,postgres,auto,like_general,150000,61,VecAgg VecScan,3.179,3.113,2.1,3.151,3.226,3.084,3.155,ascii
+last field trial,7642f14,walk length,5,postgres,auto,like_sparse,150000,61,VecAgg VecScan,1.126,1.117,0.8,1.107,1.144,1.102,1.135,ascii
+last field trial,7642f14,page varlena,5,postgres,auto,group,150000,61,VecAgg VecScan,4.313,4.216,2.2,4.264,4.396,4.18,4.275,ascii
+last field trial,7642f14,page varlena,5,postgres,auto,scan_text_pair,150000,61,VecAgg VecScan,2.031,1.963,3.3,2.012,2.072,1.917,1.981,ascii
+last field trial,7642f14,page varlena,5,postgres,auto,scan_four,150000,61,VecAgg Seq Scan,4.742,4.747,-0.1,4.728,4.764,4.738,4.761,ascii
+last field trial,7642f14,page varlena,5,postgres,auto,scan_single4,150000,61,VecAgg VecScan,0.491,0.417,15.1,0.482,0.497,0.409,0.424,ascii
+last field trial,7642f14,page varlena,5,postgres,auto,scan_pair,150000,61,VecAgg VecScan,0.633,0.619,2.2,0.624,0.638,0.613,0.627,ascii
+last field trial,7642f14,page varlena,5,postgres,auto,missing,150000,61,VecAgg VecScan,0.896,0.725,19.1,0.89,0.903,0.717,0.735,ascii
+last field trial,7642f14,page varlena,5,postgres,auto,nullable_filter,150000,61,VecAgg VecScan,0.97,0.966,0.4,0.953,0.99,0.943,0.979,ascii
+last field trial,7642f14,page varlena,5,postgres,auto,f8_filter64,150000,61,VecAgg VecScan,0.687,0.681,0.9,0.677,0.699,0.67,0.694,ascii
+last field trial,7642f14,page varlena,5,postgres,auto,scan_three,150000,61,VecAgg VecScan,0.827,0.887,-7.3,0.816,0.846,0.849,0.91,ascii
+last field trial,7642f14,page varlena,5,postgres,auto,i2_filter1,150000,61,VecAgg VecScan,0.633,0.633,0.0,0.623,0.64,0.623,0.64,ascii
+last field trial,7642f14,page varlena,5,postgres,auto,like_general,150000,61,VecAgg VecScan,3.184,3.133,1.6,3.153,3.23,3.109,3.172,ascii
+last field trial,7642f14,page varlena,5,postgres,auto,like_sparse,150000,61,VecAgg VecScan,1.125,1.143,-1.6,1.112,1.141,1.128,1.159,ascii
+last field trial,7642f14,pointer with three,5,postgres,auto,group,150000,61,VecAgg VecScan,4.343,4.227,2.7,4.3,4.457,4.187,4.279,ascii
+last field trial,7642f14,pointer with three,5,postgres,auto,scan_text_pair,150000,61,VecAgg VecScan,2.022,1.864,7.8,2.009,2.055,1.839,1.902,ascii
+last field trial,7642f14,pointer with three,5,postgres,auto,scan_four,150000,61,VecAgg Seq Scan,4.741,4.769,-0.6,4.724,4.759,4.756,4.801,ascii
+last field trial,7642f14,pointer with three,5,postgres,auto,scan_single4,150000,61,VecAgg VecScan,0.495,0.418,15.6,0.486,0.501,0.41,0.424,ascii
+last field trial,7642f14,pointer with three,5,postgres,auto,scan_pair,150000,61,VecAgg VecScan,0.635,0.645,-1.6,0.629,0.649,0.618,0.709,ascii
+last field trial,7642f14,pointer with three,5,postgres,auto,missing,150000,61,VecAgg VecScan,0.899,0.706,21.5,0.894,0.904,0.697,0.712,ascii
+last field trial,7642f14,pointer with three,5,postgres,auto,nullable_filter,150000,61,VecAgg VecScan,0.97,0.99,-2.1,0.955,0.985,0.966,1.0,ascii
+last field trial,7642f14,pointer with three,5,postgres,auto,f8_filter64,150000,61,VecAgg VecScan,0.682,0.726,-6.5,0.673,0.692,0.693,0.747,ascii
+last field trial,7642f14,pointer with three,5,postgres,auto,scan_three,150000,61,VecAgg VecScan,0.829,0.818,1.3,0.819,0.843,0.805,0.829,ascii
+last field trial,7642f14,pointer with three,5,postgres,auto,i2_filter1,150000,61,VecAgg VecScan,0.635,0.633,0.3,0.625,0.646,0.615,0.674,ascii
+last field trial,7642f14,pointer with three,5,postgres,auto,like_general,150000,61,VecAgg VecScan,3.187,3.147,1.3,3.156,3.258,3.126,3.227,ascii
+last field trial,7642f14,pointer with three,5,postgres,auto,like_sparse,150000,61,VecAgg VecScan,1.128,1.13,-0.2,1.111,1.155,1.112,1.146,ascii
+last field,839c3fb,last field with width three,5,postgres,auto,group,150000,61,VecAgg VecScan,4.425,4.281,3.3,4.37,4.501,4.224,4.353,ascii
+last field,839c3fb,last field with width three,5,postgres,auto,scan_text_pair,150000,61,VecAgg VecScan,2.03,1.914,5.7,2.011,2.065,1.888,1.953,ascii
+last field,839c3fb,last field with width three,5,postgres,auto,scan_four,150000,61,VecAgg Seq Scan,4.927,5.006,-1.6,4.91,4.942,4.983,5.024,ascii
+last field,839c3fb,last field with width three,5,postgres,auto,scan_single4,150000,61,VecAgg VecScan,0.415,0.421,-1.4,0.405,0.42,0.412,0.431,ascii
+last field,839c3fb,last field with width three,5,postgres,auto,scan_pair,150000,61,VecAgg VecScan,0.621,0.618,0.5,0.613,0.629,0.611,0.628,ascii
+last field,839c3fb,last field with width three,5,postgres,auto,missing,150000,61,VecAgg VecScan,0.68,0.738,-8.5,0.67,0.685,0.732,0.744,ascii
+last field,839c3fb,last field with width three,5,postgres,auto,nullable_filter,150000,61,VecAgg VecScan,0.974,0.968,0.6,0.949,0.993,0.945,0.994,ascii
+last field,839c3fb,last field with width three,5,postgres,auto,f8_filter64,150000,61,VecAgg VecScan,0.687,0.69,-0.4,0.676,0.697,0.677,0.716,ascii
+last field,839c3fb,last field with width three,5,postgres,auto,scan_three,150000,61,VecAgg VecScan,0.82,0.803,2.1,0.811,0.832,0.793,0.815,ascii
+last field,839c3fb,last field with width three,5,postgres,auto,i2_filter1,150000,61,VecAgg VecScan,0.632,0.629,0.5,0.624,0.642,0.619,0.64,ascii
+last field,839c3fb,last field with width three,5,postgres,auto,like_general,150000,61,VecAgg VecScan,3.216,3.158,1.8,3.18,3.257,3.122,3.202,ascii
+last field,839c3fb,last field with width three,5,postgres,auto,like_sparse,150000,61,VecAgg VecScan,1.137,1.156,-1.7,1.117,1.159,1.137,1.178,ascii
+last field vs baseline,7642f14,last field with width three,5,postgres,auto,group,150000,61,VecAgg VecScan,4.357,4.29,1.5,4.293,4.459,4.242,4.397,ascii
+last field vs baseline,7642f14,last field with width three,5,postgres,auto,scan_text_pair,150000,61,VecAgg VecScan,2.027,1.958,3.4,2.01,2.066,1.935,1.99,ascii
+last field vs baseline,7642f14,last field with width three,5,postgres,auto,scan_four,150000,61,VecAgg Seq Scan,4.732,4.763,-0.7,4.712,4.755,4.753,4.786,ascii
+last field vs baseline,7642f14,last field with width three,5,postgres,auto,scan_single4,150000,61,VecAgg VecScan,0.486,0.421,13.4,0.477,0.496,0.411,0.429,ascii
+last field vs baseline,7642f14,last field with width three,5,postgres,auto,scan_pair,150000,61,VecAgg VecScan,0.631,0.618,2.1,0.622,0.639,0.61,0.627,ascii
+last field vs baseline,7642f14,last field with width three,5,postgres,auto,missing,150000,61,VecAgg VecScan,0.888,0.699,21.3,0.883,0.895,0.693,0.705,ascii
+last field vs baseline,7642f14,last field with width three,5,postgres,auto,nullable_filter,150000,61,VecAgg VecScan,0.959,0.967,-0.8,0.951,0.982,0.943,0.979,ascii
+last field vs baseline,7642f14,last field with width three,5,postgres,auto,f8_filter64,150000,61,VecAgg VecScan,0.684,0.675,1.3,0.673,0.696,0.665,0.684,ascii
+last field vs baseline,7642f14,last field with width three,5,postgres,auto,scan_three,150000,61,VecAgg VecScan,0.82,0.794,3.2,0.81,0.836,0.785,0.806,ascii
+last field vs baseline,7642f14,last field with width three,5,postgres,auto,i2_filter1,150000,61,VecAgg VecScan,0.632,0.622,1.6,0.622,0.645,0.614,0.633,ascii
+last field vs baseline,7642f14,last field with width three,5,postgres,auto,like_general,150000,61,VecAgg VecScan,3.194,3.164,0.9,3.163,3.218,3.132,3.213,ascii
+last field vs baseline,7642f14,last field with width three,5,postgres,auto,like_sparse,150000,61,VecAgg VecScan,1.131,1.153,-1.9,1.114,1.155,1.129,1.173,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,group,50000,111,VecAgg VecScan,1.483,1.505,-1.5,1.464,1.498,1.486,1.514,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,scan_text_pair,50000,111,VecAgg VecScan,0.679,0.703,-3.5,0.669,0.688,0.696,0.713,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,scan_four,50000,111,VecAgg VecScan,0.343,0.34,0.9,0.335,0.35,0.332,0.346,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,scan_single4,50000,111,VecAgg VecScan,0.152,0.173,-13.8,0.146,0.158,0.167,0.178,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,missing,50000,111,VecAgg VecScan,0.249,0.315,-26.5,0.242,0.253,0.309,0.32,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,nullable_filter,50000,111,VecAgg VecScan,0.339,0.342,-0.9,0.326,0.347,0.329,0.349,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,f8_filter64,50000,111,VecAgg VecScan,0.242,0.242,0.0,0.233,0.25,0.233,0.248,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,scan_three,50000,111,VecAgg VecScan,0.282,0.29,-2.8,0.276,0.29,0.282,0.298,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,i2_filter1,50000,111,VecAgg VecScan,0.225,0.225,0.0,0.218,0.231,0.217,0.23,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,point,150000,101,Index Scan,0.002,0.003,-50.0,0.001,0.004,0.001,0.004,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,series_affine,150000,101,VecAgg VecSeries,0.079,0.079,0.0,0.075,0.084,0.075,0.08,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,minmax,150000,101,Result Limit Index Only Scan Limit Index Only Scan,0.009,0.012,-33.3,0.008,0.013,0.008,0.013,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,series_mod4_1,150000,101,VecAgg VecSeries,0.091,0.091,0.0,0.087,0.092,0.087,0.093,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,series_mod8_n64,150000,101,VecAgg VecSeries,0.119,0.119,0.0,0.115,0.121,0.114,0.121,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,series_mod8_n97,150000,101,VecAgg VecSeries,0.191,0.191,0.0,0.186,0.196,0.185,0.193,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,series_mul,150000,101,VecAgg VecSeries,0.078,0.078,0.0,0.074,0.079,0.075,0.08,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,series_add,150000,101,VecAgg VecSeries,0.077,0.078,-1.3,0.074,0.079,0.074,0.08,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,nullable_filter,150000,101,VecAgg VecScan,1.042,1.016,2.5,1.0,1.079,0.997,1.039,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,add4_series,150000,101,VecAgg VecSeries,0.077,0.08,-3.9,0.075,0.081,0.076,0.084,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,sub4_series,150000,101,VecAgg VecSeries,0.078,0.078,0.0,0.074,0.079,0.074,0.08,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,mul4_series,150000,101,VecAgg VecSeries,0.078,0.078,0.0,0.074,0.079,0.074,0.08,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,mul42,150000,101,VecAgg VecScan,0.724,0.731,-1.0,0.714,0.733,0.723,0.743,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,mul48,150000,101,VecAgg VecScan,0.739,0.738,0.1,0.727,0.753,0.728,0.748,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,auto,f8_random,150000,101,VecAgg VecScan,0.802,0.793,1.1,0.79,0.822,0.782,0.804,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,point,150000,101,Index Scan,0.002,0.003,-50.0,0.001,0.003,0.001,0.004,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,series_affine,150000,101,VecAgg VecSeries,0.078,0.079,-1.3,0.075,0.08,0.075,0.081,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,minmax,150000,101,Result Limit Index Only Scan Limit Index Only Scan,0.009,0.012,-33.3,0.008,0.013,0.008,0.013,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,constant_i8,150000,101,VecAgg VecSeries,0.074,0.075,-1.4,0.07,0.076,0.071,0.077,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,constant_min,150000,101,VecAgg VecScan,0.278,0.274,1.4,0.271,0.284,0.267,0.279,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,null_series,150000,101,VecAgg VecSeries,0.07,0.071,-1.4,0.067,0.072,0.067,0.073,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,distinct_text,150000,101,VecAgg VecScan,2.46,2.425,1.4,2.389,2.514,2.382,2.515,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,like_any,150000,101,VecAgg VecScan,2.477,2.461,0.6,2.448,2.506,2.439,2.484,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,series_mod8_n97,150000,101,VecAgg VecSeries,0.191,0.19,0.5,0.186,0.195,0.186,0.195,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,series_div4_128,150000,101,VecAgg VecSeries,0.102,0.101,1.0,0.098,0.104,0.097,0.103,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,series_div4_n97,150000,101,VecAgg VecSeries,0.102,0.101,1.0,0.098,0.104,0.097,0.102,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,series_div8_128,150000,101,VecAgg VecSeries,0.191,0.191,0.0,0.186,0.195,0.186,0.195,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,series_mul,150000,101,VecAgg VecSeries,0.078,0.077,1.3,0.074,0.079,0.074,0.079,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,add4_series,150000,101,VecAgg VecSeries,0.078,0.078,0.0,0.074,0.079,0.074,0.079,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,sub42,150000,101,VecAgg VecScan,0.733,0.742,-1.2,0.726,0.743,0.732,0.752,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,mul42,150000,101,VecAgg VecScan,0.72,0.727,-1.0,0.711,0.729,0.719,0.737,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,f8_sparse,150000,101,VecAgg VecScan,0.722,0.716,0.8,0.713,0.733,0.707,0.729,ascii
+before last field reverse,839c3fb,7642f14,7,arrow,auto,affsparse,150000,101,VecAgg VecScan,0.848,0.85,-0.2,0.84,0.857,0.839,0.863,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,point,50000,101,Index Scan,0.001,0.003,-200.0,0.001,0.003,0.001,0.003,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_affine,50000,101,VecAgg VecSeries,0.033,0.033,0.0,0.029,0.034,0.029,0.034,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,group,50000,101,VecAgg VecScan,1.536,1.508,1.8,1.52,1.552,1.494,1.523,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_down,50000,101,VecAgg VecSeries,0.032,0.035,-9.4,0.031,0.036,0.03,0.036,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,constant_sum,50000,101,VecAgg VecSeries,0.028,0.028,0.0,0.025,0.028,0.025,0.029,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,constant_avg,50000,101,VecAgg VecScan,0.098,0.099,-1.0,0.092,0.102,0.09,0.1,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,constant_i8,50000,101,VecAgg VecSeries,0.031,0.032,-3.2,0.028,0.033,0.028,0.033,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,constant_min,50000,101,VecAgg VecScan,0.1,0.1,0.0,0.094,0.104,0.092,0.102,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,cast_series,50000,101,VecAgg VecSeries,0.042,0.042,0.0,0.038,0.043,0.038,0.043,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,narrow,50000,101,VecAgg VecSeries,0.059,0.059,0.0,0.055,0.061,0.055,0.06,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,null_series,50000,101,VecAgg VecSeries,0.029,0.029,0.0,0.026,0.03,0.026,0.03,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_mod4_n1,50000,101,VecAgg VecSeries,0.034,0.037,-8.8,0.033,0.038,0.033,0.038,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_mod4_128,50000,101,VecAgg VecSeries,0.039,0.04,-2.6,0.035,0.04,0.035,0.04,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_mod4_n64,50000,101,VecAgg VecSeries,0.039,0.04,-2.6,0.035,0.04,0.035,0.04,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_mod4_n97,50000,101,VecAgg VecSeries,0.041,0.041,0.0,0.037,0.041,0.037,0.042,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_mod4_10000,50000,101,VecAgg VecSeries,0.041,0.041,0.0,0.037,0.042,0.037,0.042,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_mod8_128,50000,101,VecAgg VecSeries,0.044,0.047,-6.8,0.043,0.048,0.043,0.049,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_mod8_n64,50000,101,VecAgg VecSeries,0.047,0.048,-2.1,0.043,0.048,0.043,0.049,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_mod8_10000,50000,101,VecAgg VecSeries,0.071,0.071,0.0,0.066,0.072,0.067,0.072,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_div4_1,50000,101,VecAgg VecSeries,0.037,0.038,-2.7,0.033,0.038,0.033,0.039,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_div4_n1,50000,101,VecAgg VecSeries,0.066,0.066,0.0,0.062,0.067,0.062,0.067,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_div4_128,50000,101,VecAgg VecSeries,0.041,0.041,0.0,0.037,0.042,0.036,0.042,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_div4_n64,50000,101,VecAgg VecSeries,0.041,0.041,0.0,0.036,0.042,0.036,0.042,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_div4_n97,50000,101,VecAgg VecSeries,0.041,0.041,0.0,0.036,0.041,0.036,0.042,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_div4_10000,50000,101,VecAgg VecSeries,0.041,0.041,0.0,0.037,0.042,0.036,0.042,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_div8_1,50000,101,VecAgg VecSeries,0.044,0.044,0.0,0.04,0.045,0.04,0.045,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_div8_n1,50000,101,VecAgg VecSeries,0.063,0.064,-1.6,0.059,0.065,0.059,0.065,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_div8_n97,50000,101,VecAgg VecSeries,0.071,0.071,0.0,0.066,0.072,0.067,0.072,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,wide_div128,50000,101,VecAgg VecScan,0.676,0.678,-0.3,0.663,0.693,0.66,0.687,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_div48,50000,101,VecAgg VecSeries,0.069,0.07,-1.4,0.065,0.071,0.065,0.071,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,series_mul2,50000,101,VecAgg VecSeries,0.057,0.058,-1.8,0.053,0.058,0.053,0.059,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,scan_count,50000,101,VecAgg VecScan,0.055,0.055,0.0,0.051,0.057,0.051,0.057,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,add4_series,50000,101,VecAgg VecSeries,0.032,0.032,0.0,0.029,0.033,0.029,0.033,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,sub4_series,50000,101,VecAgg VecSeries,0.032,0.032,0.0,0.028,0.033,0.028,0.033,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,mul48,50000,101,VecAgg VecScan,0.253,0.254,-0.4,0.246,0.26,0.245,0.26,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,mul82,50000,101,VecAgg VecScan,0.248,0.251,-1.2,0.241,0.256,0.242,0.259,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,mul84,50000,101,VecAgg VecScan,0.248,0.25,-0.8,0.24,0.255,0.242,0.256,ascii
+before last field reverse,839c3fb,7642f14,7,postgres,force,parts_anchored,50000,101,VecAgg VecScan,0.857,0.863,-0.7,0.846,0.875,0.844,0.872,ascii
+before last field,839c3fb,7642f14,4,postgres,force,group,1000000,81,VecAgg VecScan,51.042,50.28,1.5,48.727,54.764,48.169,53.556,ascii
+before last field,839c3fb,7642f14,4,postgres,force,scan_count,1000000,81,VecAgg VecScan,1.055,1.043,1.1,1.043,1.063,1.029,1.063,ascii
+before last field,839c3fb,7642f14,4,postgres,force,scan_three,1000000,81,VecAgg VecScan,8.676,8.711,-0.4,8.132,9.907,8.15,9.787,ascii
+before last field,839c3fb,7642f14,4,postgres,force,scan_pair,1000000,81,VecAgg VecScan,7.548,7.566,-0.2,7.085,8.778,7.068,9.065,ascii
+before last field,839c3fb,7642f14,4,postgres,force,scan_four,1000000,81,VecAgg VecScan,9.452,9.479,-0.3,8.839,11.018,8.863,11.004,ascii
+before last field,839c3fb,7642f14,4,postgres,force,missing,1000000,81,VecAgg VecScan,5.074,6.432,-26.8,4.94,5.417,6.25,6.624,ascii
+before last field,839c3fb,7642f14,4,postgres,force,missing_two,1000000,81,VecAgg VecScan,7.345,7.887,-7.4,7.222,7.623,7.759,8.163,ascii
+before last field,839c3fb,7642f14,4,postgres,force,missing_three,1000000,81,VecAgg VecScan,9.188,9.305,-1.3,8.974,9.825,9.164,10.84,ascii
+before last field,839c3fb,7642f14,4,postgres,force,nullable_filter,1000000,81,VecAgg VecScan,8.15,8.152,-0.0,7.745,9.002,7.835,8.691,ascii
+before last field,839c3fb,7642f14,4,postgres,force,f8_filter64,1000000,81,VecAgg VecScan,7.506,7.544,-0.5,7.176,8.575,7.222,8.707,ascii
+before last field,7642f14,839c3fb,4,arrow,auto,missing,150000,201,VecAgg VecScan,0.896,0.684,23.7,0.889,0.903,0.676,0.69,ascii
+before last field,7642f14,839c3fb,4,arrow,auto,missing_two,150000,201,VecAgg VecScan,1.111,1.07,3.7,1.102,1.126,1.057,1.081,ascii
+before last field,7642f14,839c3fb,4,arrow,auto,missing_three,150000,201,VecAgg VecScan,1.345,1.335,0.7,1.338,1.353,1.327,1.343,ascii
+before last field,7642f14,839c3fb,4,arrow,auto,nullable_first,150000,201,VecAgg VecScan,0.755,0.686,9.1,0.745,0.765,0.673,0.7,ascii
+before last field,7642f14,839c3fb,4,arrow,auto,nullable_two,150000,201,VecAgg VecScan,1.052,1.026,2.5,1.038,1.064,1.01,1.04,ascii
+before last field,7642f14,839c3fb,4,arrow,auto,scan_four,150000,201,VecAgg Seq Scan,4.761,4.948,-3.9,4.747,4.823,4.935,4.963,ascii
+before last field,7642f14,839c3fb,4,arrow,auto,scan_three,150000,201,VecAgg VecScan,0.825,0.834,-1.1,0.814,0.837,0.813,0.855,ascii
+before last field,7642f14,839c3fb,4,arrow,auto,i2_filter1,150000,201,VecAgg VecScan,0.637,0.629,1.3,0.628,0.649,0.618,0.642,ascii
+before last field,7642f14,839c3fb,4,arrow,auto,f8_filter64,150000,201,VecAgg VecScan,0.686,0.683,0.4,0.677,0.695,0.673,0.7,ascii
+before last field,7642f14,839c3fb,4,arrow,auto,scan_count,150000,201,VecAgg VecScan,0.144,0.145,-0.7,0.141,0.148,0.141,0.147,ascii
+before last field,7642f14,839c3fb,6,postgres,force,group,50000,301,VecAgg VecScan,1.523,1.548,-1.6,1.499,1.635,1.523,1.71,ascii
+before last field,7642f14,839c3fb,6,postgres,force,scan_count,50000,301,VecAgg VecScan,0.055,0.055,0.0,0.05,0.057,0.051,0.057,ascii
+before last field,7642f14,839c3fb,6,postgres,force,scan_three,50000,301,VecAgg VecScan,0.293,0.296,-1.0,0.285,0.301,0.286,0.306,ascii
+before last field,7642f14,839c3fb,6,postgres,force,scan_pair,50000,301,VecAgg VecScan,0.227,0.223,1.8,0.22,0.233,0.216,0.228,ascii
+before last field,7642f14,839c3fb,6,postgres,force,scan_four,50000,301,VecAgg VecScan,0.343,0.344,-0.3,0.335,0.35,0.335,0.356,ascii
+before last field,7642f14,839c3fb,6,postgres,force,missing,50000,301,VecAgg VecScan,0.318,0.243,23.6,0.311,0.323,0.237,0.249,ascii
+before last field,7642f14,839c3fb,6,postgres,force,missing_two,50000,301,VecAgg VecScan,0.392,0.371,5.4,0.385,0.398,0.363,0.377,ascii
+before last field,7642f14,839c3fb,6,postgres,force,missing_three,50000,301,VecAgg VecScan,0.475,0.464,2.3,0.468,0.483,0.457,0.473,ascii
+before last field,7642f14,839c3fb,6,postgres,force,nullable_filter,50000,301,VecAgg VecScan,0.342,0.339,0.9,0.329,0.35,0.328,0.351,ascii
+before last field,7642f14,839c3fb,6,postgres,force,f8_filter64,50000,301,VecAgg VecScan,0.24,0.241,-0.4,0.232,0.247,0.234,0.25,ascii
+before last field,7642f14,839c3fb,4,postgres,auto,nullable_filter,150000,201,VecAgg VecScan,0.98,0.971,0.9,0.959,0.989,0.952,0.989,ascii
+before last field,7642f14,839c3fb,4,postgres,auto,missing,150000,201,VecAgg VecScan,0.898,0.688,23.4,0.892,0.905,0.682,0.694,ascii
+before last field,7642f14,839c3fb,4,postgres,auto,missing_two,150000,201,VecAgg VecScan,1.108,1.049,5.3,1.102,1.116,1.041,1.055,ascii
+before last field,7642f14,839c3fb,4,postgres,auto,missing_three,150000,201,VecAgg VecScan,1.343,1.312,2.3,1.337,1.349,1.304,1.319,ascii
+before last field,7642f14,839c3fb,4,postgres,auto,nullable_first,150000,201,VecAgg VecScan,0.754,0.682,9.5,0.742,0.766,0.667,0.695,ascii
+before last field,7642f14,839c3fb,4,postgres,auto,nullable_two,150000,201,VecAgg VecScan,1.05,1.023,2.6,1.034,1.066,1.006,1.036,ascii
+before last field,7642f14,839c3fb,4,postgres,auto,scan_four,150000,201,VecAgg Seq Scan,4.75,4.814,-1.3,4.734,4.77,4.805,4.825,ascii
+before last field,7642f14,839c3fb,4,postgres,auto,scan_three,150000,201,VecAgg VecScan,0.827,0.826,0.1,0.817,0.84,0.814,0.837,ascii
+before last field,7642f14,839c3fb,4,postgres,auto,i2_filter1,150000,201,VecAgg VecScan,0.636,0.63,0.9,0.627,0.646,0.62,0.641,ascii
+before last field,7642f14,839c3fb,4,postgres,auto,f8_filter64,150000,201,VecAgg VecScan,0.685,0.685,0.0,0.675,0.695,0.672,0.735,ascii
+before last field,7642f14,839c3fb,4,postgres,auto,scan_count,150000,201,VecAgg VecScan,0.144,0.143,0.7,0.139,0.148,0.139,0.148,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,point,150000,101,Index Scan,0.003,0.004,-33.3,0.002,0.005,0.002,0.005,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,minmax,150000,101,Result Limit Index Only Scan Limit Index Only Scan,0.01,0.012,-20.0,0.008,0.013,0.008,0.014,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,wide,150000,101,VecAgg VecScan,2.699,2.612,3.2,2.628,2.766,2.537,2.653,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,case_text,150000,101,VecAgg VecScan,2.387,2.305,3.4,2.343,2.409,2.258,2.32,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,like_two,150000,101,VecAgg VecScan,2.64,2.556,3.2,2.597,2.664,2.509,2.574,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,like_contains,150000,101,VecAgg VecScan,3.127,3.043,2.7,3.015,3.906,2.92,3.7,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,like_miss,150000,101,VecAgg VecScan,2.929,2.821,3.7,2.83,3.035,2.732,2.932,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,reverse_dense,150000,101,VecAgg VecScan,2.964,2.867,3.3,2.867,3.117,2.773,3.058,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,length,150000,101,VecAgg VecScan,3.048,2.986,2.0,2.955,3.255,2.89,3.197,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,series_mod4_1,150000,101,VecAgg VecSeries,0.092,0.091,1.1,0.087,0.094,0.087,0.093,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,series_mod8_10000,150000,101,VecAgg VecSeries,0.191,0.19,0.5,0.186,0.193,0.185,0.193,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,series_div4_1,150000,101,VecAgg VecSeries,0.092,0.091,1.1,0.087,0.093,0.087,0.092,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,series_div4_n64,150000,101,VecAgg VecSeries,0.102,0.101,1.0,0.097,0.104,0.096,0.102,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,wide_div128,150000,101,VecAgg VecScan,2.103,2.025,3.7,2.054,2.135,1.983,2.061,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,wide_div97,150000,101,VecAgg VecScan,2.101,2.029,3.4,2.056,2.174,1.979,2.089,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,add4_series,150000,101,VecAgg VecSeries,0.078,0.079,-1.3,0.075,0.08,0.074,0.08,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,sparse_eq,150000,101,VecAgg VecScan,1.238,1.214,1.9,1.215,1.258,1.19,1.238,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,sparse_in,150000,101,VecAgg VecScan,1.534,1.495,2.5,1.489,1.598,1.46,1.581,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,sparse_lt,150000,101,VecAgg VecScan,1.457,1.432,1.7,1.417,1.533,1.398,1.507,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,sparse_ne,150000,101,VecAgg VecScan,3.571,3.485,2.4,3.46,3.768,3.388,3.667,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,parts_one,150000,101,VecAgg VecScan,4.131,4.03,2.4,4.013,4.365,3.919,4.206,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,parts_pair,150000,101,Aggregate VecScan,3.461,3.415,1.3,3.372,3.594,3.318,3.536,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,parts_overlap,150000,101,VecAgg VecScan,3.398,3.317,2.4,3.312,3.558,3.224,3.433,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,parts_long,150000,101,Aggregate VecScan,4.164,4.092,1.7,4.039,4.286,3.988,4.246,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,parts_mixed,150000,101,Aggregate VecScan,3.456,3.409,1.4,3.364,3.566,3.316,3.535,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,parts_anchored,150000,101,Aggregate VecScan,2.615,2.565,1.9,2.57,2.687,2.519,2.624,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,parts_partial,150000,101,VecAgg VecScan,3.81,3.711,2.6,3.724,3.987,3.619,3.827,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,f4_filter4,150000,101,VecAgg VecScan,0.653,0.657,-0.6,0.643,0.665,0.648,0.667,ascii
+last field reverse,last field with width three,7642f14,7,postgres,auto,f8_random,150000,101,VecAgg VecScan,0.795,0.781,1.8,0.779,0.808,0.77,0.789,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,point,150000,101,Index Scan,0.002,0.003,-50.0,0.001,0.004,0.001,0.004,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,series_affine,150000,101,VecAgg VecSeries,0.078,0.078,0.0,0.074,0.08,0.075,0.08,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,minmax,150000,101,Result Limit Index Only Scan Limit Index Only Scan,0.009,0.012,-33.3,0.008,0.013,0.008,0.013,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,wide,150000,101,VecAgg VecScan,4.868,4.712,3.2,4.754,5.039,4.595,4.905,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,like_two,150000,101,VecAgg VecScan,4.455,4.332,2.8,4.365,4.648,4.225,4.493,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,reverse_dense,150000,101,VecAgg VecScan,4.516,4.394,2.7,4.419,4.651,4.289,4.534,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,series_mod4_7,150000,101,VecAgg VecSeries,0.104,0.103,1.0,0.1,0.107,0.099,0.106,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,series_mod4_n97,150000,101,VecAgg VecSeries,0.103,0.102,1.0,0.099,0.105,0.098,0.103,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,series_mod4_10000,150000,101,VecAgg VecSeries,0.103,0.102,1.0,0.098,0.104,0.098,0.103,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,series_mod8_1,150000,101,VecAgg VecSeries,0.104,0.103,1.0,0.099,0.106,0.099,0.105,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,series_mod8_n64,150000,101,VecAgg VecSeries,0.119,0.119,0.0,0.115,0.121,0.114,0.121,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,series_mod8_7,150000,101,VecAgg VecSeries,0.191,0.19,0.5,0.186,0.192,0.185,0.193,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,series_div4_128,150000,101,VecAgg VecSeries,0.102,0.101,1.0,0.097,0.103,0.097,0.103,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,series_div4_10000,150000,101,VecAgg VecSeries,0.102,0.101,1.0,0.098,0.104,0.097,0.103,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,series_div8_128,150000,101,VecAgg VecSeries,0.19,0.189,0.5,0.185,0.195,0.184,0.193,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,wide_div128,150000,101,VecAgg VecScan,4.062,3.943,2.9,3.972,4.246,3.835,4.258,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,wide_div97,150000,101,VecAgg VecScan,4.067,3.947,3.0,3.963,4.271,3.841,4.124,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,series_mul,150000,101,VecAgg VecSeries,0.079,0.079,0.0,0.075,0.082,0.075,0.08,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,series_sub,150000,101,VecAgg VecSeries,0.078,0.077,1.3,0.074,0.079,0.073,0.078,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,add4_series,150000,101,VecAgg VecSeries,0.078,0.077,1.3,0.074,0.079,0.073,0.078,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,sparse_eq,150000,101,VecAgg VecScan,1.282,1.24,3.3,1.265,1.303,1.219,1.261,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,sparse_in,150000,101,VecAgg VecScan,1.61,1.575,2.2,1.569,1.649,1.538,1.619,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,sparse_ne,150000,101,VecAgg VecScan,5.15,4.997,3.0,5.035,5.27,4.892,5.219,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,parts_one,150000,101,VecAgg VecScan,5.767,5.62,2.5,5.649,5.974,5.506,5.868,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,parts_overlap,150000,101,VecAgg VecScan,5.046,4.896,3.0,4.948,5.197,4.807,5.096,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,parts_partial,150000,101,VecAgg VecScan,5.425,5.327,1.8,5.334,5.526,5.229,5.41,ascii
+last field reverse,last field with width three,7642f14,7,arrow,auto,f8_random,150000,101,VecAgg VecScan,0.791,0.779,1.5,0.779,0.804,0.767,0.787,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,point,50000,101,Index Scan,0.002,0.003,-50.0,0.001,0.003,0.001,0.003,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_affine,50000,101,VecAgg VecSeries,0.033,0.032,3.0,0.029,0.033,0.029,0.033,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,divide,50000,101,VecAgg VecScan,0.381,0.388,-1.8,0.369,0.391,0.374,0.397,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_i8,50000,101,VecAgg VecSeries,0.034,0.035,-2.9,0.03,0.036,0.031,0.036,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_down,50000,101,VecAgg VecSeries,0.034,0.034,0.0,0.03,0.035,0.03,0.035,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,wide,50000,101,VecAgg VecScan,0.875,0.846,3.3,0.856,0.888,0.827,0.853,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,fallback,50000,101,VecAgg VecScan,0.508,0.533,-4.9,0.499,0.52,0.489,0.542,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,constant_sum,50000,101,VecAgg VecSeries,0.028,0.028,0.0,0.025,0.029,0.025,0.029,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,constant_avg,50000,101,VecAgg VecScan,0.095,0.097,-2.1,0.09,0.1,0.09,0.099,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,constant_i8,50000,101,VecAgg VecSeries,0.028,0.032,-14.3,0.027,0.033,0.027,0.033,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,constant_min,50000,101,VecAgg VecScan,0.098,0.1,-2.0,0.092,0.102,0.092,0.102,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,cast_series,50000,101,VecAgg VecSeries,0.042,0.042,0.0,0.038,0.043,0.038,0.043,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,narrow,50000,101,VecAgg VecSeries,0.059,0.059,0.0,0.055,0.06,0.055,0.06,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,case_text,50000,101,VecAgg VecScan,0.789,0.767,2.8,0.771,0.799,0.752,0.779,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,like_two,50000,101,VecAgg VecScan,0.872,0.845,3.1,0.857,0.884,0.825,0.853,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,like_many,50000,101,VecAgg VecScan,1.11,1.082,2.5,1.093,1.124,1.064,1.097,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,like_short,50000,101,VecAgg VecScan,0.705,0.711,-0.9,0.692,0.715,0.7,0.718,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,like_any,50000,101,VecAgg VecScan,0.697,0.705,-1.1,0.685,0.706,0.692,0.713,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,like_contains,50000,101,VecAgg VecScan,0.992,0.958,3.4,0.975,0.998,0.941,0.965,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,like_prefix,50000,101,VecAgg VecScan,0.722,0.727,-0.7,0.71,0.733,0.716,0.734,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,like_sparse,50000,101,VecAgg VecScan,0.409,0.399,2.4,0.395,0.418,0.388,0.411,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,like_miss,50000,101,VecAgg VecScan,0.925,0.892,3.6,0.906,0.941,0.875,0.905,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,reverse_dense,50000,101,VecAgg VecScan,0.943,0.912,3.3,0.925,0.95,0.896,0.922,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,reverse_short,50000,101,VecAgg VecScan,0.705,0.698,1.0,0.692,0.72,0.687,0.707,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,length,50000,101,VecAgg VecScan,0.968,0.94,2.9,0.954,0.981,0.926,0.952,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_mod4_n1,50000,101,VecAgg VecSeries,0.038,0.037,2.6,0.034,0.039,0.033,0.039,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_mod4_128,50000,101,VecAgg VecSeries,0.036,0.04,-11.1,0.035,0.041,0.035,0.04,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_mod4_7,50000,101,VecAgg VecSeries,0.041,0.04,2.4,0.037,0.042,0.036,0.041,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_mod4_n97,50000,101,VecAgg VecSeries,0.041,0.041,0.0,0.037,0.042,0.036,0.042,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_mod4_10000,50000,101,VecAgg VecSeries,0.041,0.041,0.0,0.037,0.042,0.036,0.042,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_mod8_1,50000,101,VecAgg VecSeries,0.042,0.042,0.0,0.038,0.044,0.038,0.043,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_mod8_n64,50000,101,VecAgg VecSeries,0.048,0.048,0.0,0.043,0.049,0.043,0.048,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,wide_mod97,50000,101,VecAgg VecScan,0.377,0.375,0.5,0.365,0.389,0.364,0.384,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_div4_1,50000,101,VecAgg VecSeries,0.038,0.038,0.0,0.034,0.039,0.033,0.039,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_div4_n1,50000,101,VecAgg VecSeries,0.066,0.066,0.0,0.062,0.067,0.062,0.067,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_div4_128,50000,101,VecAgg VecSeries,0.041,0.041,0.0,0.037,0.042,0.036,0.041,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_div4_n64,50000,101,VecAgg VecSeries,0.041,0.041,0.0,0.037,0.042,0.036,0.041,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_div4_7,50000,101,VecAgg VecSeries,0.041,0.04,2.4,0.037,0.042,0.036,0.041,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_div4_n97,50000,101,VecAgg VecSeries,0.041,0.04,2.4,0.036,0.042,0.036,0.041,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_div4_10000,50000,101,VecAgg VecSeries,0.041,0.04,2.4,0.037,0.042,0.036,0.041,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_div8_n1,50000,101,VecAgg VecSeries,0.063,0.064,-1.6,0.059,0.065,0.059,0.065,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,wide_div128,50000,101,VecAgg VecScan,0.696,0.673,3.3,0.675,0.707,0.655,0.679,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,wide_div97,50000,101,VecAgg VecScan,0.698,0.674,3.4,0.681,0.707,0.658,0.682,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_div48,50000,101,VecAgg VecSeries,0.07,0.07,0.0,0.065,0.071,0.065,0.072,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_mul,50000,101,VecAgg VecSeries,0.032,0.032,0.0,0.029,0.033,0.028,0.033,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_add,50000,101,VecAgg VecSeries,0.032,0.032,0.0,0.029,0.033,0.028,0.032,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_sub,50000,101,VecAgg VecSeries,0.032,0.032,0.0,0.028,0.033,0.028,0.032,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,series_mul2,50000,101,VecAgg VecSeries,0.057,0.058,-1.8,0.053,0.059,0.053,0.059,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,add8_series,50000,101,VecAgg VecSeries,0.052,0.052,0.0,0.047,0.053,0.047,0.053,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,sub4_series,50000,101,VecAgg VecSeries,0.032,0.032,0.0,0.029,0.033,0.028,0.033,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,sub8_series,50000,101,VecAgg VecSeries,0.053,0.053,0.0,0.048,0.056,0.048,0.055,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,sub48,50000,101,VecAgg VecScan,0.247,0.247,0.0,0.236,0.256,0.237,0.253,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,mul4_series,50000,101,VecAgg VecSeries,0.035,0.034,2.9,0.029,0.036,0.03,0.035,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,mul8_series,50000,101,VecAgg VecSeries,0.058,0.057,1.7,0.051,0.059,0.052,0.058,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,sparse_eq,50000,101,VecAgg VecScan,0.425,0.412,3.1,0.415,0.431,0.402,0.417,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,sparse_in,50000,101,VecAgg VecScan,0.505,0.497,1.6,0.489,0.515,0.484,0.506,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,sparse_lt,50000,101,VecAgg VecScan,0.488,0.474,2.9,0.473,0.495,0.46,0.482,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,sparse_ne,50000,101,VecAgg VecScan,1.151,1.115,3.1,1.131,1.17,1.1,1.13,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,sparse_two,50000,101,VecAgg VecScan,0.619,0.61,1.5,0.602,0.629,0.596,0.618,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,parts_one,50000,101,VecAgg VecScan,1.323,1.288,2.6,1.306,1.337,1.267,1.299,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,parts_pair,50000,101,VecAgg VecScan,1.108,1.08,2.5,1.088,1.125,1.059,1.09,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,parts_overlap,50000,101,VecAgg VecScan,1.092,1.06,2.9,1.071,1.103,1.042,1.07,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,parts_nohit,50000,101,VecAgg VecScan,1.022,0.991,3.0,1.002,1.033,0.974,0.999,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,parts_long,50000,101,VecAgg VecScan,1.356,1.34,1.2,1.343,1.387,1.314,1.354,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,parts_mixed,50000,101,VecAgg VecScan,1.133,1.106,2.4,1.112,1.15,1.084,1.117,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,parts_anchored,50000,101,VecAgg VecScan,0.877,0.851,3.0,0.858,0.889,0.832,0.859,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,parts_partial,50000,101,VecAgg VecScan,1.226,1.195,2.5,1.211,1.245,1.175,1.205,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,i2_filter16,50000,101,VecAgg VecScan,0.228,0.23,-0.9,0.22,0.238,0.221,0.235,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,i2_filter64,50000,101,VecAgg VecScan,0.226,0.228,-0.9,0.218,0.233,0.22,0.234,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,i4_filter8,50000,101,VecAgg VecScan,0.225,0.227,-0.9,0.217,0.232,0.22,0.232,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,i4_filter64,50000,101,VecAgg VecScan,0.226,0.228,-0.9,0.218,0.232,0.222,0.235,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,f4_filter64,50000,101,VecAgg VecScan,0.253,0.254,-0.4,0.245,0.258,0.246,0.26,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,f8_avg_sparse,50000,101,VecAgg VecScan,0.225,0.224,0.4,0.216,0.233,0.215,0.23,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,f8_filter1,50000,101,VecAgg VecScan,0.223,0.222,0.4,0.214,0.23,0.213,0.227,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,f8_filter4,50000,101,VecAgg VecScan,0.221,0.222,-0.5,0.212,0.229,0.215,0.228,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,f8_filter48,50000,101,VecAgg VecScan,0.235,0.234,0.4,0.226,0.244,0.227,0.241,ascii
+last field reverse,last field with width three,7642f14,7,postgres,force,f8_filter60,50000,101,VecAgg VecScan,0.239,0.24,-0.4,0.231,0.247,0.231,0.246,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,group,150000,61,VecAgg VecScan,4.428,4.426,0.0,4.36,4.671,4.363,4.57,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,wide,150000,61,VecAgg VecScan,2.594,2.637,-1.7,2.491,2.799,2.521,2.803,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,like_two,150000,61,VecAgg VecScan,2.584,2.616,-1.2,2.516,2.894,2.519,2.81,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,sparse_eq,150000,61,VecAgg VecScan,1.179,1.178,0.1,1.157,1.213,1.149,1.209,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,scan_text_pair,150000,61,VecAgg VecScan,2.033,2.05,-0.8,2.014,2.07,2.01,2.071,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,scan_four,150000,61,VecAgg Seq Scan,4.751,4.758,-0.1,4.736,4.795,4.744,4.783,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,scan_single4,150000,61,VecAgg VecScan,0.419,0.422,-0.7,0.408,0.434,0.411,0.432,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,scan_pair,150000,61,VecAgg VecScan,0.612,0.627,-2.5,0.606,0.619,0.615,0.649,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,missing,150000,61,VecAgg VecScan,0.901,0.685,24.0,0.895,0.911,0.678,0.695,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,nullable_filter,150000,61,VecAgg VecScan,0.961,0.973,-1.2,0.943,0.981,0.951,0.992,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,f8_filter64,150000,61,VecAgg VecScan,0.677,0.688,-1.6,0.667,0.686,0.676,0.697,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,scan_three,150000,61,VecAgg VecScan,0.82,0.824,-0.5,0.812,0.83,0.815,0.839,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,i2_filter1,150000,61,VecAgg VecScan,0.625,0.626,-0.2,0.614,0.634,0.617,0.64,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,like_general,150000,61,VecAgg VecScan,3.322,3.369,-1.4,3.237,3.797,3.235,3.675,ascii
+missing without count change,9f67a75,f8a571f,5,postgres,auto,like_sparse,150000,61,VecAgg VecScan,1.165,1.16,0.4,1.138,1.217,1.141,1.205,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,group,150000,61,VecAgg VecScan,4.552,4.534,0.4,4.383,5.131,4.353,5.027,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,wide,150000,61,VecAgg VecScan,2.615,2.626,-0.4,2.509,3.518,2.523,3.96,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,like_two,150000,61,VecAgg VecScan,2.56,2.58,-0.8,2.48,2.708,2.502,2.855,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,sparse_eq,150000,61,VecAgg VecScan,1.194,1.183,0.9,1.159,1.335,1.153,1.339,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,scan_text_pair,150000,61,VecAgg VecScan,2.066,2.058,0.4,2.025,2.087,2.009,2.091,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,scan_four,150000,61,VecAgg Seq Scan,4.842,4.762,1.7,4.752,4.891,4.744,4.815,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,scan_single4,150000,61,VecAgg VecScan,0.494,0.425,14.0,0.486,0.502,0.418,0.432,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,scan_pair,150000,61,VecAgg VecScan,0.633,0.623,1.6,0.624,0.646,0.614,0.644,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,missing,150000,61,VecAgg VecScan,0.898,0.69,23.2,0.893,0.908,0.683,0.695,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,nullable_filter,150000,61,VecAgg VecScan,0.976,0.986,-1.0,0.961,0.992,0.961,1.022,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,f8_filter64,150000,61,VecAgg VecScan,0.682,0.682,0.0,0.672,0.696,0.672,0.694,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,scan_three,150000,61,VecAgg VecScan,0.823,0.822,0.1,0.811,0.838,0.811,0.84,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,i2_filter1,150000,61,VecAgg VecScan,0.633,0.623,1.6,0.622,0.646,0.613,0.635,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,like_general,150000,61,VecAgg VecScan,3.251,3.265,-0.4,3.202,3.734,3.218,3.747,ascii
+combined selection,7642f14,f8a571f,5,postgres,auto,like_sparse,150000,61,VecAgg VecScan,1.166,1.168,-0.2,1.13,1.724,1.135,1.637,ascii
+combined selection reverse,f8a571f,7642f14,7,postgres,force,group,50000,111,VecAgg VecScan,1.534,1.53,0.3,1.504,1.656,1.507,1.664,ascii
+combined selection reverse,f8a571f,7642f14,7,postgres,force,wide,50000,111,VecAgg VecScan,0.868,0.865,0.3,0.849,0.936,0.844,0.926,ascii
+combined selection reverse,f8a571f,7642f14,7,postgres,force,like_two,50000,111,VecAgg VecScan,0.865,0.862,0.3,0.841,0.932,0.842,0.915,ascii
+combined selection reverse,f8a571f,7642f14,7,postgres,force,sparse_eq,50000,111,VecAgg VecScan,0.416,0.416,0.0,0.403,0.431,0.401,0.429,ascii
+combined selection reverse,f8a571f,7642f14,7,postgres,force,scan_text_pair,50000,111,VecAgg VecScan,0.71,0.709,0.1,0.698,0.723,0.698,0.72,ascii
+combined selection reverse,f8a571f,7642f14,7,postgres,force,scan_four,50000,111,VecAgg VecScan,0.345,0.344,0.3,0.336,0.353,0.338,0.353,ascii
+combined selection reverse,f8a571f,7642f14,7,postgres,force,scan_single4,50000,111,VecAgg VecScan,0.152,0.174,-14.5,0.146,0.157,0.168,0.18,ascii
+combined selection reverse,f8a571f,7642f14,7,postgres,force,missing,50000,111,VecAgg VecScan,0.245,0.316,-29.0,0.239,0.25,0.31,0.321,ascii
+combined selection reverse,f8a571f,7642f14,7,postgres,force,nullable_filter,50000,111,VecAgg VecScan,0.343,0.343,0.0,0.329,0.358,0.331,0.353,ascii
+combined selection reverse,f8a571f,7642f14,7,postgres,force,f8_filter64,50000,111,VecAgg VecScan,0.243,0.243,0.0,0.237,0.255,0.234,0.25,ascii
+combined selection reverse,f8a571f,7642f14,7,postgres,force,scan_three,50000,111,VecAgg VecScan,0.291,0.294,-1.0,0.283,0.299,0.286,0.299,ascii
+combined selection reverse,f8a571f,7642f14,7,postgres,force,i2_filter1,50000,111,VecAgg VecScan,0.224,0.226,-0.9,0.217,0.231,0.216,0.234,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,group,150000,101,VecAgg VecScan,4.463,4.449,0.3,4.362,4.67,4.354,4.674,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,wide,150000,101,VecAgg VecScan,2.603,2.603,0.0,2.501,2.96,2.513,2.939,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,like_two,150000,101,VecAgg VecScan,2.534,2.532,0.1,2.472,2.571,2.478,2.592,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,sparse_eq,150000,101,VecAgg VecScan,1.172,1.181,-0.8,1.151,1.223,1.155,1.223,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,scan_text_pair,150000,101,VecAgg VecScan,2.05,2.044,0.3,2.021,2.088,2.02,2.085,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,scan_four,150000,101,VecAgg Seq Scan,4.755,4.799,-0.9,4.738,4.791,4.776,4.844,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,scan_single4,150000,101,VecAgg VecScan,0.494,0.422,14.6,0.486,0.502,0.411,0.43,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,scan_pair,150000,101,VecAgg VecScan,0.645,0.628,2.6,0.636,0.654,0.618,0.637,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,missing,150000,101,VecAgg VecScan,0.919,0.926,-0.8,0.904,0.96,0.91,0.968,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,nullable_filter,150000,101,VecAgg VecScan,0.994,0.987,0.7,0.97,1.034,0.956,1.015,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,f8_filter64,150000,101,VecAgg VecScan,0.686,0.682,0.6,0.676,0.701,0.67,0.692,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,scan_three,150000,101,VecAgg VecScan,0.824,0.822,0.2,0.814,0.842,0.813,0.835,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,i2_filter1,150000,101,VecAgg VecScan,0.627,0.621,1.0,0.619,0.638,0.613,0.63,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,like_general,150000,101,VecAgg VecScan,3.233,3.25,-0.5,3.194,3.284,3.215,3.299,ascii
+before missing value,7642f14,9f67a75,5,postgres,auto,like_sparse,150000,101,VecAgg VecScan,1.147,1.159,-1.0,1.127,1.173,1.136,1.193,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,point,150000,101,Index Scan,0.002,0.003,-50.0,0.001,0.004,0.001,0.003,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,series_affine,150000,101,VecAgg VecSeries,0.078,0.079,-1.3,0.075,0.08,0.075,0.08,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,filter_agg,150000,101,VecAgg VecScan,0.988,0.986,0.2,0.969,1.01,0.967,1.006,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,minmax,150000,101,Result Limit Index Only Scan Limit Index Only Scan,0.009,0.012,-33.3,0.008,0.013,0.008,0.013,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,constant_avg,150000,101,VecAgg VecScan,0.266,0.265,0.4,0.259,0.273,0.259,0.272,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,constant_i8,150000,101,VecAgg VecSeries,0.075,0.074,1.3,0.071,0.077,0.07,0.076,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,like_sparse,150000,101,VecAgg VecScan,1.201,1.201,0.0,1.177,1.242,1.179,1.216,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,length_short,150000,101,VecAgg VecScan,2.294,2.293,0.0,2.26,2.381,2.263,2.362,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,series_mod4_7,150000,101,VecAgg VecSeries,0.103,0.103,0.0,0.099,0.106,0.099,0.106,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,series_mod8_128,150000,101,VecAgg VecSeries,0.119,0.119,0.0,0.115,0.121,0.114,0.12,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,wide_mod97,150000,101,VecAgg VecScan,1.134,1.128,0.5,1.111,1.16,1.106,1.148,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,series_div4_n64,150000,101,VecAgg VecSeries,0.103,0.102,1.0,0.098,0.105,0.097,0.104,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,series_div4_10000,150000,101,VecAgg VecSeries,0.103,0.101,1.9,0.098,0.104,0.097,0.103,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,series_div8_128,150000,101,VecAgg VecSeries,0.192,0.191,0.5,0.187,0.195,0.186,0.193,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,wide_div128,150000,101,VecAgg VecScan,2.039,2.055,-0.8,2.013,2.082,2.023,2.088,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,wide_div97,150000,101,VecAgg VecScan,2.04,2.057,-0.8,2.009,2.07,2.021,2.08,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,sparse_mod,150000,101,VecAgg VecScan,1.224,1.216,0.7,1.201,1.242,1.199,1.23,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,parts_one,150000,101,VecAgg VecScan,4.04,4.05,-0.2,3.938,4.114,3.948,4.112,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,parts_pair,150000,101,Aggregate VecScan,3.436,3.426,0.3,3.352,3.487,3.332,3.475,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,parts_nohit,150000,101,Aggregate VecScan,3.114,3.097,0.5,3.029,3.22,2.996,3.201,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,parts_partial,150000,101,VecAgg VecScan,3.785,3.71,2.0,3.705,3.839,3.636,3.77,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,i2_sparse,150000,101,VecAgg VecScan,0.726,0.733,-1.0,0.715,0.745,0.718,0.748,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,auto,f8_filter63,150000,101,VecAgg VecScan,0.705,0.698,1.0,0.688,0.745,0.689,0.709,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,point,150000,101,Index Scan,0.002,0.003,-50.0,0.001,0.004,0.001,0.004,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,series_affine,150000,101,VecAgg VecSeries,0.078,0.078,0.0,0.074,0.08,0.074,0.08,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,minmax,150000,101,Result Limit Index Only Scan Limit Index Only Scan,0.009,0.012,-33.3,0.008,0.012,0.008,0.013,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,cast_series,150000,101,VecAgg VecSeries,0.106,0.105,0.9,0.101,0.108,0.101,0.107,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,reverse_short,150000,101,VecAgg VecScan,2.458,2.453,0.2,2.417,2.567,2.412,2.519,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,series_mod4_7,150000,101,VecAgg VecSeries,0.104,0.103,1.0,0.099,0.106,0.099,0.108,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,series_mod8_128,150000,101,VecAgg VecSeries,0.119,0.118,0.8,0.115,0.121,0.114,0.121,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,series_mod8_n64,150000,101,VecAgg VecSeries,0.119,0.118,0.8,0.115,0.123,0.114,0.122,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,series_mod8_n97,150000,101,VecAgg VecSeries,0.191,0.19,0.5,0.186,0.193,0.185,0.195,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,wide_mod128,150000,101,VecAgg VecScan,1.12,1.12,0.0,1.099,1.142,1.098,1.144,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,series_div4_128,150000,101,VecAgg VecSeries,0.103,0.102,1.0,0.098,0.105,0.097,0.104,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,series_div4_n64,150000,101,VecAgg VecSeries,0.102,0.101,1.0,0.098,0.103,0.097,0.103,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,series_div4_7,150000,101,VecAgg VecSeries,0.102,0.102,0.0,0.098,0.104,0.097,0.103,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,mul,150000,101,VecAgg VecScan,0.948,0.963,-1.6,0.933,0.972,0.945,0.991,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,series_mul,150000,101,VecAgg VecSeries,0.078,0.078,0.0,0.074,0.08,0.074,0.082,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,series_add,150000,101,VecAgg VecSeries,0.077,0.078,-1.3,0.073,0.078,0.074,0.079,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,add4_series,150000,101,VecAgg VecSeries,0.077,0.078,-1.3,0.073,0.079,0.074,0.079,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,sub4_series,150000,101,VecAgg VecSeries,0.077,0.078,-1.3,0.073,0.078,0.074,0.079,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,mul4_series,150000,101,VecAgg VecSeries,0.077,0.078,-1.3,0.073,0.079,0.074,0.079,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,mul42,150000,101,VecAgg VecScan,0.716,0.724,-1.1,0.704,0.727,0.714,0.734,ascii
+missing without count change reverse,f8a571f,7642f14,7,arrow,auto,sparse_mod,150000,101,VecAgg VecScan,1.244,1.244,0.0,1.222,1.275,1.226,1.26,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,point,50000,101,Index Scan,0.002,0.003,-50.0,0.001,0.003,0.001,0.003,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_affine,50000,101,VecAgg VecSeries,0.03,0.033,-10.0,0.029,0.034,0.029,0.034,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_i8,50000,101,VecAgg VecSeries,0.035,0.035,0.0,0.031,0.036,0.03,0.036,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_down,50000,101,VecAgg VecSeries,0.034,0.034,0.0,0.03,0.035,0.03,0.035,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,constant_avg,50000,101,VecAgg VecScan,0.096,0.098,-2.1,0.091,0.101,0.09,0.1,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,constant_i8,50000,101,VecAgg VecSeries,0.029,0.032,-10.3,0.028,0.033,0.027,0.033,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,constant_min,50000,101,VecAgg VecScan,0.098,0.1,-2.0,0.093,0.102,0.092,0.102,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,narrow,50000,101,VecAgg VecSeries,0.059,0.059,0.0,0.055,0.061,0.055,0.06,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,null_series,50000,101,VecAgg VecSeries,0.029,0.029,0.0,0.025,0.03,0.025,0.03,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,like_many,50000,101,VecAgg VecScan,1.097,1.077,1.8,1.077,1.111,1.061,1.096,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,length_short,50000,101,VecAgg VecScan,0.762,0.751,1.4,0.751,0.77,0.739,0.762,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_mod4_1,50000,101,VecAgg VecSeries,0.038,0.037,2.6,0.034,0.039,0.033,0.039,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_mod4_128,50000,101,VecAgg VecSeries,0.036,0.039,-8.3,0.035,0.04,0.035,0.04,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_mod4_n64,50000,101,VecAgg VecSeries,0.039,0.038,2.6,0.035,0.04,0.035,0.04,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_mod4_7,50000,101,VecAgg VecSeries,0.037,0.04,-8.1,0.037,0.042,0.036,0.041,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_mod4_n97,50000,101,VecAgg VecSeries,0.037,0.04,-8.1,0.037,0.042,0.036,0.041,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_mod4_10000,50000,101,VecAgg VecSeries,0.041,0.04,2.4,0.037,0.042,0.036,0.041,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_mod8_1,50000,101,VecAgg VecSeries,0.042,0.042,0.0,0.037,0.043,0.037,0.043,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_mod8_n1,50000,101,VecAgg VecSeries,0.042,0.042,0.0,0.037,0.043,0.037,0.043,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_mod8_n64,50000,101,VecAgg VecSeries,0.047,0.047,0.0,0.043,0.048,0.042,0.048,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_mod8_10000,50000,101,VecAgg VecSeries,0.071,0.071,0.0,0.066,0.073,0.066,0.072,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_div4_1,50000,101,VecAgg VecSeries,0.037,0.037,0.0,0.033,0.038,0.033,0.038,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_div4_n1,50000,101,VecAgg VecSeries,0.066,0.066,0.0,0.061,0.067,0.061,0.067,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_div4_128,50000,101,VecAgg VecSeries,0.041,0.04,2.4,0.036,0.042,0.036,0.041,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_div4_n64,50000,101,VecAgg VecSeries,0.037,0.04,-8.1,0.036,0.045,0.036,0.041,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_div4_7,50000,101,VecAgg VecSeries,0.041,0.04,2.4,0.036,0.042,0.036,0.041,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_div4_n97,50000,101,VecAgg VecSeries,0.037,0.04,-8.1,0.036,0.042,0.036,0.041,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_div4_10000,50000,101,VecAgg VecSeries,0.038,0.04,-5.3,0.036,0.042,0.036,0.041,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_div8_n1,50000,101,VecAgg VecSeries,0.063,0.063,0.0,0.059,0.065,0.059,0.064,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_div8_128,50000,101,VecAgg VecSeries,0.071,0.071,0.0,0.066,0.072,0.066,0.072,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_div8_n64,50000,101,VecAgg VecSeries,0.071,0.071,0.0,0.066,0.072,0.066,0.072,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_mul,50000,101,VecAgg VecSeries,0.031,0.032,-3.2,0.028,0.033,0.028,0.033,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_sub,50000,101,VecAgg VecSeries,0.032,0.032,0.0,0.028,0.033,0.028,0.032,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,series_mul2,50000,101,VecAgg VecSeries,0.057,0.057,0.0,0.053,0.058,0.052,0.058,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,nullable_last,50000,101,VecAgg VecScan,0.577,0.554,4.0,0.57,0.584,0.547,0.562,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,missing_three,50000,101,VecAgg VecScan,0.466,0.468,-0.4,0.461,0.473,0.462,0.474,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,add4_series,50000,101,VecAgg VecSeries,0.033,0.033,0.0,0.029,0.034,0.029,0.034,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,add8_series,50000,101,VecAgg VecSeries,0.051,0.051,0.0,0.047,0.053,0.047,0.052,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,sub4_series,50000,101,VecAgg VecSeries,0.029,0.032,-10.3,0.029,0.033,0.028,0.033,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,mul4_series,50000,101,VecAgg VecSeries,0.032,0.032,0.0,0.028,0.033,0.028,0.033,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,mul8_series,50000,101,VecAgg VecSeries,0.055,0.054,1.8,0.05,0.056,0.05,0.055,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,mul42,50000,101,VecAgg VecScan,0.246,0.248,-0.8,0.238,0.253,0.241,0.253,ascii
+missing without count change reverse,f8a571f,7642f14,7,postgres,force,i2_group,50000,101,VecAgg VecScan,0.449,0.452,-0.7,0.439,0.464,0.441,0.463,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,like_many,1000000,51,VecAgg VecScan,44.94,44.007,2.1,39.921,49.413,40.306,48.483,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,series_mod4_1,1000000,51,VecAgg VecSeries,0.548,0.545,0.5,0.543,0.554,0.539,0.55,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,series_mod4_n64,1000000,51,VecAgg VecSeries,0.591,0.586,0.8,0.585,0.598,0.58,0.593,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,series_mod4_10000,1000000,51,VecAgg VecSeries,0.62,0.618,0.3,0.616,0.627,0.61,0.622,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,series_div4_128,1000000,51,VecAgg VecSeries,0.612,0.609,0.5,0.606,0.619,0.602,0.614,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,series_div4_7,1000000,51,VecAgg VecSeries,0.613,0.606,1.1,0.606,0.62,0.599,0.611,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,nullable_last,1000000,51,VecAgg VecScan,12.182,12.377,-1.6,11.815,12.724,11.938,13.051,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,mul8_series,1000000,51,VecAgg VecSeries,0.874,0.865,1.0,0.86,0.885,0.854,0.876,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,group,1000000,51,VecAgg VecScan,49.801,49.226,1.2,47.755,52.972,46.529,52.952,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,scan_count,1000000,51,VecAgg VecScan,1.026,1.031,-0.5,1.016,1.04,1.015,1.042,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,scan_three,1000000,51,VecAgg VecScan,8.76,8.697,0.7,8.225,9.74,8.139,9.591,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,scan_pair,1000000,51,VecAgg VecScan,7.659,7.683,-0.3,7.173,9.504,7.075,9.506,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,scan_four,1000000,51,VecAgg VecScan,9.263,9.225,0.4,8.828,10.587,8.759,10.521,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,missing,1000000,51,VecAgg VecScan,5.098,6.564,-28.8,4.92,5.489,6.397,6.823,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,missing_two,1000000,51,VecAgg VecScan,7.547,7.763,-2.9,7.413,7.789,7.596,8.099,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,missing_three,1000000,51,VecAgg VecScan,9.277,9.294,-0.2,9.151,9.736,9.111,9.797,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,nullable_filter,1000000,51,VecAgg VecScan,8.022,8.166,-1.8,7.67,8.56,7.894,8.725,ascii
+missing without count change follow-up,f8a571f,7642f14,4,postgres,force,f8_filter64,1000000,51,VecAgg VecScan,7.588,7.642,-0.7,7.068,9.746,7.168,8.923,ascii
+missing without count change follow-up,7642f14,f8a571f,4,arrow,auto,group,150000,101,VecAgg VecScan,5.24,5.241,-0.0,5.187,5.295,5.187,5.313,ascii
+missing without count change follow-up,7642f14,f8a571f,4,arrow,auto,like_sparse,150000,101,VecAgg VecScan,1.159,1.16,-0.1,1.134,1.19,1.136,1.191,ascii
+missing without count change follow-up,7642f14,f8a571f,4,arrow,auto,scan_text_pair,150000,101,VecAgg VecScan,2.38,2.385,-0.2,2.317,2.395,2.316,2.403,ascii
+missing without count change follow-up,7642f14,f8a571f,4,arrow,auto,scan_four,150000,101,VecAgg Seq Scan,4.724,4.881,-3.3,4.713,4.743,4.865,4.895,ascii
+missing without count change follow-up,7642f14,f8a571f,4,arrow,auto,scan_three,150000,101,VecAgg VecScan,0.822,0.825,-0.4,0.812,0.834,0.812,0.844,ascii
+missing without count change follow-up,7642f14,f8a571f,4,arrow,auto,i2_filter1,150000,101,VecAgg VecScan,0.631,0.621,1.6,0.62,0.644,0.612,0.631,ascii
+missing without count change follow-up,7642f14,f8a571f,4,arrow,auto,f8_filter64,150000,101,VecAgg VecScan,0.694,0.694,0.0,0.685,0.704,0.682,0.815,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,like_many,50000,151,VecAgg VecScan,1.083,1.08,0.3,1.065,1.099,1.064,1.096,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,series_mod4_1,50000,151,VecAgg VecSeries,0.037,0.037,0.0,0.033,0.038,0.033,0.039,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,series_mod4_n64,50000,151,VecAgg VecSeries,0.039,0.039,0.0,0.035,0.04,0.035,0.04,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,series_mod4_10000,50000,151,VecAgg VecSeries,0.037,0.041,-10.8,0.036,0.041,0.036,0.041,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,series_div4_128,50000,151,VecAgg VecSeries,0.039,0.041,-5.1,0.036,0.041,0.036,0.042,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,series_div4_7,50000,151,VecAgg VecSeries,0.04,0.04,0.0,0.036,0.041,0.036,0.041,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,nullable_last,50000,151,VecAgg VecScan,0.555,0.557,-0.4,0.548,0.562,0.55,0.565,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,mul8_series,50000,151,VecAgg VecSeries,0.054,0.055,-1.9,0.05,0.055,0.05,0.056,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,group,50000,151,VecAgg VecScan,1.498,1.492,0.4,1.478,1.516,1.473,1.507,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,scan_count,50000,151,VecAgg VecScan,0.055,0.054,1.8,0.05,0.056,0.05,0.056,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,scan_three,50000,151,VecAgg VecScan,0.291,0.292,-0.3,0.283,0.296,0.283,0.299,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,scan_pair,50000,151,VecAgg VecScan,0.225,0.22,2.2,0.218,0.23,0.213,0.225,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,scan_four,50000,151,VecAgg VecScan,0.339,0.34,-0.3,0.332,0.346,0.332,0.348,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,missing,50000,151,VecAgg VecScan,0.313,0.242,22.7,0.307,0.318,0.235,0.247,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,missing_two,50000,151,VecAgg VecScan,0.386,0.378,2.1,0.38,0.392,0.371,0.383,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,missing_three,50000,151,VecAgg VecScan,0.468,0.475,-1.5,0.462,0.474,0.47,0.482,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,nullable_filter,50000,151,VecAgg VecScan,0.339,0.342,-0.9,0.33,0.348,0.328,0.351,ascii
+missing without count change follow-up,7642f14,f8a571f,6,postgres,force,f8_filter64,50000,151,VecAgg VecScan,0.242,0.247,-2.1,0.235,0.25,0.24,0.255,ascii
+missing without count change follow-up,7642f14,f8a571f,4,postgres,auto,series_div4_10000,150000,101,VecAgg VecSeries,0.102,0.102,0.0,0.097,0.104,0.097,0.104,ascii
+missing without count change follow-up,7642f14,f8a571f,4,postgres,auto,parts_partial,150000,101,VecAgg VecScan,3.61,3.601,0.2,3.514,3.814,3.513,3.8,ascii
+missing without count change follow-up,7642f14,f8a571f,4,postgres,auto,group,150000,101,VecAgg VecScan,4.336,4.323,0.3,4.289,4.392,4.284,4.372,ascii
+missing without count change follow-up,7642f14,f8a571f,4,postgres,auto,like_sparse,150000,101,VecAgg VecScan,1.13,1.129,0.1,1.113,1.149,1.107,1.152,ascii
+missing without count change follow-up,7642f14,f8a571f,4,postgres,auto,scan_text_pair,150000,101,VecAgg VecScan,2.022,2.035,-0.6,2.007,2.062,2.01,2.07,ascii
+missing without count change follow-up,7642f14,f8a571f,4,postgres,auto,scan_four,150000,101,VecAgg Seq Scan,4.744,4.8,-1.2,4.728,4.817,4.784,4.814,ascii
+missing without count change follow-up,7642f14,f8a571f,4,postgres,auto,scan_three,150000,101,VecAgg VecScan,0.835,0.837,-0.2,0.824,0.853,0.83,0.849,ascii
+missing without count change follow-up,7642f14,f8a571f,4,postgres,auto,i2_filter1,150000,101,VecAgg VecScan,0.63,0.627,0.5,0.62,0.649,0.617,0.64,ascii
+missing without count change follow-up,7642f14,f8a571f,4,postgres,auto,f8_filter64,150000,101,VecAgg VecScan,0.682,0.687,-0.7,0.671,0.691,0.675,0.738,ascii

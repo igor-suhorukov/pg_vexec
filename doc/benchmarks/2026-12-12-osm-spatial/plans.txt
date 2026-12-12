@@ -1,0 +1,56 @@
+GroupAggregate (actual rows=12710.00 loops=1)
+  Group Key: wl.id
+  ->  Unique (actual rows=25713.00 loops=1)
+        ->  Sort (actual rows=25713.00 loops=1)
+              Sort Key: wl.id, h3b.id
+              Sort Method: quicksort  Memory: 1572kB
+              ->  Append (actual rows=25713.00 loops=1)
+                    ->  Custom Scan (SpatialBoxJoin) (actual rows=25713.00 loops=1)
+                          Filter: st_intersects(linestring, bounds)
+                          Build Blocks: 1
+                          Box Candidates: 29459
+                          Candidate Batches: 12719
+                          Joined Tuples Formed: 25713
+                          Spilled Rows: 0
+                          Prepared Predicate Tests: 21584
+                          Prepared Build Rows: 125
+                          Prepared Bytes: 995000
+                          Exact Predicate Tests: 7875
+                          ->  Seq Scan on preimport_ways_32767 wl (actual rows=12710.00 loops=1)
+                          ->  Custom Scan (SpatialExtentFilter) (actual rows=854.00 loops=1)
+                                Extent Index: h3_3_bounds_bbox_complex_bounds_idx
+                                Extent Index Searches: 1
+                                Rows Outside Probe Extent: 0
+                                ->  Seq Scan on h3_3_bounds_complex h3b (never executed)
+                                ->  Seq Scan on preimport_ways_32767 wl (actual rows=12710.00 loops=1)
+                    ->  ProjectSet (actual rows=0.00 loops=1)
+                          ->  Vec Seq Scan on preimport_ways_32767 (actual rows=12710.00 loops=1)
+Custom Scan (SpatialBoxJoin) (actual rows=25713.00 loops=1)
+  Filter: st_intersects(linestring, bounds)
+  Build Blocks: 1
+  Box Candidates: 29459
+  Candidate Batches: 1062
+  Joined Tuples Formed: 25713
+  Spilled Rows: 0
+  Prepared Predicate Tests: 21622
+  Prepared Probe Rows: 90
+  Exact Predicate Tests: 7837
+  ->  Seq Scan on h3_3_bounds_complex h (actual rows=41380.00 loops=1)
+  ->  Vec Seq Scan on unanalysed w (actual rows=12710.00 loops=1)
+Custom Scan (SpatialBoxJoin) (actual rows=25713.00 loops=1)
+  Filter: st_intersects(linestring, bounds)
+  Build Blocks: 1
+  Box Candidates: 29459
+  Candidate Batches: 1062
+  Joined Tuples Formed: 25713
+  Spilled Rows: 10628
+  Spilled Key Rechecks: 0
+  Spill Payload Reads: 24651
+  Prepared Predicate Tests: 21622
+  Prepared Probe Rows: 90
+  Exact Predicate Tests: 7837
+  ->  Seq Scan on h3_3_bounds_complex h3b (actual rows=41380.00 loops=1)
+  ->  Seq Scan on preimport_ways_32767 wl (actual rows=12710.00 loops=1)
+12710|102.2971675845790716
+41380|97.0169405509908168
+25713|23201
