@@ -125,7 +125,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			16
+#define VEXEC_KERNELS_MINOR			17
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -345,6 +345,11 @@ typedef struct VexecKernelPack
 	 * key_arg is the SQL argument index of the key that will be retained. */
 	VexecPrepareSpatialKey (*spatial_key) (const VexecKernelDecl *decl, int key_arg,
 										   int32 key_typmod, int32 other_typmod);
+	/* Minor 17. Additional statistics-only extent for costing a single
+	 * GiST search on the build side of a spatial join. */
+	bool (*estimate_indexed_extent) (const VexecKernelDecl *decl, Oid relation,
+									 AttrNumber attno, Oid type, int32 typmod,
+									 int32 indexed_typmod, Datum *extent);
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */

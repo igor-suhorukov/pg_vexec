@@ -310,8 +310,8 @@ box_candidates(RelOptInfo *a, RelOptInfo *b, RelOptInfo *join, RestrictInfo *qua
 	return Max(ab, ba);
 }
 
-/* Filter the polygon input of a normal parameterized GiST nested loop. A
- * statistics estimate chooses the path. Only the executor's point scan
+/* Filter the polygon input of a nested loop or box join. A statistics
+ * estimate chooses the path. Only the executor's probe scan
  * supplies the box used for pruning. */
 static Plan *
 extent_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *target,
@@ -331,10 +331,9 @@ extent_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *target,
 			elog(ERROR, "extent key missing from spatial input");
 		positions = lappend_int(positions, key->resno);
 	}
-	/* Store binding metadata, not an executable expression over the point
-	 * scan. The point input contributes no output columns. */
-	scan->custom_private = list_make2(positions, lthird(keys));
-	if (list_length(keys) == 4)
+	/* The probe input contributes no output columns. */
+	scan->custom_private = list_make3(positions, lthird(keys), lfourth(keys));
+	if (list_length(keys) == 5)
 	{
 		List *attrs = NIL;
 
@@ -344,7 +343,7 @@ extent_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *target,
 
 			attrs = lappend_int(attrs, v->varattno);
 		}
-		scan->custom_private = lappend(scan->custom_private, lfourth(keys));
+		scan->custom_private = lappend(scan->custom_private, llast(keys));
 		scan->custom_private = lappend(scan->custom_private, attrs);
 	}
 	scan->custom_scan_tlist = copyObject(((Plan *) linitial(children))->targetlist);
@@ -604,6 +603,8 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 	bool typbyval;
 	ListCell *lc;
 	bool have_stats;
+	bool indexed_only = false;
+	Oid relid;
 
 	if (root->parse->commandType != CMD_SELECT || root->parse->rowMarks ||
 		root->parse->hasModifyingCTE || points->baserestrictinfo || polygons->baserestrictinfo ||
@@ -615,10 +616,26 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 	examine_variable(root, (Node *) point, points->relid, &stats);
 	have_stats = HeapTupleIsValid(stats.statsTuple) && stats.acl_ok;
 	ReleaseVariableStats(stats);
-	if (!have_stats || !bound.pack->estimate_point_extent(
-			root->simple_rte_array[points->relid]->relid, point->varattno,
-			point->vartype, point->vartypmod, &sample_box))
+	if (!have_stats)
 		return;
+	relid = root->simple_rte_array[points->relid]->relid;
+	if (!bound.pack->estimate_point_extent(relid, point->varattno, point->vartype,
+										   point->vartypmod, &sample_box))
+	{
+		/* When a full polygon build would spill, the opposite orientation
+		 * can already reuse polygon probes without a second line scan. */
+		double bytes = poly_scan->rows * (poly_scan->pathtarget->width + SizeofMinimalTupleHeader + 16);
+		int capacity = block_capacity();
+
+		if (!polygons->indexlist || poly_scan->rows > capacity ||
+			bytes + capacity * (sizeof(SpatialRow) + sizeof(VexecBox2D)) > (int64) work_mem * 1024 ||
+			bound.pack->minor < 17 || !VEXEC_KERNEL_PACK_HAS(bound.pack, estimate_indexed_extent) ||
+			!bound.pack->estimate_indexed_extent ||
+			!bound.pack->estimate_indexed_extent(bound.decl, relid, point->varattno, point->vartype,
+												 point->vartypmod, polygon->vartypmod, &sample_box))
+			return;
+		indexed_only = true;
+	}
 
 	/* The build can also be filtered when the points have no index. Accept
 	 * only an overlap operator certified for this predicate by its pack. */
@@ -654,11 +671,13 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 	filtered->methods = &extent_path;
 	filtered->flags = CUSTOMPATH_SUPPORT_PROJECTION;
 	filtered->custom_paths = list_make2(poly_scan, point_scan);
-	filtered->custom_private = list_make3(polygon, point, predicate);
+	filtered->custom_private = list_make4(polygon, point, predicate, makeBoolean(indexed_only));
 	extent_index_path(root, filtered, polygons, polygon, restriction, bound.pack);
+	if (indexed_only && list_length(filtered->custom_private) != 5)
+		return;
 
 	/* Only the statistics box affects the cost. The build child gathers
-	 * the actual visible point extent before returning any polygons. */
+	 * the actual visible probe extent before returning any polygons. */
 	if (filtered->path.rows < poly_scan->rows)
 	{
 		candidates = box_candidates(points, polygons, join, ri);
@@ -667,6 +686,8 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 					 predicate, NULL, extra, candidates);
 	}
 
+	if (indexed_only)
+		return;
 	foreach(lc, points->pathlist)
 	{
 		IndexPath *ip = lfirst(lc);
@@ -1755,10 +1776,10 @@ extent_begin(CustomScanState *css, EState *estate, int flags)
 	s->reader = box_reader(lsecond_node(FuncExpr, plan->custom_private), NULL, NULL);
 	s->polygon_key = linitial_int(linitial(plan->custom_private));
 	s->point_key = lsecond_int(linitial(plan->custom_private));
-	if (list_length(plan->custom_private) == 4 && s->reader)
+	if (list_length(plan->custom_private) == 5 && s->reader)
 	{
 		FuncExpr *f = lsecond_node(FuncExpr, plan->custom_private);
-		List *index = lthird(plan->custom_private);
+		List *index = lfourth(plan->custom_private);
 		VexecDeclared bound;
 
 		if (vexec_declared_find(f->funcid, &bound) && bound.pack->minor >= 6 &&
@@ -1774,7 +1795,7 @@ extent_begin(CustomScanState *css, EState *estate, int flags)
 			s->heap_slot = table_slot_create(s->heap, &estate->es_tupleTable);
 			s->overlap = lthird_oid(index);
 			s->strategy = lfourth_oid(index);
-			s->attrs = lfourth(plan->custom_private);
+			s->attrs = llast(plan->custom_private);
 			src = vexec_source_for(s->heap, &how);
 			if (src && VEXEC_SOURCE_HAS(src, fetch_columns))
 			{
@@ -1999,7 +2020,12 @@ extent_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyUInteger("Extent Index Searches", NULL, s->index_searches, es);
 	}
 	if (es->analyze)
-		ExplainPropertyUInteger("Rows Outside Point Extent", NULL, ((ExtentState *) css)->skipped, es);
+	{
+		CustomScan *plan = (CustomScan *) css->ss.ps.plan;
+
+		ExplainPropertyUInteger(boolVal(lthird(plan->custom_private)) ?
+								"Rows Outside Probe Extent" : "Rows Outside Point Extent", NULL, s->skipped, es);
+	}
 }
 
 static const CustomExecMethods extent_exec_methods = {

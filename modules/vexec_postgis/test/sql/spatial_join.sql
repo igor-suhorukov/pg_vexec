@@ -473,3 +473,24 @@ BEGIN
   RETURN (p->>'Prepared Probe Rows')::int >= 2 AND (p->>'Prepared Predicate Tests')::int >= 600;
 END $$;
 SELECT pg_temp.probe_batches() AS reused_probes;
+-- Limit a global polygon index to the current line extent. Statistics
+-- predate an outlying line. Its far endpoint and both duplicates matter.
+CREATE TEMP TABLE local_lines (id int, g geometry(LineString,4326));
+INSERT INTO local_lines SELECT i,ST_SetSRID(ST_MakeLine(ST_Point(i%5+0.1,0.2),
+  ST_Point(i%5+0.9,0.8)),4326) FROM generate_series(1,4096) i;
+ANALYZE local_lines;
+INSERT INTO local_lines VALUES (0,'SRID=4326;LINESTRING(4 0.1,16 0.2)'),
+  (0,'SRID=4326;LINESTRING(4 0.1,16 0.2)'),(-1,NULL),(-2,'SRID=4326;LINESTRING EMPTY');
+CREATE TEMP VIEW local_pairs AS SELECT l.id AS lid,c.id AS cid
+  FROM local_lines l JOIN extent_cell c ON ST_Intersects(l.g,c.g);
+CREATE FUNCTION pg_temp.line_extent() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE local_pairs' INTO p;
+  RETURN jsonb_path_exists(p,'$.** ? (@."Custom Plan Provider" == "SpatialExtentFilter" && @."Extent Index Searches" == 1)');
+END $$;
+SELECT pg_temp.line_extent() AS indexed_extent;
+SELECT tree,prepared,agrees FROM pg_temp.check_pairs('TABLE local_pairs');
+SET work_mem='1MB';
+SELECT pg_temp.line_extent() AS tight_budget;
+RESET work_mem;

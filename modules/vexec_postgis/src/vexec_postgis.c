@@ -562,7 +562,7 @@ guarded_join_boxes(const VexecKernelDecl *predicate, const VexecKernelDecl *guar
 /* Invoke only PostGIS's own functions with the caller's privileges.
  * A missing histogram is ordinary: st_estimatedextent can return NULL. */
 static bool
-estimate_point_extent(Oid relid, AttrNumber attno, Oid type, int32 typmod, Datum *extent)
+estimate_extent(Oid relid, AttrNumber attno, Oid type, Datum *extent)
 {
 	Oid argtypes[] = {TEXTOID, TEXTOID, TEXTOID, BOOLOID};
 	Oid extension = getExtensionOfObject(TypeRelationId, type);
@@ -572,7 +572,7 @@ estimate_point_extent(Oid relid, AttrNumber attno, Oid type, int32 typmod, Datum
 	FmgrInfo fn;
 	Datum value;
 
-	if (typmod < 0 || ((typmod >> 2) & 0x3f) != GS_POINT || !OidIsValid(extension))
+	if (!OidIsValid(extension))
 		return false;
 	schema = get_namespace_name(get_extension_schema(extension));
 	estimate = LookupFuncName(list_make2(makeString(schema), makeString("st_estimatedextent")),
@@ -597,6 +597,23 @@ estimate_point_extent(Oid relid, AttrNumber attno, Oid type, int32 typmod, Datum
 		return false;
 	*extent = OidFunctionCall1(cast, value);
 	return true;
+}
+
+static bool
+estimate_point_extent(Oid relid, AttrNumber attno, Oid type, int32 typmod, Datum *extent)
+{
+	return typmod >= 0 && ((typmod >> 2) & 0x3f) == GS_POINT &&
+		estimate_extent(relid, attno, type, extent);
+}
+
+/* The intersection is symmetric. Restrict the extra scan to line probes
+ * for which the indexed side can reuse prepared polygons. */
+static bool
+estimate_indexed_extent(const VexecKernelDecl *decl, Oid relid, AttrNumber attno,
+						Oid type, int32 typmod, int32 indexed_typmod, Datum *extent)
+{
+	return spatial_key(decl, 0, indexed_typmod, typmod) != NULL &&
+		estimate_extent(relid, attno, type, extent);
 }
 
 static Oid
@@ -645,6 +662,7 @@ static const VexecKernelPack pack = {
 	.set_projection = &gs_point_dump,
 	.decoded_fields = &gs_metrics_fields,
 	.spatial_key = spatial_key,
+	.estimate_indexed_extent = estimate_indexed_extent,
 };
 
 /*
