@@ -2013,11 +2013,80 @@ flat_arg(VexecBatch *work, VexecVec *arg, bool scaled_ok)
 
 #define STATE(T)	((T *) (groups ? groups[i] + off : plain))
 
+/*
+ * One constant and a nonempty selection, all for the same state. Repeating
+ * an extremum or a boolean input has the effect of one transition. For
+ * integer totals the product fits in the accumulator for a single batch.
+ * Floating sums must still round and check for overflow at every step.
+ */
+static bool
+plain_constant(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
+			   void *state, const uint64 *rows, int nrows, const VexecVec *arg)
+{
+	bool		isnull;
+	Datum		d;
+	int64		n;
+	int64		x;
+
+	switch (t->kind)
+	{
+		case VEXEC_AGG_MINMAX:
+		case VEXEC_AGG_MINMAX_TEXT:
+		case VEXEC_AGG_BOOL:
+			d = vexec_vec_datum(work, arg, 0, &isnull);
+			vexec_aggtrans_advance(t, aggstate, state, &d, &isnull);
+			return true;
+		case VEXEC_AGG_SUM_INT:
+		case VEXEC_AGG_AVG_INT:
+		case VEXEC_AGG_SUM_INT128:
+			break;
+		default:
+			return false;
+	}
+
+	/* int8_avg_accum initializes its state even on a NULL input. */
+	if (t->kind == VEXEC_AGG_SUM_INT128)
+		((Int128State *) state)->called = true;
+	d = vexec_vec_datum(work, arg, 0, &isnull);
+	if (isnull)
+		return true;
+	n = vexec_bits_count(rows, nrows);
+	if (t->kind == VEXEC_AGG_SUM_INT128)
+	{
+		Int128State *s = state;
+
+		s->n += n;
+		s->sum += (int128) DatumGetInt64(d) * n;
+		return true;
+	}
+	x = t->width == 2 ? DatumGetInt16(d) : DatumGetInt32(d);
+	if (t->kind == VEXEC_AGG_SUM_INT)
+	{
+		SumIntState *s = state;
+
+		s->sum = wrap_add64(s->sum, x * n);
+		s->any = true;
+	}
+	else
+	{
+		AvgIntState *s = state;
+
+		s->count += n;
+		s->sum = wrap_add64(s->sum, x * n);
+	}
+	return true;
+}
+
 /* Through the kind's one-row step, a Datum at a time. */
 static void
 batch_by_datum(VexecAggTrans *t, AggState *aggstate, VexecBatch *work, char **groups,
 			   Size off, char *plain, const uint64 *rows, int nrows, VexecVec *arg)
 {
+	if (groups == NULL && arg && arg->encoding == VEXEC_CONST &&
+		vexec_bits_any(rows, nrows) &&
+		plain_constant(t, aggstate, work, plain, rows, nrows, arg))
+		return;
+
 	VEXEC_FOREACH_ROW(rows, nrows, i)
 	{
 		Datum		d = (Datum) 0;
