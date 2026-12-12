@@ -594,7 +594,28 @@ store_value(VexecHeapReader *hr, VexecBatch *in, int c, int row, const char *p,
 			((uint8 *) v->values)[row] = *(const uint8 *) p != 0;
 			break;
 		case HC_FIXED:
-			memcpy((char *) v->values + (Size) row * v->shape.stride, p, v->type->typlen);
+			{
+				char	   *dst = (char *) v->values + (Size) row * v->shape.stride;
+
+				/* Constant lengths compile to unaligned loads and stores. */
+				switch (v->type->typlen)
+				{
+					case 2:
+						memcpy(dst, p, 2);
+						break;
+					case 4:
+						memcpy(dst, p, 4);
+						break;
+					case 8:
+						memcpy(dst, p, 8);
+						break;
+					case 16:
+						memcpy(dst, p, 16);
+						break;
+					default:
+						memcpy(dst, p, v->type->typlen);
+				}
+			}
 			break;
 		case HC_VARLENA_PAGE:
 			if (page_values)
