@@ -13,8 +13,11 @@ typedef struct GsPolygon GsPolygon;
 extern GsPolygon *gs_prepare_polygon(Datum literal, const GsInfo *info);
 extern bool gs_point_xy(Datum value, const uint8 srid[3], double *x, double *y);
 extern bool gs_point_inside(const GsPolygon *poly, double x, double y, bool *inside);
-extern bool gs_simple_shell(const GsPolygon *poly, const GsInfo *box);
-extern bool gs_line_hits_shell(const GsPolygon *poly, const GsInfo *box, Datum value);
+
+/* Additional bounds for proving disjoint line segments. */
+typedef struct GsShell GsShell;
+extern GsShell *gs_prepare_shell(Datum polygon);
+extern bool gs_line_intersects_shell(const GsShell *shell, Datum value, bool *answer);
 
 typedef enum GsPointPredicate
 {

@@ -448,32 +448,19 @@ same_srid(int32 a, int32 b)
 static bool
 line_intersects(void *state, Datum value, bool *answer)
 {
-	const PreparedPolygon *s = state;
-
-	if (!gs_line_hits_shell(s->polygon, &s->box, value))
-		return false;
-	*answer = true;
-	return true;
+	return gs_line_intersects_shell(state, value, answer);
 }
 
 static VexecPreparedPredicate
 prepare_shell(Datum value, Size budget, void **state)
 {
 	Size size = toast_raw_datum_size(value);
-	PreparedPolygon *s;
-	Datum copy;
 
 	if (size > GS_PREPARED_LIMIT || budget <= 8192 || size > (budget - 8192) / 5)
 		return NULL;
-	copy = PointerGetDatum(PG_DETOAST_DATUM_COPY(value));
-	s = palloc(sizeof(*s));
-	gs_read(copy, &s->box);
-	if (!s->box.known || s->box.type != GS_POLYGON)
+	*state = gs_prepare_shell(PointerGetDatum(PG_DETOAST_DATUM_COPY(value)));
+	if (!*state)
 		return NULL;
-	s->polygon = gs_prepare_polygon(copy, &s->box);
-	if (!s->polygon || !gs_simple_shell(s->polygon, &s->box))
-		return NULL;
-	*state = s;
 	return line_intersects;
 }
 

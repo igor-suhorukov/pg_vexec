@@ -88,17 +88,20 @@ For `ST_Intersects` between a 2-D LineString and a Polygon or Geometry
 column, a repeated polygon can use a prepared edge index. A strictly
 interior vertex proves intersection. It tests the first and last distinct
 vertices, then samples up to three more by position along the vertex array.
-This also works on closed ways. The fast path requires one simple shell
-that winds once around its box centre, a line with two distinct vertices,
-finite XY values and geometries of at most 1 MiB each. PostGIS checks
-the remaining cases, including crossings between sampled vertices. The executor
+This also works on closed ways. To rule out an intersection, the index
+stores the shell's extrema along X, Y, X+Y and X−Y. For every segment,
+both ends must lie strictly beyond the same bound. The bound can differ
+between segments. PostGIS checks unresolved crossings and boundary cases.
+The fast path requires one simple shell that winds once around its box
+centre, a line with two distinct vertices, finite XY values and geometries
+of at most 1 MiB each. The executor
 uses spare block memory for build polygons. If it packs the lines instead,
 it prepares a probe polygon once when the first batch has at least four
 candidates and reuses that index across batches. It reserves at most 64 KiB
 from the payload budget for this case and can also use unspent block memory.
 The executor stops trying this shortcut if the first 32 attempts decide no
 pairs. EXPLAIN ANALYZE reports `Prepared Build Rows` or `Prepared Probe Rows`
-and counts the hits under `Prepared Predicate Tests`.
+and counts both positive and negative decisions under `Prepared Predicate Tests`.
 
 `SpatialBoxJoin` also supports inner joins, `EXISTS`, and `NOT EXISTS` with these
 PostGIS predicates on columns declaring the same positive SRID.

@@ -525,3 +525,27 @@ ANALYZE roads;
 SELECT tree,prepared,checks BETWEEN 1024 AND 1300 AS rechecked,agrees
 FROM pg_temp.check_pairs('SELECT a.id AS aid,r.id AS rid FROM areas a
   JOIN roads r ON ST_Intersects(r.g,a.g)');
+-- All boxes overlap these diamonds. Prove misses along a diagonal,
+-- around a corner and on a path that needs two different axes.
+-- Opposite outside vertices, edge contact and rounded ties require care.
+TRUNCATE areas,roads;
+INSERT INTO areas SELECT i,
+  ST_Translate('SRID=4326;POLYGON((0 4,4 8,8 4,4 0,0 4))'::geometry,20*i,0)
+  FROM generate_series(1,64) i;
+INSERT INTO roads
+SELECT j,ST_Translate(ST_SetSRID(wkt::geometry,4326),20*i,0)
+  FROM generate_series(1,64)i,generate_series(1,8) j,
+  (VALUES ('LINESTRING(0 1,1 2)'), ('LINESTRING(-1 3,-1 0,1 1)'),
+          ('LINESTRING(-1 6,-1 9,6 9)'), ('LINESTRING(0 1,8 7)'),
+          ('LINESTRING(0 1,8 7,0 1)'), ('LINESTRING(0 1,1 3)'),
+          ('LINESTRING(0 1,1 2.9999999999999996)')) v(wkt);
+ANALYZE areas;
+ANALYZE roads;
+SELECT tree,prepared,checks BETWEEN 1500 AND 2300 AS rechecked,agrees
+FROM pg_temp.check_pairs('SELECT a.id AS aid,r.id AS rid FROM areas a
+  JOIN roads r ON ST_Intersects(a.g,r.g)');
+SET vexec.batch_format=arrow;
+SELECT tree,prepared,agrees FROM pg_temp.check_pairs('SELECT r.id FROM roads r
+  WHERE NOT EXISTS (SELECT FROM areas a WHERE ST_Intersects(r.g,a.g))');
+RESET vexec.batch_format;
+RESET work_mem;

@@ -38,6 +38,14 @@ struct GsPolygon
 	int nrings, nranges;
 };
 
+struct GsShell
+{
+	GsPolygon *polygon;
+	uint8 srid[3];
+	double xmin, xmax, ymin, ymax;
+	double sum_min, sum_max, diff_min, diff_max;
+};
+
 static const char *point_body(struct varlena *v, const uint8 srid[3],
 							  const char **end, int *stride);
 
@@ -286,19 +294,35 @@ gs_point_inside(const GsPolygon *poly, double x, double y, bool *inside)
  * before using the winding test here. If every edge turns through a strict
  * angle in the same direction around the box centre, and the ring winds
  * just once, the angular sectors of nonadjacent edges are disjoint. */
-bool
-gs_simple_shell(const GsPolygon *poly, const GsInfo *box)
+GsShell *
+gs_prepare_shell(Datum polygon)
 {
-	const Ring *ring = poly->rings;
-	double x = (box->xmin + box->xmax) * 0.5;
-	double y = (box->ymin + box->ymax) * 0.5;
+	GsInfo box;
+	GsPolygon *poly;
+	const Ring *ring;
+	GsShell *shell;
+	double x, y;
 	int direction = 0;
 	int turns = 0;
 	XY a;
 
-	if (poly->nrings != 1 || ring->stride != sizeof(XY))
-		return false;
+	gs_read(polygon, &box);
+	if (!box.known || box.type != GS_POLYGON)
+		return NULL;
+	poly = gs_prepare_polygon(polygon, &box);
+	if (!poly || poly->nrings != 1 || poly->rings->stride != sizeof(XY))
+		return NULL;
+	ring = poly->rings;
+	x = (box.xmin + box.xmax) * 0.5;
+	y = (box.ymin + box.ymax) * 0.5;
 	a = vertex(ring->points, 0, sizeof(XY));
+	shell = palloc(sizeof(*shell));
+	shell->polygon = poly;
+	memcpy(shell->srid, box.srid, sizeof(shell->srid));
+	shell->xmin = shell->xmax = a.x;
+	shell->ymin = shell->ymax = a.y;
+	shell->sum_min = shell->sum_max = a.x + a.y;
+	shell->diff_min = shell->diff_max = a.x - a.y;
 	for (int i = 1; i <= poly->ranges[ring->root].last; i++)
 	{
 		XY b = vertex(ring->points, i, sizeof(XY));
@@ -309,42 +333,67 @@ gs_simple_shell(const GsPolygon *poly, const GsInfo *box)
 
 		if (!isfinite(det) || fabs(det) <= 8 * DBL_EPSILON * (fabs(u) + fabs(v)) + DBL_MIN ||
 			(direction && sign != direction))
-			return false;
+			return NULL;
+		shell->xmin = Min(shell->xmin, b.x);
+		shell->xmax = Max(shell->xmax, b.x);
+		shell->ymin = Min(shell->ymin, b.y);
+		shell->ymax = Max(shell->ymax, b.y);
+		shell->sum_min = Min(shell->sum_min, b.x + b.y);
+		shell->sum_max = Max(shell->sum_max, b.x + b.y);
+		shell->diff_min = Min(shell->diff_min, b.x - b.y);
+		shell->diff_max = Max(shell->diff_max, b.x - b.y);
 		direction = sign;
 		if ((sign > 0 && a.y <= y && y < b.y) || (sign < 0 && b.y <= y && y < a.y))
 			turns++;
 		a = b;
 	}
-	return turns == 1;
+	return turns == 1 ? shell : NULL;
+}
+
+/* Each bit denotes an open half-plane outside the shell. The extrema
+ * of a linear projection occur at vertices. Strict comparisons of the
+ * same rounded sums (or differences) preserve their real ordering.
+ * Ties, including those due to rounding, cannot establish separation. */
+static inline unsigned
+outside_mask(const GsShell *shell, XY pt)
+{
+	double sum = pt.x + pt.y;
+	double diff = pt.x - pt.y;
+
+	return (pt.x < shell->xmin) | ((pt.x > shell->xmax) << 1) |
+		((pt.y < shell->ymin) << 2) | ((pt.y > shell->ymax) << 3) |
+		((sum < shell->sum_min) << 4) | ((sum > shell->sum_max) << 5) |
+		((diff < shell->diff_min) << 6) | ((diff > shell->diff_max) << 7);
 }
 
 /* A strictly interior vertex proves intersection, also on closed ways.
  * Only sample actual vertices. A chord between them may leave the line. */
 static bool
-interior_vertex(const GsPolygon *poly, const GsInfo *box, XY pt)
+interior_vertex(const GsShell *shell, XY pt)
 {
 	bool inside;
 
-	return pt.x >= box->xmin && pt.x <= box->xmax &&
-		pt.y >= box->ymin && pt.y <= box->ymax &&
-		gs_point_inside(poly, pt.x, pt.y, &inside) && inside;
+	return pt.x >= shell->xmin && pt.x <= shell->xmax &&
+		pt.y >= shell->ymin && pt.y <= shell->ymax &&
+		gs_point_inside(shell->polygon, pt.x, pt.y, &inside) && inside;
 }
 
 bool
-gs_line_hits_shell(const GsPolygon *poly, const GsInfo *box, Datum value)
+gs_line_intersects_shell(const GsShell *shell, Datum value, bool *answer)
 {
 	struct varlena *v;
 	const char *p;
 	Size len, offset;
 	uint32 n, last;
 	XY a, b;
+	unsigned previous;
 
 	if (toast_raw_datum_size(value) > GS_PREPARED_LIMIT)
 		return false;
 	v = PG_DETOAST_DATUM_PACKED(value);
 	p = VARDATA_ANY(v);
 	len = VARSIZE_ANY_EXHDR(v);
-	if (len < 4 || memcmp(p, box->srid, 3) || (p[3] != 0x40 && p[3] != 0x44))
+	if (len < 4 || memcmp(p, shell->srid, 3) || (p[3] != 0x40 && p[3] != 0x44))
 		return false;
 	offset = 4 + ((p[3] & 4) ? 4 * sizeof(float) : 0);
 	if (len < offset + 8 || read_count(p + offset) != GS_LINE)
@@ -374,12 +423,26 @@ gs_line_hits_shell(const GsPolygon *poly, const GsInfo *box, Datum value)
 		if (!isfinite(pt.x) || !isfinite(pt.y))
 			return false;
 	}
-	if (interior_vertex(poly, box, a) || interior_vertex(poly, box, b))
-		return true;
 	/* Bound the extra index lookups even for very long lines. */
-	return (n > 2 && interior_vertex(poly, box, vertex(p, n / 2, sizeof(XY)))) ||
-		(n >= 5 && (interior_vertex(poly, box, vertex(p, n / 4, sizeof(XY))) ||
-					interior_vertex(poly, box, vertex(p, 3 * n / 4, sizeof(XY)))));
+	*answer = interior_vertex(shell, a) || interior_vertex(shell, b) ||
+		(n > 2 && interior_vertex(shell, vertex(p, n / 2, sizeof(XY)))) ||
+		(n >= 5 && (interior_vertex(shell, vertex(p, n / 4, sizeof(XY))) ||
+					interior_vertex(shell, vertex(p, 3 * n / 4, sizeof(XY)))));
+	if (*answer)
+		return true;
+
+	/* Both ends of each segment must share an outside half-plane.
+	 * Different segments may use different separating directions. */
+	previous = outside_mask(shell, a);
+	for (uint32 i = 1; i < n; i++)
+	{
+		unsigned current = outside_mask(shell, vertex(p, i, sizeof(XY)));
+
+		if (!(previous & current))
+			return false;
+		previous = current;
+	}
+	return true;
 }
 
 /* Only point-like bodies reach the full detoast below. A prefix suffices
