@@ -6,6 +6,10 @@ use a compatible existing SP-GiST index. On a table with only SP-GiST
 on the polygon key, the median way–cell join fell from 56.643 to 33.135 ms.
 GiST took 27.562 ms. Adding both indexes gave no advantage for this join.
 
+The [grid experiments](GRID.md) test a separate, opt-in index built
+inside the join. They include rectangular grids, contiguous OSM tiles,
+fallbacks and a Hilbert packing comparison.
+
 ## Existing PostGIS indexes
 
 The [OSM fixture](../2026-12-12-osm-spatial/README.md#reproduction)

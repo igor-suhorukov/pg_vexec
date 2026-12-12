@@ -17,6 +17,13 @@ paired = osm["paired"]
 sql = paired["sql"]
 
 
+SHAPES = {"horizontal": "shuffled", "vertical": "shuffled", "strip": "strip",
+          "shifted": "shifted", "spans": "spans",
+          "hprobe": "shuffled", "vprobe": "shuffled"}
+TILES = {t + suffix: t + "_tiles" for t in ("square", "decimal")
+         for suffix in ("", "_centres", "_radius")}
+
+
 def walk(node):
     yield node
     for child in node.get("Plans", []):
@@ -29,11 +36,15 @@ def measure(sessions, args, case, query, mode="auto", memory=128):
     a = sessions[0]
     sql(a, "SET vexec.mode=off")
     # Give native PostGIS a GiST path for the reference. Remove it before timing.
+    ref = None
     if query.startswith("TABLE tree_"):
-        ref = {"uniform": "mesh", "skew": "clustered", "wide": "wide"}.get(case, "shuffled")
+        ref = {"uniform": "mesh", "skew": "clustered", "wide": "wide", **SHAPES, **TILES}.get(case, "shuffled")
+    elif case in osm["CONTROLS"]:
+        ref = "tile"
+    if ref:
         sql(a, f"BEGIN; CREATE INDEX ON {ref} USING gist(g)")
     native = sorted(sql(a, query).splitlines())
-    if query.startswith("TABLE tree_"):
+    if ref:
         sql(a, "ROLLBACK")
     sql(a, f"SET vexec.mode={mode}")
     for s in sessions:
@@ -68,7 +79,9 @@ def main():
     parser.add_argument("--cpu", type=int, required=True)
     parser.add_argument("--pairs", type=int, default=15)
     parser.add_argument("--layout", choices=["postgres", "arrow"], default="postgres")
-    parser.add_argument("--test", choices=["indexes", "trees", "builds"], default="indexes")
+    parser.add_argument("--test", choices=["indexes", "trees", "builds", "shapes", "tiles"], default="indexes")
+    parser.add_argument("--side", type=int, choices=(64, 128, 256), default=128,
+                        help="Number of tiles per axis for --test tiles")
     parser.add_argument("--queries", nargs="+")
     args = parser.parse_args()
     if args.pairs < 1:
@@ -92,6 +105,16 @@ def main():
             out.writerow([args.before, args.after, args.cpu, args.pairs, args.layout,
                           *measure(sessions, args, name, query, **kwargs)])
             sys.stdout.flush()
+
+        if args.test in ("shapes", "tiles"):
+            for s in sessions:
+                if args.test == "shapes":
+                    sql(s, (HERE / "trees.sql").read_text())
+                setup = (HERE / f"{args.test}.sql").read_text()
+                sql(s, setup.format(side=args.side))
+            for name in (SHAPES if args.test == "shapes" else TILES):
+                run(name, f"TABLE tree_{name}")
+            return
 
         if args.test == "builds":
             for s in sessions:

@@ -61,9 +61,9 @@ prefilter decides exactly where PostGIS does, and no more.
 
 For an inner join on `ST_Intersects(a.geom, b.geom)`, `vexec.mode=auto`
 can choose a `SpatialBoxJoin` in place of repeated GiST probes. It packs
-one input into a temporary bounding-box tree and scans the other input.
+one input into a temporary bounding-box index and scans the other input.
 PostGIS evaluates the original predicate on every candidate pair that
-the pack cannot decide. The tree is built in blocks sized
+the pack cannot decide. The index is built in blocks sized
 from `work_mem`. For a fully consumed join that exceeds one block, the
 planner compares rescanning the probe input with partitioning both inputs
 in temporary files. It costs temporary I/O and the estimated number of
@@ -87,10 +87,19 @@ For typed planar line–polygon intersections, it uses the analyzed geometry
 widths and estimated candidates per probe to price reusing a complex polygon
 across consecutive PostGIS calls. Use
 `EXPLAIN (ANALYZE, BUFFERS)` to see the chosen plan. A spatial join reports
-its build blocks, spilled rows, and exact predicate tests. The tree returns
+its build blocks, spilled rows, and exact predicate tests. The index returns
 candidate positions in batches of up to 64. Only matches form joined tuples.
 Compare `Box Candidates` and `Joined Tuples Formed` in EXPLAIN ANALYZE to
 see how many candidate pairs avoided copying the projected attributes.
+
+The default index is a packed tree. The [experimental grid](../../doc/benchmarks/2026-12-12-geo-indexes/GRID.md)
+can replace it for individual resident inner-join blocks of at least 2,048
+rows. It sizes both axes from the input extent and uses the same memory
+as the tree. Crowded cells, wide keys, partitioned joins and spills keep
+the tree. Look for `Grid Blocks` in EXPLAIN ANALYZE. To experiment, build
+`modules/vexec` from clean objects with `VEXEC_SPATIAL_GRID=1`. Use the
+same setting for this pack's `installcheck` to include `spatial_grid`.
+This is a per-query index and requires no schema changes.
 
 For `ST_Intersects` between a 2-D LineString and a Polygon or Geometry
 column, a repeated polygon can use a prepared edge index. A strictly
@@ -147,7 +156,7 @@ index scan and exact PostGIS recheck. Stale statistics affect the choice of
 plan only. EXPLAIN ANALYZE reports rows outside the point extent.
 
 For a point–polygon join, the same runtime extent can filter the polygon input
-before a `SpatialBoxJoin` builds its tree. An eligible build polygon gets a
+before a `SpatialBoxJoin` builds its index. An eligible build polygon gets a
 prepared edge index on its second candidate visit if the block has space.
 EXPLAIN ANALYZE reports the number of prepared build rows, cumulative bytes
 allocated for their indexes, and pairs decided by them. Each build block streams the points

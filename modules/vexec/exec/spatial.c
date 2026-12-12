@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* A bounded, packed bounding-box tree for spatial joins. The kernel pack
+/* Block-local box indexes for spatial joins. The kernel pack
  * supplies conservative boxes; the original SQL predicate decides matches. */
 #include "postgres.h"
 
@@ -41,30 +41,15 @@
 #include "vexec.h"
 #include "vexec_kernels.h"
 #include "exec/exec.h"
+#include "exec/spatial.h"
 #include "expr/kernel.h"
 #include "plan/plan.h"
 #include "source/source.h"
 
-#define LEAF_ROWS 8
-#define HIT_BATCH 64
 #define PREPARE_AFTER_VISITS 2
 #define MIN_PROBE_HITS 4
 /* Give up on join-only prefilters if no initial sample resolves a pair. */
 #define MAX_UNDECIDED 32
-
-typedef struct SpatialRow
-{
-	VexecBox2D	box;
-	MinimalTuple tuple;
-	struct varlena *spill_key;
-	pgoff_t		offset;
-	int			fileno;
-	uint32		len;
-	bool		matched;
-	uint8		visits_to_prepare;
-	VexecPreparedPredicate test;
-	void	   *prepared;
-} SpatialRow;
 
 typedef struct SpatialPartition
 {
@@ -125,6 +110,10 @@ typedef struct SpatialState
 	VexecPreparedPredicate probe_test;
 	void	   *probe_state;
 	uint64		prepared_probes;
+#ifdef VEXEC_SPATIAL_GRID
+	SpatialGrid grid;
+	uint64		grid_blocks;
+#endif
 } SpatialState;
 
 static VexecJoinBoxReader
@@ -830,22 +819,6 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	ps->joins_built = true;
 }
 
-static bool
-overlaps(const VexecBox2D *a, const VexecBox2D *b)
-{
-	return a->xmin <= b->xmax && b->xmin <= a->xmax &&
-		a->ymin <= b->ymax && b->ymin <= a->ymax;
-}
-
-static VexecBox2D
-box_union(VexecBox2D a, VexecBox2D b)
-{
-	VexecBox2D merged = {Min(a.xmin, b.xmin), Max(a.xmax, b.xmax),
-						 Min(a.ymin, b.ymin), Max(a.ymax, b.ymax)};
-
-	return merged;
-}
-
 /* False means the strict predicate cannot match a NULL. Unknown boxes visit
  * all candidates, including when a cached plan loses its pack binding. */
 static bool
@@ -896,16 +869,32 @@ order_y(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
-/* Sort-tile-recursive packing: x slices, then contiguous leaves in y order. */
+/* Grid offsets and row IDs reuse the tree allocation. A failed attempt
+ * leaves the build rows intact for sort-tile-recursive packing. */
 static void
-pack_tree(SpatialState *s)
+pack_block(SpatialState *s)
 {
 	int			nleaf = (s->nrows + LEAF_ROWS - 1) / LEAF_ROWS;
 	int			slice = LEAF_ROWS * (int) ceil(sqrt((double) nleaf));
+	SpatialPacking packing = SPATIAL_STR;
 
-	qsort(s->rows, s->nrows, sizeof(SpatialRow), order_x);
-	for (int i = 0; i < s->nrows; i += slice)
-		qsort(s->rows + i, Min(slice, s->nrows - i), sizeof(SpatialRow), order_y);
+#ifdef VEXEC_SPATIAL_GRID
+	if (s->jointype == JOIN_INNER && s->nrows >= GRID_MIN_ROWS && !s->spill && !s->nparts)
+		packing = vexec_grid_build(&s->grid, s->rows, s->nrows, s->tree);
+	if (packing == SPATIAL_GRID)
+	{
+		s->grid_blocks++;
+		s->leaves = 0;
+		return;
+	}
+#endif
+	if (packing == SPATIAL_SORT_Y)
+		slice = s->nrows;
+	else
+		qsort(s->rows, s->nrows, sizeof(SpatialRow), order_x);
+	if (packing != SPATIAL_SORT_X)
+		for (int i = 0; i < s->nrows; i += slice)
+			qsort(s->rows + i, Min(slice, s->nrows - i), sizeof(SpatialRow), order_y);
 	s->leaves = 1;
 	while (s->leaves < nleaf)
 		s->leaves *= 2;
@@ -956,6 +945,15 @@ next_candidates(SpatialState *s)
 	bool first_batch = node == 1 && !s->leaf_offset;
 
 	s->next_hit = s->nhits = 0;
+#ifdef VEXEC_SPATIAL_GRID
+	if (!s->leaves)
+	{
+		/* Grid cursor stays in the block. Reserve node 1 for a fresh probe. */
+		s->nhits = vexec_grid_hits(&s->grid, s->rows, &s->probe_box, first_batch, s->hits);
+		node = s->nhits == HIT_BATCH ? 2 : 0;
+		goto done;
+	}
+#endif
 	while (node)
 	{
 		if (s->leaf_offset || overlaps(&s->tree[node], &s->probe_box))
@@ -1374,7 +1372,7 @@ next_partition:
 	s->prepare_budget = budget - bytes;
 	if (s->prepare_probe && s->prepare_budget > ALLOCSET_SMALL_INITSIZE)
 		s->probe_context = AllocSetContextCreate(s->tuples, "prepared spatial probe", ALLOCSET_SMALL_SIZES);
-	pack_tree(s);
+	pack_block(s);
 	s->blocks_built++;
 	if (s->nparts)
 		rewind_file(s->parts[s->part].probe);
@@ -1698,6 +1696,10 @@ spatial_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyUInteger("Spatial Partitions", NULL, s->partition_count, es);
 			ExplainPropertyUInteger("Routed Probe Tuples", NULL, s->routed_probes, es);
 		}
+#ifdef VEXEC_SPATIAL_GRID
+		if (s->grid_blocks)
+			ExplainPropertyUInteger("Grid Blocks", NULL, s->grid_blocks, es);
+#endif
 		ExplainPropertyUInteger("Box Candidates", NULL, s->candidates, es);
 		ExplainPropertyUInteger("Candidate Batches", NULL, s->candidate_batches, es);
 		ExplainPropertyUInteger("Joined Tuples Formed", NULL, s->tuples_formed, es);

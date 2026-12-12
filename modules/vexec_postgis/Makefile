@@ -31,5 +31,9 @@ PG_CPPFLAGS = -I$(srcdir)/src -I$(VEXEC_INCLUDE)
 SHLIB_LINK = -lm
 EXTRA_CLEAN = test/results test/regression.diffs test/regression.out
 
+ifeq ($(VEXEC_SPATIAL_GRID),1)
+REGRESS += spatial_grid
+endif
+
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)

@@ -1,0 +1,264 @@
+--- a/modules/vexec/exec/spatial.c
++++ b/modules/vexec/exec/spatial.c
+@@ -2 +2 @@
+-/* A bounded, packed bounding-box tree for spatial joins. The kernel pack
++/* Block-local box indexes for spatial joins. The kernel pack
+@@ -75,0 +76,11 @@
++/* An alternative to the tree for large, evenly distributed build blocks.
++ * Only the cursor (cell, last_cell, width and pos) changes between probes. */
++typedef struct SpatialGrid
++{
++	VexecBox2D bounds;
++	double		xscale, yscale;
++	int			side, dx, dy;
++	int		   *starts, *ids;
++	int			cell, last_cell, width, pos;
++} SpatialGrid;
++
+@@ -127,0 +139,2 @@
++	SpatialGrid grid;
++	uint64		grid_blocks;
+@@ -923,0 +937,76 @@
++/* The same monotone mapping is used for both ends of every box. Clamp
++ * before conversion, including for an unbounded probe or a rounded maximum. */
++static inline int
++grid_coord(double value, double origin, double scale, int side)
++{
++	double offset = (value - origin) * scale;
++
++	return offset <= 0 ? 0 : offset >= side ? side - 1 : (int) offset;
++}
++
++/* Index each lower corner exactly once. For an overlapping pair, the build
++ * lower corner is at most dx/dy cells below the probe minimum and cannot
++ * exceed its maximum. Measure this reach in cells, avoiding subtraction of
++ * floating-point box widths at a boundary. Always recheck the original box.
++ * Keep this once-per-block build out of the executor's per-tuple loop. */
++static pg_noinline bool
++pack_grid(SpatialState *s)
++{
++	SpatialGrid *g = &s->grid;
++	VexecBox2D bounds = s->rows[0].box;
++	int side, cells;
++
++	g->side = 0;
++	if (s->jointype != JOIN_INNER || s->nrows < 4096 || s->spill || s->nparts)
++		return false;
++	for (int i = 1; i < s->nrows; i++)
++		bounds = box_union(bounds, s->rows[i].box);
++	if (!(bounds.xmax > bounds.xmin && bounds.ymax > bounds.ymin))
++		return false;
++	/* Reserve a final offset. The tree allocation already holds at least
++	 * two integers per row, including the smallest complete tree. */
++	StaticAssertStmt(2 * sizeof(VexecBox2D) >= 2 * LEAF_ROWS * sizeof(int),
++					 "grid exceeds tree budget");
++	side = (int) sqrt(s->nrows - 1);
++	cells = side * side;
++	g->xscale = side / (bounds.xmax - bounds.xmin);
++	g->yscale = side / (bounds.ymax - bounds.ymin);
++	if (!isfinite(g->xscale) || !isfinite(g->yscale) || g->xscale <= 0 || g->yscale <= 0)
++		return false;
++	g->starts = (int *) s->tree;
++	g->ids = g->starts + cells + 1;
++	memset(g->starts, 0, cells * sizeof(int));
++	g->dx = g->dy = 0;
++	for (int i = 0; i < s->nrows; i++)
++	{
++		const VexecBox2D *b = &s->rows[i].box;
++		int x = grid_coord(b->xmin, bounds.xmin, g->xscale, side);
++		int y = grid_coord(b->ymin, bounds.ymin, g->yscale, side);
++		int dx = grid_coord(b->xmax, bounds.xmin, g->xscale, side) - x;
++		int dy = grid_coord(b->ymax, bounds.ymin, g->yscale, side) - y;
++
++		/* Wide boxes or hot cells favor the tree. Bound a point lookup
++		 * to four cells and at most one batch of box comparisons. */
++		if (dx > 1 || dy > 1 || ++g->starts[y * side + x] > HIT_BATCH / 4)
++			return false;
++		g->dx = Max(g->dx, dx);
++		g->dy = Max(g->dy, dy);
++	}
++	/* Turn counts into end offsets, then fill backwards to leave starts. */
++	for (int i = 1; i < cells; i++)
++		g->starts[i] += g->starts[i - 1];
++	g->starts[cells] = s->nrows;
++	for (int i = s->nrows - 1; i >= 0; i--)
++	{
++		const VexecBox2D *b = &s->rows[i].box;
++		int x = grid_coord(b->xmin, bounds.xmin, g->xscale, side);
++		int y = grid_coord(b->ymin, bounds.ymin, g->yscale, side);
++
++		g->ids[--g->starts[y * side + x]] = i;
++	}
++	g->bounds = bounds;
++	g->side = side;
++	s->grid_blocks++;
++	return true;
++}
++
+@@ -948,0 +1038,53 @@
++/* Each horizontal run of cells owns a contiguous range of row IDs.
++ * walk_node is 1 for a new probe, 2 while suspended and 0 at exhaustion. */
++static void
++grid_candidates(SpatialState *s)
++{
++	SpatialGrid *g = &s->grid;
++	const VexecBox2D *b = &s->probe_box;
++
++	if (s->walk_node == 1)
++	{
++		int x, y, xmax, ymax;
++
++		if (!overlaps(b, &g->bounds))
++		{
++			s->walk_node = 0;
++			return;
++		}
++		x = grid_coord(b->xmin, g->bounds.xmin, g->xscale, g->side) - g->dx;
++		y = grid_coord(b->ymin, g->bounds.ymin, g->yscale, g->side) - g->dy;
++		xmax = grid_coord(b->xmax, g->bounds.xmin, g->xscale, g->side);
++		ymax = grid_coord(b->ymax, g->bounds.ymin, g->yscale, g->side);
++		x = Max(0, x);
++		g->width = xmax - x + 1;
++		g->cell = Max(0, y) * g->side + x;
++		g->last_cell = ymax * g->side + x;
++		g->pos = g->starts[g->cell];
++	}
++	for (;;)
++	{
++		int end = g->starts[g->cell + g->width];
++
++		while (g->pos < end)
++		{
++			int i = g->ids[g->pos++];
++
++			if (overlaps(&s->rows[i].box, b))
++			{
++				s->hits[s->nhits++] = i;
++				if (s->nhits == HIT_BATCH)
++				{
++					s->walk_node = 2;
++					return;
++				}
++			}
++		}
++		if (g->cell == g->last_cell)
++			break;
++		g->cell += g->side;
++		g->pos = g->starts[g->cell];
++	}
++	s->walk_node = 0;
++}
++
+@@ -953 +1095 @@
+-next_candidates(SpatialState *s)
++tree_candidates(SpatialState *s)
+@@ -956 +1097,0 @@
+-	bool first_batch = node == 1 && !s->leaf_offset;
+@@ -958 +1098,0 @@
+-	s->next_hit = s->nhits = 0;
+@@ -991,0 +1132,12 @@
++}
++
++static void
++next_candidates(SpatialState *s)
++{
++	bool first_batch = s->walk_node == 1 && !s->leaf_offset;
++
++	s->next_hit = s->nhits = 0;
++	if (s->grid.side)
++		grid_candidates(s);
++	else
++		tree_candidates(s);
+@@ -1377 +1529,2 @@
+-	pack_tree(s);
++	if (!pack_grid(s))
++		pack_tree(s);
+@@ -1700,0 +1854,2 @@
++		if (s->grid_blocks)
++			ExplainPropertyUInteger("Grid Blocks", NULL, s->grid_blocks, es);
+--- a/modules/vexec_postgis/test/sql/spatial_join.sql
++++ b/modules/vexec_postgis/test/sql/spatial_join.sql
+@@ -512,0 +513,34 @@
++SET work_mem='16MB';
++-- A uniform build, duplicate corner, empty keys and a probe covering every
++-- cell. Compare all pairs across multiple batches with a native GiST join.
++CREATE TEMP TABLE grid_keys(id int,g geometry(Point,4326));
++INSERT INTO grid_keys SELECT i,ST_SetSRID(ST_Point(i%64-32,i/64-32),4326)
++  FROM generate_series(0,4095) i;
++INSERT INTO grid_keys VALUES (0,'SRID=4326;POINT(-32 -32)'),(-1,NULL),(-2,'SRID=4326;POINT EMPTY');
++CREATE TEMP TABLE grid_probes(id int,g geometry(Polygon,4326));
++INSERT INTO grid_probes SELECT i,ST_MakeEnvelope(-32,-32,31,31,4326) FROM generate_series(1,2) i;
++INSERT INTO grid_probes SELECT i,ST_MakeEnvelope(i%64-32,i/64-32,i%64-31.5,i/64-31.5,4326)
++  FROM generate_series(0,8191) i;
++ANALYZE grid_keys;
++ANALYZE grid_probes;
++CREATE TEMP VIEW grid_hits AS SELECT a.id AS aid,b.id AS bid
++  FROM grid_keys a JOIN grid_probes b ON ST_DWithin(a.g,b.g,0.5);
++SET vexec.mode=off;
++CREATE INDEX native_grid ON grid_keys USING gist(g);
++CREATE TEMP TABLE grid_reference AS TABLE grid_hits;
++DROP INDEX native_grid;
++SET vexec.mode=auto;
++CREATE FUNCTION pg_temp.used_grid() RETURNS boolean LANGUAGE plpgsql AS $$
++DECLARE p jsonb;
++BEGIN
++  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE grid_hits' INTO p;
++  RETURN jsonb_path_exists(p,'$.** ? (@."Grid Blocks" == 1 && @."Candidate Batches" > 128)');
++END $$;
++SELECT pg_temp.used_grid() AS grid_used;
++SELECT NOT EXISTS ((TABLE grid_hits EXCEPT ALL TABLE grid_reference)
++  UNION ALL (TABLE grid_reference EXCEPT ALL TABLE grid_hits)) AS grid_agrees;
++-- One distant key places the others in a single bucket.
++INSERT INTO grid_keys VALUES (-3,'SRID=4326;POINT(100000 100000)');
++SELECT pg_temp.used_grid() AS skew_uses_grid;
++SELECT NOT EXISTS ((TABLE grid_hits EXCEPT ALL TABLE grid_reference)
++  UNION ALL (TABLE grid_reference EXCEPT ALL TABLE grid_hits)) AS skew_agrees;
+--- a/modules/vexec_postgis/test/expected/spatial_join.out
++++ b/modules/vexec_postgis/test/expected/spatial_join.out
+@@ -720,0 +721,46 @@
++SET work_mem='16MB';
++-- A uniform build, duplicate corner, empty keys and a probe covering every
++-- cell. Compare all pairs across multiple batches with a native GiST join.
++CREATE TEMP TABLE grid_keys(id int,g geometry(Point,4326));
++INSERT INTO grid_keys SELECT i,ST_SetSRID(ST_Point(i%64-32,i/64-32),4326)
++  FROM generate_series(0,4095) i;
++INSERT INTO grid_keys VALUES (0,'SRID=4326;POINT(-32 -32)'),(-1,NULL),(-2,'SRID=4326;POINT EMPTY');
++CREATE TEMP TABLE grid_probes(id int,g geometry(Polygon,4326));
++INSERT INTO grid_probes SELECT i,ST_MakeEnvelope(-32,-32,31,31,4326) FROM generate_series(1,2) i;
++INSERT INTO grid_probes SELECT i,ST_MakeEnvelope(i%64-32,i/64-32,i%64-31.5,i/64-31.5,4326)
++  FROM generate_series(0,8191) i;
++ANALYZE grid_keys;
++ANALYZE grid_probes;
++CREATE TEMP VIEW grid_hits AS SELECT a.id AS aid,b.id AS bid
++  FROM grid_keys a JOIN grid_probes b ON ST_DWithin(a.g,b.g,0.5);
++SET vexec.mode=off;
++CREATE INDEX native_grid ON grid_keys USING gist(g);
++CREATE TEMP TABLE grid_reference AS TABLE grid_hits;
++DROP INDEX native_grid;
++SET vexec.mode=auto;
++CREATE FUNCTION pg_temp.used_grid() RETURNS boolean LANGUAGE plpgsql AS $$
++DECLARE p jsonb;
++BEGIN
++  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE grid_hits' INTO p;
++  RETURN jsonb_path_exists(p,'$.** ? (@."Grid Blocks" == 1 && @."Candidate Batches" > 128)');
++END $$;
++SELECT pg_temp.used_grid() AS grid_used;
++grid_used
++t
++(1 row)
++SELECT NOT EXISTS ((TABLE grid_hits EXCEPT ALL TABLE grid_reference)
++  UNION ALL (TABLE grid_reference EXCEPT ALL TABLE grid_hits)) AS grid_agrees;
++grid_agrees
++t
++(1 row)
++-- One distant key places the others in a single bucket.
++INSERT INTO grid_keys VALUES (-3,'SRID=4326;POINT(100000 100000)');
++SELECT pg_temp.used_grid() AS skew_uses_grid;
++skew_uses_grid
++f
++(1 row)
++SELECT NOT EXISTS ((TABLE grid_hits EXCEPT ALL TABLE grid_reference)
++  UNION ALL (TABLE grid_reference EXCEPT ALL TABLE grid_hits)) AS skew_agrees;
++skew_agrees
++t
++(1 row)

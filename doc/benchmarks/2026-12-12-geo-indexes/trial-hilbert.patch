@@ -1,0 +1,77 @@
+--- a/modules/vexec/exec/spatial.c
++++ b/modules/vexec/exec/spatial.c
+@@ -64,0 +65 @@
++	uint32		hilbert;
+@@ -127,0 +129 @@
++	uint64 hilbert_blocks;
+@@ -895,0 +898,58 @@
++/* Keep double precision for the actual box tests. Quantization affects
++ * packing order only. Map the box centre onto a 16-bit Hilbert curve. */
++static uint32
++hilbert_key(uint32 x, uint32 y)
++{
++	uint32 key = 0;
++
++	for (uint32 bit = 1U << 15; bit; bit >>= 1)
++	{
++		uint32 rx = !!(x & bit);
++		uint32 ry = !!(y & bit);
++
++		key = (key << 2) | ((3 * rx) ^ ry);
++		if (!ry)
++		{
++			uint32 swap = x;
++
++			x = rx ? ~y : y;
++			y = rx ? ~swap : swap;
++		}
++	}
++	return key;
++}
++
++static int
++order_hilbert(const void *a, const void *b)
++{
++	uint32 x = ((const SpatialRow *) a)->hilbert;
++	uint32 y = ((const SpatialRow *) b)->hilbert;
++
++	return x < y ? -1 : x > y;
++}
++
++static bool
++sort_hilbert(SpatialState *s)
++{
++	VexecBox2D ext = s->rows[0].box;
++	double w, h;
++
++	for (int i = 1; i < s->nrows; i++)
++		ext = box_union(ext, s->rows[i].box);
++	w = ext.xmax - ext.xmin;
++	h = ext.ymax - ext.ymin;
++	if (w <= 0 || h <= 0 || !isfinite(w) || !isfinite(h) || s->jointype != JOIN_INNER)
++		return false;
++	for (int i = 0; i < s->nrows; i++)
++	{
++		VexecBox2D *b = &s->rows[i].box;
++		double x = ((b->xmin - ext.xmin) / w + (b->xmax - ext.xmin) / w) * 0.5;
++		double y = ((b->ymin - ext.ymin) / h + (b->ymax - ext.ymin) / h) * 0.5;
++
++		s->rows[i].hilbert = hilbert_key(x * 65535, y * 65535);
++	}
++	qsort(s->rows, s->nrows, sizeof(SpatialRow), order_hilbert);
++	s->hilbert_blocks++;
++	return true;
++}
++
+@@ -903,3 +963,6 @@
+-	qsort(s->rows, s->nrows, sizeof(SpatialRow), order_x);
+-	for (int i = 0; i < s->nrows; i += slice)
+-		qsort(s->rows + i, Min(slice, s->nrows - i), sizeof(SpatialRow), order_y);
++	if (!sort_hilbert(s))
++	{
++		qsort(s->rows, s->nrows, sizeof(SpatialRow), order_x);
++		for (int i = 0; i < s->nrows; i += slice)
++			qsort(s->rows + i, Min(slice, s->nrows - i), sizeof(SpatialRow), order_y);
++	}
+@@ -1691,0 +1755 @@
++		ExplainPropertyUInteger("Hilbert Blocks", NULL, s->hilbert_blocks, es);

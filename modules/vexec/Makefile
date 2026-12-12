@@ -155,6 +155,12 @@ REGRESS += vexec_dense_bigint
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 
 PG_CONFIG ?= pg_config
+# Experimental resident spatial index. Rebuild from clean objects when switching.
+ifeq ($(VEXEC_SPATIAL_GRID),1)
+OBJS += exec/spatial_grid.o
+PG_CPPFLAGS += -DVEXEC_SPATIAL_GRID
+endif
+
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
