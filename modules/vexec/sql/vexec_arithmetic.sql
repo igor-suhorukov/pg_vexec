@@ -172,6 +172,12 @@ DO $$
 DECLARE q text; mode text; expected text; actual text;
 BEGIN
   FOREACH q IN ARRAY ARRAY[
+    'SELECT a2/(-1)::integer FROM arith_edges',
+    'SELECT a2/(-9223372036854775808)::bigint FROM arith_edges',
+    'SELECT a4/(-1)::bigint FROM arith_edges',
+    'SELECT a4/(-1)::smallint FROM arith_edges',
+    'SELECT a4/1::bigint FROM arith_edges',
+    'SELECT a8/0::integer FROM arith_edges',
     'SELECT a8/(-1)::smallint FROM arith_edges',
     'SELECT a8/(-1)::integer FROM arith_edges',
     'SELECT a8%(-1)::bigint FROM arith_edges',
