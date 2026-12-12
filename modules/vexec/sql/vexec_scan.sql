@@ -376,6 +376,13 @@ SELECT vexec_check('SELECT count(*) FROM vlk WHERE s LIKE ''%cdcdcdcdcdcdcdcdcdc
 SELECT vexec_check('SELECT count(*) FROM vlk WHERE s LIKE ''%abababababababababababababababab%''');
 SELECT vexec_check('SELECT count(*) FROM vlk WHERE s LIKE ''%ababababababababababababababababa%''');
 SELECT vexec_check('SELECT id FROM vlk WHERE s LIKE ''%eedle%ne%'' AND id < 200');
+-- Every alignment of a final match and a near miss after a full vector.
+CREATE TEMP TABLE vtail AS
+SELECT repeat('a',i) || CASE WHEN i%2=0 THEN 'aba' ELSE 'aca' END AS s
+FROM generate_series(0,129) i;
+COPY (SELECT vexec_check('SELECT count(*) FILTER (WHERE s LIKE ''%aba%''),
+    count(*) FILTER (WHERE s NOT LIKE ''%aca%'') FROM vtail')) TO STDOUT;
+DROP TABLE vtail;
 SET vexec.batch_varlena_layout = offsets;
 SELECT vexec_check('SELECT count(*) FROM vlk WHERE s LIKE ''%needle%''');
 SELECT vexec_check('SELECT count(*) FROM vlk WHERE s LIKE ''%google%''');

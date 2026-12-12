@@ -1152,6 +1152,14 @@ SELECT vexec_check('SELECT id FROM vlk WHERE s LIKE ''%eedle%ne%'' AND id < 200'
  (106) | (115) | (124) | (133) | (142) | (151) | (16) | (160) | (169) | (178) | (187) | (196) | (25) | (34) | (43) | (52) | (61) | (7) | (70) | (79) | (88) | (97)
 (1 row)
 
+-- Every alignment of a final match and a near miss after a full vector.
+CREATE TEMP TABLE vtail AS
+SELECT repeat('a',i) || CASE WHEN i%2=0 THEN 'aba' ELSE 'aca' END AS s
+FROM generate_series(0,129) i;
+COPY (SELECT vexec_check('SELECT count(*) FILTER (WHERE s LIKE ''%aba%''),
+    count(*) FILTER (WHERE s NOT LIKE ''%aca%'') FROM vtail')) TO STDOUT;
+(65,65)
+DROP TABLE vtail;
 SET vexec.batch_varlena_layout = offsets;
 SELECT vexec_check('SELECT count(*) FROM vlk WHERE s LIKE ''%needle%''');
  vexec_check 

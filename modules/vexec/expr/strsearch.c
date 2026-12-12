@@ -122,13 +122,20 @@ contains_rows_scalar(const VexecVec *v, const uint64 *active, int nrows, const c
 
 #ifdef USE_AVX2_WITH_RUNTIME_CHECK
 
-/*
- * The literal's first and last bytes compared at 32 positions at once, its
- * middle only where both match; the tail, past the last 32 positions whose
- * last byte lies in the value, a position at a time.  litlen >= 2.
- */
+/* Candidate starts where both ends of the literal match. */
 pg_attribute_target("avx2")
-static inline const char *
+static pg_always_inline uint32
+match_ends(const char *s, size_t litlen, __m256i first, __m256i last)
+{
+	__m256i		bf = _mm256_loadu_si256((const __m256i *) s);
+	__m256i		bl = _mm256_loadu_si256((const __m256i *) (s + litlen - 1));
+
+	return (uint32) _mm256_movemask_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(first, bf),
+														 _mm256_cmpeq_epi8(last, bl)));
+}
+
+pg_attribute_target("avx2")
+static pg_always_inline const char *
 find_avx2(const char *s, size_t len, const char *lit, size_t litlen)
 {
 	__m256i		first;
@@ -143,10 +150,7 @@ find_avx2(const char *s, size_t len, const char *lit, size_t litlen)
 	last = _mm256_set1_epi8(lit[litlen - 1]);
 	for (; i + litlen - 1 + 32 <= len; i += 32)
 	{
-		__m256i		bf = _mm256_loadu_si256((const __m256i *) (s + i));
-		__m256i		bl = _mm256_loadu_si256((const __m256i *) (s + i + litlen - 1));
-		uint32		mask = (uint32) _mm256_movemask_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(first, bf),
-																		  _mm256_cmpeq_epi8(last, bl)));
+		uint32		mask = match_ends(s + i, litlen, first, last);
 
 		while (mask != 0)
 		{
@@ -157,6 +161,12 @@ find_avx2(const char *s, size_t len, const char *lit, size_t litlen)
 			mask &= mask - 1;
 		}
 	}
+	/* Reject a partial tail in one test. Only overlap a previous full
+	 * vector, so both loads stay in bounds. A hit in the overlap can
+	 * only cause an extra scalar check. */
+	if (i > 0 && i + litlen < len &&
+		match_ends(s + len - litlen - 31, litlen, first, last) == 0)
+		return NULL;
 	for (; i + litlen <= len; i++)
 		if (s[i] == lit[0] && s[i + litlen - 1] == lit[litlen - 1] &&
 			memcmp(s + i + 1, lit + 1, litlen - 2) == 0)
