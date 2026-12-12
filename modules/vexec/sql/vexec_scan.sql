@@ -388,6 +388,9 @@ SELECT repeat('a',i) || CASE WHEN i%2=0 THEN 'aba' ELSE 'aca' END AS s
 FROM generate_series(0,129) i;
 COPY (SELECT vexec_check('SELECT count(*) FILTER (WHERE s LIKE ''%aba%''),
     count(*) FILTER (WHERE s NOT LIKE ''%aca%'') FROM vtail')) TO STDOUT;
+-- Two-byte anchors can touch, but 'aba' is too short for 'ab%ba'.
+COPY (SELECT vexec_check($$SELECT count(*) FILTER (WHERE s LIKE 'aa%ba'),
+    count(*) FILTER (WHERE s NOT LIKE 'aa%ca'), count(*) FILTER (WHERE s LIKE 'ab%ba') FROM vtail$$)) TO STDOUT;
 -- All lanes have matching endpoints. Length 32 still overlaps, length
 -- 33 can span two different runs and match away from the first lane.
 INSERT INTO vtail VALUES (repeat('a',64)), (repeat('a',32) || repeat('b',32));

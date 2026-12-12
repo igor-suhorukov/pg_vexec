@@ -481,7 +481,11 @@ like_segments(const char *p, int len)
 static inline bool
 like_anchor_matches(const LikePart *part, const char *p)
 {
-	return part->len == 1 ? *p == *part->data : memcmp(p, part->data, part->len) == 0;
+	if (part->len == 1)
+		return *p == *part->data;
+	if (part->len == 2)
+		return memcmp(p, part->data, 2) == 0;
+	return memcmp(p, part->data, part->len) == 0;
 }
 
 /* Reserve anchored ends first so they cannot overlap. Taking the earliest
