@@ -287,13 +287,48 @@ ARITH_SPECIAL(PREFIX##_cc, LOOP, OP, WIDTH, 0, 0)
 ARITH_OTHER_ENCODINGS(PREFIX, LOOP, OP, WIDTH) \
 ARITH_SPECIAL(PREFIX##_fc, LOOP, OP, WIDTH, -1, 0)
 
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+/* Bias negative lanes before masking. Return the start of the scalar tail. */
+#define DEFINE_MASKED_MOD(NAME, TYPE, SET, GT, ADD, SUB) \
+pg_attribute_target("avx2") \
+static int \
+NAME(const TYPE *a, TYPE *out, int n, TYPE mask) \
+{ \
+	const int lanes = sizeof(__m256i) / sizeof(TYPE); \
+	__m256i masks = SET(mask); \
+	int i = 0; \
+ \
+	for (; i + lanes <= n; i += lanes) \
+	{ \
+		__m256i x = _mm256_loadu_si256((const __m256i *) (a + i)); \
+		__m256i neg = GT(_mm256_setzero_si256(), x); \
+		__m256i bias = _mm256_and_si256(neg, masks); \
+		__m256i rem = _mm256_and_si256(ADD(x, bias), masks); \
+ \
+		_mm256_storeu_si256((__m256i *) (out + i), SUB(rem, bias)); \
+	} \
+	return i; \
+}
+
+DEFINE_MASKED_MOD(masked_i2, int16, _mm256_set1_epi16, _mm256_cmpgt_epi16,
+				  _mm256_add_epi16, _mm256_sub_epi16)
+DEFINE_MASKED_MOD(masked_i4, int32, _mm256_set1_epi32, _mm256_cmpgt_epi32,
+				  _mm256_add_epi32, _mm256_sub_epi32)
+DEFINE_MASKED_MOD(masked_i8, int64, _mm256_set1_epi64x, _mm256_cmpgt_epi64,
+				  _mm256_add_epi64, _mm256_sub_epi64)
+#define MASKED_MOD(FN, A, OUT, N, MASK) \
+	(x86_feature_available(PG_AVX2) ? FN(A, OUT, N, MASK) : 0)
+#else
+#define MASKED_MOD(FN, A, OUT, N, MASK) 0
+#endif
+
 /*
  * For |d| = 2^k, masking returns the nonnegative residue. Bias a negative
  * dividend by |d|-1 before masking and undo the bias for SQL's truncation
  * toward zero. The bias fits even for the minimum divisor, whose magnitude
  * we compute unsigned. Zero stays on the normal failure path.
  */
-#define INT_MOD(PREFIX, LOOP, TYPE) \
+#define INT_MOD(PREFIX, LOOP, TYPE, MASK_FN) \
 ARITH_OTHER_ENCODINGS(PREFIX, LOOP, AO_MOD, sizeof(TYPE)) \
 static void \
 PREFIX##_fc(VexecKernelCall *kc) \
@@ -306,10 +341,11 @@ PREFIX##_fc(VexecKernelCall *kc) \
 	if (mag != 0 && (mag & (mag - 1)) == 0) \
 	{ \
 		TYPE mask = (TYPE) (mag - 1); \
+		int i = MASKED_MOD(MASK_FN, a, out, n, mask); \
  \
-		for (int i = 0; i < n; i++) \
+		for (; i < n; i++) \
 		{ \
-			TYPE bias = a[i] < 0 ? mask : 0; \
+			TYPE bias = -(a[i] < 0) & mask; \
  \
 			out[i] = ((a[i] + bias) & mask) - bias; \
 		} \
@@ -387,13 +423,13 @@ ARITH_ENCODINGS(PREFIX##_mul, LOOP, AO_MUL, WIDTH)
 
 ARITH_BASIC(i2_fast, int2_int2_arith_loop, 2)
 INT_DIV(i2_fast_div, int2_int2_arith_loop, int16, int32)
-INT_MOD(i2_fast_mod, int2_int2_arith_loop, int16)
+INT_MOD(i2_fast_mod, int2_int2_arith_loop, int16, masked_i2)
 ARITH_BASIC(i4_fast, int4_int4_arith_loop, 4)
 INT_DIV(i4_fast_div, int4_int4_arith_loop, int32, int64)
-INT_MOD(i4_fast_mod, int4_int4_arith_loop, int32)
+INT_MOD(i4_fast_mod, int4_int4_arith_loop, int32, masked_i4)
 ARITH_BASIC(i8_fast, int8_int8_arith_loop, 8)
 INT_DIV(i8_fast_div, int8_int8_arith_loop, int64, int128)
-INT_MOD(i8_fast_mod, int8_int8_arith_loop, int64)
+INT_MOD(i8_fast_mod, int8_int8_arith_loop, int64, masked_i8)
 ARITH_BASIC(f4_fast, float4_arith_loop, 4)
 ARITH_ENCODINGS(f4_fast_div, float4_arith_loop, AO_DIV, 4)
 ARITH_BASIC(f8_fast, float8_float8_arith_loop, 8)
