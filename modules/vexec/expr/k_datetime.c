@@ -17,7 +17,7 @@
  *						microseconds at scale 6, 3 and 6, as
  *						int64_div_fast_to_numeric() makes them; hour to
  *						microsecond from the time of day alone, the
- *						calendar's fields by timestamp2tm()
+ *						calendar's fields from the whole day
  *	date_part(f, timestamp)	the same fields as float8, in the same
  *						expressions as timestamp_part_common()
  *	date_trunc(f, timestamp)	for a day and less: the timestamp less its
@@ -233,10 +233,14 @@ ts_to_date(VexecKernelCall *kc)
 
 /* extract_date()'s and timestamp_part_common()'s year-based fields. */
 static int64
-year_field(int val, int year, int mon, int mday)
+calendar_field(int val, int julian)
 {
+	int			year,
+				mon,
+				mday;
 	int64		r;
 
+	j2date(julian, &year, &mon, &mday);
 	switch (val)
 	{
 		case DTK_YEAR:
@@ -296,9 +300,6 @@ extract_date(VexecKernelCall *kc)
 	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
 	{
 		DateADT		d = ((const DateADT *) v->values)[vexec_arg_row(v, i)];
-		int			year,
-					mon,
-					mday;
 
 		if (DATE_NOT_FINITE(d))
 		{
@@ -318,8 +319,7 @@ extract_date(VexecKernelCall *kc)
 			out[i] = ((int64) d + POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * SECS_PER_DAY;
 			continue;
 		}
-		j2date(d + POSTGRES_EPOCH_JDATE, &year, &mon, &mday);
-		out[i] = year_field(f->val, year, mon, mday);
+		out[i] = calendar_field(f->val, d + POSTGRES_EPOCH_JDATE);
 	}
 }
 
@@ -334,8 +334,6 @@ extract_ts(VexecKernelCall *kc)
 	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
 	{
 		Timestamp	t = ((const Timestamp *) v->values)[vexec_arg_row(v, i)];
-		struct pg_tm tt;
-		fsec_t		fsec;
 		int64		ir = 0;
 		float8		fr = 0;
 		bool		have_float = false;
@@ -435,13 +433,13 @@ extract_ts(VexecKernelCall *kc)
 		}
 		else
 		{
-			/* the calendar's fields */
-			if (timestamp2tm(t, NULL, &tt, &fsec, NULL, NULL) != 0)
+			/* As in timestamp2tm(), reject negative Julian days. */
+			if (unlikely(t < MIN_TIMESTAMP))
 			{
 				vexec_fail(kc, i);	/* "timestamp out of range" */
 				continue;
 			}
-			ir = year_field(f->val, tt.tm_year, tt.tm_mon, tt.tm_mday);
+			ir = calendar_field(f->val, timestamp_day(t) + POSTGRES_EPOCH_JDATE);
 		}
 		if (as_float)
 			((float8 *) kc->result->values)[i] = have_float ? fr : (float8) ir;
