@@ -318,18 +318,26 @@ gs_simple_shell(const GsPolygon *poly, const GsInfo *box)
 	return turns == 1;
 }
 
-/* A strictly interior endpoint proves intersection. Two outside endpoints
- * say nothing about the intervening segments. Reject an entire line with
- * nonfinite coordinates, even if its first point would have matched. */
+/* A strictly interior vertex proves intersection, also on closed ways.
+ * Only sample actual vertices. A chord between them may leave the line. */
+static bool
+interior_vertex(const GsPolygon *poly, const GsInfo *box, XY pt)
+{
+	bool inside;
+
+	return pt.x >= box->xmin && pt.x <= box->xmax &&
+		pt.y >= box->ymin && pt.y <= box->ymax &&
+		gs_point_inside(poly, pt.x, pt.y, &inside) && inside;
+}
+
 bool
 gs_line_hits_shell(const GsPolygon *poly, const GsInfo *box, Datum value)
 {
 	struct varlena *v;
 	const char *p;
 	Size len, offset;
-	uint32 n;
+	uint32 n, last;
 	XY a, b;
-	bool inside;
 
 	if (toast_raw_datum_size(value) > GS_PREPARED_LIMIT)
 		return false;
@@ -347,9 +355,18 @@ gs_line_hits_shell(const GsPolygon *poly, const GsInfo *box, Datum value)
 		return false;
 	p += offset;
 	a = vertex(p, 0, sizeof(XY));
-	b = vertex(p, n - 1, sizeof(XY));
-	if (a.x == b.x && a.y == b.y)
+	/* A closed line can repeat its first vertex at the end. Use the
+	 * last distinct vertex instead. Leave collapsed lines to PostGIS. */
+	last = n - 1;
+	do
+	{
+		b = vertex(p, last, sizeof(XY));
+		if (a.x != b.x || a.y != b.y)
+			break;
+	} while (--last);
+	if (!last)
 		return false;
+	/* Reject the entire line on a nonfinite coordinate, even on a hit. */
 	for (uint32 i = 0; i < n; i++)
 	{
 		XY pt = vertex(p, i, sizeof(XY));
@@ -357,8 +374,12 @@ gs_line_hits_shell(const GsPolygon *poly, const GsInfo *box, Datum value)
 		if (!isfinite(pt.x) || !isfinite(pt.y))
 			return false;
 	}
-	return (gs_point_inside(poly, a.x, a.y, &inside) && inside) ||
-		(gs_point_inside(poly, b.x, b.y, &inside) && inside);
+	if (interior_vertex(poly, box, a) || interior_vertex(poly, box, b))
+		return true;
+	/* Bound the extra index lookups even for very long lines. */
+	return (n > 2 && interior_vertex(poly, box, vertex(p, n / 2, sizeof(XY)))) ||
+		(n >= 5 && (interior_vertex(poly, box, vertex(p, n / 4, sizeof(XY))) ||
+					interior_vertex(poly, box, vertex(p, 3 * n / 4, sizeof(XY)))));
 }
 
 /* Only point-like bodies reach the full detoast below. A prefix suffices

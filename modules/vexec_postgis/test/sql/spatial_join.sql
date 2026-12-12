@@ -428,7 +428,7 @@ SELECT pg_temp.spatial_plan('TABLE early_semi') AS uses_tree, count(*) AS matche
 SELECT 1 AS first_match FROM anti_probes p WHERE 10 / p.id > 0 AND EXISTS
   (SELECT FROM anti_keys a WHERE ST_Intersects(a.g,p.g)) LIMIT 1;
 RESET seq_page_cost;
--- Only a strictly interior endpoint of an open XY line proves a hit.
+-- A strictly interior endpoint of an open XY line proves a hit.
 -- Repeat keys in both directions, with duplicates and scalar rechecks.
 SET work_mem='16MB';
 CREATE TEMP TABLE roads(id int, g geometry(LineString,4326));
@@ -509,3 +509,19 @@ ANALYZE islands;
 ANALYZE island_points;
 SELECT tree,prepared,agrees FROM pg_temp.check_pairs(
   'SELECT a.id AS aid,p.id AS pid FROM islands a JOIN island_points p ON ST_Contains(a.g,p.g)');
+-- No open line has an interior endpoint. Exercise middle and quarter
+-- vertices, repeated closing vertices, a collapsed line and a boundary.
+TRUNCATE roads;
+INSERT INTO roads
+SELECT j,ST_Translate(ST_SetSRID(wkt::geometry,4326),20*i,0)
+  FROM generate_series(1,64)i,generate_series(1,8) j,
+  (VALUES ('LINESTRING(-1 2,4 2,9 2)'),
+          ('LINESTRING(-1 3,2 4,-1 4,-1 6,-1 7)'),
+          ('LINESTRING(-1 3,-1 4,-1 5,2 6,-1 3)'),
+          ('LINESTRING(3 4,-1 5,-1 3,3 4,3 4)'),
+          ('LINESTRING(1 1,1 1,1 1)'),
+          ('LINESTRING(-1 0,0 0,-1 0)')) v(wkt);
+ANALYZE roads;
+SELECT tree,prepared,checks BETWEEN 1024 AND 1300 AS rechecked,agrees
+FROM pg_temp.check_pairs('SELECT a.id AS aid,r.id AS rid FROM areas a
+  JOIN roads r ON ST_Intersects(r.g,a.g)');

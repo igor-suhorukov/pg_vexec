@@ -86,10 +86,12 @@ see how many candidate pairs avoided copying the projected attributes.
 
 For `ST_Intersects` between a 2-D LineString and a Polygon or Geometry
 column, a repeated polygon can use a prepared edge index. A strictly
-interior endpoint proves intersection. The fast path requires one simple
-shell that winds once around its box centre, an open line, finite XY values
-and geometries of at most 1 MiB each. PostGIS checks the remaining cases,
-including lines whose endpoints both lie outside the polygon. The executor
+interior vertex proves intersection. It tests the first and last distinct
+vertices, then samples up to three more by position along the vertex array.
+This also works on closed ways. The fast path requires one simple shell
+that winds once around its box centre, a line with two distinct vertices,
+finite XY values and geometries of at most 1 MiB each. PostGIS checks
+the remaining cases, including crossings between sampled vertices. The executor
 uses spare block memory for build polygons. If it packs the lines instead,
 it prepares a probe polygon once when the first batch has at least four
 candidates and reuses that index across batches. It reserves at most 64 KiB
