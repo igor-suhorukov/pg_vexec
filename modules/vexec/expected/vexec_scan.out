@@ -1172,6 +1172,10 @@ COPY (SELECT vexec_check('SELECT count(*) FILTER (WHERE s LIKE ''%aba%''),
 COPY (SELECT vexec_check($$SELECT count(*) FILTER (WHERE s LIKE 'aa%ba'),
     count(*) FILTER (WHERE s NOT LIKE 'aa%ca'), count(*) FILTER (WHERE s LIKE 'ab%ba') FROM vtail$$)) TO STDOUT;
 (64,65,0)
+-- The third byte distinguishes anchors with identical leading pairs.
+COPY (SELECT vexec_check($$SELECT count(*) FILTER (WHERE s LIKE 'aaa%aba'),
+    count(*) FILTER (WHERE s LIKE 'aaa%aca'), count(*) FILTER (WHERE s LIKE 'aab%aba') FROM vtail$$)) TO STDOUT;
+(63,64,0)
 -- All lanes have matching endpoints. Length 32 still overlaps, length
 -- 33 can span two different runs and match away from the first lane.
 INSERT INTO vtail VALUES (repeat('a',64)), (repeat('a',32) || repeat('b',32));
