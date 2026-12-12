@@ -549,6 +549,21 @@ like_kernel(VexecKernelCall *kc)
 	const VexecVec *s = kc->args[0];
 	int			ll = lp->litlen;
 
+	/* textlike takes a Datum directly. No need to extract its bytes first. */
+	if (lp->kind == VEXEC_LIKE_GENERAL)
+	{
+		VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
+		{
+			bool		isnull;
+			Datum		d = vexec_vec_datum(kc->work, s, vexec_arg_row(s, i), &isnull);
+			bool		m = DatumGetBool(DirectFunctionCall2Coll(textlike, kc->call->collation,
+															 d, lp->pattern));
+
+			vexec_result_bit(kc->result, i, m != lp->negate);
+		}
+		return;
+	}
+
 	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
 	{
 		const char *a;
@@ -567,18 +582,10 @@ like_kernel(VexecKernelCall *kc)
 			case VEXEC_LIKE_SUFFIX:
 				m = alen >= ll && memcmp(a + alen - ll, lp->lit, ll) == 0;
 				break;
-			case VEXEC_LIKE_ANY:
+			default:
+				Assert(lp->kind == VEXEC_LIKE_ANY);
 				m = true;
 				break;
-			default:
-				{
-					bool		isnull;
-					Datum		d = vexec_vec_datum(kc->work, s, vexec_arg_row(s, i), &isnull);
-
-					m = DatumGetBool(DirectFunctionCall2Coll(textlike, kc->call->collation,
-															 d, lp->pattern));
-					break;
-				}
 		}
 		vexec_result_bit(kc->result, i, lp->negate ? !m : m);
 	}
