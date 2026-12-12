@@ -78,11 +78,16 @@ CREATE TEMP TABLE like_parts AS
                    'ab_%aba',U&'a\041Fb\041F',repeat('xy',2000)||'ab'])
             [i%13+1] AS t
   FROM generate_series(1,1031) i;
+-- Two-byte fragments at vector boundaries and in the final partial vector.
+INSERT INTO like_parts
+  SELECT 2000+i,repeat('z',i)||'ab'||repeat('z',i)||'cdef'
+  FROM generate_series(0,66) i;
 DO $$
 DECLARE fmt text; layout text; pat text; q text; expected text;
 BEGIN
   SET LOCAL vexec.batch_rows=1024;
   FOREACH pat IN ARRAY ARRAY['aa%aa','%aa%aa','aa%aa%','%%aa%%%aa%%','a%b%a',
+      '%ab%cd%ef%','%ab%ab%','%zz%de%','%ab%xy%',
       '%ab%aba%','ab%ab%aba','a%a%a%a%a','xy%yx%ab',U&'%\041F%b%\041F',
       '%ab%','%x%','%baab%','%aa%','%absent%',
       'ab\_%aba','ab%\%%a','a%_a','%x%y%z%',repeat('x%',17)] LOOP

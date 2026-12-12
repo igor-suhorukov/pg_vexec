@@ -190,6 +190,10 @@ pg_attribute_target("avx2")
 static const char *
 find_bytes_avx2(const char *s, size_t len, const char *lit, size_t litlen)
 {
+	/* For two bytes the endpoint mask is exact. Let the compiler
+	 * remove the middle comparison and the candidate loop. */
+	if (litlen == 2)
+		return find_avx2(s, len, lit, 2);
 	return find_avx2(s, len, lit, litlen);
 }
 #endif							/* USE_AVX2_WITH_RUNTIME_CHECK */
