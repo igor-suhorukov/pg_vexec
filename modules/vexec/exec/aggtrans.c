@@ -2456,7 +2456,8 @@ plain_float_accum(FloatAccumState *s, bool single, const uint64 *rows,
 	return true;
 }
 
-static void
+/* Keep the floating loops out of the common transition dispatcher. */
+static pg_noinline void
 batch_float(VexecAggTrans *t, char **groups, Size off, char *plain,
 			const uint64 *rows, int nrows, const VexecVec *v)
 {
