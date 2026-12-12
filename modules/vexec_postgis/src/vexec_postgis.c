@@ -339,13 +339,12 @@ estimate_prepared(const VexecKernelDecl *decl, int literal_arg,
 }
 
 static VexecPreparedPredicate
-prepare_predicate(const VexecKernelDecl *decl, int literal_arg, Datum literal, void **state)
+prepare_polygon(const VexecKernelDecl *decl, int literal_arg, Datum literal, void **state)
 {
 	PGFunction	fn = decl->fn;
 	GsInfo		box;
 	GsPolygon  *polygon;
 	PreparedPolygon *s;
-	HeapTuple extension;
 
 	if (!pip_predicate(fn, literal_arg))
 		return NULL;
@@ -361,9 +360,30 @@ prepare_predicate(const VexecKernelDecl *decl, int literal_arg, Datum literal, v
 	s->point_predicate = fn == pf_disjoint ? GS_PIP_DISJOINT :
 		fn == pf_intersects ? GS_PIP_INTERSECTS :
 		(fn == pf_contains || fn == pf_within) ? GS_PIP_CONTAINS : GS_PIP_COVERS;
+	s->point_collections = false;
+	s->xlo = nextafterf(box.xmin, -INFINITY);
+	s->xhi = nextafterf(box.xmax, INFINITY);
+	s->ylo = nextafterf(box.ymin, -INFINITY);
+	s->yhi = nextafterf(box.ymax, INFINITY);
+	*state = s;
+	return polygon_predicate;
+}
+
+/* Only a literal can face an untyped column of point collections.
+ * Join preparation requires a Point or MultiPoint typmod, so avoid a
+ * catalog lookup per reused polygon in that path. */
+static VexecPreparedPredicate
+prepare_predicate(const VexecKernelDecl *decl, int literal_arg, Datum literal, void **state)
+{
+	VexecPreparedPredicate test = prepare_polygon(decl, literal_arg, literal, state);
+	PreparedPolygon *s;
+	HeapTuple extension;
+
+	if (!test)
+		return NULL;
+	s = *state;
 	/* The point-only collection shortcut was audited in 3.7.0. Keep the
 	 * older pack version's collection inputs on its original evaluator. */
-	s->point_collections = false;
 	extension = SearchSysCache1(EXTENSIONOID, ObjectIdGetDatum(get_extension_oid("postgis", true)));
 	if (HeapTupleIsValid(extension))
 	{
@@ -374,12 +394,7 @@ prepare_predicate(const VexecKernelDecl *decl, int literal_arg, Datum literal, v
 		pfree(version);
 		ReleaseSysCache(extension);
 	}
-	s->xlo = nextafterf(box.xmin, -INFINITY);
-	s->xhi = nextafterf(box.xmax, INFINITY);
-	s->ylo = nextafterf(box.ymin, -INFINITY);
-	s->yhi = nextafterf(box.ymax, INFINITY);
-	*state = s;
-	return polygon_predicate;
+	return test;
 }
 
 static VexecPreparedPredicate
@@ -389,7 +404,7 @@ prepare_join(const VexecKernelDecl *decl, int build_arg, Datum value, Size budge
 	 * than five times the polygon size. Allow for context overhead too. */
 	if (budget <= 8192 || toast_raw_datum_size(value) > (budget - 8192) / 5)
 		return NULL;
-	return prepare_predicate(decl, build_arg, PointerGetDatum(PG_DETOAST_DATUM_COPY(value)), state);
+	return prepare_polygon(decl, build_arg, PointerGetDatum(PG_DETOAST_DATUM_COPY(value)), state);
 }
 
 static bool
