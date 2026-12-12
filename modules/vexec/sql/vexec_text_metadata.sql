@@ -84,6 +84,7 @@ BEGIN
   SET LOCAL vexec.batch_rows=1024;
   FOREACH pat IN ARRAY ARRAY['aa%aa','%aa%aa','aa%aa%','%%aa%%%aa%%','a%b%a',
       '%ab%aba%','ab%ab%aba','a%a%a%a%a','xy%yx%ab',U&'%\041F%b%\041F',
+      '%ab%','%x%','%baab%','%aa%','%absent%',
       'ab\_%aba','ab%\%%a','a%_a','%x%y%z%',repeat('x%',17)] LOOP
     q := format('SELECT i,t LIKE %1$L,t NOT LIKE %1$L,t::char(8) LIKE %1$L
                  FROM like_parts WHERE i%%7<>1',pat);

@@ -529,22 +529,25 @@ like_bind(VexecExpr *call, const void *info)
 }
 
 static void
+like_contains_kernel(VexecKernelCall *kc)
+{
+	const LikePattern *lp = kc->call->extra;
+	uint64	   *matches = kc->result->values;
+
+	/* The result starts clear. OFFSETS searches can find hits in
+	 * inactive rows between the first and last, so mask both forms. */
+	Assert(lp->litlen > 0);
+	vexec_contains_rows(kc->args[0], kc->active, kc->nrows, lp->lit, lp->litlen, matches);
+	for (int w = 0; w < VEXEC_WORDS(kc->nrows); w++)
+		matches[w] = kc->active[w] & (lp->negate ? ~matches[w] : matches[w]);
+}
+
+static void
 like_kernel(VexecKernelCall *kc)
 {
 	const LikePattern *lp = kc->call->extra;
 	const VexecVec *s = kc->args[0];
 	int			ll = lp->litlen;
-
-	/* a substring: the batch's rows searched by one search (X4, strsearch.c) */
-	if (lp->kind == VEXEC_LIKE_CONTAINS && ll > 0)
-	{
-		uint64	   *matches = vexec_bitmap_alloc(kc->work, kc->nrows, false);
-
-		vexec_contains_rows(s, kc->active, kc->nrows, lp->lit, ll, matches);
-		VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
-			vexec_result_bit(kc->result, i, vexec_bit(matches, i) != lp->negate);
-		return;
-	}
 
 	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
 	{
@@ -563,9 +566,6 @@ like_kernel(VexecKernelCall *kc)
 				break;
 			case VEXEC_LIKE_SUFFIX:
 				m = alen >= ll && memcmp(a + alen - ll, lp->lit, ll) == 0;
-				break;
-			case VEXEC_LIKE_CONTAINS:
-				m = ll == 0 || (alen >= ll && memmem(a, alen, lp->lit, ll) != NULL);
 				break;
 			case VEXEC_LIKE_ANY:
 				m = true;
@@ -605,7 +605,10 @@ like_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 	const LikePattern *lp = kc->call->extra;
 
 	args[0] = vexec_text_plain(kc, args[0]);
-	v->fn = lp->segments ? like_segments_kernel : like_kernel;
+	if (lp->kind == VEXEC_LIKE_CONTAINS)
+		v->fn = like_contains_kernel;
+	else
+		v->fn = lp->segments ? like_segments_kernel : like_kernel;
 	v->result = vexec_bool_bits;
 	return true;
 }
