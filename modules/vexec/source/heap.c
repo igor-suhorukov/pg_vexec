@@ -1085,7 +1085,7 @@ join_key_passes(VexecHeapReader *hr, int64 key, bool isnull, HeapTupleHeader tup
  */
 static int
 deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup,
-			   bool page_values)
+			   bool page_values, int check_offset)
 {
 	TupleDesc	desc = hr->desc;
 	bool		hasnulls = (tup->t_infomask & HEAP_HASNULL) != 0;
@@ -1100,15 +1100,13 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 	int			attnum;
 	uint32		off = 0;
 
-	/* A single check in the cached prefix needs no walk of its own. */
-	if (!hasnulls && !hr->jf_now && hr->nchecks == 1 &&
-		hr->checks[0].attnum <= cached)
+	/* An older tuple may lack the attribute even at a known offset. */
+	if (check_offset >= 0 && !hasnulls && hr->checks[0].attnum <= natts)
 	{
 		VexecHeapCheck *k = hr->checks;
-		int			at = TupleDescCompactAttr(desc, k->attnum - 1)->attcacheoff;
 
 		Assert(hr->checks_now && k->mod_off_batches == 0);
-		if (!check_passes(k, tp + at))
+		if (!check_passes(k, tp + check_offset))
 			return HEAP_CHECKED;
 		deform(hr, in, row, tup, page_values);
 		return HEAP_KEPT;
@@ -1452,6 +1450,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 	HeapScanDesc scan = hr->scan;
 	bool		deforms = hr->ncols > 0 || hr->need_tid;
 	bool		cached_columns;
+	int			check_offset = -1;
 	int			row = 0;
 	int			dropped = 0;	/* rows the checks dropped */
 	int			limit;
@@ -1484,6 +1483,12 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 	}
 	hr->jf_checked = 0;
 	hr->jf_passed = 0;
+
+	/* Which filters are active can change between batches. Bind a single
+	 * fixed offset here, before visiting the pages in this batch. */
+	if (hr->checks_now && !hr->jf_now && hr->nchecks == 1 &&
+		hr->checks[0].attnum <= hr->desc->firstNonCachedOffsetAttr)
+		check_offset = TupleDescCompactAttr(hr->desc, hr->checks[0].attnum - 1)->attcacheoff;
 
 	cached_columns = hr->ncols > 0 && hr->ncols <= MAX_CACHED_COLUMNS &&
 		hr->walk_start == hr->maxattr && !hr->need_tid &&
@@ -1537,7 +1542,8 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 					continue;
 				if (hr->checks_now || hr->jf_now)
 				{
-					int			kept = deform_checked(hr, in, out, tup, page_values);
+					int			kept = deform_checked(hr, in, out, tup, page_values,
+													 check_offset);
 
 					if (kept != HEAP_KEPT)
 					{

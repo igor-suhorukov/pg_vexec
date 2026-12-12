@@ -149,6 +149,8 @@ BEGIN
       'SELECT g,u,added FROM hp_fixed WHERE a = 7',
       'SELECT c,added FROM hp_fixed WHERE b IN (2,5,8,-4101)',
       'SELECT g,added FROM hp_fixed WHERE added = 17',
+      'SELECT g,added FROM hp_fixed WHERE added IS NULL',
+      'SELECT g,u FROM hp_fixed WHERE b >= 4000 AND a = 7',
       'SELECT g,c FROM hp_fixed WHERE b < 1000'
     ] LOOP
       result := heap_check(q);
