@@ -4,7 +4,8 @@ CREATE EXTENSION IF NOT EXISTS vexec;
 RESET client_min_messages;
 SET vexec.mode=off;
 CREATE TEMP TABLE fused_input AS SELECT i AS id,
-  CASE WHEN i%17=0 THEN NULL ELSE i%29-14 END AS a, i%7 AS k
+  CASE WHEN i%17=0 THEN NULL ELSE i%29-14 END AS a, i%7 AS k,
+  CASE WHEN i%257=0 THEN NULL ELSE i END AS occasional_null
   FROM generate_series(1,8193) i;
 ANALYZE fused_input;
 -- Compare rows, NULLs and the original error text. In particular cancellation
@@ -20,6 +21,8 @@ BEGIN
       -- Full 64-row words followed by a partial one. Check both endpoints
       -- and intermediate overflow even when the last operation cancels it.
       'SELECT sum((7-id)*(-13)) FROM fused_input',
+      'SELECT sum((occasional_null+5)*3) FROM fused_input',
+      'SELECT sum((id+5)*3) FROM fused_input WHERE id%509<>0',
       'SELECT sum((id+2147483647)*0) FROM fused_input',
       'SELECT sum(((-2147483647)-id)*0) FROM fused_input',
       'SELECT sum((id+2147475455)*0) FROM fused_input',

@@ -356,8 +356,17 @@ vexec_agg_sum_expr_batch(const VexecAggSumExpr *program, const VexecVec *input,
 				/* Keep base + j out of the loop so signed index wrap
 				 * semantics don't inhibit vectorization under -fwrapv. */
 				const int32 *p = values + base;
+				int			len = 64;
 
-				for (int j = 0; j < 64; j++)
+				/* Keep vector accumulators across consecutive full words.
+				 * Stop before any NULL, unselected lane or partial word. */
+				while (w + 1 < nrows / 64 && rows[w + 1] == ~UINT64CONST(0) &&
+					   (!input->validity || input->validity[w + 1] == ~UINT64CONST(0)))
+				{
+					w++;
+					len += 64;
+				}
+				for (int j = 0; j < len; j++)
 				{
 					int32 value = p[j];
 
@@ -365,7 +374,7 @@ vexec_agg_sum_expr_batch(const VexecAggSumExpr *program, const VexecVec *input,
 					minimum = Min(minimum, value);
 					maximum = Max(maximum, value);
 				}
-				count += 64;
+				count += len;
 			}
 			else
 				for (; word; word &= word - 1)
