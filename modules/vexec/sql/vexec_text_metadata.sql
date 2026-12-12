@@ -88,6 +88,7 @@ BEGIN
   SET LOCAL vexec.batch_rows=1024;
   FOREACH pat IN ARRAY ARRAY['aa%aa','%aa%aa','aa%aa%','%%aa%%%aa%%','a%b%a',
       '%ab%cd%ef%','%ab%ab%','%zz%de%','%ab%xy%',
+      '%a%b%c%','%a%bc%','%ab%f%','%a%a%a%',
       '%ab%aba%','ab%ab%aba','a%a%a%a%a','xy%yx%ab',U&'%\041F%b%\041F',
       '%ab%','%x%','%baab%','%aa%','%absent%',
       'ab\_%aba','ab%\%%a','a%_a','%x%y%z%',repeat('x%',17)] LOOP

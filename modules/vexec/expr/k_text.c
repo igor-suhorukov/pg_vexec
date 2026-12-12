@@ -522,7 +522,9 @@ segments_match(const LikeSegments *s, const char *p, int len)
 	}
 	for (; part < end; part++)
 	{
-		const char *hit = vexec_find_bytes(p, len, part->data, part->len);
+		const char *hit = part->len == 1 ?
+			memchr(p, part->data[0], len) :
+			vexec_find_bytes(p, len, part->data, part->len);
 
 		if (!hit)
 			return false;
