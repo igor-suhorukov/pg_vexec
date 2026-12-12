@@ -513,6 +513,25 @@ static void PREFIX##_mod_fc(VexecKernelCall *kc) \
 	DIVIDE(kc, d, true); \
 }
 
+/* Use the CPU overflow flag for a same-width int4 sum. */
+static pg_always_inline void
+int4_add_loop(VexecKernelCall *kc, int op, int width, int amask, int bmask)
+{
+	ARITH_INPUTS(int32, int32);
+	int32	   *out = kc->result->values;
+
+	Assert(op == AO_ADD && width == sizeof(int32));
+	for (int i = 0; i < n; i++)
+	{
+		int32		sum;
+
+		if (unlikely(pg_add_s32_overflow(a[i & amask], b[i & bmask], &sum)))
+			vexec_fail(kc, i);
+		else
+			out[i] = sum;
+	}
+}
+
 #define ARITH_BASIC(PREFIX, LOOP, WIDTH) \
 ARITH_ENCODINGS(PREFIX##_add, LOOP, AO_ADD, WIDTH) \
 ARITH_ENCODINGS(PREFIX##_sub, LOOP, AO_SUB, WIDTH) \
@@ -520,7 +539,9 @@ ARITH_ENCODINGS(PREFIX##_mul, LOOP, AO_MUL, WIDTH)
 
 ARITH_BASIC(i2_fast, int2_int2_arith_loop, 2)
 INT_DIVMOD(i2_fast, int2_int2_arith_loop, int16, divide22, masked_i2)
-ARITH_BASIC(i4_fast, int4_int4_arith_loop, 4)
+ARITH_ENCODINGS(i4_fast_add, int4_add_loop, AO_ADD, 4)
+ARITH_ENCODINGS(i4_fast_sub, int4_int4_arith_loop, AO_SUB, 4)
+ARITH_ENCODINGS(i4_fast_mul, int4_int4_arith_loop, AO_MUL, 4)
 INT_DIVMOD(i4_fast, int4_int4_arith_loop, int32, divide44, masked_i4)
 ARITH_BASIC(i8_fast, int8_int8_arith_loop, 8)
 INT_DIVMOD(i8_fast, int8_int8_arith_loop, int64, divide88, masked_i8)
