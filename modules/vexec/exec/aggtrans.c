@@ -353,9 +353,13 @@ vexec_agg_sum_expr_batch(const VexecAggSumExpr *program, const VexecVec *input,
 
 			if (word == ~UINT64CONST(0) && base + 64 <= nrows)
 			{
+				/* Keep base + j out of the loop so signed index wrap
+				 * semantics don't inhibit vectorization under -fwrapv. */
+				const int32 *p = values + base;
+
 				for (int j = 0; j < 64; j++)
 				{
-					int32 value = values[base + j];
+					int32 value = p[j];
 
 					sum += (uint64) (int64) value;
 					minimum = Min(minimum, value);

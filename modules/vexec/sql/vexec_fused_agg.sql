@@ -17,6 +17,13 @@ BEGIN
     PERFORM set_config('vexec.batch_format',fmt,true);
     FOREACH q IN ARRAY ARRAY[
       'SELECT sum((a+7)*3) FROM fused_input',
+      -- Full 64-row words followed by a partial one. Check both endpoints
+      -- and intermediate overflow even when the last operation cancels it.
+      'SELECT sum((7-id)*(-13)) FROM fused_input',
+      'SELECT sum((id+2147483647)*0) FROM fused_input',
+      'SELECT sum(((-2147483647)-id)*0) FROM fused_input',
+      'SELECT sum((id+2147475455)*0) FROM fused_input',
+      'SELECT sum((id+2147475455)*0) FROM fused_input WHERE id<=8192',
       'SELECT sum(3*(7-a)) FROM fused_input',
       'SELECT sum(((a*(-3))+7)*(-2)) FROM fused_input',
       'SELECT sum((4-(3*(a+7)))-9) FROM fused_input',
