@@ -385,6 +385,14 @@ SELECT repeat('a',i) || CASE WHEN i%2=0 THEN 'aba' ELSE 'aca' END AS s
 FROM generate_series(0,129) i;
 COPY (SELECT vexec_check('SELECT count(*) FILTER (WHERE s LIKE ''%aba%''),
     count(*) FILTER (WHERE s NOT LIKE ''%aca%'') FROM vtail')) TO STDOUT;
+-- All lanes have matching endpoints. Length 32 still overlaps, length
+-- 33 can span two different runs and match away from the first lane.
+INSERT INTO vtail VALUES (repeat('a',64)), (repeat('a',32) || repeat('b',32));
+COPY (SELECT vexec_check($$SELECT
+    count(*) FILTER (WHERE s LIKE '%aaaaaaaaaaaaaaabaaaaaaaaaaaaaaaa%'),
+    count(*) FILTER (WHERE s LIKE '%aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbb%'),
+    count(*) FILTER (WHERE s LIKE '%aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa%')
+    FROM vtail$$)) TO STDOUT;
 DROP TABLE vtail;
 SET vexec.batch_varlena_layout = offsets;
 SELECT vexec_check('SELECT count(*) FROM vlk WHERE s LIKE ''%needle%''');

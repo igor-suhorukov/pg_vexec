@@ -152,6 +152,10 @@ find_avx2(const char *s, size_t len, const char *lit, size_t litlen)
 	{
 		uint32		mask = match_ends(s + i, litlen, first, last);
 
+		/* If both 32-byte ranges match in every lane and overlap,
+		 * their union is a run of one byte. All starts are equivalent. */
+		if (unlikely(mask == PG_UINT32_MAX) && litlen <= 32)
+			mask = 1;
 		while (mask != 0)
 		{
 			int			bit = pg_rightmost_one_pos32(mask);
