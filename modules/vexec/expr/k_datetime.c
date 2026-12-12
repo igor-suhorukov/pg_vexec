@@ -97,10 +97,8 @@ typedef struct DtField
 	int			type;			/* UNITS or RESERV */
 	int			val;			/* DTK_* */
 	int			scale;			/* extract's: 0, 3 or 6 */
-	int64		unit;			/* date_trunc's: the unit in microseconds */
+	VexecKernelFn trunc_fn;		/* date_trunc with the bound unit */
 } DtField;
-
-static void trunc_ts(VexecKernelCall *kc);
 
 /* A temporal argument in PostgreSQL's epoch (§3.4.2). */
 static void
@@ -568,7 +566,7 @@ dt_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 			pg_epoch(kc, &args[1]);
 			v->result.layout = VEXEC_FIXED;
 			v->result.width = v->result.stride = 8;
-			v->fn = trunc_ts;
+			v->fn = ((const DtField *) kc->call->extra)->trunc_fn;
 			return true;
 		default:				/* DT_DATE_PART_TS */
 			pg_epoch(kc, &args[1]);
@@ -590,13 +588,11 @@ dt_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
  * both epochs begin one, so the remainder is the fields' sum.  The calendar's
  * units -- week, month and up -- keep PostgreSQL's function.
  */
-static void
-trunc_ts(VexecKernelCall *kc)
+static pg_always_inline void
+trunc_ts(VexecKernelCall *kc, int64 u)
 {
-	const DtField *f = kc->call->extra;
 	const VexecVec *v = kc->args[1];
 	Timestamp  *out = kc->result->values;
-	int64		u = f->unit;
 
 	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
 	{
@@ -614,6 +610,21 @@ trunc_ts(VexecKernelCall *kc)
 		out[i] = t - r;
 	}
 }
+
+/* Give the compiler a constant divisor for each bound unit. */
+#define DEFINE_TRUNC(name, unit) \
+static void \
+name(VexecKernelCall *kc) \
+{ \
+	trunc_ts(kc, unit); \
+}
+
+DEFINE_TRUNC(trunc_day, USECS_PER_DAY)
+DEFINE_TRUNC(trunc_hour, USECS_PER_HOUR)
+DEFINE_TRUNC(trunc_minute, USECS_PER_MINUTE)
+DEFINE_TRUNC(trunc_second, USECS_PER_SEC)
+DEFINE_TRUNC(trunc_millisecond, 1000)
+DEFINE_TRUNC(trunc_microsecond, 1)
 
 static bool
 trunc_bind(VexecExpr *call, const void *info)
@@ -643,22 +654,22 @@ trunc_bind(VexecExpr *call, const void *info)
 	switch (val)
 	{
 		case DTK_DAY:
-			f->unit = USECS_PER_DAY;
+			f->trunc_fn = trunc_day;
 			break;
 		case DTK_HOUR:
-			f->unit = USECS_PER_HOUR;
+			f->trunc_fn = trunc_hour;
 			break;
 		case DTK_MINUTE:
-			f->unit = USECS_PER_MINUTE;
+			f->trunc_fn = trunc_minute;
 			break;
 		case DTK_SECOND:
-			f->unit = USECS_PER_SEC;
+			f->trunc_fn = trunc_second;
 			break;
 		case DTK_MILLISEC:
-			f->unit = 1000;
+			f->trunc_fn = trunc_millisecond;
 			break;
 		case DTK_MICROSEC:
-			f->unit = 1;
+			f->trunc_fn = trunc_microsecond;
 			break;
 		default:
 			return false;
