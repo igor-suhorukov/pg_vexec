@@ -666,6 +666,25 @@ utf8_char_len(unsigned char c)
 	return 1;
 }
 
+/* Advance over complete ASCII characters, excluding NUL. The character
+ * counter needs the exact stopping point. A caller that verifies the rest
+ * can stop at the beginning of the first mixed block. */
+static inline int
+ascii_prefix(const char *p, int len, bool exact)
+{
+	int			i = 0;
+
+	while (len - i >= 64 && is_valid_ascii((const unsigned char *) p + i, 64))
+		i += 64;
+	while (len - i >= (int) sizeof(Vector8) &&
+		   is_valid_ascii((const unsigned char *) p + i, (int) sizeof(Vector8)))
+		i += (int) sizeof(Vector8);
+	if (exact || len - i < (int) sizeof(Vector8))
+		while (i < len && (unsigned char) (p[i] - 1) < 0x7F)
+			i++;
+	return i;
+}
+
 /*
  * Whether the values of an OFFSETS column's nrows rows are each their
  * encoding's whole, checked at once (H10, M2): their bytes, from the first's
@@ -689,26 +708,16 @@ vexec_text_batch_whole(const VexecVec *s, int nrows, int encoding, bool *ascii)
 	int32		hi = off[nrows];
 	const char *p = b + lo;
 	int			len = hi - lo;
-	int			i = 0;
+	int			i;
 
 	*ascii = false;
 	if (s->flags & VEXEC_VEC_TEXT_WHOLE)
 		return true;
-	while (i + (int) sizeof(Vector8) <= len &&
-		   is_valid_ascii((const unsigned char *) p + i, (int) sizeof(Vector8)))
-		i += (int) sizeof(Vector8);
-	/* the tail's bytes, where the chunks reached it: none 0, none past 0x7F */
-	if (i + (int) sizeof(Vector8) > len)
+	i = ascii_prefix(p, len, false);
+	if (i == len)
 	{
-		int			j = i;
-
-		while (j < len && (unsigned char) (p[j] - 1) < 0x7F)
-			j++;
-		if (j == len)
-		{
-			*ascii = true;
-			return true;
-		}
+		*ascii = true;
+		return true;
 	}
 	if (pg_encoding_verifymbstr(encoding, p + i, len - i) != len - i)
 		return false;
@@ -905,36 +914,29 @@ utf8_lengths_whole(VexecKernelCall *kc, const VexecVec *s, int32 *out)
 
 /*
  * The characters of a UTF8 value, or -1 where a character runs past its
- * end.  Eight bytes at a time while they are ASCII and none is a NUL.
+ * end. Skip runs of ASCII without probing ahead on multibyte characters.
  */
 static int32
 utf8_chars(const char *a, int alen)
 {
-	const uint64 ones = UINT64CONST(0x0101010101010101);
-	const uint64 highs = UINT64CONST(0x8080808080808080);
 	int32		n = 0;
 	int			j = 0;
 
-	for (;;)
+	while (j < alen)
 	{
-		unsigned char c;
+		unsigned char c = (unsigned char) a[j];
 		int			l;
 
-		while (j + 8 <= alen)
+		if (c < 0x80)
 		{
-			uint64		w;
+			int			run = ascii_prefix(a + j, alen - j, true);
 
-			memcpy(&w, a + j, 8);
-			if (((w | ((w - ones) & ~w)) & highs) != 0)
+			j += run;
+			n += run;
+			if (j == alen || a[j] == 0)
 				break;
-			j += 8;
-			n += 8;
+			c = (unsigned char) a[j];
 		}
-		if (j >= alen)
-			break;
-		c = (unsigned char) a[j];
-		if (c == 0)
-			break;
 		l = utf8_char_len(c);
 		if (l > alen - j)
 			return -1;
@@ -1003,18 +1005,31 @@ len_kernel(VexecKernelCall *kc)
 			out[i] = utf8_chars_whole(a, alen);
 		else
 		{
-			int32		n = utf8_chars(a, alen);
+			int32		n;
 
-			/* A fused length(reverse(x)) is equivalent only for whole
-			 * characters. Redo the original expression for malformed text
-			 * supplied by another extension, including embedded NULs. */
-			if (n < 0 || (kc->call->fused &&
-				pg_encoding_verifymbstr(PG_UTF8, a, alen) != alen))
+			if (kc->call->fused)
+			{
+				/* length(reverse(x)) needs whole characters. The ASCII
+				 * prefix is already counted and validated. Replay the
+				 * original expression if the remainder is malformed. */
+				int			j = ascii_prefix(a, alen, false);
+
+				if (j == alen)
+					n = alen;
+				else if (pg_encoding_verifymbstr(PG_UTF8, a + j, alen - j) == alen - j)
+					n = j + utf8_chars_whole(a + j, alen - j);
+				else
+					n = -1;
+			}
+			else
+				n = utf8_chars(a, alen);
+			if (n < 0)
 			{
 				vexec_fail(kc, i);
-				n = 0;
+				out[i] = 0;
 			}
-			out[i] = n;
+			else
+				out[i] = n;
 		}
 	}
 }

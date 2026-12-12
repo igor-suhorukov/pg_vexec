@@ -61,13 +61,31 @@ BEGIN
   IF actual IS NOT NULL THEN RAISE EXCEPTION 'NULL reverse parameter changed'; END IF;
   EXECUTE 'DEALLOCATE reverse_param';
 END $$;
+-- ASCII prefixes on either side of the word and vector boundaries.
+CREATE TEMP TABLE reverse_edges AS
+  SELECT n,repeat('a',n)||U&'\041F\+01F642'||repeat('z',130-n) AS mixed,
+         repeat('b',n) AS ascii_text FROM generate_series(0,130) n;
+DO $$
+DECLARE layout text; expected text; q text := 'SELECT n,length(mixed),length(reverse(mixed)),
+  length(ascii_text),length(reverse(ascii_text)) FROM reverse_edges';
+BEGIN
+  SET LOCAL vexec.mode=off;
+  expected:=pg_temp.reverse_answer(q);
+  SET LOCAL vexec.mode=force;
+  FOREACH layout IN ARRAY ARRAY['datum','offsets','view'] LOOP
+    PERFORM set_config('vexec.batch_varlena_layout',layout,true);
+    IF expected IS DISTINCT FROM pg_temp.reverse_answer(q) THEN
+      RAISE EXCEPTION 'length after ASCII prefix changed in %',layout; END IF;
+  END LOOP;
+END $$;
+DROP TABLE reverse_edges;
 -- Internal test alias: byteasend copies the varlena bytes unchanged. This
 -- admits malformed text an extension could supply, without client decoding.
 CREATE FUNCTION pg_temp.raw_text(bytea) RETURNS text
   LANGUAGE internal IMMUTABLE STRICT AS 'byteasend';
 SET vexec.mode=off;
 CREATE TABLE reverse_bad AS SELECT i AS id,
-  pg_temp.raw_text(decode(CASE i%4 WHEN 0 THEN '61006263' WHEN 1 THEN '61c3'
+  pg_temp.raw_text(decode(repeat('61',(i/4)%131)||CASE i%4 WHEN 0 THEN '61006263' WHEN 1 THEN '61c3'
     WHEN 2 THEN '618062' ELSE '61c32862' END,'hex')) AS t
   FROM generate_series(1,10001)i;
 DO $$
