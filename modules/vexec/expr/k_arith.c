@@ -299,6 +299,11 @@ ARITH_ENCODINGS(i8_fast_mod, int8_int8_arith_loop, AO_MOD, 8)
 ARITH_BASIC(f4_fast, float4_arith_loop, 4)
 ARITH_BASIC(f8_fast, float8_float8_arith_loop, 8)
 
+/* Keep store_int's range check and failure bitmap, with both widths
+ * known to the compiler for flat bigint narrowing casts. */
+ARITH_SPECIAL(narrow_i8_i2, int8_int8_arith_loop, AO_CAST, 2, -1, 0)
+ARITH_SPECIAL(narrow_i8_i4, int8_int8_arith_loop, AO_CAST, 4, -1, 0)
+
 #ifdef USE_AVX2_WITH_RUNTIME_CHECK
 /* A flat widening cast needs only sign extension. Load exactly as many
  * inputs as fit in one output vector, including the four int2s for int8. */
@@ -474,9 +479,12 @@ arith_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 					(args[1]->shape.width == 2 ? 0 : args[1]->shape.width == 4 ? 1 : 2) : a;
 
 				v->fn = int_arith_fns[a][b];
+				if (info->op != AO_CAST || args[0]->encoding != VEXEC_FLAT)
+					break;
+				if (args[0]->shape.width == 8 && info->outwidth < 8)
+					v->fn = info->outwidth == 4 ? narrow_i8_i4 : narrow_i8_i2;
 #ifdef USE_AVX2_WITH_RUNTIME_CHECK
-				if (info->op == AO_CAST && args[0]->encoding == VEXEC_FLAT &&
-					info->outwidth > args[0]->shape.width && x86_feature_available(PG_AVX2))
+				else if (info->outwidth > args[0]->shape.width && x86_feature_available(PG_AVX2))
 					v->fn = info->outwidth == 4 ? widen_i2_i4 :
 						a == 0 ? widen_i2_i8 : widen_i4_i8;
 #endif
