@@ -1045,6 +1045,8 @@ SELECT vexec_check('SELECT count(*) FROM vs WHERE t LIKE ''%''');
  (2861)
 (1 row)
 
+COPY (SELECT vexec_check($$SELECT s LIKE '%',s NOT LIKE '%%',s LIKE '' FROM vco$$)) TO STDOUT;
+(,,) | (t,f,f) | (t,f,f) | (t,f,f) | (t,f,f) | (t,f,f) | (t,f,f) | (t,f,f) | (t,f,t)
 SELECT vexec_check('SELECT count(*) FROM vs WHERE t LIKE ''%%%''');
  vexec_check 
 -------------

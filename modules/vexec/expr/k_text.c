@@ -572,6 +572,15 @@ like_kernel(VexecKernelCall *kc)
 	const VexecVec *s = kc->args[0];
 	int			ll = lp->litlen;
 
+	/* Strict evaluation excludes NULLs. The result starts clear, so
+	 * NOT LIKE needs no writes and neither case needs the text bytes. */
+	if (lp->kind == VEXEC_LIKE_ANY)
+	{
+		if (!lp->negate)
+			memcpy(kc->result->values, kc->active, VEXEC_WORDS(kc->nrows) * sizeof(uint64));
+		return;
+	}
+
 	/* textlike takes a Datum directly. No need to extract its bytes first. */
 	if (lp->kind == VEXEC_LIKE_GENERAL)
 	{
@@ -606,9 +615,7 @@ like_kernel(VexecKernelCall *kc)
 				m = alen >= ll && memcmp(a + alen - ll, lp->lit, ll) == 0;
 				break;
 			default:
-				Assert(lp->kind == VEXEC_LIKE_ANY);
-				m = true;
-				break;
+				pg_unreachable();
 		}
 		vexec_result_bit(kc->result, i, lp->negate ? !m : m);
 	}
@@ -634,12 +641,13 @@ like_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 {
 	const LikePattern *lp = kc->call->extra;
 
-	args[0] = vexec_text_plain(kc, args[0]);
+	v->result = vexec_bool_bits;
+	if (lp->kind != VEXEC_LIKE_ANY)
+		args[0] = vexec_text_plain(kc, args[0]);
 	if (lp->kind == VEXEC_LIKE_CONTAINS)
 		v->fn = like_contains_kernel;
 	else
 		v->fn = lp->segments ? like_segments_kernel : like_kernel;
-	v->result = vexec_bool_bits;
 	return true;
 }
 

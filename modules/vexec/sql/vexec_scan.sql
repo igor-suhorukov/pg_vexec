@@ -342,6 +342,7 @@ SELECT vexec_check('SELECT count(*) FROM vs WHERE t LIKE ''%xt 9%''');
 SELECT vexec_check('SELECT count(*) FROM vs WHERE t LIKE ''t_xt _''');
 SELECT vexec_check('SELECT count(*) FROM vs WHERE t NOT LIKE ''%1%''');
 SELECT vexec_check('SELECT count(*) FROM vs WHERE t LIKE ''%''');
+COPY (SELECT vexec_check($$SELECT s LIKE '%',s NOT LIKE '%%',s LIKE '' FROM vco$$)) TO STDOUT;
 SELECT vexec_check('SELECT count(*) FROM vs WHERE t LIKE ''%%%''');
 SELECT vexec_check('SELECT count(*) FROM vs WHERE t LIKE ''text\_1'' ESCAPE ''\''');
 SELECT vexec_check('SELECT count(*) FROM vs WHERE t LIKE ''te#%%'' ESCAPE ''#''');
