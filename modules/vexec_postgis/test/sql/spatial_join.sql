@@ -494,3 +494,18 @@ SELECT tree,prepared,agrees FROM pg_temp.check_pairs('TABLE local_pairs');
 SET work_mem='1MB';
 SELECT pg_temp.line_extent() AS tight_budget;
 RESET work_mem;
+-- One interval per four-vertex triangle, plus a component with split ranges.
+SET work_mem='16MB';
+TRUNCATE islands;
+INSERT INTO islands
+SELECT i,ST_Translate(ST_Collect(g),100*i,0) FROM generate_series(1,64) i,
+ (SELECT ST_Translate('SRID=4326;POLYGON((0 0,0 1,1 0,0 0))'::geometry,2*j,0) g
+    FROM generate_series(0,31) j
+  UNION ALL SELECT ST_Buffer('SRID=4326;POINT(70 0)'::geometry,2,9)) s GROUP BY i;
+CREATE TEMP TABLE island_points(id int,g geometry(Point,4326));
+INSERT INTO island_points SELECT j,ST_SetSRID(ST_Point(100*i+j*2+0.25,0.25),4326)
+  FROM generate_series(1,64)i,generate_series(0,36) j;
+ANALYZE islands;
+ANALYZE island_points;
+SELECT tree,prepared,agrees FROM pg_temp.check_pairs(
+  'SELECT a.id AS aid,p.id AS pid FROM islands a JOIN island_points p ON ST_Contains(a.g,p.g)');

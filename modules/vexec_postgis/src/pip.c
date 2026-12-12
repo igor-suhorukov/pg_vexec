@@ -144,6 +144,7 @@ gs_prepare_polygon(Datum literal, const GsInfo *info)
 	uint32 npolys = 1;
 	GsPolygon *poly;
 	Size size;
+	Size slots;
 	int stride;
 	uint8 flags;
 
@@ -170,10 +171,11 @@ gs_prepare_polygon(Datum literal, const GsInfo *info)
 		p += 8;
 	}
 	poly = palloc0(sizeof(*poly));
-	/* Each accepted ring has at least four vertices. A binary tree
-	 * over n edges with leaves of 8..16 edges needs fewer than n nodes. */
-	poly->rings = palloc(sizeof(Ring) * (1 + size / (4 * sizeof(XY))));
-	poly->ranges = palloc0(sizeof(EdgeRange) * (1 + size / sizeof(XY)));
+	/* A single leaf needs at least four vertices. In a split tree
+	 * each leaf has at least eight edges, and L leaves need 2L-1 nodes.
+	 * Thus one slot per four vertices bounds both arrays across rings. */
+	slots = size / (4 * sizeof(XY));
+	poly->ranges = palloc0(sizeof(EdgeRange) * slots);
 	for (uint32 part = 0; part < npolys; part++)
 	{
 		uint32 nrings;
@@ -186,6 +188,9 @@ gs_prepare_polygon(Datum literal, const GsInfo *info)
 		if (nrings == 0 || nrings > (end - p) / 4 ||
 			(Size) (end - p) < 4 * ((Size) nrings + (nrings & 1)))
 			return NULL;
+		/* For one component the exact count is already available. */
+		if (part == 0)
+			poly->rings = palloc(sizeof(Ring) * (npolys == 1 ? Min(nrings, slots) : slots));
 		counts = p;
 		p += 4 * ((Size) nrings + (nrings & 1));
 		for (uint32 r = 0; r < nrings; r++)
