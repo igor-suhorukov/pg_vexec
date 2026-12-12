@@ -29,6 +29,8 @@ BEGIN
       'SELECT sum((a+7)*3) FROM fused_input WHERE id%3<>0 AND 10/(id%3)>0',
       'SELECT sum((a+7)*3) FROM fused_input WHERE 10/(id%3)>0',
       'SELECT sum((a+7)*3) FILTER (WHERE id%2=0) FROM fused_input',
+      'SELECT count(*) FILTER (WHERE a<>1),sum(id) FILTER (WHERE a<3),sum(a) FILTER (WHERE id>64) FROM fused_input WHERE id%3<>0',
+      'SELECT k,count(*) FILTER (WHERE a>=0),sum(id) FILTER (WHERE a<0),count(*) FILTER (WHERE a IS NULL) FROM fused_input GROUP BY k ORDER BY k',
       'SELECT sum(a+7),sum(a*3) FROM fused_input',
       'SELECT sum(a*a) FROM fused_input',
       'SELECT sum(a+NULL) FROM fused_input',

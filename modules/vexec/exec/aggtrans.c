@@ -1939,6 +1939,20 @@ filtered_rows(VexecBatch *work, const uint64 *rows, int nrows, VexecVec *filter)
 	memcpy(out, rows, sizeof(uint64) * VEXEC_WORDS(nrows));
 	if (filter == NULL)
 		return out;
+	/* Comparisons already produced a truth bitmap. Keep only selected
+	 * rows where the predicate is both valid and true. */
+	if (filter->encoding == VEXEC_FLAT && filter->shape.layout == VEXEC_BIT_BOOL)
+	{
+		const uint64 *truth = filter->values;
+
+		for (int w = 0; w < VEXEC_WORDS(nrows); w++)
+		{
+			out[w] &= truth[w];
+			if (filter->validity)
+				out[w] &= filter->validity[w];
+		}
+		return out;
+	}
 	VEXEC_FOREACH_ROW(rows, nrows, i)
 	{
 		bool		isnull;

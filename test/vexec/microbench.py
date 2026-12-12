@@ -33,6 +33,8 @@ QUERIES = {
     "float8": "SELECT sum((f8+0.125::float8)*(f8-0.5::float8)) FROM vexec_bench_input",
     "group": "SELECT g,sum(id),count(*) FROM vexec_bench_input GROUP BY g",
     "group_int": "SELECT id%{groups} AS k,sum(id) FROM vexec_bench_input GROUP BY 1",
+    "filter_agg": "SELECT count(*) FILTER (WHERE b <= 15),sum(id) FILTER (WHERE b > 15) "
+                  "FROM vexec_bench_input",
     "minmax": "SELECT min(id),max(id) FROM vexec_bench_input",
     "minmax_i2": "SELECT min(b),max(b) FROM vexec_bench_input",
     "series_min": "SELECT min(i),max(i) FROM generate_series(1,{rows}) i",
