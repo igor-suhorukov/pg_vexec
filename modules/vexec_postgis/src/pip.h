@@ -17,6 +17,7 @@ extern bool gs_point_inside(const GsPolygon *poly, double x, double y, bool *ins
 /* Additional bounds for proving disjoint line segments. */
 typedef struct GsShell GsShell;
 extern GsShell *gs_prepare_shell(Datum polygon);
+extern GsShell *gs_index_shell(GsPolygon *poly, const GsInfo *box);
 extern bool gs_line_intersects_shell(const GsShell *shell, Datum value, bool *answer);
 
 typedef enum GsPointPredicate

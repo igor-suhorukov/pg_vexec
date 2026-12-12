@@ -290,15 +290,24 @@ gs_point_inside(const GsPolygon *poly, double x, double y, bool *inside)
 	return true;
 }
 
+GsShell *
+gs_prepare_shell(Datum polygon)
+{
+	GsInfo box;
+
+	gs_read(polygon, &box);
+	if (!box.known || box.type != GS_POLYGON)
+		return NULL;
+	return gs_index_shell(gs_prepare_polygon(polygon, &box), &box);
+}
+
 /* Line intersections go through GEOS in PostGIS. Require a simple shell
  * before using the winding test here. If every edge turns through a strict
  * angle in the same direction around the box centre, and the ring winds
  * just once, the angular sectors of nonadjacent edges are disjoint. */
 GsShell *
-gs_prepare_shell(Datum polygon)
+gs_index_shell(GsPolygon *poly, const GsInfo *box)
 {
-	GsInfo box;
-	GsPolygon *poly;
 	const Ring *ring;
 	GsShell *shell;
 	double x, y;
@@ -306,19 +315,15 @@ gs_prepare_shell(Datum polygon)
 	int turns = 0;
 	XY a;
 
-	gs_read(polygon, &box);
-	if (!box.known || box.type != GS_POLYGON)
-		return NULL;
-	poly = gs_prepare_polygon(polygon, &box);
-	if (!poly || poly->nrings != 1 || poly->rings->stride != sizeof(XY))
+	if (!poly || box->type != GS_POLYGON || poly->nrings != 1 || poly->rings->stride != sizeof(XY))
 		return NULL;
 	ring = poly->rings;
-	x = (box.xmin + box.xmax) * 0.5;
-	y = (box.ymin + box.ymax) * 0.5;
+	x = (box->xmin + box->xmax) * 0.5;
+	y = (box->ymin + box->ymax) * 0.5;
 	a = vertex(ring->points, 0, sizeof(XY));
 	shell = palloc(sizeof(*shell));
 	shell->polygon = poly;
-	memcpy(shell->srid, box.srid, sizeof(shell->srid));
+	memcpy(shell->srid, box->srid, sizeof(shell->srid));
 	shell->xmin = shell->xmax = a.x;
 	shell->ymin = shell->ymax = a.y;
 	shell->sum_min = shell->sum_max = a.x + a.y;

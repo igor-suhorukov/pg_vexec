@@ -55,8 +55,9 @@
  * For a polygon literal, the prepared prefilter also tests finite XY
  * coordinates of points and multipoints, ignoring optional Z/M ordinates,
  * using the edge index in pip.c. In 3.7.0 it also handles point-only
- * collections, as that version's native PIP path does. Boundary and
- * ambiguous rows use the original predicate in the ordered evaluator.
+ * collections, as that version's native PIP path does. ST_Intersects
+ * can reuse the index for XY lines when the polygon is a simple shell.
+ * Ambiguous rows use the original predicate in the ordered evaluator.
  *
  * The serialized geometry format, the declared functions and their box
  * short-circuits on PostgreSQL 19 are the same in 3.7.0rc2 and 3.7.0.
@@ -263,6 +264,7 @@ typedef struct PreparedPolygon
 {
 	GsInfo		box;
 	GsPolygon  *polygon;
+	GsShell	   *shell;
 	double		xlo, xhi, ylo, yhi;
 	bool		disjoint;
 	PGFunction	predicate;
@@ -309,6 +311,8 @@ polygon_predicate(void *state, Datum value, bool *answer)
 			*answer = s->disjoint;
 			return true;
 		}
+		if (other.type == GS_LINE && s->shell)
+			return gs_line_intersects_shell(s->shell, value, answer);
 	}
 	return gs_points_predicate(value, box->srid, s->polygon, s->point_predicate,
 							   s->point_collections, answer);
@@ -328,7 +332,13 @@ estimate_prepared(const VexecKernelDecl *decl, int literal_arg,
 {
 	GsInfo		box;
 
-	/* The low byte encodes the geometry type followed by the Z/M bits. */
+	/* The low byte encodes the geometry type followed by the Z/M bits.
+	 * Only cost XY lines as prepared for a certified shell. Bound the
+	 * planner's inspection to a page. Larger literals can still use the
+	 * same evaluator when a vector path wins on other grounds. */
+	if (column_typmod >= 0 && (column_typmod & 255) == (GS_LINE << 2) &&
+		decl->fn == pf_intersects && toast_raw_datum_size(literal) <= BLCKSZ)
+		return gs_prepare_shell(literal) != NULL;
 	if (column_typmod < 0 ||
 		(((column_typmod >> 2) & 63) != GS_POINT && ((column_typmod >> 2) & 63) != GS_MULTIPOINT) ||
 		!pip_predicate(decl->fn, literal_arg) || toast_raw_datum_size(literal) > GS_PREPARED_LIMIT)
@@ -355,6 +365,7 @@ prepare_polygon(const VexecKernelDecl *decl, int literal_arg, Datum literal, voi
 	s = palloc(sizeof(*s));
 	s->box = box;
 	s->polygon = polygon;
+	s->shell = NULL;
 	s->disjoint = fn == pf_disjoint;
 	s->predicate = fn;
 	s->point_predicate = fn == pf_disjoint ? GS_PIP_DISJOINT :
@@ -382,6 +393,10 @@ prepare_predicate(const VexecKernelDecl *decl, int literal_arg, Datum literal, v
 	if (!test)
 		return NULL;
 	s = *state;
+	/* A literal has no input typmod here. Share its edge tree across
+	 * point and line rows, including heterogeneous geometry columns. */
+	if (decl->fn == pf_intersects)
+		s->shell = gs_index_shell(s->polygon, &s->box);
 	/* The point-only collection shortcut was audited in 3.7.0. Keep the
 	 * older pack version's collection inputs on its original evaluator. */
 	extension = SearchSysCache1(EXTENSIONOID, ObjectIdGetDatum(get_extension_oid("postgis", true)));

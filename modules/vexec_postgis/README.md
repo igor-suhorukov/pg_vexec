@@ -23,6 +23,12 @@ through PostGIS. This applies to `ST_Intersects`, `ST_Disjoint`, polygon-first
 `ST_Contains` and `ST_Covers`, and point-first `ST_Within` and `ST_CoveredBy`.
 The planner accounts for this path when the column has a 2-D point typmod.
 
+For `ST_Intersects`, the same literal index can also classify 2-D LineStrings
+against a single simple shell, using the line tests described below.
+The planner checks shell eligibility for literals up to one database page
+when the column is a typed XY LineString. Larger literals up to the 1 MiB
+limit can still use these tests in an otherwise vectorized plan.
+
 - **PostGIS versions.** The pack supports 3.7.0 and 3.7.0rc2. Both use the
   same serialized geometry format and box checks for the declared functions.
   Calls on other versions go through PostgreSQL's row evaluator.
