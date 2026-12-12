@@ -527,6 +527,29 @@ END
 $$;
 SELECT vexec_steps('SELECT CASE WHEN i4 < 0 THEN -1 ELSE i4 END, coalesce(i2, 0), nullif(i8, 0), CASE t WHEN ''text 1'' THEN 1 END FROM vs');
 SELECT vexec_steps('SELECT CASE iv WHEN interval ''5 minutes'' THEN 1 ELSE 0 END FROM vs');
+-- Dense words, mixed NULLs around word boundaries, a short final batch,
+-- and a skipped division. Include layouts that need per-row conversion.
+DO $$
+DECLARE q text; fmt text; ref text;
+BEGIN
+  SET LOCAL vexec.batch_rows=1024;
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT id,CASE WHEN id<=1024 THEN i4 WHEN id%2=0 THEN -1 END,
+     coalesce(i2,(-1)::int2),nullif(i8,1000000007) FROM vs',
+    'SELECT id,CASE WHEN b THEN f8 ELSE ''-0''::float8 END,
+     CASE WHEN i4<1 THEN b ELSE true END,coalesce(t,''?''),coalesce(d,''epoch'') FROM vs',
+    'SELECT id,CASE WHEN i2=0 THEN NULL ELSE 17/i2 END,
+     CASE WHEN id%2=0 THEN u END FROM vs WHERE id%7=3']
+  LOOP
+    ref := vexec_run(q,'off','postgres');
+    FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+      IF ref LIKE 'ERROR %' OR vexec_run(q,'force',fmt) IS DISTINCT FROM ref THEN
+        RAISE EXCEPTION 'conditional result mismatch in % for %',fmt,q;
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+
 -- NULLIF over an equality that is not strict, found ahead of pg_catalog's:
 -- PostgreSQL calls it on two non-NULL arguments alone, so its evaluator
 -- takes the NULLIF whole -- with a kernel's form, a row whose second

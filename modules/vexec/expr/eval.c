@@ -759,18 +759,91 @@ valid_word(const VexecVec *v, int w)
 	return v->validity[w];
 }
 
+/* CASE arms, COALESCE arguments and NULLIF's two masks write disjoint
+ * rows of an initially all-valid register. Only NULLs need validity writes. */
+static inline void
+set_null_word(VexecEval *ev, VexecVec *out, int w, uint64 nulls)
+{
+	if (!out->validity)
+		out->validity = vexec_bitmap_alloc(ev->work, ev->nrows, true);
+	out->validity[w] &= ~nulls;
+}
+
+static void
+null_rows(VexecEval *ev, VexecVec *out, const uint64 *rows)
+{
+	for (int w = 0; w < VEXEC_WORDS(ev->nrows); w++)
+		if (rows[w])
+			set_null_word(ev, out, w, rows[w]);
+}
+
+/* Copy matching representations without a Datum round trip. A fixed
+ * memcpy size also covers unaligned and floating-point values exactly. */
+static pg_always_inline void
+copy_selected(VexecEval *ev, VexecVec *out, const VexecVec *src,
+			  const uint64 *rows, int width)
+{
+	char	   *dst = out->values;
+	const char *from = src->values;
+	bool		constant = src->encoding == VEXEC_CONST;
+
+	for (int w = 0; w < VEXEC_WORDS(ev->nrows); w++)
+	{
+		uint64		take = rows[w];
+		int			base = w * 64;
+
+		if (src->validity)
+		{
+			uint64		nulls = take & ~valid_word(src, w);
+
+			if (nulls)
+			{
+				set_null_word(ev, out, w, nulls);
+				take &= ~nulls;
+			}
+		}
+		if (!constant && take == ~UINT64CONST(0))
+		{
+			memcpy(dst + base * width, from + base * width, 64 * width);
+			continue;
+		}
+		for (; take; take &= take - 1)
+		{
+			int			i = base + pg_rightmost_one_pos64(take);
+
+			memcpy(dst + i * width, from + (constant ? 0 : i * width), width);
+		}
+	}
+}
+
 /*
- * Rows of a register into a result in its type's build shape, a Datum a
- * row, whatever the register's layout and encoding.  A Datum by reference
- * is kept as it lies, in the input's or the work batch's memory, which
- * outlive the batch's registers.
+ * Rows of a register into a result in its type's build shape. A Datum by
+ * reference is kept in the input or work batch, which outlive the register.
  */
 static void
 copy_rows(VexecEval *ev, VexecVec *out, const VexecVec *src, const uint64 *rows)
 {
-	int			r;
+	if (src->encoding == VEXEC_CONST && vexec_vec_isnull(src, 0))
+	{
+		null_rows(ev, out, rows);
+		return;
+	}
+	if ((src->encoding == VEXEC_FLAT || src->encoding == VEXEC_CONST) &&
+		out->shape.width == out->shape.stride &&
+		vexec_shape_equal(&src->shape, &out->shape))
+	{
+		int			width = out->shape.layout == VEXEC_DATUM ? sizeof(Datum) :
+			out->shape.stride;
 
-	for (r = vexec_bits_next(rows, ev->nrows, 0); r >= 0; r = vexec_bits_next(rows, ev->nrows, r + 1))
+		switch (width)
+		{
+			case 1: copy_selected(ev, out, src, rows, 1); return;
+			case 2: copy_selected(ev, out, src, rows, 2); return;
+			case 4: copy_selected(ev, out, src, rows, 4); return;
+			case 8: copy_selected(ev, out, src, rows, 8); return;
+		}
+	}
+	VEXEC_FOREACH_ROW(rows, ev->nrows, r)
 	{
 		bool		isnull;
 		Datum		value = vexec_vec_datum(ev->work, src, r, &isnull);
@@ -786,16 +859,6 @@ copy_rows(VexecEval *ev, VexecVec *out, const VexecVec *src, const uint64 *rows)
 		else
 			register_store(ev, out, r, value, false);
 	}
-}
-
-/* The rows of a mask NULL in a result. */
-static void
-null_rows(VexecEval *ev, VexecVec *out, const uint64 *rows)
-{
-	int			r;
-
-	for (r = vexec_bits_next(rows, ev->nrows, 0); r >= 0; r = vexec_bits_next(rows, ev->nrows, r + 1))
-		register_set_null(ev, out, r);
 }
 
 /*
