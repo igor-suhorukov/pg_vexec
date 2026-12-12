@@ -9,9 +9,9 @@
  * / and % give the exact result -- C's truncating division and its
  * remainder -- and raise where the divisor is zero or the result does not
  * fit the function's result type, INT_MIN / -1 among them
- * (PG19:src/backend/utils/adt/int.c, int8.c).  The kernels compute sums and
- * products in 128 bits and guard INT64_MIN/-1 before division,
- * and mark the rows PostgreSQL would raise on;
+ * (PG19:src/backend/utils/adt/int.c, int8.c).  The kernels use the
+ * result width's overflow checks for +, - and *, guard INT64_MIN/-1
+ * before division and mark the rows PostgreSQL would raise on;
  * unary minus and abs likewise.  The casts that narrow mark the values that
  * do not fit, as int84() and its kind raise "out of range".
  *
@@ -109,7 +109,26 @@ store_int(VexecKernelCall *kc, int i, int128 r, int width)
 	}
 }
 
-#define DEFINE_INT_ARITH(NAME, ATYPE, BTYPE) \
+/* PostgreSQL returns the wider operand type for integer +, - and *.
+ * Check at that width even when one input is narrower. Only successful
+ * rows may write the result, just as in store_int(). */
+#define CHECKED_BINARY(OP, BITS) \
+	do { \
+		int##BITS *out = kc->result->values; \
+ \
+		Assert(width == sizeof(*out)); \
+		for (int i = 0; i < n; i++) \
+		{ \
+			int##BITS result; \
+ \
+			if (unlikely(pg_##OP##_s##BITS##_overflow(a[i & amask], b[i & bmask], &result))) \
+				vexec_fail(kc, i); \
+			else \
+				out[i] = result; \
+		} \
+	} while (0)
+
+#define DEFINE_INT_ARITH(NAME, ATYPE, BTYPE, BITS) \
 static pg_always_inline void \
 NAME##_loop(VexecKernelCall *kc, int op, int width, int amask, int bmask) \
 { \
@@ -118,16 +137,13 @@ NAME##_loop(VexecKernelCall *kc, int op, int width, int amask, int bmask) \
 	switch (op) \
 	{ \
 		case AO_ADD: \
-			for (int i = 0; i < n; i++) \
-				store_int(kc, i, (int128) a[i & amask] + b[i & bmask], width); \
+			CHECKED_BINARY(add, BITS); \
 			break; \
 		case AO_SUB: \
-			for (int i = 0; i < n; i++) \
-				store_int(kc, i, (int128) a[i & amask] - b[i & bmask], width); \
+			CHECKED_BINARY(sub, BITS); \
 			break; \
 		case AO_MUL: \
-			for (int i = 0; i < n; i++) \
-				store_int(kc, i, (int128) a[i & amask] * b[i & bmask], width); \
+			CHECKED_BINARY(mul, BITS); \
 			break; \
 		case AO_DIV: \
 			for (int i = 0; i < n; i++) \
@@ -179,15 +195,15 @@ NAME(VexecKernelCall *kc) \
 }
 
 
-DEFINE_INT_ARITH(int2_int2_arith, int16, int16)
-DEFINE_INT_ARITH(int2_int4_arith, int16, int32)
-DEFINE_INT_ARITH(int2_int8_arith, int16, int64)
-DEFINE_INT_ARITH(int4_int2_arith, int32, int16)
-DEFINE_INT_ARITH(int4_int4_arith, int32, int32)
-DEFINE_INT_ARITH(int4_int8_arith, int32, int64)
-DEFINE_INT_ARITH(int8_int2_arith, int64, int16)
-DEFINE_INT_ARITH(int8_int4_arith, int64, int32)
-DEFINE_INT_ARITH(int8_int8_arith, int64, int64)
+DEFINE_INT_ARITH(int2_int2_arith, int16, int16, 16)
+DEFINE_INT_ARITH(int2_int4_arith, int16, int32, 32)
+DEFINE_INT_ARITH(int2_int8_arith, int16, int64, 64)
+DEFINE_INT_ARITH(int4_int2_arith, int32, int16, 32)
+DEFINE_INT_ARITH(int4_int4_arith, int32, int32, 32)
+DEFINE_INT_ARITH(int4_int8_arith, int32, int64, 64)
+DEFINE_INT_ARITH(int8_int2_arith, int64, int16, 64)
+DEFINE_INT_ARITH(int8_int4_arith, int64, int32, 64)
+DEFINE_INT_ARITH(int8_int8_arith, int64, int64, 64)
 
 static const VexecKernelFn int_arith_fns[3][3] = {
 	{int2_int2_arith, int2_int4_arith, int2_int8_arith},
@@ -513,44 +529,16 @@ static void PREFIX##_mod_fc(VexecKernelCall *kc) \
 	DIVIDE(kc, d, true); \
 }
 
-/* Check a same-width result with PostgreSQL's overflow helpers. Only
- * successful rows may write the result, just as in store_int(). */
-#define CHECKED_ENCODINGS(PREFIX, TYPE, OP, CHECK) \
-static pg_always_inline void \
-PREFIX##_loop(VexecKernelCall *kc, int op, int width, int amask, int bmask) \
-{ \
-	ARITH_INPUTS(TYPE, TYPE); \
-	TYPE *out = kc->result->values; \
- \
-	Assert(op == OP && width == sizeof(TYPE)); \
-	for (int i = 0; i < n; i++) \
-	{ \
-		TYPE result; \
- \
-		if (unlikely(CHECK(a[i & amask], b[i & bmask], &result))) \
-			vexec_fail(kc, i); \
-		else \
-			out[i] = result; \
-	} \
-} \
-ARITH_ENCODINGS(PREFIX, PREFIX##_loop, OP, sizeof(TYPE))
-
 #define ARITH_BASIC(PREFIX, LOOP, WIDTH) \
 ARITH_ENCODINGS(PREFIX##_add, LOOP, AO_ADD, WIDTH) \
 ARITH_ENCODINGS(PREFIX##_sub, LOOP, AO_SUB, WIDTH) \
 ARITH_ENCODINGS(PREFIX##_mul, LOOP, AO_MUL, WIDTH)
 
-CHECKED_ENCODINGS(i2_fast_add, int16, AO_ADD, pg_add_s16_overflow)
-CHECKED_ENCODINGS(i2_fast_sub, int16, AO_SUB, pg_sub_s16_overflow)
-CHECKED_ENCODINGS(i2_fast_mul, int16, AO_MUL, pg_mul_s16_overflow)
+ARITH_BASIC(i2_fast, int2_int2_arith_loop, 2)
 INT_DIVMOD(i2_fast, int2_int2_arith_loop, int16, divide22, masked_i2)
-CHECKED_ENCODINGS(i4_fast_add, int32, AO_ADD, pg_add_s32_overflow)
-CHECKED_ENCODINGS(i4_fast_sub, int32, AO_SUB, pg_sub_s32_overflow)
-CHECKED_ENCODINGS(i4_fast_mul, int32, AO_MUL, pg_mul_s32_overflow)
+ARITH_BASIC(i4_fast, int4_int4_arith_loop, 4)
 INT_DIVMOD(i4_fast, int4_int4_arith_loop, int32, divide44, masked_i4)
-CHECKED_ENCODINGS(i8_fast_add, int64, AO_ADD, pg_add_s64_overflow)
-CHECKED_ENCODINGS(i8_fast_sub, int64, AO_SUB, pg_sub_s64_overflow)
-CHECKED_ENCODINGS(i8_fast_mul, int64, AO_MUL, pg_mul_s64_overflow)
+ARITH_BASIC(i8_fast, int8_int8_arith_loop, 8)
 INT_DIVMOD(i8_fast, int8_int8_arith_loop, int64, divide88, masked_i8)
 ARITH_BASIC(f4_fast, float4_arith_loop, 4)
 ARITH_ENCODINGS(f4_fast_div, float4_arith_loop, AO_DIV, 4)
