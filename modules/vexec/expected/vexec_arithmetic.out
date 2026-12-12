@@ -300,6 +300,38 @@ BEGIN
     END;
   END LOOP;
 END $$;
+-- AVG, variance and standard deviation share an ordered transition. Check
+-- the bits across batch boundaries and with different FILTER selections.
+DO $$
+DECLARE fmt text; q text; expected record; actual record;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather=0;
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    FOREACH q IN ARRAY ARRAY[
+      'SELECT avg(x) a,var_pop(x) b,stddev_samp(x) c FROM real_sums',
+      'SELECT avg(x::float8) a,var_pop(x::float8) b,stddev_samp(x::float8) c FROM real_sums',
+      'SELECT avg(x) FILTER (WHERE i%13=0) a,variance(x) FILTER (WHERE i%7=0) b,
+              stddev(x::float8) FILTER (WHERE i>4096) c FROM real_sums',
+      'SELECT avg(f4) a,var_pop(f8) b,stddev_samp(f4) c FROM arith_edges'
+    ] LOOP
+      SET LOCAL vexec.mode=off;
+      EXECUTE q INTO expected;
+      SET LOCAL vexec.mode=force;
+      EXECUTE q INTO actual;
+      IF float8send(actual.a) IS DISTINCT FROM float8send(expected.a)
+         OR float8send(actual.b) IS DISTINCT FROM float8send(expected.b)
+         OR float8send(actual.c) IS DISTINCT FROM float8send(expected.c) THEN
+        RAISE EXCEPTION 'float statistics mismatch in % for %',fmt,q;
+      END IF;
+    END LOOP;
+    BEGIN
+      PERFORM avg(x::float8*1e150::float8) FROM real_sums;
+      RAISE EXCEPTION 'variance overflow missed in %',fmt;
+    EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
+    END;
+  END LOOP;
+END $$;
 DROP TABLE real_sums;
 DROP TABLE arith_edges,arith_input;
 RESET vexec.mode;

@@ -2373,10 +2373,47 @@ batch_numeric_scaled(AggState *aggstate, char **groups, Size off, char *plain,
 	}
 }
 
+/*
+ * Keep all three accumulators local across the batch. If a nonfinite value
+ * enters the state, leave it to the original loop below. Register allocation
+ * can change which NaN wins when two NaNs with different payloads are added.
+ */
+static pg_noinline bool
+plain_float_accum(FloatAccumState *s, bool single, const uint64 *rows,
+				  int nrows, const VexecVec *v)
+{
+	FloatAccumState acc = *s;
+
+	if (unlikely(!isfinite(acc.sx) || !isfinite(acc.sxx)))
+		return false;
+	if (single)
+	{
+		const float4 *values = v->values;
+
+		VEXEC_FOREACH_ROW(rows, nrows, i)
+			accum_float(&acc, values[i]);
+	}
+	else
+	{
+		const float8 *values = v->values;
+
+		VEXEC_FOREACH_ROW(rows, nrows, i)
+			accum_float(&acc, values[i]);
+	}
+	if (unlikely(!isfinite(acc.sx) || !isfinite(acc.sxx)))
+		return false;
+	*s = acc;
+	return true;
+}
+
 static void
 batch_float(VexecAggTrans *t, char **groups, Size off, char *plain,
 			const uint64 *rows, int nrows, const VexecVec *v)
 {
+	if (groups == NULL && t->kind == VEXEC_AGG_ACCUM_FLOAT &&
+		plain_float_accum((FloatAccumState *) plain, t->single, rows, nrows, v))
+		return;
+
 	/* Keep a plain sum in its transition type and in row order. */
 	if (groups == NULL && t->kind == VEXEC_AGG_SUM_FLOAT)
 	{
