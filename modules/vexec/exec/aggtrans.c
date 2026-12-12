@@ -2377,21 +2377,48 @@ static void
 batch_float(VexecAggTrans *t, char **groups, Size off, char *plain,
 			const uint64 *rows, int nrows, const VexecVec *v)
 {
-	/* a plain sum of float8s in a register, in row order */
-	if (groups == NULL && t->kind == VEXEC_AGG_SUM_FLOAT && !t->single)
+	/* Keep a plain sum in its transition type and in row order. */
+	if (groups == NULL && t->kind == VEXEC_AGG_SUM_FLOAT)
 	{
 		FloatSumState *s = (FloatSumState *) plain;
-		float8		sum = s->sum;
 		bool		any = s->any;
 
-		VEXEC_FOREACH_ROW(rows, nrows, i)
+		if (t->single)
 		{
-			float8		x = ((const float8 *) v->values)[i];
+			const float4 *values = v->values;
+			float4		sum = (float4) s->sum;
 
-			sum = any ? float8_pl(sum, x) : x;
-			any = true;
+			VEXEC_FOREACH_ROW(rows, nrows, i)
+			{
+				float4		x = values[i];
+
+				/* The compiler may swap the operands of +. Let the server
+				 * choose the payload when both operands are different NaNs. */
+				if (!any)
+					sum = x;
+				else if (unlikely(isnan(x)) && isnan(sum) &&
+						 Float4GetDatum(x) != Float4GetDatum(sum))
+					sum = DatumGetFloat4(DirectFunctionCall2(float4pl,
+														 Float4GetDatum(sum),
+														 Float4GetDatum(x)));
+				else
+					sum = float4_pl(sum, x);
+				any = true;
+			}
+			s->sum = sum;
 		}
-		s->sum = sum;
+		else
+		{
+			const float8 *values = v->values;
+			float8		sum = s->sum;
+
+			VEXEC_FOREACH_ROW(rows, nrows, i)
+			{
+				sum = any ? float8_pl(sum, values[i]) : values[i];
+				any = true;
+			}
+			s->sum = sum;
+		}
 		s->any = any;
 		return;
 	}

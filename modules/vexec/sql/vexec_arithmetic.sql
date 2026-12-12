@@ -259,5 +259,47 @@ BEGIN
     END LOOP;
   END LOOP;
 END $$;
+-- A plain real sum must round after each addition, keep the first sign of
+-- zero and report intermediate overflow even if a later value cancels it.
+CREATE TEMP TABLE real_sums AS SELECT i,
+  CASE WHEN i%13=0 THEN NULL WHEN i%3=0 THEN 16777216
+       WHEN i%3=1 THEN 1 ELSE -16777216 END::real AS x,
+  CASE WHEN i=4095 THEN '3e38' WHEN i=4096 THEN '3e38'
+       WHEN i=4097 THEN '-3e38' ELSE '-0' END::real AS y
+  FROM generate_series(1,4097) i;
+DO $$
+DECLARE fmt text; q text; expected real; actual real; p jsonb;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather=0;
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    FOREACH q IN ARRAY ARRAY[
+      'SELECT sum(x) FROM real_sums',
+      'SELECT sum(x+0.125::real) FILTER (WHERE i%7=0) FROM real_sums',
+      'SELECT sum(x) FILTER (WHERE i%13=0) FROM real_sums',
+      'SELECT sum(y) FILTER (WHERE i<4095) FROM real_sums',
+      'SELECT sum(y) FILTER (WHERE i<>4096) FROM real_sums',
+      'SELECT sum(f4) FROM arith_edges'
+    ] LOOP
+      SET LOCAL vexec.mode=off;
+      EXECUTE q INTO expected;
+      SET LOCAL vexec.mode=force;
+      EXECUTE q INTO actual;
+      IF float4send(actual) IS DISTINCT FROM float4send(expected) THEN
+        RAISE EXCEPTION 'real sum mismatch in % for %',fmt,q;
+      END IF;
+    END LOOP;
+    EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) SELECT sum(x) FROM real_sums' INTO p;
+    IF p#>>'{0,Plan,Custom Plan Provider}' IS DISTINCT FROM 'VecAgg' THEN
+      RAISE EXCEPTION 'expected vector sum in %',fmt;
+    END IF;
+    BEGIN
+      PERFORM sum(y) FROM real_sums;
+      RAISE EXCEPTION 'real sum overflow missed in %',fmt;
+    EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
+    END;
+  END LOOP;
+END $$;
+DROP TABLE real_sums;
 DROP TABLE arith_edges,arith_input;
 RESET vexec.mode;
