@@ -61,6 +61,9 @@
 #include "catalog/pg_type.h"
 #include "common/int.h"
 #include "port/pg_bitutils.h"
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+#include "port/pg_cpu.h"
+#endif
 #include "executor/execExpr.h"
 #include "executor/executor.h"
 #include "executor/nodeAgg.h"
@@ -317,9 +320,9 @@ vexec_agg_sum_expr_bind(VexecExpr *expr, VexecAggSumExpr *program)
  * expression order. On overflow decline without touching the aggregate's
  * state: the ordinary program then finds/raises the original error in row
  * order. Unsigned arithmetic keeps int4_sum's wrapping int64 semantics. */
-bool
-vexec_agg_sum_expr_batch(const VexecAggSumExpr *program, const VexecVec *input,
-					   const uint64 *rows, int nrows, void *state)
+static pg_always_inline bool
+sum_expr_batch(const VexecAggSumExpr *program, const VexecVec *input,
+			   const uint64 *rows, int nrows, void *state)
 {
 	SumIntState *s = state;
 	const int32 *values = input->values;
@@ -425,6 +428,29 @@ vexec_agg_sum_expr_batch(const VexecAggSumExpr *program, const VexecVec *input,
 	s->sum = (int64) ((uint64) (s->any ? s->sum : 0) + sum * factor + offset * (uint64) count);
 	s->any = true;
 	return true;
+}
+
+/* Let the compiler reduce eight int4 lanes with signed min/max on AVX2.
+ * Keep the overflow proof and sparse loop identical on other CPUs. */
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+pg_attribute_target("avx2")
+static bool
+sum_expr_batch_avx2(const VexecAggSumExpr *program, const VexecVec *input,
+					const uint64 *rows, int nrows, void *state)
+{
+	return sum_expr_batch(program, input, rows, nrows, state);
+}
+#endif
+
+bool
+vexec_agg_sum_expr_batch(const VexecAggSumExpr *program, const VexecVec *input,
+						 const uint64 *rows, int nrows, void *state)
+{
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+	if (x86_feature_available(PG_AVX2))
+		return sum_expr_batch_avx2(program, input, rows, nrows, state);
+#endif
+	return sum_expr_batch(program, input, rows, nrows, state);
 }
 
 typedef struct AvgIntState
