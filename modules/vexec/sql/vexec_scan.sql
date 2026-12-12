@@ -335,6 +335,9 @@ SELECT vexec_check('SELECT c, v FROM vbp WHERE v IN (''ab'', ''x1'', ''x2'', ''x
 SELECT vexec_check('SELECT c, v FROM vbp WHERE c NOT IN (''ab'', ''x1'', ''x2'', ''x3'', ''x4'', ''x5'', ''x6'', ''x7'', ''x8'')');
 
 -- LIKE: literal, prefix, suffix, substring, the general pattern, escapes
+-- One-byte anchors may touch, but cannot use the same input byte.
+COPY (SELECT vexec_check($$SELECT count(*) FILTER (WHERE s LIKE 'a%b'),
+    count(*) FILTER (WHERE s LIKE 'a%a'), count(*) FILTER (WHERE s NOT LIKE 'A%b') FROM vco$$)) TO STDOUT;
 SELECT vexec_check('SELECT count(*) FROM vs WHERE t LIKE ''text 1''');
 SELECT vexec_check('SELECT count(*) FROM vs WHERE t LIKE ''text 1%''');
 SELECT vexec_check('SELECT count(*) FROM vs WHERE t LIKE ''%0''');

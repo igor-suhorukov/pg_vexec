@@ -477,6 +477,13 @@ like_segments(const char *p, int len)
 	return s;
 }
 
+/* Each bound segment is nonempty and the caller reserved its full width. */
+static inline bool
+like_anchor_matches(const LikePart *part, const char *p)
+{
+	return part->len == 1 ? *p == *part->data : memcmp(p, part->data, part->len) == 0;
+}
+
 /* Reserve anchored ends first so they cannot overlap. Taking the earliest
  * occurrence of each remaining literal leaves the most room for the next. */
 static bool
@@ -489,7 +496,7 @@ segments_match(const LikeSegments *s, const char *p, int len)
 		return false;
 	if (s->prefix)
 	{
-		if (memcmp(p, part->data, part->len) != 0)
+		if (!like_anchor_matches(part, p))
 			return false;
 		p += part->len;
 		len -= part->len;
@@ -499,7 +506,7 @@ segments_match(const LikeSegments *s, const char *p, int len)
 	{
 		end--;
 		len -= end->len;
-		if (memcmp(p + len, end->data, end->len) != 0)
+		if (!like_anchor_matches(end, p + len))
 			return false;
 	}
 	for (; part < end; part++)
