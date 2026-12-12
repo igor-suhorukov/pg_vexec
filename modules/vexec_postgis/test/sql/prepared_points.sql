@@ -127,5 +127,30 @@ SELECT pg_temp.region_prepared() AS lines_and_rechecks;
 INSERT INTO region_ways VALUES (9,'SRID=3857;LINESTRING(1 2,3 4)');
 WITH q(s) AS (VALUES ('SELECT id FROM region_ways WHERE ST_Intersects(g,ST_MakeEnvelope(0,0,8,8,4326))'))
 SELECT pip_answer(s,'off','postgres')=pip_answer(s,'force','arrow') AS line_srid_same FROM q;
+-- The sloping left edge lies strictly to the right of both short ways.
+-- XY and diagonal projections alone overlap. The second way is closed.
+CREATE TEMP TABLE box_ways(id int,g geometry(LineString,4326));
+INSERT INTO box_ways SELECT i,CASE WHEN i%2=0
+  THEN 'SRID=4326;LINESTRING(1.5 3,1.75 3.2)'::geometry
+  ELSE 'SRID=4326;LINESTRING(1.5 3,1.75 3.2,1.5 3)'::geometry END
+  FROM generate_series(1,2048)i;
+CREATE TEMP VIEW box_hits AS SELECT id FROM box_ways WHERE ST_Intersects(
+  ST_Segmentize('SRID=4326;POLYGON((0 0,8 0,6 8,0 0))'::geometry,0.2),g);
+CREATE FUNCTION pg_temp.box_prepared() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  SET LOCAL vexec.mode=force;
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,TIMING OFF,FORMAT JSON) TABLE box_hits' INTO p;
+  RETURN jsonb_path_exists(p,'$.**."Rows Through Declared Calls" ? (@ >= 2048)') AND
+         NOT jsonb_path_exists(p,'$.**."Rows Sent to PostgreSQL" ? (@ > 0)');
+END $$;
+SELECT pg_temp.box_prepared() AS box_misses;
+-- The envelope touches an edge, crosses the triangle, or contains it.
+INSERT INTO box_ways VALUES
+  (1,'SRID=4326;LINESTRING(1 4,3 4)'),(2,'SRID=4326;LINESTRING(-1 4,9 4)'),
+  (3,'SRID=4326;LINESTRING(-1 9,9 9,9 -1)'),(4,'SRID=4326;LINESTRING(3 4,3 6)');
+SELECT bool_and(pip_answer('TABLE box_hits','off','postgres')=
+                pip_answer('TABLE box_hits','force',fmt)) AS box_agrees
+  FROM (VALUES ('postgres'),('arrow')) v(fmt);
 DROP TABLE pip_inputs,pip_areas,pip_samples;
 DROP FUNCTION pip_answer(text,text,text),pip_prepared(),pip_join_prepared();

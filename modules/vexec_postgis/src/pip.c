@@ -371,6 +371,64 @@ outside_mask(const GsShell *shell, XY pt)
 		((diff < shell->diff_min) << 6) | ((diff > shell->diff_max) << 7);
 }
 
+/* If no edge box meets the closed line envelope, winding is constant
+ * throughout that envelope. Count crossings from its lower left corner.
+ * Only edges strictly to the right can cross the ray. Use the usual
+ * half-open Y interval so a shared vertex is counted just once. */
+static bool
+envelope_winding(const GsPolygon *poly, int id, XY lo, XY hi, int *winding)
+{
+	const EdgeRange *range = &poly->ranges[id];
+	const char *points = poly->rings[0].points;
+	XY a;
+
+	if (hi.y < range->ymin || lo.y > range->ymax)
+		return true;
+	if (range->right)
+		return envelope_winding(poly, id + 1, lo, hi, winding) &&
+			envelope_winding(poly, range->right, lo, hi, winding);
+	a = vertex(points, range->first, sizeof(XY));
+	for (int i = range->first + 1; i <= range->last; i++)
+	{
+		XY b = vertex(points, i, sizeof(XY));
+
+		if (hi.y >= Min(a.y, b.y) && lo.y <= Max(a.y, b.y) && lo.x <= Max(a.x, b.x))
+		{
+			if (hi.x >= Min(a.x, b.x))
+				return false;
+			if (a.y <= lo.y && lo.y < b.y)
+				++*winding;
+			if (b.y <= lo.y && lo.y < a.y)
+				--*winding;
+		}
+		a = b;
+	}
+	return true;
+}
+
+/* Only form the tight envelope after the cheaper tests fail. Recompute
+ * it from validated coordinates, including any repeated closing vertex. */
+static pg_noinline bool
+line_envelope(const GsShell *shell, const char *points, uint32 n, bool *answer)
+{
+	XY lo = vertex(points, 0, sizeof(XY)), hi = lo;
+	int winding = 0;
+
+	for (uint32 i = 1; i < n; i++)
+	{
+		XY pt = vertex(points, i, sizeof(XY));
+
+		lo.x = Min(lo.x, pt.x);
+		lo.y = Min(lo.y, pt.y);
+		hi.x = Max(hi.x, pt.x);
+		hi.y = Max(hi.y, pt.y);
+	}
+	if (!envelope_winding(shell->polygon, shell->polygon->rings->root, lo, hi, &winding))
+		return false;
+	*answer = winding != 0;
+	return true;
+}
+
 /* A strictly interior vertex proves intersection, also on closed ways.
  * Only sample actual vertices. A chord between them may leave the line. */
 static bool
@@ -444,7 +502,7 @@ gs_line_intersects_shell(const GsShell *shell, Datum value, bool *answer)
 		unsigned current = outside_mask(shell, vertex(p, i, sizeof(XY)));
 
 		if (!(previous & current))
-			return false;
+			return line_envelope(shell, p, n, answer);
 		previous = current;
 	}
 	return true;
