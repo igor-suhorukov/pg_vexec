@@ -83,8 +83,6 @@ its build blocks, spilled rows, and exact predicate tests. The tree returns
 candidate positions in batches of up to 64. Only matches form joined tuples.
 Compare `Box Candidates` and `Joined Tuples Formed` in EXPLAIN ANALYZE to
 see how many candidate pairs avoided copying the projected attributes.
-When the join returns no columns, as for a plain `count(*)`, it emits a
-zero-column tuple per match and `Joined Tuples Formed` stays at zero.
 
 For `ST_Intersects` between a 2-D LineString and a Polygon or Geometry
 column, a repeated polygon can use a prepared edge index. A strictly
