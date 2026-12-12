@@ -162,7 +162,12 @@ BEGIN
       'SELECT g,c,u FROM hp_fixed',
       'SELECT a,b,c,u,added FROM hp_fixed',
       'SELECT added FROM hp_fixed',
-      'SELECT a,c FROM hp_fixed LIMIT 1031'
+      'SELECT a,c FROM hp_fixed LIMIT 1031',
+      -- A single check can use its cached offset even if added is missing.
+      'SELECT g,u,added FROM hp_fixed WHERE a = 7',
+      'SELECT c,added FROM hp_fixed WHERE b IN (2,5,8,-4101)',
+      'SELECT g,added FROM hp_fixed WHERE added = 17',
+      'SELECT g,c FROM hp_fixed WHERE b < 1000'
     ] LOOP
       result := heap_check(q);
       IF result IS DISTINCT FROM 'same, vector scan' THEN

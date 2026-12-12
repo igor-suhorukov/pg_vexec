@@ -1100,6 +1100,20 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 	int			attnum;
 	uint32		off = 0;
 
+	/* A single check in the cached prefix needs no walk of its own. */
+	if (!hasnulls && !hr->jf_now && hr->nchecks == 1 &&
+		hr->checks[0].attnum <= cached)
+	{
+		VexecHeapCheck *k = hr->checks;
+		int			at = TupleDescCompactAttr(desc, k->attnum - 1)->attcacheoff;
+
+		Assert(hr->checks_now && k->mod_off_batches == 0);
+		if (!check_passes(k, tp + at))
+			return HEAP_CHECKED;
+		deform(hr, in, row, tup, page_values);
+		return HEAP_KEPT;
+	}
+
 	if (hasnulls && limit > 0)
 	{
 		first_null = first_null_attr(bp, limit);
