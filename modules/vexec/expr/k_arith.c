@@ -327,6 +327,10 @@ PREFIX##_fc(VexecKernelCall *kc) \
  * cannot round up. For nonzero x the excess is strictly positive, so a
  * signed high product and arithmetic shift need just +1 if negative.
  * m < 2^w, so the signed double-width product always fits.
+ *
+ * For bigint, multiplying by a signed 65-bit factor costs extra multiplies.
+ * Since m > 2^(w-1), m - 2^w fits a signed word. Add x back to the high
+ * product and apply the divisor sign to the quotient, which cannot be MIN.
  */
 #define INT_DIV(PREFIX, LOOP, TYPE, WIDE) \
 ARITH_OTHER_ENCODINGS(PREFIX, LOOP, AO_DIV, sizeof(TYPE)) \
@@ -344,13 +348,28 @@ PREFIX##_fc(VexecKernelCall *kc) \
 		int shift = pg_leftmost_one_pos64(mag - 1); \
 		WIDE m = ((WIDE) 1 << (bits + shift)) / (WIDE) mag + 1; \
  \
-		if (d < 0) \
-			m = -m; \
-		for (int i = 0; i < n; i++) \
+		if (sizeof(TYPE) == 8) \
 		{ \
-			TYPE hi = (a[i] * m) >> bits; \
+			TYPE factor = (TYPE) (m - ((WIDE) 1 << bits)); \
+			int sign = d < 0 ? -1 : 1; \
  \
-			out[i] = (hi >> shift) + (hi < 0); \
+			for (int i = 0; i < n; i++) \
+			{ \
+				TYPE hi = (TYPE) (((WIDE) a[i] * factor) >> bits) + a[i]; \
+ \
+				out[i] = sign * ((hi >> shift) + (hi < 0)); \
+			} \
+		} \
+		else \
+		{ \
+			if (d < 0) \
+				m = -m; \
+			for (int i = 0; i < n; i++) \
+			{ \
+				TYPE hi = (a[i] * m) >> bits; \
+ \
+				out[i] = (hi >> shift) + (hi < 0); \
+			} \
 		} \
 	} \
 	else if (d == 1) \
