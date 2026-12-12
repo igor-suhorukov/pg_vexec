@@ -165,6 +165,30 @@ BEGIN
     END LOOP;
   END LOOP;
 END $$;
+-- Short final vectors, signed endpoints and NULLs in all widening casts.
+DO $$
+DECLARE fmt text; q text; expected text; actual text;
+BEGIN
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    SET LOCAL vexec.batch_rows=1024;
+    FOR n IN 1024..1031 LOOP
+      SET LOCAL vexec.mode=off;
+      EXECUTE format('CREATE TEMP TABLE widen AS
+        SELECT i,a2,a4 FROM generate_series(1,%s) i
+        JOIN (SELECT row_number() OVER () AS k,a2,a4 FROM arith_edges) x ON i%%5+1=k',n);
+      q := 'SELECT sum(a2::int),sum(a2::bigint),sum(a4::bigint),
+                   sum(a4::bigint) FILTER (WHERE i%3>0) FROM widen';
+      EXECUTE 'SELECT s::text FROM ('||q||') s' INTO expected;
+      SET LOCAL vexec.mode=force;
+      EXECUTE 'SELECT s::text FROM ('||q||') s' INTO actual;
+      IF actual IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION 'widening cast mismatch in % at % rows',fmt,n;
+      END IF;
+      DROP TABLE widen;
+    END LOOP;
+  END LOOP;
+END $$;
 -- Two broadcast inputs in a generic plan must read each execution's values.
 DO $$
 DECLARE q text; mode text; actual text; call text; expected text[]; n int;

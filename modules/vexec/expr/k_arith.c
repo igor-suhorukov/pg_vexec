@@ -33,6 +33,11 @@
 
 #include <math.h>
 
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+#include <immintrin.h>
+#include "port/pg_cpu.h"
+#endif
+
 #include "common/int.h"
 #include "utils/float.h"
 #include "utils/fmgroids.h"
@@ -294,6 +299,34 @@ ARITH_ENCODINGS(i8_fast_mod, int8_int8_arith_loop, AO_MOD, 8)
 ARITH_BASIC(f4_fast, float4_arith_loop, 4)
 ARITH_BASIC(f8_fast, float8_float8_arith_loop, 8)
 
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+/* A flat widening cast needs only sign extension. Load exactly as many
+ * inputs as fit in one output vector, including the four int2s for int8. */
+#define DEFINE_WIDEN(NAME, SRC, DST, LOAD, EXTEND) \
+pg_attribute_target("avx2") \
+static void \
+NAME(VexecKernelCall *kc) \
+{ \
+	const SRC *src = kc->args[0]->values; \
+	DST *dst = kc->result->values; \
+	const int lanes = sizeof(__m256i) / sizeof(DST); \
+	int i = 0; \
+ \
+	for (; i + lanes <= kc->nrows; i += lanes) \
+	{ \
+		__m128i x = LOAD((const __m128i *) (src + i)); \
+ \
+		_mm256_storeu_si256((__m256i *) (dst + i), EXTEND(x)); \
+	} \
+	for (; i < kc->nrows; i++) \
+		dst[i] = src[i]; \
+}
+
+DEFINE_WIDEN(widen_i2_i4, int16, int32, _mm_loadu_si128, _mm256_cvtepi16_epi32)
+DEFINE_WIDEN(widen_i2_i8, int16, int64, _mm_loadl_epi64, _mm256_cvtepi16_epi64)
+DEFINE_WIDEN(widen_i4_i8, int32, int64, _mm_loadu_si128, _mm256_cvtepi32_epi64)
+#endif
+
 #define ARITH_ROW(PREFIX) {PREFIX##_ff, PREFIX##_fc, PREFIX##_cf, PREFIX##_cc}
 #define ARITH_BASIC_ROWS(PREFIX) \
 ARITH_ROW(PREFIX##_add), ARITH_ROW(PREFIX##_sub), \
@@ -441,6 +474,12 @@ arith_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 					(args[1]->shape.width == 2 ? 0 : args[1]->shape.width == 4 ? 1 : 2) : a;
 
 				v->fn = int_arith_fns[a][b];
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+				if (info->op == AO_CAST && args[0]->encoding == VEXEC_FLAT &&
+					info->outwidth > args[0]->shape.width && x86_feature_available(PG_AVX2))
+					v->fn = info->outwidth == 4 ? widen_i2_i4 :
+						a == 0 ? widen_i2_i8 : widen_i4_i8;
+#endif
 			}
 			break;
 		case AK_FLOAT4:
