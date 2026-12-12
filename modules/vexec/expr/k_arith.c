@@ -318,7 +318,70 @@ DEFINE_MASKED_MOD(masked_i8, int64, _mm256_set1_epi64x, _mm256_cmpgt_epi64,
 				  _mm256_add_epi64, _mm256_sub_epi64)
 #define MASKED_MOD(FN, A, OUT, N, MASK) \
 	(x86_feature_available(PG_AVX2) ? FN(A, OUT, N, MASK) : 0)
+
+/*
+ * As in the bigint scalar loop below, use the signed factor m - 2^w
+ * and add the dividend to the high half. The quotient here is for |d|.
+ * Restore the divisor sign for division. Remainder only needs |d|.
+ */
+pg_attribute_target("avx2")
+static int
+divide_avx2(VexecKernelCall *kc, int width, int32 d, int64 m, int shift, bool modulo)
+{
+	__m128i		count = _mm_cvtsi32_si128(shift);
+	int			i = 0;
+
+	if (width == 2)
+	{
+		const int16 *a = kc->args[0]->values;
+		int16	   *out = kc->result->values;
+		__m256i		factor = _mm256_set1_epi16(m - (1 << 16));
+		__m256i		divisor = _mm256_set1_epi16(d);
+
+		for (; i + 16 <= kc->nrows; i += 16)
+		{
+			__m256i		x = _mm256_loadu_si256((const __m256i *) (a + i));
+			__m256i		hi = _mm256_add_epi16(_mm256_mulhi_epi16(x, factor), x);
+			__m256i		q = _mm256_add_epi16(_mm256_sra_epi16(hi, count),
+											 _mm256_srli_epi16(hi, 15));
+			__m256i		r = modulo ?
+				_mm256_sub_epi16(x, _mm256_mullo_epi16(q, _mm256_abs_epi16(divisor))) :
+				_mm256_sign_epi16(q, divisor);
+
+			_mm256_storeu_si256((__m256i *) (out + i), r);
+		}
+	}
+	else
+	{
+		const int32 *a = kc->args[0]->values;
+		int32	   *out = kc->result->values;
+		__m256i		factor = _mm256_set1_epi32(m - (INT64CONST(1) << 32));
+		__m256i		divisor = _mm256_set1_epi32(d);
+
+		for (; i + 8 <= kc->nrows; i += 8)
+		{
+			/* Each multiply takes the low int32 of each int64 lane. */
+			__m256i		x = _mm256_loadu_si256((const __m256i *) (a + i));
+			__m256i		even = _mm256_mul_epi32(x, factor);
+			__m256i		odd = _mm256_mul_epi32(_mm256_srli_epi64(x, 32), factor);
+			__m256i		high = _mm256_blend_epi32(_mm256_srli_epi64(even, 32), odd, 0xaa);
+			__m256i		hi = _mm256_add_epi32(high, x);
+			__m256i		q = _mm256_add_epi32(_mm256_sra_epi32(hi, count),
+											 _mm256_srli_epi32(hi, 31));
+			__m256i		r = modulo ?
+				_mm256_sub_epi32(x, _mm256_mullo_epi32(q, _mm256_abs_epi32(divisor))) :
+				_mm256_sign_epi32(q, divisor);
+
+			_mm256_storeu_si256((__m256i *) (out + i), r);
+		}
+	}
+	return i;
+}
+
+#define DIVIDE_VECTORS(KC, WIDTH, D, M, SHIFT, MODULO) \
+	(x86_feature_available(PG_AVX2) ? divide_avx2(KC, WIDTH, D, M, SHIFT, MODULO) : 0)
 #else
+#define DIVIDE_VECTORS(KC, WIDTH, D, M, SHIFT, MODULO) 0
 #define MASKED_MOD(FN, A, OUT, N, MASK) 0
 #endif
 
@@ -350,12 +413,15 @@ NAME(VexecKernelCall *kc, TYPE d, bool modulo) \
 		const int bits = sizeof(TYPE) * CHAR_BIT; \
 		int shift = pg_leftmost_one_pos64(mag - 1); \
 		WIDE m = ((WIDE) 1 << (bits + shift)) / (WIDE) mag + 1; \
+		int i = 0; \
  \
+		if (sizeof(ATYPE) == sizeof(TYPE) && sizeof(TYPE) <= 4) \
+			i = DIVIDE_VECTORS(kc, sizeof(TYPE), d, m, shift, modulo); \
 		if (sizeof(TYPE) == 8) \
 			m -= (WIDE) 1 << bits; \
 		else if (d < 0) \
 			m = -m; \
-		for (int i = 0; i < n; i++) \
+		for (; i < n; i++) \
 		{ \
 			TYPE x = a[i]; \
 			TYPE hi; \
