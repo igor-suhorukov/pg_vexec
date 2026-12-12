@@ -1,0 +1,27 @@
+load.py --no-nestloop
+0 ['Aggregate', 'Unique', 'Merge Append', 'Sort', 'SpatialBoxJoin', 'VecScan', 'Seq Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+1 ['Aggregate', 'Unique', 'Merge Append', 'Sort', 'SpatialBoxJoin', 'VecScan', 'Seq Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+seeded False ways 12710 pairs 15 work_mem_MB 128 median_ms 103.2 75.725 p10_p90 (101.125, 107.103) (72.589, 83.291)
+0 ['Aggregate', 'Unique', 'Merge Append', 'Sort', 'SpatialBoxJoin', 'VecScan', 'Seq Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+1 ['Aggregate', 'Unique', 'Merge Append', 'Sort', 'SpatialBoxJoin', 'VecScan', 'Seq Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+seeded True ways 12710 pairs 15 work_mem_MB 128 median_ms 111.738 80.528 p10_p90 (107.716, 122.506) (78.5, 88.779)
+load.py
+0 ['Aggregate', 'Unique', 'Merge Append', 'Gather Merge', 'Sort', 'Nested Loop', 'VecScan', 'Index Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+1 ['Aggregate', 'Unique', 'Merge Append', 'Gather Merge', 'Sort', 'Nested Loop', 'VecScan', 'Index Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+seeded False ways 12710 pairs 15 work_mem_MB 128 median_ms 173.969 173.464 p10_p90 (170.388, 178.045) (149.059, 180.654)
+0 ['Aggregate', 'Unique', 'Merge Append', 'Gather Merge', 'Sort', 'Nested Loop', 'VecScan', 'Index Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+1 ['Aggregate', 'Unique', 'Merge Append', 'Gather Merge', 'Sort', 'Nested Loop', 'VecScan', 'Index Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+seeded True ways 12710 pairs 15 work_mem_MB 128 median_ms 119.021 117.402 p10_p90 (114.818, 121.045) (112.326, 122.495)
+load.py --no-nestloop --memory 4
+0 ['Aggregate', 'Unique', 'Merge Append', 'Sort', 'SpatialBoxJoin', 'VecScan', 'Seq Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+1 ['Aggregate', 'Unique', 'Merge Append', 'Sort', 'SpatialBoxJoin', 'VecScan', 'Seq Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+seeded False ways 12710 pairs 15 work_mem_MB 4 median_ms 195.221 194.035 p10_p90 (190.778, 199.709) (191.38, 199.589)
+0 ['Aggregate', 'Unique', 'Merge Append', 'Sort', 'SpatialBoxJoin', 'VecScan', 'Seq Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+1 ['Aggregate', 'Unique', 'Merge Append', 'Sort', 'SpatialBoxJoin', 'VecScan', 'Seq Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+seeded True ways 12710 pairs 15 work_mem_MB 4 median_ms 198.057 198.137 p10_p90 (195.713, 202.687) (194.838, 203.349)
+update.py
+ways 12710 pairs 11 work_mem_MB 128 random_page_cost 1.1 median_ms 257.972 255.755 p10_p90 (256.083, 265.892) (253.71, 266.481)
+plans {'ModifyTable Hash Join Seq Scan Hash Subquery Scan Aggregate Unique Sort Append Nested Loop Seq Scan Index Scan ProjectSet Seq Scan'} {'ModifyTable Hash Join Seq Scan Hash Subquery Scan Aggregate Unique Sort Append Nested Loop Seq Scan Index Scan ProjectSet Seq Scan'}
+update.py --materialize --no-nestloop (both on final build)
+ways 12710 pairs 11 work_mem_MB 128 random_page_cost 1.1 median_ms 264.766 100.18 p10_p90 (260.108, 270.04) (97.32300000000001, 105.866)
+plans {'ModifyTable Hash Join Seq Scan Hash Subquery Scan Aggregate Unique Sort Append Nested Loop Seq Scan Index Scan ProjectSet Seq Scan'} {'Aggregate Unique Merge Append Sort SpatialBoxJoin Seq Scan Seq Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan', 'ModifyTable Hash Join Seq Scan Hash Seq Scan'}

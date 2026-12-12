@@ -1,0 +1,6 @@
+before,after,cpu,pairs,query,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,before_plan,after_plan
+/tmp/sd,/tmp/s0,7,27,fresh_loader,64.584,65.913,-2.06,62.112,69.112,61.866,68.07,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan VecScan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan VecScan ProjectSet VecScan
+/tmp/sd,/tmp/s0,7,27,loader:4,73.493,76.851,-4.57,71.259,78.948,71.332,78.75,Aggregate Unique Merge Append Sort SpatialBoxJoin Seq Scan Seq Scan Sort ProjectSet VecScan,Aggregate Unique Merge Append Sort SpatialBoxJoin Seq Scan Seq Scan Sort ProjectSet VecScan
+/tmp/sd,/tmp/s0,7,27,pairs,55.934,56.207,-0.49,55.349,57.032,55.542,57.997,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan
+/tmp/sd,/tmp/s0,7,27,loader,62.245,62.751,-0.81,61.649,64.062,62.033,63.283,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan ProjectSet VecScan
+/tmp/sd,/tmp/s0,7,27,delta_loader,101.892,103.042,-1.13,99.605,106.024,99.115,106.988,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet VecScan
