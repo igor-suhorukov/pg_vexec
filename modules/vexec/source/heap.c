@@ -1395,6 +1395,16 @@ past_bound(VexecHeapReader *hr, HeapTupleHeader tup, uint32 len)
 /* Bound the per-page offset array for narrow projections. */
 #define MAX_CACHED_COLUMNS 8
 
+/* A single missing column needs no tuple walk. */
+static pg_noinline void
+read_missing_value(VexecHeapReader *hr, VexecBatch *in, int row)
+{
+	bool		isnull;
+	Datum		d = getmissingattr(hr->desc, hr->maxattr, &isnull);
+
+	store_datum(in, 0, row, d, isnull);
+}
+
 /*
  * For a few fixed-width columns in the cached prefix, bind the offsets
  * once per page. A missing attribute or a NULL in the prefix invalidates
@@ -1423,7 +1433,10 @@ read_cached_width(VexecHeapReader *hr, VexecBatch *in, int row, int take, int nc
 					 ((tup->t_infomask & HEAP_HASNULL) &&
 					  first_null_attr(tup->t_bits, attno) < attno)))
 		{
-			deform(hr, in, row, tup, false);
+			if (ncols == 1 && HeapTupleHeaderGetNatts(tup) < attno)
+				read_missing_value(hr, in, row);
+			else
+				deform(hr, in, row, tup, false);
 			continue;
 		}
 		for (int c = 0; c < ncols; c++)
