@@ -25,9 +25,11 @@ The planner accounts for this path when the column has a 2-D point typmod.
 
 For `ST_Intersects`, the same literal index can also classify 2-D LineStrings
 against a single simple shell, using the line tests described below.
-The planner checks shell eligibility for literals up to one database page
-when the column is a typed XY LineString. Larger literals up to the 1 MiB
-limit can still use these tests in an otherwise vectorized plan.
+For PostgreSQL batches, the planner checks shell eligibility for literals
+up to one database page when the column is a typed XY LineString. Arrow
+keeps the ordinary scan cost because converting the other input columns
+can outweigh this predicate's savings. Both formats can use these tests
+in a vector plan with literals up to the 1 MiB limit.
 
 - **PostGIS versions.** The pack supports 3.7.0 and 3.7.0rc2. Both use the
   same serialized geometry format and box checks for the declared functions.

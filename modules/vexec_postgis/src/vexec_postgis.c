@@ -84,6 +84,7 @@
 #include "nodes/miscnodes.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/guc.h"
 #include "utils/tuplestore.h"
 #include "utils/syscache.h"
 
@@ -338,7 +339,15 @@ estimate_prepared(const VexecKernelDecl *decl, int literal_arg,
 	 * same evaluator when a vector path wins on other grounds. */
 	if (column_typmod >= 0 && (column_typmod & 255) == (GS_LINE << 2) &&
 		decl->fn == pf_intersects && toast_raw_datum_size(literal) <= BLCKSZ)
-		return gs_prepare_shell(literal) != NULL;
+	{
+		/* The estimate has no projection or filter widths. For Arrow,
+		 * converting the other columns of a wide scan can cost more than
+		 * this predicate saves. Preserve the ordinary scan costing there.
+		 * A chosen vector scan still uses the prepared shell. */
+		if (!gs_prepare_shell(literal))
+			return false;
+		return strcmp(GetConfigOption("vexec.batch_format", false, false), "postgres") == 0;
+	}
 	if (column_typmod < 0 ||
 		(((column_typmod >> 2) & 63) != GS_POINT && ((column_typmod >> 2) & 63) != GS_MULTIPOINT) ||
 		!pip_predicate(decl->fn, literal_arg) || toast_raw_datum_size(literal) > GS_PREPARED_LIMIT)
