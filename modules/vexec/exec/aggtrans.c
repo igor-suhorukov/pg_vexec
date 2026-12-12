@@ -2278,7 +2278,7 @@ batch_avg_int(VexecAggTrans *t, char **groups, Size off, char *plain,
 	}
 }
 
-static void
+static pg_always_inline void
 batch_int128(char **groups, Size off, char *plain, const uint64 *called,
 			 const uint64 *rows, int nrows, const VexecVec *v)
 {
@@ -2346,6 +2346,17 @@ batch_int128(char **groups, Size off, char *plain, const uint64 *called,
 		s->n++;
 	}
 }
+
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+/* Widen both half-word reductions without changing the int128 merge. */
+pg_attribute_target("avx2")
+static void
+plain_int128_avx2(char *plain, const uint64 *called, const uint64 *rows,
+				  int nrows, const VexecVec *v)
+{
+	batch_int128(NULL, 0, plain, called, rows, nrows, v);
+}
+#endif
 
 static inline int128
 scaled_value(const VexecVec *v, int i)
@@ -2951,6 +2962,13 @@ vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 			batch_avg_int(t, groups, off, plain, take, nrows, v);
 			break;
 		case VEXEC_AGG_SUM_INT128:
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+			if (groups == NULL && x86_feature_available(PG_AVX2))
+			{
+				plain_int128_avx2(plain, called, take, nrows, v);
+				break;
+			}
+#endif
 			batch_int128(groups, off, plain, called, take, nrows, v);
 			break;
 		case VEXEC_AGG_SUM_NUMERIC:
