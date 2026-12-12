@@ -72,6 +72,36 @@ BEGIN
   IF expected IS NOT NULL THEN RAISE EXCEPTION 'NULL metadata parameter changed'; END IF;
   EXECUTE 'DEALLOCATE metadata_param';
 END $$;
+-- Adjacent % signs, overlapping literals, anchored ends, UTF8 and fallbacks.
+CREATE TEMP TABLE like_parts AS
+  SELECT i, (ARRAY[NULL,'','a','aa','aaa','aaaa','aaaaa','aba','ababa','ababaaba',
+                   'ab_%aba',U&'a\041Fb\041F',repeat('xy',2000)||'ab'])
+            [i%13+1] AS t
+  FROM generate_series(1,1031) i;
+DO $$
+DECLARE fmt text; layout text; pat text; q text; expected text;
+BEGIN
+  SET LOCAL vexec.batch_rows=1024;
+  FOREACH pat IN ARRAY ARRAY['aa%aa','%aa%aa','aa%aa%','%%aa%%%aa%%','a%b%a',
+      '%ab%aba%','ab%ab%aba','a%a%a%a%a','xy%yx%ab',U&'%\041F%b%\041F',
+      'ab\_%aba','ab%\%%a','a%_a','%x%y%z%',repeat('x%',17)] LOOP
+    q := format('SELECT i,t LIKE %1$L,t NOT LIKE %1$L,t::char(8) LIKE %1$L
+                 FROM like_parts WHERE i%%7<>1',pat);
+    SET LOCAL vexec.mode=off;
+    expected := pg_temp.metadata_answer(q);
+    SET LOCAL vexec.mode=force;
+    FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+      PERFORM set_config('vexec.batch_format',fmt,true);
+      FOREACH layout IN ARRAY ARRAY['datum','offsets','view'] LOOP
+        PERFORM set_config('vexec.batch_varlena_layout',layout,true);
+        IF expected LIKE 'ERROR%' OR expected IS DISTINCT FROM pg_temp.metadata_answer(q) THEN
+          RAISE EXCEPTION 'LIKE mismatch for % in %/%',pat,fmt,layout;
+        END IF;
+      END LOOP;
+    END LOOP;
+  END LOOP;
+END $$;
+DROP TABLE like_parts;
 -- A text Datum supplied by an extension need not contain valid UTF8.
 -- octet_length still uses its byte size, without decoding its contents.
 CREATE FUNCTION pg_temp.raw_metadata_text(bytea) RETURNS text

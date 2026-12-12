@@ -24,8 +24,9 @@
  * exact there, since PostgreSQL's LIKE compares a deterministic
  * collation's characters byte for byte (like_match.c), and in UTF8 a run
  * of whole characters matches only at a character's start.  A substring is
- * searched a batch at a time (X4, strsearch.c).  Any other pattern is
- * matched by textlike() itself, a value at a time.  A pattern
+ * searched a batch at a time (X4, strsearch.c).  Several literals joined
+ * by % can be searched in order under the same conditions. Other patterns
+ * are matched by textlike() itself, a value at a time.  A pattern
  * that ends in its escape character binds no kernel: PostgreSQL raises on
  * it only when matching reaches the end, which depends on the value.
  *
@@ -299,6 +300,21 @@ typedef struct LikeInfo
 	bool		negate;
 } LikeInfo;
 
+typedef struct LikePart
+{
+	const char *data;
+	int			len;
+} LikePart;
+
+typedef struct LikeSegments
+{
+	bool		prefix;
+	bool		suffix;
+	int			count;
+	int			minlen;
+	LikePart	parts[16];
+} LikeSegments;
+
 typedef struct LikePattern
 {
 	bool		negate;
@@ -306,6 +322,7 @@ typedef struct LikePattern
 	char	   *lit;			/* the literal, escapes removed */
 	int			litlen;
 	Datum		pattern;		/* VEXEC_LIKE_GENERAL's, as textlike() takes it */
+	LikeSegments *segments;		/* multiple literals joined by % */
 } LikePattern;
 
 /*
@@ -402,6 +419,78 @@ vexec_like_classify(const char *p, int plen, int *kind, char **lit, int *litlen)
 	return true;
 }
 
+/* Keep the heap prefilter's single-literal classification unchanged. Only
+ * prepare a bounded list for the kernel, leaving escapes, _ and very long
+ * chains to PostgreSQL. The parts borrow the bound pattern's bytes. */
+static LikeSegments *
+like_segments(const char *p, int len)
+{
+	LikeSegments *s;
+	int			i = 0;
+
+	if (memchr(p, '_', len) || memchr(p, '\\', len))
+		return NULL;
+	s = palloc0(sizeof(*s));
+	while (i < len)
+	{
+		int			start;
+
+		if (p[i] == '%')
+		{
+			i++;
+			continue;
+		}
+		if (s->count == lengthof(s->parts))
+			return NULL;
+		start = i;
+		while (i < len && p[i] != '%')
+			i++;
+		s->parts[s->count++] = (LikePart) {p + start, i - start};
+		s->minlen += i - start;
+	}
+	Assert(s->count >= 2);
+	s->prefix = p[0] != '%';
+	s->suffix = p[len - 1] != '%';
+	return s;
+}
+
+/* Reserve anchored ends first so they cannot overlap. Taking the earliest
+ * occurrence of each remaining literal leaves the most room for the next. */
+static bool
+segments_match(const LikeSegments *s, const char *p, int len)
+{
+	const LikePart *part = s->parts;
+	const LikePart *end = part + s->count;
+
+	if (len < s->minlen)
+		return false;
+	if (s->prefix)
+	{
+		if (memcmp(p, part->data, part->len) != 0)
+			return false;
+		p += part->len;
+		len -= part->len;
+		part++;
+	}
+	if (s->suffix)
+	{
+		end--;
+		len -= end->len;
+		if (memcmp(p + len, end->data, end->len) != 0)
+			return false;
+	}
+	for (; part < end; part++)
+	{
+		const char *hit = vexec_find_bytes(p, len, part->data, part->len);
+
+		if (!hit)
+			return false;
+		len -= (hit - p) + part->len;
+		p = hit + part->len;
+	}
+	return true;
+}
+
 static bool
 like_bind(VexecExpr *call, const void *info)
 {
@@ -427,8 +516,12 @@ like_bind(VexecExpr *call, const void *info)
 	if (!classify(VARDATA_ANY(t), VARSIZE_ANY_EXHDR(t), lp))
 		return false;
 	/* byte tests only where whole characters match at their starts */
-	if (lp->kind != VEXEC_LIKE_GENERAL && lp->kind != VEXEC_LIKE_ANY &&
-		GetDatabaseEncoding() != PG_UTF8 && pg_database_encoding_max_length() != 1)
+	if (GetDatabaseEncoding() == PG_UTF8 || pg_database_encoding_max_length() == 1)
+	{
+		if (lp->kind == VEXEC_LIKE_GENERAL)
+			lp->segments = like_segments(VARDATA_ANY(t), VARSIZE_ANY_EXHDR(t));
+	}
+	else if (lp->kind != VEXEC_LIKE_ANY)
 		lp->kind = VEXEC_LIKE_GENERAL;
 	lp->pattern = PointerGetDatum(t);
 	call->extra = lp;
@@ -491,11 +584,28 @@ like_kernel(VexecKernelCall *kc)
 	}
 }
 
+static void
+like_segments_kernel(VexecKernelCall *kc)
+{
+	const LikePattern *lp = kc->call->extra;
+
+	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
+	{
+		const char *p;
+		int			len;
+
+		bytes_at(kc->args[0], i, &p, &len);
+		vexec_result_bit(kc->result, i, segments_match(lp->segments, p, len) != lp->negate);
+	}
+}
+
 static bool
 like_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 {
+	const LikePattern *lp = kc->call->extra;
+
 	args[0] = vexec_text_plain(kc, args[0]);
-	v->fn = like_kernel;
+	v->fn = lp->segments ? like_segments_kernel : like_kernel;
 	v->result = vexec_bool_bits;
 	return true;
 }
