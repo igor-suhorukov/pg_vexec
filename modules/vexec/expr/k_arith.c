@@ -278,11 +278,45 @@ static void NAME(VexecKernelCall *kc) \
 	LOOP(kc, OP, WIDTH, AMASK, BMASK); \
 }
 
-#define ARITH_ENCODINGS(PREFIX, LOOP, OP, WIDTH) \
+#define ARITH_OTHER_ENCODINGS(PREFIX, LOOP, OP, WIDTH) \
 ARITH_SPECIAL(PREFIX##_ff, LOOP, OP, WIDTH, -1, -1) \
-ARITH_SPECIAL(PREFIX##_fc, LOOP, OP, WIDTH, -1, 0) \
 ARITH_SPECIAL(PREFIX##_cf, LOOP, OP, WIDTH, 0, -1) \
 ARITH_SPECIAL(PREFIX##_cc, LOOP, OP, WIDTH, 0, 0)
+
+#define ARITH_ENCODINGS(PREFIX, LOOP, OP, WIDTH) \
+ARITH_OTHER_ENCODINGS(PREFIX, LOOP, OP, WIDTH) \
+ARITH_SPECIAL(PREFIX##_fc, LOOP, OP, WIDTH, -1, 0)
+
+/*
+ * For |d| = 2^k, masking returns the nonnegative residue. Bias a negative
+ * dividend by |d|-1 before masking and undo the bias for SQL's truncation
+ * toward zero. The bias fits even for the minimum divisor, whose magnitude
+ * we compute unsigned. Zero stays on the normal failure path.
+ */
+#define INT_MOD(PREFIX, LOOP, TYPE) \
+ARITH_OTHER_ENCODINGS(PREFIX, LOOP, AO_MOD, sizeof(TYPE)) \
+static void \
+PREFIX##_fc(VexecKernelCall *kc) \
+{ \
+	ARITH_INPUTS(TYPE, TYPE); \
+	TYPE *out = kc->result->values; \
+	TYPE d = b[0]; \
+	uint64 mag = d < 0 ? 0 - (uint64) d : (uint64) d; \
+ \
+	if (mag != 0 && (mag & (mag - 1)) == 0) \
+	{ \
+		TYPE mask = (TYPE) (mag - 1); \
+ \
+		for (int i = 0; i < n; i++) \
+		{ \
+			TYPE bias = a[i] < 0 ? mask : 0; \
+ \
+			out[i] = ((a[i] + bias) & mask) - bias; \
+		} \
+		return; \
+	} \
+	LOOP(kc, AO_MOD, sizeof(TYPE), -1, 0); \
+}
 
 #define ARITH_BASIC(PREFIX, LOOP, WIDTH) \
 ARITH_ENCODINGS(PREFIX##_add, LOOP, AO_ADD, WIDTH) \
@@ -291,11 +325,11 @@ ARITH_ENCODINGS(PREFIX##_mul, LOOP, AO_MUL, WIDTH) \
 ARITH_ENCODINGS(PREFIX##_div, LOOP, AO_DIV, WIDTH)
 
 ARITH_BASIC(i2_fast, int2_int2_arith_loop, 2)
-ARITH_ENCODINGS(i2_fast_mod, int2_int2_arith_loop, AO_MOD, 2)
+INT_MOD(i2_fast_mod, int2_int2_arith_loop, int16)
 ARITH_BASIC(i4_fast, int4_int4_arith_loop, 4)
-ARITH_ENCODINGS(i4_fast_mod, int4_int4_arith_loop, AO_MOD, 4)
+INT_MOD(i4_fast_mod, int4_int4_arith_loop, int32)
 ARITH_BASIC(i8_fast, int8_int8_arith_loop, 8)
-ARITH_ENCODINGS(i8_fast_mod, int8_int8_arith_loop, AO_MOD, 8)
+INT_MOD(i8_fast_mod, int8_int8_arith_loop, int64)
 ARITH_BASIC(f4_fast, float4_arith_loop, 4)
 ARITH_BASIC(f8_fast, float8_float8_arith_loop, 8)
 

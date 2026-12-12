@@ -43,6 +43,14 @@ BEGIN
       queries := array_append(queries,format('SELECT id,abs(%s) AS v FROM arith_input',a.col));
     END IF;
   END LOOP;
+  -- Positive and negative powers of two, including exact negative multiples.
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT id,a2%(-4)::int2 AS v FROM arith_input',
+    'SELECT id,a4%8 AS v FROM arith_input',
+    'SELECT id,a8%(-8)::int8 AS v FROM arith_input'
+  ] LOOP
+    queries := array_append(queries,q);
+  END LOOP;
   FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
     PERFORM set_config('vexec.batch_format',fmt,true);
     PERFORM set_config('vexec.batch_rows',CASE WHEN fmt='postgres' THEN '1024' ELSE '4096' END,true);
@@ -83,6 +91,10 @@ BEGIN
       'SELECT a4+1 FROM arith_edges', 'SELECT 1-a4 FROM arith_edges',
       'SELECT a8+1::bigint FROM arith_edges', 'SELECT 1::bigint-a8 FROM arith_edges',
       'SELECT a8/(-1)::bigint FROM arith_edges', 'SELECT a8%(-1)::bigint FROM arith_edges',
+      'SELECT a2%(-32768)::int2 FROM arith_edges',
+      'SELECT a4%(-2147483648)::int4 FROM arith_edges',
+      'SELECT a8%(-9223372036854775808)::int8 FROM arith_edges',
+      'SELECT a4%0 FROM arith_edges',
       'SELECT -a2 FROM arith_edges', 'SELECT abs(a4) FROM arith_edges',
       'SELECT abs(a8) FROM arith_edges', 'SELECT a4::smallint FROM arith_edges',
       'SELECT a8::integer FROM arith_edges', 'SELECT 1/a4 FROM arith_edges',
