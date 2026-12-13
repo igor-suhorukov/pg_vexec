@@ -1,0 +1,11 @@
+before,after,cpu,pairs,query,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,before_plan,after_plan
+/work/s1a,/work/s2,5,17,pt,7.467,6.833,8.49,7.369,7.697,6.771,6.883,Aggregate SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan,Aggregate SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan
+/work/s1a,/work/s2,5,17,mids,7.124,6.414,9.97,7.058,7.255,6.335,6.472,Aggregate SpatialBoxJoin VecScan Seq Scan,Aggregate SpatialBoxJoin VecScan Seq Scan
+/work/s1a,/work/s2,5,17,centres,5.374,4.794,10.79,5.331,5.428,4.741,4.977,SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan,SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan
+/work/s1a,/work/s2,5,17,scratch,27.544,27.462,0.3,27.373,27.758,27.38,27.549,Aggregate SpatialBoxJoin VecScan Seq Scan,Aggregate SpatialBoxJoin VecScan Seq Scan
+/work/s1a,/work/s2,5,17,pairs,27.335,26.925,1.5,26.866,27.626,26.312,27.336,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan
+/work/s1a,/work/s2,5,17,loader,32.993,32.395,1.81,32.657,33.643,31.992,33.219,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan ProjectSet VecScan
+/work/s1a,/work/s2,5,17,fresh_loader,44.642,47.484,-6.37,42.635,50.79,42.944,51.643,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan VecScan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan VecScan ProjectSet VecScan
+/work/s1a,/work/s2,5,17,loader:4,50.8,53.248,-4.82,48.312,54.861,47.942,55.691,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet VecScan
+/work/s1a,/work/s2,5,17,bbox,1.98,1.984,-0.2,1.967,1.994,1.968,2.018,Aggregate Seq Scan,Aggregate Seq Scan
+/work/s1a,/work/s2,5,17,coord,1.318,1.313,0.38,1.315,1.325,1.303,1.321,VecAgg VecScan,VecAgg VecScan

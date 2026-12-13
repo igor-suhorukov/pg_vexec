@@ -19,9 +19,13 @@ typedef struct XY
 typedef struct EdgeRange
 {
 	double ymin, ymax;
-	int first, last;
+	float xmin, xmax;
+	uint16 first, last;
 	int right;
 } EdgeRange;
+
+/* The 1 MiB limit includes the header, so vertex indices fit in 16 bits. */
+StaticAssertDecl(GS_PREPARED_LIMIT / sizeof(XY) <= PG_UINT16_MAX + 1, "vertex index too narrow");
 
 typedef struct Ring
 {
@@ -121,13 +125,23 @@ index_edges(GsPolygon *poly, const char *points, int stride, int first, int last
 	node->last = last;
 	if (last - first <= 16)
 	{
-		node->ymin = node->ymax = vertex(points, first, stride).y;
+		XY a = vertex(points, first, stride);
+		double xmin = a.x, xmax = a.x;
+
+		node->ymin = node->ymax = a.y;
 		for (int i = first + 1; i <= last; i++)
 		{
-			double y = vertex(points, i, stride).y;
-			node->ymin = Min(node->ymin, y);
-			node->ymax = Max(node->ymax, y);
+			XY b = vertex(points, i, stride);
+
+			xmin = Min(xmin, b.x);
+			xmax = Max(xmax, b.x);
+			node->ymin = Min(node->ymin, b.y);
+			node->ymax = Max(node->ymax, b.y);
 		}
+		/* Keep the same space per node. Round outwards, disabling
+		 * pruning on an axis if it exceeds the finite float range. */
+		node->xmin = fabs(xmin) > FLT_MAX ? -INFINITY : nextafterf((float) xmin, -INFINITY);
+		node->xmax = fabs(xmax) > FLT_MAX ? INFINITY : nextafterf((float) xmax, INFINITY);
 	}
 	else
 	{
@@ -136,6 +150,8 @@ index_edges(GsPolygon *poly, const char *points, int stride, int first, int last
 		int right = index_edges(poly, points, stride, mid, last);
 
 		node->right = right;
+		node->xmin = Min(poly->ranges[left].xmin, poly->ranges[right].xmin);
+		node->xmax = Max(poly->ranges[left].xmax, poly->ranges[right].xmax);
 		node->ymin = Min(poly->ranges[left].ymin, poly->ranges[right].ymin);
 		node->ymax = Max(poly->ranges[left].ymax, poly->ranges[right].ymax);
 	}
@@ -382,8 +398,17 @@ envelope_winding(const GsPolygon *poly, int id, XY lo, XY hi, int *winding)
 	const char *points = poly->rings[0].points;
 	XY a;
 
-	if (hi.y < range->ymin || lo.y > range->ymax)
+	if (hi.y < range->ymin || lo.y > range->ymax || lo.x > range->xmax)
 		return true;
+	/* For a chain entirely right of the envelope, upward and downward
+	 * crossings cancel at every internal vertex. Only the two endpoints
+	 * contribute to the net winding, even when the chain turns back. */
+	if (hi.x < range->xmin)
+	{
+		*winding += (vertex(points, range->last, sizeof(XY)).y > lo.y) -
+			(vertex(points, range->first, sizeof(XY)).y > lo.y);
+		return true;
+	}
 	if (range->right)
 		return envelope_winding(poly, id + 1, lo, hi, winding) &&
 			envelope_winding(poly, range->right, lo, hi, winding);
@@ -434,11 +459,18 @@ line_envelope(const GsShell *shell, const char *points, uint32 n, bool *answer)
 static bool
 interior_vertex(const GsShell *shell, XY pt)
 {
+	const GsPolygon *poly = shell->polygon;
 	bool inside;
+	int winding = 0;
 
-	return pt.x >= shell->xmin && pt.x <= shell->xmax &&
-		pt.y >= shell->ymin && pt.y <= shell->ymax &&
-		gs_point_inside(shell->polygon, pt.x, pt.y, &inside) && inside;
+	if (pt.x < shell->xmin || pt.x > shell->xmax || pt.y < shell->ymin || pt.y > shell->ymax)
+		return false;
+	/* A single point is a degenerate envelope. For a split shell try
+	 * the cheaper range test first, retaining the determinant test on
+	 * overlapping edge boxes. A certified shell has exactly one ring. */
+	if (poly->nranges > 1 && envelope_winding(poly, poly->rings->root, pt, pt, &winding))
+		return winding != 0;
+	return gs_point_inside(poly, pt.x, pt.y, &inside) && inside;
 }
 
 bool

@@ -1,0 +1,8 @@
+before,after,cpu,pairs,query,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,before_plan,after_plan
+/work/s4,/work/s1a,6,33,fresh_loader,54.988,55.349,-0.66,47.925,59.92,48.219,58.892,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan VecScan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan VecScan ProjectSet VecScan
+/work/s4,/work/s1a,6,33,pairs,30.154,29.845,1.02,29.564,32.29,29.101,32.265,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan
+/work/s4,/work/s1a,6,33,loader,36.607,36.482,0.34,35.086,40.914,34.851,41.917,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan ProjectSet VecScan
+/work/s4,/work/s1a,6,33,loader:4,56.946,56.314,1.11,52.016,59.931,51.611,61.685,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet VecScan
+/work/s4,/work/s1a,6,33,centres,5.378,5.745,-6.82,5.336,5.438,5.674,5.799,SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan,SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan
+/work/s4,/work/s1a,6,33,pt,7.5,7.961,-6.15,7.357,7.62,7.83,8.3,Aggregate SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan,Aggregate SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan
+/work/s4,/work/s1a,6,33,mids,6.898,7.53,-9.16,6.781,7.019,7.383,7.71,Aggregate SpatialBoxJoin VecScan Seq Scan,Aggregate SpatialBoxJoin VecScan Seq Scan

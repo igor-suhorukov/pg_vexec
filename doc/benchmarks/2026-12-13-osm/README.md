@@ -100,3 +100,68 @@ python3 "$g" "$b" "$a" --cpu 6 --pairs 19 --modes auto
 python3 "$g" "$a" "$b" --cpu 5 --pairs 151 --modes auto --queries length
 python3 "$g" "$b" "$a" --cpu 4 --pairs 151 --modes auto --queries length
 ```
+
+## Bounding whole edge chains
+
+I tested whether pg_vexec could count the crossings of an entire
+chain of edges at once. The prepared index already checks Y bounds.
+When every edge is left of the probe envelope, the horizontal ray
+cannot hit it. When every edge is right of the envelope, the signed
+count for edge AB is
+`(B.y > y) - (A.y > y)`. Summing cancels the interior vertices. Strict
+separation is required. The ordinary checks still handle overlapping
+boxes. A sampled line vertex can use the same test with a zero-area
+envelope. This shortcut applies only to the existing certified XY shells.
+
+The [full Moscow run](moscow4.csv) compared the indexed extent change
+alone (`a7de745`) with the compact range implementation. Both used the
+same vexec.so. Each row has nine measured pairs, with native results
+checked first.
+
+| Query | Before | After | Time saved |
+|---|---:|---:|---:|
+| Routing graph | 201.274 | 189.437 | 5.9% |
+| Literal filter | 263.636 | 222.161 | 15.7% |
+| H3 join | 547.488 | 486.749 | 11.1% |
+| Ordered H3 arrays | 975.942 | 909.185 | 6.8% |
+
+Three experiments on the [38,960-way Moscow sample and other extracts](trial4.csv)
+used the same windows and SQL. Only the last implementation ships.
+
+| Trial | Bytes per node on x86-64 | Moscow sample join | Thailand filter |
+|---|---:|---:|---:|
+| [2](trial2.csv), double X bounds also used for point queries | 48 | 12.752 → 10.932 | 7.443 → 7.159 |
+| [3](trial3.csv), indices of extreme vertices, lines only | 32 | 12.772 → 11.064 | 7.491 → 7.139 |
+| [4](trial4.csv), outward-rounded float X bounds, lines only | 32 | 12.578 → 10.513 | 7.498 → 7.138 |
+
+The float version keeps the same allocation by using 16-bit vertex
+indices. The serialized size cap of 1 MiB includes the header and each
+vertex needs at least 16 bytes. Out-of-float-range extrema disable the
+respective prune. The point predicate keeps its determinant checks.
+The pack passed all 14 tests, including reversed ring orientation and
+vertices closer than a float interval. The [differential check](../2026-12-12-osm-refinement/verify.sql)
+matched 48,648 results on 49,152 lines in each layout.
+
+The [first](guard2.csv) and [second](guard3.csv) prototypes showed
+slower fresh and 4 MB Thailand loads. Neither slowdown persisted with
+the servers [reversed for 2](guard2rev.csv) or [reversed for 3](guard3rev.csv).
+For trial 4 the analyzed loader moved by under 0.5% in
+[both](guard4.csv) [orders](guard4rev.csv). The 4 MB loader took
+3.3% and 1.1% longer, so I repeated it for 61 pairs. The repeat took
+[65.053 → 65.233 ms](guard4repeat.csv) and [55.590 → 55.811 ms](guard4repeat_rev.csv).
+The analyzed join alone was 0.7% and 1.8% slower in those repeats.
+There is no clear Thailand assignment win from the edge index alone.
+
+Run these commands with the socket variables defined above.
+
+```sh
+d=/work/s4
+t=../2026-12-12-osm-spatial/bench.py
+python3 "$r" "$c" "$d" --cpu 5 --pairs 15 --queries filter graph pairs assignment
+python3 "$r" "$c" "$d" --cpu 4 --pairs 9 --cities moscow
+python3 "$t" "$c" "$d" --cpu 5 --pairs 17 --queries pt mids centres scratch pairs loader fresh_loader loader:4 bbox coord
+python3 "$t" "$d" "$c" --cpu 6 --pairs 33 --queries fresh_loader pairs loader loader:4 centres pt mids
+python3 "$t" "$c" "$d" --cpu 7 --pairs 61 --queries loader:4 pairs
+python3 "$t" "$d" "$c" --cpu 4 --pairs 61 --queries loader:4 pairs
+psql -X -h "$d" -f ../2026-12-12-osm-refinement/verify.sql
+```

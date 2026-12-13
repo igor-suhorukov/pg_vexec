@@ -111,7 +111,10 @@ both ends must lie strictly beyond the same bound. The bound can differ
 between segments. If these tests are inconclusive, the pack checks the
 whole line envelope against the shell's indexed edges. When all edge
 boxes miss it, the winding number at one corner applies to the entire
-envelope. PostGIS checks unresolved crossings and boundary cases.
+envelope. The index skips chains to the left and counts crossings of
+chains to the right using only the two endpoints. Each range keeps exact
+Y bounds and outward-rounded X bounds. A sampled vertex can use the same
+test. PostGIS checks unresolved crossings and boundary cases.
 The fast path requires one simple shell that winds once around its box
 centre, a line with two distinct vertices, finite XY values and geometries
 of at most 1 MiB each. The executor

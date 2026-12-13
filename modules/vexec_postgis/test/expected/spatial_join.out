@@ -797,4 +797,27 @@ tree|prepared|agrees
 t|t|t
 (1 row)
 RESET vexec.batch_format;
+-- Split chains cross the ray at a shared Y, in both ring directions.
+-- The large translation puts several vertices in one float interval.
+TRUNCATE areas,roads;
+INSERT INTO areas
+SELECT i,ST_Translate(CASE WHEN i%2=0 THEN g ELSE ST_Reverse(g) END,
+  CASE WHEN i>32 THEN 1e9 ELSE 0 END+20*i,0)
+FROM generate_series(1,64) i,
+  (SELECT ST_Segmentize('SRID=4326;POLYGON((0 4,4 8,8 4,4 0,0 4))'::geometry,0.2) g) q;
+INSERT INTO roads
+SELECT j,ST_Translate(ST_SetSRID(wkt::geometry,4326),
+  CASE WHEN i>32 THEN 1e9 ELSE 0 END+20*i,0)
+FROM generate_series(1,64) i,generate_series(1,8) j,
+  (VALUES ('LINESTRING(2 4,3 4)'),('LINESTRING(1 1,1 2)'),
+          ('LINESTRING(4 8,4 9)'),('LINESTRING(2 6,3 7)'),
+          ('LINESTRING(0 5,1 5.00000001)'),('LINESTRING(0 5,1 4.99999999)')) v(wkt);
+ANALYZE areas;
+ANALYZE roads;
+SELECT tree,prepared,checks>0 AS rechecked,agrees
+FROM pg_temp.check_pairs('SELECT a.id AS aid,r.id AS rid FROM areas a
+  JOIN roads r ON ST_Intersects(r.g,a.g)');
+tree|prepared|rechecked|agrees
+t|t|t|t
+(1 row)
 RESET work_mem;
