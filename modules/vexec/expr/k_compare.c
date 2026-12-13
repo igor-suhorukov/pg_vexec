@@ -34,6 +34,9 @@
 
 #include <math.h>
 
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+#include "port/pg_cpu.h"
+#endif
 #ifdef __SSE2__
 #include <emmintrin.h>
 #endif
@@ -229,6 +232,34 @@ compare_i4_const(const int32 *a, int32 value, uint64 *out, int nfull, int op)
 #define I4_CONST CMP_CONST
 #endif
 
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+/*
+ * AVX2 has signed 64-bit lane comparisons. Compile the same full-word
+ * loop for that target once, sharing it across all right-hand widths
+ * and timestamps after any epoch conversion.
+ */
+pg_attribute_target("avx2")
+static void
+compare_i8_const(const int64 *a, int64 value, uint64 *out, int nfull, int op)
+{
+	int			w;
+
+	CMP_CONST(I, int64, a, value);
+}
+
+#define I8_CONST(F, CT, A, Y) \
+	do { \
+		if (x86_feature_available(PG_AVX2)) \
+			compare_i8_const(A, Y, out, nfull, op); \
+		else \
+		{ \
+			CMP_CONST(F, CT, A, Y); \
+		} \
+	} while (0)
+#else
+#define I8_CONST CMP_CONST
+#endif
+
 /*
  * One loop per pair of C types and operator, computing every row of the
  * batch 64 at a time into the result's bits; a constant side read once.
@@ -306,9 +337,9 @@ DEFINE_CMP(cmp_i2_i8, int16, int64, int64, INT_CMP, I)
 DEFINE_CMP(cmp_i4_i2, int32, int16, int32, INT_CMP, I)
 DEFINE_CMP_RIGHT(cmp_i4_i4, int32, int32, int32, INT_CMP, I, I4_CONST)
 DEFINE_CMP(cmp_i4_i8, int32, int64, int64, INT_CMP, I)
-DEFINE_CMP(cmp_i8_i2, int64, int16, int64, INT_CMP, I)
-DEFINE_CMP(cmp_i8_i4, int64, int32, int64, INT_CMP, I)
-DEFINE_CMP(cmp_i8_i8, int64, int64, int64, INT_CMP, I)
+DEFINE_CMP_RIGHT(cmp_i8_i2, int64, int16, int64, INT_CMP, I, I8_CONST)
+DEFINE_CMP_RIGHT(cmp_i8_i4, int64, int32, int64, INT_CMP, I, I8_CONST)
+DEFINE_CMP_RIGHT(cmp_i8_i8, int64, int64, int64, INT_CMP, I, I8_CONST)
 DEFINE_CMP(cmp_f4_f4, float4, float4, float8, FLT_CMP, F)
 DEFINE_CMP(cmp_f4_f8, float4, float8, float8, FLT_CMP, F)
 DEFINE_CMP(cmp_f8_f4, float8, float4, float8, FLT_CMP, F)

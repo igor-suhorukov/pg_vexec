@@ -132,6 +132,36 @@ BEGIN
   END LOOP;
 END $$;
 
+-- Compare all lanes against signed constants of each width, including
+-- the endpoints, temporal infinities and a tail after two full batches.
+CREATE TEMP TABLE big_cmp AS
+SELECT i, (ARRAY['-9223372036854775808'::bigint,-2147483649,-1,0,1,
+                 2147483648,9223372036854775807,NULL])[i%8+1] b,
+       (ARRAY['-infinity'::timestamp,'2000-01-01','infinity',NULL])[i%4+1] t
+FROM generate_series(1,2051) i;
+DO $$
+DECLARE q text; fmt text; ref text;
+BEGIN
+  SET LOCAL vexec.batch_rows=1024;
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT i,b=0,b<>0,b<0,b<=0,b>0,b>=0 FROM big_cmp',
+    'SELECT i,b<(-1)::int2,b>=1::int2,b<=2147483648,b>2147483648 FROM big_cmp',
+    'SELECT i,b=''-9223372036854775808''::bigint,b<9223372036854775807,
+            b>=9223372036854775807 FROM big_cmp',
+    'SELECT i,t<timestamp ''2000-01-01'',t>=timestamp ''infinity'',
+            t<>timestamp ''-infinity'' FROM big_cmp',
+    'SELECT id,tz>timestamptz ''2001-01-01 UTC'' FROM vs']
+  LOOP
+    ref := vexec_run(q,'off','postgres');
+    FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+      IF ref LIKE 'ERROR %' OR vexec_run(q,'force',fmt) IS DISTINCT FROM ref THEN
+        RAISE EXCEPTION 'eight-byte comparison mismatch in % for %',fmt,q;
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+DROP TABLE big_cmp;
+
 -- NULL tests on a nullable expression, constants and both sides of a
 -- word boundary. A failing child still goes through ordered replay.
 DO $$
