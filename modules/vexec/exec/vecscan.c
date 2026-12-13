@@ -469,10 +469,11 @@ needed_attrs(CustomScan *cscan, bool *need_tid)
 	return attrs;
 }
 
-/* For one cached int4 column, a scalar IN check disables the page
- * reader's fixed-width loop and the vector qual still has to run. */
+/* With just one cached fixed-width column, a scalar check disables the
+ * page reader's narrow loop without saving a payload fetch. The vector
+ * qual still has to run. Keep early checks for short initial batches. */
 static bool
-vector_in_only(VexecScanState *s, TupleDesc desc)
+vector_qual_only(VexecScanState *s, TupleDesc desc)
 {
 	VexecExpr  *qual;
 	VexecSaop  *list;
@@ -481,7 +482,31 @@ vector_in_only(VexecScanState *s, TupleDesc desc)
 		s->maxattr > desc->firstNonCachedOffsetAttr || s->batch_rows < vexec_batch_rows)
 		return false;
 	qual = s->node.quals[0].eager;
-	if (!qual || qual->kind != VE_SAOP || !qual->useOr ||
+	if (!qual)
+		return false;
+	if (qual->kind == VE_CALL && IsA(qual->expr, OpExpr) && qual->nargs == 2 &&
+		((qual->args[0]->kind == VE_VAR && qual->args[1]->kind == VE_CONST) ||
+		 (qual->args[1]->kind == VE_VAR && qual->args[0]->kind == VE_CONST)))
+	{
+		switch (s->node.in->types[0]->typid)
+		{
+			case INT2OID:
+			case INT4OID:
+			case INT8OID:
+				return true;
+			case DATEOID:
+			case TIMESTAMPOID:
+			case TIMESTAMPTZOID:
+				{
+					VexecShape	shape;
+
+					/* Early rejection can save two epoch conversions. */
+					vexec_type_shape(s->node.in->types[0], &s->node.layout, &shape);
+					return !shape.arrow_values;
+				}
+		}
+	}
+	if (qual->kind != VE_SAOP || !qual->useOr ||
 		qual->funcid != F_INT4EQ || qual->args[0]->kind != VE_VAR)
 		return false;
 	list = qual->saop;
@@ -630,7 +655,7 @@ scan_begin(CustomScanState *css, EState *estate, int eflags)
 
 	/* X3: the quals heap's page reader checks before deforming a tuple */
 	if (s->heap_pages && !s->bitmap && vexec_enable_prefilter &&
-		cscan->scan.plan.qual != NIL && !vector_in_only(s, desc))
+		cscan->scan.plan.qual != NIL && !vector_qual_only(s, desc))
 	{
 		bool		varlena = false;
 

@@ -158,6 +158,10 @@ BEGIN
     PERFORM set_config('vexec.batch_format',fmt,true);
     FOREACH q IN ARRAY ARRAY[
       'SELECT a FROM hp_fixed',
+      'SELECT a FROM hp_fixed WHERE 5 < a',
+      'SELECT c FROM hp_fixed WHERE c = 4',
+      'SELECT b FROM hp_fixed WHERE b >= -4300',
+      'SELECT added FROM hp_fixed WHERE added <> 5',
       'SELECT c FROM hp_fixed WHERE c IN (1,3,5,NULL)',
       'SELECT added FROM hp_fixed WHERE added IN (1,3,4,5,6,7,8,17,19)',
       'SELECT g FROM hp_fixed WHERE g IN (1,2,3,4,5,6,7,8,9)',
@@ -389,6 +393,32 @@ SELECT heap_explain('SELECT id, t FROM hp WHERE id % 100 = 0', 'Vec Seq Scan|Sou
 -- constants, LIKE literals, NULL tests -- the node evaluating every qual
 -- again on the rows that pass.  A value the reader cannot read as it lies
 -- passes the check, and the node decides it.
+-- Keep early rejection for an Arrow epoch conversion. The temporal
+-- override takes precedence over the batch format.
+CREATE TEMP TABLE hp_time AS
+  SELECT timestamp '2001-01-01' + g * interval '1 hour' AS t
+  FROM generate_series(1,2051) g;
+SET vexec.batch_format = arrow;
+COPY (SELECT heap_explain($$SELECT t FROM hp_time WHERE t < timestamp '2001-01-03'$$,
+                         'Vector Quals|Prefilter')) TO STDOUT;
+  Vector Quals: N of N
+  Prefilter: N of N quals
+  Rows Prefiltered: N
+SET vexec.batch_temporal_layout = postgres;
+COPY (SELECT heap_explain($$SELECT t FROM hp_time WHERE t < timestamp '2001-01-03'$$,
+                         'Vector Quals|Prefilter')) TO STDOUT;
+  Vector Quals: N of N
+RESET vexec.batch_temporal_layout;
+RESET vexec.batch_format;
+DROP TABLE hp_time;
+COPY (SELECT heap_explain('SELECT id FROM hp WHERE id < 42',
+                         'Vector Quals|Prefilter')) TO STDOUT;
+  Vector Quals: N of N
+COPY (SELECT heap_explain('SELECT id, t FROM hp WHERE id < 42',
+                         'Vector Quals|Prefilter')) TO STDOUT;
+  Vector Quals: N of N
+  Prefilter: N of N quals
+  Rows Prefiltered: N
 -- One cached int4 column can use the vector qual alone. Keep the
 -- prefilter when it can avoid reading a second column.
 COPY (SELECT heap_explain('SELECT id FROM hp WHERE id IN (1,3,5,7)',
