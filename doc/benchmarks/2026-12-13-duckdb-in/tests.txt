@@ -1,0 +1,137 @@
+ok 1         - vexec_settings                              6 ms
+ok 2         - vexec_oracle                                4 ms
+ok 3         - vexec_explain                              15 ms
+ok 4         - vexec_layouts                             672 ms
+ok 5         - vexec_ipc                                 261 ms
+ok 6         - vexec_egress                              366 ms
+ok 7         - vexec_ingest                               80 ms
+ok 8         - vexec_insert                              251 ms
+ok 9         - vexec_frames                              253 ms
+ok 10        - vexec_scan                                306 ms
+ok 11        - vexec_agg                               28083 ms
+ok 12        - vexec_join                               8318 ms
+ok 13        - vexec_heap                               1377 ms
+ok 14        - vexec_sort                               2334 ms
+ok 15        - vexec_packs                                69 ms
+ok 16        - vexec_source                              565 ms
+ok 17        - vexec_regex                               526 ms
+ok 18        - vexec_otel                                264 ms
+ok 19        - vexec_rewrites                             15 ms
+ok 20        - vexec_invariants                          199 ms
+ok 21        - vexec_indexpaths                           14 ms
+ok 22        - vexec_costs                                47 ms
+ok 23        - vexec_prefix                              567 ms
+ok 24        - vexec_short_queries                        38 ms
+ok 25        - vexec_limits                               37 ms
+ok 26        - vexec_series                               39 ms
+ok 27        - vexec_buffer_udf                           10 ms
+ok 28        - vexec_table_udf                             5 ms
+ok 29        - vexec_within_group                          9 ms
+ok 30        - vexec_window_aggregate                      6 ms
+ok 31        - vexec_direct_window                       564 ms
+ok 32        - vexec_batch_udf                            24 ms
+ok 33        - vexec_batch_agg                            82 ms
+ok 34        - vexec_vector_udf                           61 ms
+ok 35        - vexec_ordered_udf                         241 ms
+ok 36        - vexec_partial_udf                         219 ms
+ok 37        - vexec_lazyexprs                             6 ms
+ok 38        - vexec_arithmetic                         1488 ms
+ok 39        - vexec_fused_agg                            32 ms
+ok 40        - vexec_agg_memory                           92 ms
+ok 41        - vexec_packed_sort                         604 ms
+ok 42        - vexec_operator_parallelism                225 ms
+ok 43        - vexec_length_reverse                    10582 ms
+ok 44        - vexec_distinct_budget                     682 ms
+ok 45        - vexec_group_casts                         157 ms
+ok 46        - vexec_text_metadata                      2112 ms
+ok 47        - vexec_array_memory                        916 ms
+ok 48        - vexec_modulo_prefilter                    529 ms
+ok 49        - vexec_dense_minmax                        386 ms
+ok 50        - vexec_dense_bigint                        615 ms
+1..50
+# All 50 tests passed.
+12 metamorphic cases passed (seed 1949)
+PostgreSQL's regression suite at 29552d60514c85a069245110f3754f21ea8be32e, with vexec
+  installed: # All 243 tests passed. (7 s)
+  off: # All 243 tests passed. (8 s)
+  explain: # All 243 tests passed. (8 s)
+ok 1         - reader                                    145 ms
+ok 2         - declarations                              579 ms
+ok 3         - answers                                   208 ms
+ok 4         - plans                                      21 ms
+ok 5         - decoded                                  1275 ms
+ok 6         - nd_count                                 1556 ms
+ok 7         - box3d_count                               428 ms
+ok 8         - xy_count                                  325 ms
+ok 9         - point_dump                               1548 ms
+ok 10        - computed_columns                          323 ms
+ok 11        - prepared_points                           356 ms
+ok 12        - spatial_join                             8057 ms
+ok 13        - versions                                   26 ms
+ok 14        - metrics                                   718 ms
+1..14
+# All 14 tests passed.
+Differential from 8ff0816
+  random session's seed: 191213 (VEXEC_SEED=191213 reruns it)
+  postgres   243 tests: 228 the same as off, 7 kept differences, 8 differ
+    collate.icu.utf8 differs:
+    explain differs:
+    incremental_sort differs:
+    memoize differs:
+    partition_prune differs:
+    select_parallel differs:
+    stats differs:
+    subselect differs:
+  arrow      243 tests: 228 the same as off, 7 kept differences, 8 differ
+    collate.icu.utf8 differs:
+    explain differs:
+    incremental_sort differs:
+    memoize differs:
+    partition_prune differs:
+    select_parallel differs:
+    stats differs:
+    subselect differs:
+  random     243 tests: 228 the same as off, 7 kept differences, 8 differ
+    collate.icu.utf8 differs:
+    explain differs:
+    incremental_sort differs:
+    memoize differs:
+    partition_prune differs:
+    select_parallel differs:
+    stats differs:
+    subselect differs:
+  postgres   2 tests: 2 the same as off, 0 kept differences, 0 differ
+  arrow      2 tests: 2 the same as off, 0 kept differences, 0 differ
+  random     2 tests: 2 the same as off, 0 kept differences, 0 differ
+Differential from the six changes
+  random session's seed: 191213 (VEXEC_SEED=191213 reruns it)
+  postgres   243 tests: 228 the same as off, 7 kept differences, 8 differ
+    collate.icu.utf8 differs:
+    explain differs:
+    incremental_sort differs:
+    memoize differs:
+    partition_prune differs:
+    select_parallel differs:
+    stats differs:
+    subselect differs:
+  arrow      243 tests: 228 the same as off, 7 kept differences, 8 differ
+    collate.icu.utf8 differs:
+    explain differs:
+    incremental_sort differs:
+    memoize differs:
+    partition_prune differs:
+    select_parallel differs:
+    stats differs:
+    subselect differs:
+  random     243 tests: 228 the same as off, 7 kept differences, 8 differ
+    collate.icu.utf8 differs:
+    explain differs:
+    incremental_sort differs:
+    memoize differs:
+    partition_prune differs:
+    select_parallel differs:
+    stats differs:
+    subselect differs:
+  postgres   2 tests: 2 the same as off, 0 kept differences, 0 differ
+  arrow      2 tests: 2 the same as off, 0 kept differences, 0 differ
+  random     2 tests: 2 the same as off, 0 kept differences, 0 differ

@@ -298,6 +298,10 @@ DROP TABLE ho;
 SELECT count(*) FROM hp WHERE id < 0 AND 1 / (s - s) > 0;
 SELECT count(*) FROM hp WHERE id = 3 AND 1 / (s - s) > 0;
 -- the rows the checks drop are counted as the filter's, as off
+-- A single fixed-offset check before reading a wide value.
+COPY (SELECT heap_check('SELECT id, w FROM hw WHERE id % 31 = 7')) TO STDOUT;
+COPY (SELECT heap_removed('SELECT id, w FROM hw WHERE id % 31 = 7')) TO STDOUT;
+COPY (SELECT heap_removed('SELECT id, w FROM hw WHERE k IN (1,3,5)')) TO STDOUT;
 SELECT heap_removed('SELECT id FROM hp WHERE s = 7 AND d > ''2020-02-01'' AND id % 2 = 0');
 SELECT heap_explain('SELECT id FROM hp WHERE s = 7 AND d > ''2020-02-01'' AND id % 2 = 0',
                     'Vec Seq Scan|Filter|Prefilter');

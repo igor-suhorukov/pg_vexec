@@ -1,0 +1,4 @@
+before,after,cpu,layout,mode,query,rows,pairs,plan,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,payload
+/tmp/s0,/tmp/s11,7,postgres,auto,constant_sum,600000,301,VecAgg VecSeries,0.203,0.198,2.5,0.193,0.208,0.192,0.204,ascii
+/tmp/s0,/tmp/s11,7,postgres,auto,constant_i8,600000,301,VecAgg VecSeries,0.218,0.215,1.4,0.211,0.225,0.208,0.22,ascii
+/tmp/s0,/tmp/s11,7,postgres,auto,series_add,600000,301,VecAgg VecSeries,0.241,0.236,2.1,0.229,0.252,0.228,0.247,ascii

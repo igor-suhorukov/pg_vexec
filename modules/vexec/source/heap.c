@@ -1085,7 +1085,7 @@ join_key_passes(VexecHeapReader *hr, int64 key, bool isnull, HeapTupleHeader tup
  */
 static int
 deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup,
-			   bool page_values, int check_offset)
+			   bool page_values)
 {
 	TupleDesc	desc = hr->desc;
 	bool		hasnulls = (tup->t_infomask & HEAP_HASNULL) != 0;
@@ -1099,18 +1099,6 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 	int			c = 0;
 	int			attnum;
 	uint32		off = 0;
-
-	/* An older tuple may lack the attribute even at a known offset. */
-	if (check_offset >= 0 && !hasnulls && hr->checks[0].attnum <= natts)
-	{
-		VexecHeapCheck *k = hr->checks;
-
-		Assert(hr->checks_now && k->mod_off_batches == 0);
-		if (!check_passes(k, tp + check_offset))
-			return HEAP_CHECKED;
-		deform(hr, in, row, tup, page_values);
-		return HEAP_KEPT;
-	}
 
 	if (hasnulls && limit > 0)
 	{
@@ -1552,10 +1540,25 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 				Assert(ItemIdIsNormal(lpp));
 				if (bounded && past_bound(hr, tup, ItemIdGetLength(lpp)))
 					continue;
-				if (hr->checks_now || hr->jf_now)
+				/* A single cached check can reject the tuple before entering
+				 * the general attribute walk. Older tuples can lack the
+				 * attribute even at a known offset. */
+				if ((!hr->checks_now && !hr->jf_now) ||
+					(check_offset >= 0 && !(tup->t_infomask & HEAP_HASNULL) &&
+					 hr->checks[0].attnum <= HeapTupleHeaderGetNatts(tup)))
 				{
-					int			kept = deform_checked(hr, in, out, tup, page_values,
-													 check_offset);
+					if (check_offset >= 0 &&
+						!check_passes(hr->checks, (const char *) tup + tup->t_hoff + check_offset))
+					{
+						hr->prefiltered++;
+						dropped++;
+						continue;
+					}
+					deform(hr, in, out, tup, page_values);
+				}
+				else
+				{
+					int			kept = deform_checked(hr, in, out, tup, page_values);
 
 					if (kept != HEAP_KEPT)
 					{
@@ -1567,8 +1570,6 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 						continue;
 					}
 				}
-				else
-					deform(hr, in, out, tup, page_values);
 				if (hr->need_tid)
 				{
 					VexecVec   *v = &in->cols[hr->ncols];
