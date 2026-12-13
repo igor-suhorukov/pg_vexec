@@ -132,6 +132,8 @@ typedef struct VexecInSet
 
 extern VexecInSet *vexec_inset_create(MemoryContext mcxt, VexecInSetKind kind, int maxkeys);
 extern VexecInSet *vexec_inset_build_ints(MemoryContext mcxt, const int64 *values, int n, bool allow_hash);
+extern bool vexec_inset_small_i4(struct VexecVec *const *elems, int nelems, const int32 *values,
+								 const uint64 *active, uint64 *found, uint64 *nulls, int nrows);
 extern void vexec_inset_bitmap_i4(const VexecInSet *s, const int32 *values,
 								  const uint64 *active, uint64 *found, int nrows);
 extern void vexec_inset_add_bytes(VexecInSet *s, const char *p, int len);

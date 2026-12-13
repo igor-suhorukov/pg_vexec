@@ -34,7 +34,7 @@ dense = literals(-16, 16)
 odds = literals(-31, 32, 2)
 for label, keys in [
     ("dense", dense), ("odds", odds), ("holes", literals(-512, 512, 3)),
-    ("two", "-7,9"), ("four", "-7,0,9,14"), ("eight", literals(-16, 16, 4)),
+    ("two", "-7,9"), ("three", "-7,0,9"), ("four", "-7,0,9,14"), ("eight", literals(-16, 16, 4)),
 ]:
     column = "wide" if label == "holes" else "k"
     for suffix, col in [("random", column), ("sorted", "seq"), ("null", "nullable"),
@@ -45,7 +45,7 @@ for label, keys in [
         f"SELECT count(*) FILTER (WHERE seq=-1 AND {column} IN ({keys})) FROM probes")
     queries[f"{label}_series"] = (
         f"SELECT count(*) FILTER (WHERE i IN ({keys})) FROM generate_series(1,{{rows}}) i")
-    if label in ("two", "four", "eight"):
+    if label in ("two", "three", "four", "eight"):
         queries[f"{label}_early"] = (
             f"SELECT count(*) FILTER (WHERE k IN (0,{','.join(keys.split(',')[1:])})) "
             "FROM probes WHERE k=0")
@@ -64,6 +64,10 @@ queries.update({
     "heap_empty": f"SELECT count(*) FROM rare WHERE empty IN ({odds})",
     "heap_same": "SELECT count(*) FROM rare WHERE same IN (0,1,2,3,4,5,6,7)",
     "heap_late": "SELECT count(*) FROM rare WHERE i IN (1,2,3,4)",
+    "early_series": "SELECT count(*) FILTER (WHERE i-i IN (0,1,2,3,4,5,6,7)) "
+                    "FROM generate_series(1,{rows}) i",
+    "eight_not": "SELECT count(*) FILTER (WHERE k NOT IN (1,2,3,4,5,6,7,8)) FROM probes",
+    "eight_mixed": "SELECT count(*) FILTER (WHERE k IN (1,2,3,4,5,6,NULL,NULL)) FROM probes",
     "dense_long": f"SELECT count(*) FILTER (WHERE wide IN ({literals(-200, 200)})) FROM probes",
     "dense_not": f"SELECT count(*) FILTER (WHERE k NOT IN ({dense})) FROM probes",
     "dense_mixed": f"SELECT count(*) FILTER (WHERE k IN ({dense},NULL,-16)) FROM probes",

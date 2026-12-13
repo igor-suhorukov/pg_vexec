@@ -1,0 +1,5 @@
+before,after,cpu,layout,mode,query,rows,pairs,plan,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,payload
+/tmp/s0,/tmp/s6,4,postgres,auto,minmax,150000,151,Result Limit Index Only Scan Limit Index Only Scan,0.011,0.014,-27.3,0.009,0.015,0.009,0.015,ascii
+/tmp/s0,/tmp/s6,4,postgres,auto,distinct_null,150000,151,VecAgg VecScan,0.945,0.972,-2.9,0.907,1.017,0.935,1.031,ascii
+/tmp/s0,/tmp/s6,4,postgres,auto,f8_filter64,150000,151,VecAgg VecScan,0.686,0.686,0.0,0.674,0.703,0.67,0.704,ascii
+/tmp/s0,/tmp/s6,4,postgres,auto,point,150000,151,Index Scan,0.003,0.003,0.0,0.002,0.007,0.002,0.007,ascii

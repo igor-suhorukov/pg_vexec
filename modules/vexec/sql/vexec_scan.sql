@@ -190,6 +190,15 @@ SELECT vexec_check('SELECT count(*) FROM vs WHERE i4 = ANY (NULL::int4[])');
 -- node decides every row, then on, so that the reader's check of = ANY
 -- looks its values up first
 SET vexec.enable_prefilter = off;
+-- Short lists, including duplicate keys, empty active words, the last
+-- scalar row and the ANY/ALL operators that cannot share an IN test.
+COPY (SELECT vexec_check('SELECT a, a IN (1,8,9,16,17,64,65,1025),
+    a NOT IN (1,NULL,1,63,64,65,1025) FROM edge1025')) TO STDOUT;
+COPY (SELECT vexec_check('SELECT id, i4 IN (NULL,NULL,NULL),
+    i4 NOT IN (NULL,0,2), i4 <> ANY (ARRAY[0,1,2]),
+    i4 = ALL (ARRAY[0,0,0]) FROM vs')) TO STDOUT;
+COPY (SELECT vexec_check('SELECT id FROM vs WHERE id%127=0 AND
+    i4 IN (-423, -102, 0, 199, 301, 490)')) TO STDOUT;
 -- Consecutive distinct keys, a partial last word, NULLs and int8 bounds.
 COPY (SELECT vexec_check('SELECT a FROM edge1025 WHERE a IN (1025,1018,1019,1020,1021,1022,1023,1024,1017)')) TO STDOUT;
 COPY (SELECT vexec_check('SELECT id, i4 IN (-3,-2,-1,0,1,2,3,NULL,-3),

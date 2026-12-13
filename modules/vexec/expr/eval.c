@@ -58,6 +58,7 @@
 #include "nodes/nodeFuncs.h"
 #include "port/pg_bitutils.h"
 #include "utils/array.h"
+#include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
 #include "utils/uuid.h"
@@ -1990,6 +1991,12 @@ saop_compare(VexecEval *ev, VexecExpr *e, VexecVec *x, uint64 *compute, uint64 *
 	/* a set's elements, as registers, for the batch the set could not read */
 	if (s->elems == NULL)
 		vexec_saop_elems(ev->node->mcxt, s);
+	if (s->nelems >= 3 && s->nelems < VEXEC_INSET_MIN &&
+		e->funcid == (e->useOr ? F_INT4EQ : F_INT4NE) &&
+		x->encoding == VEXEC_FLAT && x->shape.layout == VEXEC_FIXED &&
+		x->shape.width == sizeof(int32) &&
+		vexec_inset_small_i4(s->elems, s->nelems, x->values, compute, decided, nulls, n))
+		return;
 	for (i = 0; i < s->nelems && vexec_bits_any(compute, n); i++)
 	{
 		VexecVec   *args[2];

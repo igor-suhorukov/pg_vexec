@@ -147,3 +147,68 @@ q="$q heap_first heap_payload heap_limit heap_null heap_rare heap_half heap_empt
 python3 bench.py /tmp/s2 /tmp/s5 --cpu 4 --rows 300000 --pairs 41 --modes auto --queries $q
 python3 bench.py /tmp/s5 /tmp/s2 --cpu 6 --rows 300000 --pairs 41 --modes force --layout arrow --queries $q
 ```
+
+## 4. Short constant lists
+
+DuckDB builds a disjunction of equalities for short lists in
+`src/optimizer/in_clause_rewriter.cpp` and
+`src/planner/table_filter_state.cpp`. pg_vexec already applies this
+logic, but allocates a result and makes a full pass for every constant.
+For 3–8 element int4 lists, combine the equalities in registers before
+packing one result per 16 values. Restrict this to flat int4 input and
+the built-in = ANY and <> ALL functions. PostgreSQL's runtime AVX2 test
+selects the loop. Other machines use the existing comparisons.
+
+The [initial trial](trial4.csv) slowed an all-first-key series by 11%.
+An [early exit](early4.csv) fixed that case but took 5.5% longer for
+the two-key series. The final implementation leaves two-key lists alone.
+Against `667059b` on s5, [35 auto pairs](final4.csv) and
+[35 reversed force pairs](reverse4.csv) on s6 gave these times.
+
+| 300,000 rows | PostgreSQL auto, ms | Arrow force, ms |
+|---|---:|---:|
+| Three keys | 0.889 → 0.860 | 0.931 → 0.895 |
+| Four keys | 0.912 → 0.854 | 0.951 → 0.899 |
+| Eight keys | 0.990 → 0.873 | 1.029 → 0.909 |
+| Eight keys, series | 0.266 → 0.156 | 0.270 → 0.156 |
+| All match first key, series | 0.213 → 0.205 | 0.217 → 0.209 |
+
+The two-key early-match control initially took 8% longer and the
+nullable consecutive case 4.2% longer. [101 more pairs](repeat4.csv)
+gave 0.3% longer and 0.4% shorter respectively. The extended scan test
+passed, as did all 296 ordered [comparisons](check.py) to PostgreSQL,
+including int4 endpoints, int8 arrays, duplicates, NULLs, masked rows
+and 1,024, 2,048 and 4,096-row batches.
+
+```sh
+python3 bench.py /tmp/s5 /tmp/s6 --cpu 4 --rows 300000 --pairs 35 --modes auto
+python3 bench.py /tmp/s6 /tmp/s5 --cpu 6 --rows 300000 --pairs 35 --modes force --layout arrow
+python3 check.py /tmp/s6
+```
+
+## Four-change controls against the starting build
+
+The [auto](combined.csv) and [reversed Arrow force](combinedrev.csv)
+runs used 45 pairs of 300,000 rows. The [382-query driver](../2026-12-12-aggregate-kernels/bench.py)
+used 150,000 rows in auto mode with 13, 15 and 17 pairs for the first
+[three](general1.csv) [intermediate](general2.csv) [builds](general3.csv).
+With all four changes, median execution time ratios over 382 queries
+were 1.0000 on [CPU 5](general4.csv) and 0.9955
+[reversed on CPU 7](general4rev.csv), 23 pairs each. All plans and
+answers matched by the driver's checks.
+
+Two queries took over 1.5% longer in both runs. With 151 pairs on
+[CPU 4](check4.csv), [CPU 5](check5.csv), [CPU 6](check6.csv) and
+[CPU 7](check7.csv), f8_filter64 stayed within 0.6%, but distinct_null
+took 2.5–2.9% longer. [81-pair](triage1.csv) [comparisons](triage2.csv)
+against the starting build reproduced this on [s5](triage5.csv) and
+[s6](triage6.csv). That query uses two NULLIF expressions without an
+IN list. This motivated a separate experiment.
+
+[PostgreSQL](pg.csv) and PostGIS [auto](release-auto.csv),
+[force](release-force.csv) and [off](release-off.csv) show the suite
+runs to this point. The failure lists matched within each PostgreSQL
+mode, and the PostGIS outputs were byte-identical within mode. Median
+suite wall times were 0.4% and 0.6% longer for PostgreSQL auto and force,
+and 0.9% longer for each enabled PostGIS mode. These suites ran
+concurrently on separate cores. See the final comparison below.

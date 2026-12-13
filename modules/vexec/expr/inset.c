@@ -14,7 +14,10 @@
  */
 #include "postgres.h"
 
-#ifdef __SSE2__
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+#include <immintrin.h>
+#include "port/pg_cpu.h"
+#elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 
@@ -59,6 +62,87 @@ vexec_inset_create(MemoryContext mcxt, VexecInSetKind kind, int maxkeys)
 			break;
 	}
 	return s;
+}
+
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+/* OR the comparisons before packing their sign bits. As in k_compare.c,
+ * fixed-width equality cannot raise. Mask off inactive results and never
+ * load a vector past the end of the last word. */
+pg_attribute_target("avx2")
+static void
+small_i4_avx2(const int32 *keys, int nkeys, const int32 *values,
+			  const uint64 *active, uint64 *found, int nrows)
+{
+	for (int w = 0; w < VEXEC_WORDS(nrows); w++)
+	{
+		const int32 *v = values + 64 * w;
+		int			count = Min(64, nrows - 64 * w);
+		uint64		word = 0;
+		int			j = 0;
+
+		if (!active[w])
+			continue;
+		for (; j + 16 <= count; j += 16)
+		{
+			__m256i		x = _mm256_loadu_si256((const __m256i *) (v + j));
+			__m256i		y = _mm256_loadu_si256((const __m256i *) (v + j + 8));
+			__m256i		first = _mm256_set1_epi32(keys[0]);
+			__m256i		a = _mm256_cmpeq_epi32(x, first);
+			__m256i		b = _mm256_cmpeq_epi32(y, first);
+
+			/* A run of the first key needs no further comparisons. */
+			if (_mm256_movemask_epi8(_mm256_and_si256(a, b)) == -1)
+			{
+				word |= UINT64CONST(0xffff) << j;
+				continue;
+			}
+			for (int k = 1; k < nkeys; k++)
+			{
+				__m256i		key = _mm256_set1_epi32(keys[k]);
+
+				a = _mm256_or_si256(a, _mm256_cmpeq_epi32(x, key));
+				b = _mm256_or_si256(b, _mm256_cmpeq_epi32(y, key));
+			}
+			word |= (uint64) _mm256_movemask_ps(_mm256_castsi256_ps(a)) << j;
+			word |= (uint64) _mm256_movemask_ps(_mm256_castsi256_ps(b)) << (j + 8);
+		}
+		for (; j < count; j++)
+			if (active[w] & (UINT64CONST(1) << j))
+				for (int k = 0; k < nkeys; k++)
+					word |= (uint64) (v[j] == keys[k]) << j;
+		found[w] = word & active[w];
+	}
+}
+#endif
+
+/* The caller supplies zeroed result words for = ANY or <> ALL. A NULL
+ * element leaves a non-match unknown, as in the large-list lookup. */
+bool
+vexec_inset_small_i4(VexecVec *const *elems, int nelems, const int32 *values,
+					 const uint64 *active, uint64 *found, uint64 *nulls, int nrows)
+{
+#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+	int32		keys[VEXEC_INSET_MIN - 1];
+	int			nkeys = 0;
+
+	if (nelems >= VEXEC_INSET_MIN || !x86_feature_available(PG_AVX2))
+		return false;
+	for (int i = 0; i < nelems; i++)
+	{
+		if (elems[i] == NULL)
+			continue;
+		if (elems[i]->shape.layout != VEXEC_FIXED || elems[i]->shape.width != sizeof(int32))
+			return false;
+		keys[nkeys++] = *(const int32 *) elems[i]->values;
+	}
+	if (nkeys < nelems)
+		memcpy(nulls, active, VEXEC_WORDS(nrows) * sizeof(uint64));
+	if (nkeys)
+		small_i4_avx2(keys, nkeys, values, active, found, nrows);
+	return true;
+#else
+	return false;
+#endif
 }
 
 /* All 64 values must be live. Each sign bit represents one comparison. */
