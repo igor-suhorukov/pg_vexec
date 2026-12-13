@@ -1,0 +1,7 @@
+before,after,cpu,layout,mode,query,rows,pairs,plan,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,payload
+/tmp/s7,/tmp/s6,6,arrow,force,distinct_null,150000,81,VecAgg VecScan,0.811,0.983,-21.2,0.796,0.839,0.962,1.01,ascii
+/tmp/s7,/tmp/s6,6,arrow,force,nullif,150000,81,VecAgg VecScan,0.823,0.912,-10.8,0.803,0.848,0.89,0.943,ascii
+/tmp/s7,/tmp/s6,6,arrow,force,distinct_int,150000,81,VecAgg VecScan,0.763,0.758,0.7,0.746,0.785,0.745,0.78,ascii
+/tmp/s7,/tmp/s6,6,arrow,force,case_mixed,150000,81,VecAgg VecScan,1.017,1.037,-2.0,1.003,1.03,1.016,1.06,ascii
+/tmp/s7,/tmp/s6,6,arrow,force,coalesce,150000,81,VecAgg VecScan,0.759,0.759,0.0,0.744,0.776,0.745,0.78,ascii
+/tmp/s7,/tmp/s6,6,arrow,force,is_null,150000,81,VecAgg VecScan,0.734,0.747,-1.8,0.723,0.745,0.728,0.766,ascii

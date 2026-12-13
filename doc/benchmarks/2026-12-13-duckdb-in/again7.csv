@@ -1,0 +1,8 @@
+before,after,cpu,layout,mode,query,rows,pairs,plan,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,payload
+/tmp/s7,/tmp/s0,7,postgres,auto,distinct_null,150000,151,VecAgg VecScan,1.168,1.288,-10.3,0.921,2.463,1.048,2.369,ascii
+/tmp/s7,/tmp/s0,7,postgres,auto,nullif,150000,151,VecAgg VecScan,1.144,1.203,-5.2,0.928,2.031,1.002,2.498,ascii
+/tmp/s7,/tmp/s0,7,postgres,auto,wide_mod128,150000,151,VecAgg VecScan,1.735,1.652,4.8,1.439,3.245,1.36,2.96,ascii
+/tmp/s7,/tmp/s0,7,postgres,auto,wide_mod97,150000,151,VecAgg VecScan,1.643,1.558,5.2,1.412,2.847,1.315,2.498,ascii
+/tmp/s7,/tmp/s0,7,postgres,auto,sparse_in,150000,151,VecAgg VecScan,2.777,2.75,1.0,2.078,4.188,1.96,4.155,ascii
+/tmp/s7,/tmp/s0,7,postgres,auto,sparse_mod,150000,151,VecAgg VecScan,1.449,1.384,4.5,1.337,2.845,1.262,2.69,ascii
+/tmp/s7,/tmp/s0,7,postgres,auto,parts_mixed,150000,151,Aggregate VecScan,5.826,5.574,4.3,3.804,7.973,3.758,7.83,ascii

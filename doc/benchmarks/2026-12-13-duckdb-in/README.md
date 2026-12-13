@@ -212,3 +212,43 @@ mode, and the PostGIS outputs were byte-identical within mode. Median
 suite wall times were 0.4% and 0.6% longer for PostgreSQL auto and force,
 and 0.9% longer for each enabled PostGIS mode. These suites ran
 concurrently on separate cores. See the final comparison below.
+
+## 5. Fixed-width NULLIF
+
+DuckDB combines validity masks word by word in
+`src/common/types/validity_mask.cpp`. Its NULLIF macro uses CASE. For
+pg_vexec, a flat first argument that already has the result's fixed
+representation needs just one copy. Only validity changes. An input
+NULL stays NULL and a true equality clears another bit. A NULL second
+argument leaves the input unchanged. Keep the existing selection and
+redo masks and the generic path for other representations.
+
+The [81-pair auto run](null4.csv) and [reversed Arrow run](null6.csv)
+compare s6 (`1e5ef1c`) with s7. The expanded scan tests include nested
+NULLIF, mixed NULL positions, a sparse CASE and a partial batch.
+
+| 150,000 rows | PostgreSQL auto, ms | Arrow force, ms |
+|---|---:|---:|
+| Two NULLIFs with IS DISTINCT FROM | 0.901 → 0.742 | 0.983 → 0.811 |
+| SUM over NULLIF | 0.850 → 0.768 | 0.912 → 0.823 |
+| IS DISTINCT FROM without NULLIF | 0.718 → 0.719 | 0.758 → 0.763 |
+
+Against s0, median execution time ratios were 0.9940 and 0.9894 for
+[382 queries](general5.csv) [in both orders](general5rev.csv) and
+0.8730 and 0.8077 for [81 list cases](in5.csv) [across layouts](in5rev.csv).
+Four queries exceeded 1.5% slower in both 382-query runs. Rechecking
+with 151 pairs on CPUs [4](again4.csv), [5](again5.csv), [6](again6.csv)
+and [7](again7.csv) showed 3.5–6.3% longer for three modulo filters on
+a table with a text payload. The smallint IN filter varied from 0.1%
+to 9.6% longer. Two sessions of the same build also varied on that
+filter, including 4.5% on [s7](self7.csv), 2.8% on [s6](self6.csv)
+and 2.5% on [s0](self0.csv). These queries all have an early heap check.
+
+```sh
+g=../2026-12-12-aggregate-kernels/bench.py
+q="distinct_null nullif distinct_int case_mixed coalesce is_null"
+python3 "$g" /tmp/s6 /tmp/s7 --cpu 4 --pairs 81 --modes auto --queries $q
+python3 "$g" /tmp/s7 /tmp/s6 --cpu 6 --pairs 81 --modes force --layout arrow --queries $q
+python3 "$g" /tmp/s0 /tmp/s7 --cpu 5 --pairs 23 --modes auto
+python3 "$g" /tmp/s7 /tmp/s0 --cpu 7 --pairs 23 --modes auto
+```

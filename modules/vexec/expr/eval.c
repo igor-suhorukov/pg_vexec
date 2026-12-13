@@ -965,13 +965,34 @@ eval_nullif(VexecEval *ev, VexecExpr *e, const uint64 *active)
 	VexecVec   *a = vexec_eval(ev, e->args[0], live);
 	VexecVec   *eq = vexec_eval(ev, e->args[1], live);
 	VexecVec   *out = new_register(ev, e->type, NULL);
-	uint64	   *keep = vexec_bitmap_alloc(ev->work, ev->nrows, false);
-	uint64	   *equal = vexec_bitmap_alloc(ev->work, ev->nrows, false);
+	uint64	   *keep;
+	uint64	   *equal;
 	uint64	   *t;
 	uint64	   *va;
 	int			w;
 
 	bool_bits(ev, eq, &t, &va);
+	/* NULLIF only changes validity. Copy a flat fixed-width payload once,
+	 * including the unused slots, and combine the two sources of NULLs.
+	 * An unknown comparison leaves a non-NULL first argument intact. */
+	if (a->encoding == VEXEC_FLAT && a->shape.layout == VEXEC_FIXED &&
+		a->shape.width == a->shape.stride &&
+		vexec_shape_equal(&a->shape, &out->shape))
+	{
+		memcpy(out->values, a->values, (Size) ev->nrows * a->shape.stride);
+		for (w = 0; w < VEXEC_WORDS(ev->nrows); w++)
+		{
+			uint64		match = t[w] & (va ? va[w] : ~UINT64CONST(0));
+			uint64		nulls = live[w] & ~ev->redo[w] & (match | ~valid_word(a, w));
+
+			if (nulls)
+				set_null_word(ev, out, w, nulls);
+		}
+		vexec_node_count_kernel(ev->node);
+		return out;
+	}
+	keep = vexec_bitmap_alloc(ev->work, ev->nrows, false);
+	equal = vexec_bitmap_alloc(ev->work, ev->nrows, false);
 	for (w = 0; w < VEXEC_WORDS(ev->nrows); w++)
 	{
 		uint64		l = live[w] & ~ev->redo[w];
