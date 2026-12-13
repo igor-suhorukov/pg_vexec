@@ -591,6 +591,10 @@ COPY (SELECT vexec_check('SELECT d, extract(year FROM d), extract(quarter FROM d
     extract(month FROM d), extract(day FROM d), extract(doy FROM d),
     extract(decade FROM d), extract(century FROM d), extract(millennium FROM d)
     FROM vcalendar')) TO STDOUT;
+-- Week 53 and dates whose ISO year differs from the calendar year.
+INSERT INTO vcalendar VALUES ('2015-12-31'), ('2016-01-03'), ('2016-01-04'), ('2018-12-31');
+COPY (SELECT vexec_check('SELECT d, extract(isoyear FROM d), extract(week FROM d)
+    FROM vcalendar')) TO STDOUT;
 DROP TABLE vcalendar;
 -- The last representable day and the first one past the limit.
 CREATE TEMP TABLE vcast_dates (d date);

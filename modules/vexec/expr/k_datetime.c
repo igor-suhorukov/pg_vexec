@@ -273,19 +273,12 @@ year_field(int val, int julian)
 				doy;
 	int			year;
 	bool		leap;
-	int64		r;
 
+	/* Julian day zero was a Monday. A week's Thursday determines its
+	 * ISO year, and its ordinal among Thursdays is the week number.
+	 * Both finite date limits leave room for the shift within int. */
 	if (val == DTK_ISOYEAR || val == DTK_WEEK)
-	{
-		int			mon,
-					mday;
-
-		j2date(julian, &year, &mon, &mday);
-		if (val == DTK_WEEK)
-			return date2isoweek(year, mon, mday);
-		r = date2isoyear(year, mon, mday);
-		return r <= 0 ? r - 1 : r;
-	}
+		julian += 3 - julian % 7;
 
 	/* Start 17 cycles before 2000 so even Julian day zero has a
 	 * nonnegative offset. The last finite date still fits uint32. */
@@ -300,6 +293,9 @@ year_field(int val, int julian)
 	leap = year_start[y + 1] - year_start[y] == 366;
 	switch (val)
 	{
+		case DTK_WEEK:
+			return doy / 7 + 1;
+		case DTK_ISOYEAR:
 		case DTK_YEAR:
 			return year > 0 ? year : year - 1;	/* no year 0 */
 		case DTK_DECADE:
@@ -561,10 +557,10 @@ field_bind(VexecExpr *call, const void *info)
 			case DTK_CENTURY:
 			case DTK_MILLENNIUM:
 			case DTK_DOY:
-				init_calendar();
-				break;
 			case DTK_WEEK:
 			case DTK_ISOYEAR:
+				init_calendar();
+				break;
 			case DTK_DOW:
 			case DTK_ISODOW:
 				break;
