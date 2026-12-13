@@ -318,14 +318,12 @@ year_field(int val, int julian)
 static inline int64
 calendar_field(int val, int julian)
 {
-	int64		r;
-
-	/* The weekday only needs the day number. Sunday is 0 or ISO 7. */
-	if (val == DTK_DOW || val == DTK_ISODOW)
-	{
-		r = j2day(julian);
-		return (val == DTK_ISODOW && r == 0) ? 7 : r;
-	}
+	/* Finite inputs have nonnegative Julian days. Shift the Monday
+	 * origin before the remainder for Sunday zero, after it for ISO. */
+	if (val == DTK_DOW)
+		return ((uint32) julian + 1) % 7;
+	if (val == DTK_ISODOW)
+		return (uint32) julian % 7 + 1;
 	return year_field(val, julian);
 }
 

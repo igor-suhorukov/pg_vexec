@@ -606,6 +606,10 @@ COPY (SELECT vexec_check('SELECT d, extract(year FROM d), extract(quarter FROM d
 INSERT INTO vcalendar VALUES ('2015-12-31'), ('2016-01-03'), ('2016-01-04'), ('2018-12-31');
 COPY (SELECT vexec_check('SELECT d, extract(isoyear FROM d), extract(week FROM d)
     FROM vcalendar')) TO STDOUT;
+-- Both Sunday conventions, including the first seven Julian days.
+INSERT INTO vcalendar SELECT date '4714-11-24 BC' + i FROM generate_series(1,6) i;
+COPY (SELECT vexec_check('SELECT d, extract(dow FROM d), extract(isodow FROM d)
+    FROM vcalendar')) TO STDOUT;
 DROP TABLE vcalendar;
 -- The last representable day and the first one past the limit.
 CREATE TEMP TABLE vcast_dates (d date);
