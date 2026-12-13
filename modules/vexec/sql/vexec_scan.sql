@@ -587,6 +587,11 @@ INSERT INTO vday VALUES (101, '1999-12-31 23:58:59.999999'), (102, '1999-12-31 2
 COPY (SELECT vexec_check('SELECT i, extract(hour FROM t), extract(minute FROM t),
     extract(second FROM t), date_part(''milliseconds'',t), date_part(''microseconds'',t)
     FROM vday')) TO STDOUT;
+-- The last microseconds on either side of int64 Unix time.
+INSERT INTO vday VALUES (105, '294247-01-10 04:00:54.775806'), (106, '294247-01-10 04:00:54.775807'),
+    (107, '294247-01-10 04:00:54.775808'), (108, 'infinity'), (109, '-infinity'), (110, NULL);
+COPY (SELECT vexec_check('SELECT i, extract(epoch FROM t), date_part(''epoch'',t)
+    FROM vday')) TO STDOUT;
 DROP TABLE vday;
 -- The end of a 400-year cycle, leap and common centuries, BC and date limits.
 CREATE TEMP TABLE vcalendar (d date);

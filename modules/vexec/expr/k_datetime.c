@@ -94,10 +94,9 @@ vexec_session_utc(void)
 typedef struct DtField
 {
 	uint8		kind;
-	int			type;			/* UNITS or RESERV */
 	int			val;			/* DTK_* */
 	int			scale;			/* extract's: 0, 3 or 6 */
-	VexecKernelFn trunc_fn;		/* date_trunc with the bound unit */
+	VexecKernelFn fn;			/* kernel for the bound field or truncation unit */
 } DtField;
 
 /* A temporal argument in PostgreSQL's epoch (§3.4.2). */
@@ -382,6 +381,50 @@ extract_date(VexecKernelCall *kc)
 }
 
 /*
+ * The epoch field needs only a change of origin and, for date_part,
+ * scale. Match timestamp_part_common's order of conversion near the
+ * int64 limit. Numeric results outside the scaled layout go to fmgr.
+ */
+static void
+extract_epoch(VexecKernelCall *kc)
+{
+	const DtField *f = kc->call->extra;
+	const VexecVec *v = kc->args[1];
+	const Timestamp epoch = (UNIX_EPOCH_JDATE - POSTGRES_EPOCH_JDATE) * USECS_PER_DAY;
+
+	if (f->kind == DT_DATE_PART_TS)
+	{
+		float8	   *out = kc->result->values;
+
+		VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
+		{
+			Timestamp	t = ((const Timestamp *) v->values)[vexec_arg_row(v, i)];
+
+			if (TIMESTAMP_NOT_FINITE(t))
+				out[i] = TIMESTAMP_IS_NOBEGIN(t) ? -get_float8_infinity() : get_float8_infinity();
+			else if (unlikely(t >= PG_INT64_MAX + epoch))
+				out[i] = ((float8) t - epoch) / 1000000.0;
+			else
+				out[i] = (t - epoch) / 1000000.0;
+		}
+	}
+	else
+	{
+		int64	   *out = kc->result->values;
+
+		VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
+		{
+			Timestamp	t = ((const Timestamp *) v->values)[vexec_arg_row(v, i)];
+
+			if (unlikely(TIMESTAMP_NOT_FINITE(t) || t >= PG_INT64_MAX + epoch))
+				vexec_fail(kc, i);
+			else
+				out[i] = t - epoch;
+		}
+	}
+}
+
+/*
  * MIN_TIMESTAMP is midnight on Julian day zero. Count microseconds
  * from there so the remainder is nonnegative even before 2000. The
  * difference fits uint64 across the timestamp range, but not int64.
@@ -399,7 +442,6 @@ extract_ts(VexecKernelCall *kc)
 	const DtField *f = kc->call->extra;
 	const VexecVec *v = kc->args[1];
 	bool		as_float = f->kind == DT_DATE_PART_TS;
-	Timestamp	epoch = SetEpochTimestamp();
 
 	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
 	{
@@ -419,65 +461,38 @@ extract_ts(VexecKernelCall *kc)
 				vexec_fail(kc, i);	/* an infinity: PostgreSQL's evaluator */
 			continue;
 		}
-		if (f->type == RESERV)
+		/* As in timestamp2tm(), reject negative Julian days. */
+		if (unlikely(t < MIN_TIMESTAMP))
 		{
-			/* DTK_EPOCH: (timestamp - epoch) / 1000000 */
-			if (t >= PG_INT64_MAX + epoch)
-			{
-				if (as_float)
+			vexec_fail(kc, i);	/* "timestamp out of range" */
+			continue;
+		}
+		switch (f->val)
+		{
+			case DTK_HOUR:
+				ir = clock_offset(t, USECS_PER_DAY) / USECS_PER_HOUR;
+				break;
+			case DTK_MINUTE:
+				ir = clock_offset(t, USECS_PER_HOUR) / USECS_PER_MINUTE;
+				break;
+			case DTK_MICROSEC:
+			case DTK_MILLISEC:
+			case DTK_SECOND:
+				ir = clock_offset(t, USECS_PER_MINUTE);
+				if (as_float && f->val != DTK_MICROSEC)
 				{
-					fr = ((float8) t - epoch) / 1000000.0;
+					/* Preserve timestamp_part_common's FP rounding. */
+					int64		sec = ir / USECS_PER_SEC;
+					int64		us = ir % USECS_PER_SEC;
+
+					fr = f->val == DTK_SECOND ? sec + us / 1000000.0 :
+						sec * 1000.0 + us / 1000.0;
 					have_float = true;
 				}
-				else
-				{
-					vexec_fail(kc, i);
-					continue;
-				}
-			}
-			else if (as_float)
-			{
-				fr = (t - epoch) / 1000000.0;
-				have_float = true;
-			}
-			else
-				ir = t - epoch;
-		}
-		else
-		{
-			/* As in timestamp2tm(), reject negative Julian days. */
-			if (unlikely(t < MIN_TIMESTAMP))
-			{
-				vexec_fail(kc, i);	/* "timestamp out of range" */
-				continue;
-			}
-			switch (f->val)
-			{
-				case DTK_HOUR:
-					ir = clock_offset(t, USECS_PER_DAY) / USECS_PER_HOUR;
-					break;
-				case DTK_MINUTE:
-					ir = clock_offset(t, USECS_PER_HOUR) / USECS_PER_MINUTE;
-					break;
-				case DTK_MICROSEC:
-				case DTK_MILLISEC:
-				case DTK_SECOND:
-					ir = clock_offset(t, USECS_PER_MINUTE);
-					if (as_float && f->val != DTK_MICROSEC)
-					{
-						/* Preserve timestamp_part_common's FP rounding. */
-						int64		sec = ir / USECS_PER_SEC;
-						int64		us = ir % USECS_PER_SEC;
-
-						fr = f->val == DTK_SECOND ? sec + us / 1000000.0 :
-							sec * 1000.0 + us / 1000.0;
-						have_float = true;
-					}
-					break;
-				default:
-					ir = calendar_field(f->val, timestamp_day(t) + POSTGRES_EPOCH_JDATE);
-					break;
-			}
+				break;
+			default:
+				ir = calendar_field(f->val, timestamp_day(t) + POSTGRES_EPOCH_JDATE);
+				break;
 		}
 		if (as_float)
 			((float8 *) kc->result->values)[i] = have_float ? fr : (float8) ir;
@@ -517,12 +532,14 @@ field_bind(VexecExpr *call, const void *info)
 
 	f = palloc0(sizeof(DtField));
 	f->kind = di->kind;
-	f->type = type;
+	f->fn = di->kind == DT_EXTRACT_DATE ? extract_date : extract_ts;
 	f->val = val;
 	if (type == RESERV)
 	{
 		if (val != DTK_EPOCH)
 			return false;
+		if (di->kind != DT_EXTRACT_DATE)
+			f->fn = extract_epoch;
 		f->scale = di->kind == DT_EXTRACT_TS ? 6 : 0;
 	}
 	else if (type == UNITS)
@@ -594,26 +611,18 @@ dt_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 			v->result.width = v->result.stride = 8;
 			v->fn = float8_to_ts;
 			return true;
-		case DT_EXTRACT_DATE:
-		case DT_EXTRACT_TS:
-			pg_epoch(kc, &args[1]);
-			v->result.layout = VEXEC_SCALED;
-			v->result.width = v->result.stride = 8;
-			v->result.scale = ((const DtField *) kc->call->extra)->scale;
-			v->fn = k == DT_EXTRACT_DATE ? extract_date : extract_ts;
-			return true;
-		case DT_TRUNC_TS:
-			pg_epoch(kc, &args[1]);
-			v->result.layout = VEXEC_FIXED;
-			v->result.width = v->result.stride = 8;
-			v->fn = ((const DtField *) kc->call->extra)->trunc_fn;
-			return true;
-		default:				/* DT_DATE_PART_TS */
-			pg_epoch(kc, &args[1]);
-			v->result.layout = VEXEC_FIXED;
-			v->result.width = v->result.stride = 8;
-			v->fn = extract_ts;
-			return true;
+		default:
+			{
+				const DtField *f = kc->call->extra;
+
+				pg_epoch(kc, &args[1]);
+				v->result.layout = k == DT_EXTRACT_DATE || k == DT_EXTRACT_TS ?
+					VEXEC_SCALED : VEXEC_FIXED;
+				v->result.width = v->result.stride = 8;
+				v->result.scale = f->scale;
+				v->fn = f->fn;
+				return true;
+			}
 	}
 }
 
@@ -689,27 +698,26 @@ trunc_bind(VexecExpr *call, const void *info)
 		return false;
 	f = palloc0(sizeof(DtField));
 	f->kind = ((const DtInfo *) info)->kind;
-	f->type = UNITS;
 	f->val = val;
 	switch (val)
 	{
 		case DTK_DAY:
-			f->trunc_fn = trunc_day;
+			f->fn = trunc_day;
 			break;
 		case DTK_HOUR:
-			f->trunc_fn = trunc_hour;
+			f->fn = trunc_hour;
 			break;
 		case DTK_MINUTE:
-			f->trunc_fn = trunc_minute;
+			f->fn = trunc_minute;
 			break;
 		case DTK_SECOND:
-			f->trunc_fn = trunc_second;
+			f->fn = trunc_second;
 			break;
 		case DTK_MILLISEC:
-			f->trunc_fn = trunc_millisecond;
+			f->fn = trunc_millisecond;
 			break;
 		case DTK_MICROSEC:
-			f->trunc_fn = trunc_microsecond;
+			f->fn = trunc_microsecond;
 			break;
 		default:
 			return false;
