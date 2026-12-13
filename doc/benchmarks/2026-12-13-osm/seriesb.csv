@@ -1,0 +1,12 @@
+before,after,cpu,layout,mode,query,rows,pairs,plan,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,payload
+/work/s7,/work/sb,4,postgres,auto,series_mod4_n1,150000,71,VecAgg VecSeries,0.098,0.078,20.4,0.094,0.101,0.075,0.081,ascii
+/work/s7,/work/sb,4,postgres,auto,series_mod4_1,150000,71,VecAgg VecSeries,0.098,0.078,20.4,0.094,0.099,0.074,0.079,ascii
+/work/s7,/work/sb,4,postgres,auto,series_mod8_n1,150000,71,VecAgg VecSeries,0.106,0.102,3.8,0.101,0.107,0.098,0.104,ascii
+/work/s7,/work/sb,4,postgres,auto,series_mod8_128,150000,71,VecAgg VecSeries,0.118,0.115,2.5,0.113,0.127,0.11,0.121,ascii
+/work/s7,/work/sb,4,postgres,auto,series_affine,150000,71,VecAgg VecSeries,0.084,0.063,25.0,0.079,0.089,0.06,0.069,ascii
+/work/s7,/work/sb,4,postgres,auto,series_min,150000,71,VecAgg VecSeries,0.197,0.178,9.6,0.192,0.199,0.174,0.184,ascii
+/work/s7,/work/sb,4,postgres,auto,series_i8,150000,71,VecAgg VecSeries,0.089,0.085,4.5,0.085,0.093,0.081,0.09,ascii
+/work/s7,/work/sb,4,postgres,auto,series_down,150000,71,VecAgg VecSeries,0.089,0.085,4.5,0.084,0.095,0.081,0.089,ascii
+/work/s7,/work/sb,4,postgres,auto,lazy,150000,71,VecAgg Seq Scan,7.558,7.732,-2.3,7.423,7.807,7.606,7.947,ascii
+/work/s7,/work/sb,4,postgres,auto,scan_count,150000,71,VecAgg VecScan,0.157,0.158,-0.6,0.151,0.165,0.153,0.168,ascii
+/work/s7,/work/sb,4,postgres,auto,length,150000,71,VecAgg VecScan,3.754,3.826,-1.9,3.339,4.498,3.383,4.567,ascii

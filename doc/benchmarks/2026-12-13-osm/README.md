@@ -296,3 +296,56 @@ Use the regional driver for graph, the Thailand driver for fresh and
 the general driver in auto mode for check and short. The general
 controls use fresh databases with vexec installed and 384 MB shared
 buffers. Discard runs where two timing drivers share a pinned CPU.
+
+## Integer series
+
+The series control prompted a closer look at how pg_vexec fills
+a contiguous batch using unsigned arithmetic. Splitting the loop
+into groups of eight and a scalar tail [saved at most 2.1%](seriesa.csv).
+I discarded that trial.
+
+PostgreSQL exposes `CFLAGS_VECTORIZE` for selected objects including
+numeric.o. Giving series.o the same optional flags as aggtrans.o added
+`-ftree-vectorize` to the default GCC 14.2 build. With this flag
+`objdump -d exec/series.o` showed packed `paddd` and `paddq` in the
+fills. The loop source, endpoint tests and overflow handling are
+unchanged. Clean the object before measuring a Makefile change.
+
+The [forward](seriesb.csv) and [reverse](seriesbrev.csv) runs each used
+71 pairs of 150,000 rows against the three spatial changes (`e6581b3`).
+Times below are ordered by build in both columns.
+
+| Query | CPU 4 forward, ms | CPU 4 reverse, ms |
+|---|---:|---:|
+| int4 remainder by -1 | 0.098 → 0.078 | 0.093 → 0.073 |
+| Affine expression | 0.084 → 0.063 | 0.079 → 0.062 |
+| int4 minimum and maximum | 0.197 → 0.178 | 0.185 → 0.167 |
+| int8 sum and average | 0.089 → 0.085 | 0.084 → 0.080 |
+
+All 50 core, 12 metamorphic and 14 pack checks passed, as did all
+three modes of the PostgreSQL 243-test suite. Two initial runs against
+`d245fd3` had median time ratios of 1.017 and 1.007 across 382 controls.
+I repeated the full set with [four library swaps](swapb_summary.csv).
+For each query take the median of the four build/baseline time ratios.
+Their median was 1.0012 and geometric mean 0.9861. The int4 remainder by
+-1 took 20.2% less time. One query, `i4_sparse`, took over 2% longer on
+every swap. [Longer trials](sparseb_summary.csv) confirmed a 2.0% median
+slowdown for that query, which has no series in its timed plan. The
+same-build control gave 0.744 ms on both servers. This prompted a
+separate comparison kernel experiment.
+
+Use these commands with the socket and driver variables above.
+
+```sh
+s=/work/sb
+q='series_mod4_n1 series_mod4_1 series_mod8_n1 series_mod8_128 series_affine series_min series_i8 series_down lazy scan_count length'
+python3 "$g" "$e" "$s" --cpu 4 --pairs 71 --modes auto --queries $q
+python3 "$g" "$s" "$e" --cpu 4 --pairs 71 --modes auto --queries $q
+```
+
+For the summary CSVs use the swap procedure above. Use baseline/build
+on x/y, then build/baseline twice, then baseline/build. Set CPU to
+3, 2, 3, 2 respectively, with 17 pairs of the entire general suite in
+auto mode or 401 pairs for the five named sparse controls. The fifth
+sparse trial uses two baseline libraries on CPU 3. Each pair of time
+columns is reordered to show the baseline first. Ratios exclude trial 5.

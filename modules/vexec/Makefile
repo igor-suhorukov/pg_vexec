@@ -164,5 +164,6 @@ endif
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
-# Enable the compiler's reduction cost model, as PostgreSQL's numeric.o does.
-exec/aggtrans.o: CFLAGS += $(CFLAGS_VECTORIZE)
+# Let the compiler vectorize reductions and integer series fills, using
+# the same optional flags as PostgreSQL's numeric.o.
+exec/aggtrans.o exec/series.o: CFLAGS += $(CFLAGS_VECTORIZE)
