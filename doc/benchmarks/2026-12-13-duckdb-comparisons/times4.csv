@@ -1,0 +1,13 @@
+before,after,cpu,layout,mode,query,rows,pairs,plan,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,payload
+/tmp/s0,/tmp/s7,4,arrow,force,t_eq,300000,101,VecAgg VecScan,2.121,2.064,2.7,1.87,3.163,1.809,2.899,ascii
+/tmp/s0,/tmp/s7,4,arrow,force,z_eq,300000,101,VecAgg VecScan,2.221,2.152,3.1,2.012,2.825,1.937,2.705,ascii
+/tmp/s0,/tmp/s7,4,arrow,force,d_eq,300000,101,VecAgg VecScan,2.363,2.214,6.3,2.093,2.808,1.978,2.72,ascii
+/tmp/s0,/tmp/s7,4,arrow,force,t_lt,300000,101,VecAgg VecScan,4.098,3.934,4.0,3.895,5.101,3.774,4.473,ascii
+/tmp/s0,/tmp/s7,4,arrow,force,d_lt,300000,101,VecAgg VecScan,4.263,4.215,1.1,3.835,5.847,3.769,5.582,ascii
+/tmp/s0,/tmp/s7,4,arrow,force,late,300000,101,VecAgg VecScan,7.015,6.799,3.1,5.807,8.804,5.621,8.612,ascii
+/tmp/s0,/tmp/s7,4,arrow,force,range,300000,101,VecAgg VecScan,4.718,4.735,-0.4,4.075,6.541,4.133,6.694,ascii
+/tmp/s0,/tmp/s7,4,arrow,force,nofilter,300000,101,VecAgg VecScan,1.456,1.4,3.8,1.27,2.098,1.23,1.777,ascii
+/tmp/s0,/tmp/s7,4,arrow,force,limit,300000,101,Limit VecScan,0.005,0.008,-60.0,0.004,0.008,0.003,0.009,ascii
+/tmp/s0,/tmp/s7,4,arrow,force,first,300000,101,Limit VecScan,0.005,0.008,-60.0,0.004,0.008,0.003,0.009,ascii
+/tmp/s0,/tmp/s7,4,arrow,force,h_lt,300000,101,VecAgg VecScan,3.644,1.467,59.7,3.512,4.069,1.252,2.117,ascii
+/tmp/s0,/tmp/s7,4,arrow,force,thin_none,300000,101,VecAgg VecScan,1.35,0.95,29.6,1.325,1.378,0.926,0.993,ascii

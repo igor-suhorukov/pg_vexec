@@ -1,0 +1,29 @@
+before,after,cpu,layout,mode,query,rows,pairs,plan,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,payload
+/tmp/s7,/tmp/s10,4,postgres,auto,scan_single2,150000,71,VecAgg VecScan,0.432,0.426,1.4,0.424,0.439,0.414,0.437,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,scan_single4,150000,71,VecAgg VecScan,0.43,0.425,1.2,0.419,0.437,0.413,0.442,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,scan_single8,150000,71,VecAgg VecScan,0.437,0.43,1.6,0.428,0.448,0.421,0.44,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,scan_float,150000,71,VecAgg VecScan,0.484,0.482,0.4,0.474,0.498,0.472,0.496,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,scan_date,150000,71,VecAgg VecScan,0.534,0.534,0.0,0.525,0.543,0.523,0.541,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,scan_pair,150000,71,VecAgg VecScan,0.641,0.641,0.0,0.63,0.661,0.63,0.662,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,scan_three,150000,71,VecAgg VecScan,0.836,0.807,3.5,0.828,0.853,0.797,0.823,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,scan_four,150000,71,VecAgg Seq Scan,5.063,5.106,-0.8,5.045,5.085,5.087,5.122,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,scan_count,150000,71,VecAgg VecScan,0.145,0.146,-0.7,0.14,0.15,0.142,0.15,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,nullable_first,150000,71,VecAgg VecScan,0.699,0.689,1.4,0.68,0.716,0.667,0.701,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,nullable_second,150000,71,VecAgg VecScan,0.739,0.754,-2.0,0.718,0.75,0.736,0.762,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,nullable_third,150000,71,VecAgg VecScan,0.763,0.757,0.8,0.737,0.783,0.731,0.771,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,nullable_two,150000,71,VecAgg VecScan,1.069,1.062,0.7,1.047,1.091,1.043,1.084,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,nullable_last,150000,71,VecAgg VecScan,1.587,1.608,-1.3,1.576,1.598,1.595,1.622,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,missing,150000,71,VecAgg VecScan,0.94,0.925,1.6,0.928,0.957,0.912,0.944,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,missing_two,150000,71,VecAgg VecScan,1.105,1.133,-2.5,1.094,1.114,1.113,1.149,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,i2_filter8,150000,71,VecAgg VecScan,0.627,0.654,-4.3,0.618,0.636,0.636,0.67,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,i4_filter48,150000,71,VecAgg VecScan,0.695,0.674,3.0,0.681,0.703,0.664,0.696,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,i2_filter63,150000,71,VecAgg VecScan,0.674,0.687,-1.9,0.664,0.689,0.673,0.708,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,i2_sum,150000,71,VecAgg VecScan,0.424,0.414,2.4,0.417,0.431,0.407,0.421,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,f8_filter32,150000,71,VecAgg VecScan,0.646,0.636,1.5,0.637,0.656,0.625,0.651,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,i2_random,150000,71,VecAgg VecScan,0.726,0.748,-3.0,0.717,0.736,0.733,0.768,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,case_null,150000,71,VecAgg VecScan,0.922,0.929,-0.8,0.901,0.949,0.909,0.957,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,scalar,150000,71,VecAgg VecScan,0.674,0.677,-0.4,0.655,0.685,0.661,0.688,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,like_any,150000,71,VecAgg VecScan,2.178,2.202,-1.1,2.138,2.208,2.159,2.228,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,sparse_eq,150000,71,VecAgg VecScan,1.048,1.056,-0.8,1.02,1.076,1.029,1.087,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,sparse_ne,150000,71,VecAgg VecScan,3.368,3.403,-1.0,3.294,3.524,3.311,3.539,ascii
+/tmp/s7,/tmp/s10,4,postgres,auto,wide_mod97,150000,71,VecAgg VecScan,0.912,0.931,-2.1,0.889,0.939,0.91,0.955,ascii
