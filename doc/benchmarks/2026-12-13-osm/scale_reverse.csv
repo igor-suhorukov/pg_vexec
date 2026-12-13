@@ -1,0 +1,27 @@
+city,n,before_ms,after_ms,plan_before,plan_after,est_build,rows_build,before_plan_ms,after_plan_ms
+berlin,1,0.025,0.042,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,1.0,0.022,0.038
+berlin,4,0.065,0.081,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,1.0,0.023,0.04
+berlin,16,0.223,0.245,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,1.0,0.03,0.048
+berlin,64,1.085,1.094,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,1.0,0.059,0.077
+berlin,256,4.47,4.465,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,1.01,0.169,0.186
+berlin,1024,4.09,4.416,SpatialBoxJoin Seq Scan Seq Scan,SpatialBoxJoin Seq Scan Seq Scan,1024,1024.0,0.084,0.092
+berlin,4096,2.338,37.037,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan,SpatialBoxJoin Seq Scan Seq Scan,41380,41380.0,0.136,0.122
+berlin,5292,2.92,37.231,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan,SpatialBoxJoin Seq Scan Seq Scan,41380,41380.0,0.152,0.129
+moscow,1,0.017,0.028,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,1.0,0.022,0.035
+moscow,4,0.049,0.06,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,1.0,0.022,0.039
+moscow,16,0.172,0.179,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,1.0,0.031,0.046
+moscow,64,0.629,0.638,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,1.0,0.06,0.077
+moscow,256,2.436,2.445,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,1.0,0.169,0.189
+moscow,1024,4.085,3.997,SpatialBoxJoin Seq Scan Seq Scan,SpatialBoxJoin Seq Scan Seq Scan,1024,1024.0,0.08,0.089
+moscow,4096,1.198,33.132,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan,SpatialBoxJoin Seq Scan Seq Scan,41380,41380.0,0.167,0.114
+moscow,5292,1.581,36.282,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan,SpatialBoxJoin Seq Scan Seq Scan,41380,41380.0,0.154,0.134
+moscow,8192,2.341,38.488,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan,SpatialBoxJoin Seq Scan Seq Scan,41380,41380.0,0.192,0.142
+thailand,1,0.037,0.056,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,2.0,0.023,0.039
+thailand,4,0.088,0.111,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,2.0,0.028,0.042
+thailand,16,0.45,0.48,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,2.06,0.036,0.054
+thailand,64,1.866,1.9,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,2.03,0.072,0.085
+thailand,256,5.98,6.004,Nested Loop Seq Scan Index Scan,Nested Loop Seq Scan Index Scan,4,2.03,0.188,0.201
+thailand,1024,6.309,6.26,SpatialBoxJoin Seq Scan Seq Scan,SpatialBoxJoin Seq Scan Seq Scan,1024,1024.0,0.104,0.114
+thailand,4096,9.706,36.071,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan,SpatialBoxJoin Seq Scan Seq Scan,41380,41380.0,0.231,0.159
+thailand,5292,11.733,37.036,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan,SpatialBoxJoin Seq Scan Seq Scan,41380,41380.0,0.187,0.156
+thailand,8192,15.877,41.722,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan,SpatialBoxJoin Seq Scan Seq Scan,41380,41380.0,0.214,0.17

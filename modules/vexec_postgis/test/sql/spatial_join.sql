@@ -491,6 +491,12 @@ BEGIN
 END $$;
 SELECT pg_temp.line_extent() AS indexed_extent;
 SELECT tree,prepared,agrees FROM pg_temp.check_pairs('TABLE local_pairs');
+-- A full batch of local lines can prune a larger indexed relation.
+SET vexec.min_rows=10000;
+SELECT pg_temp.line_extent() AS below_threshold;
+SET vexec.min_rows=20000;
+SELECT pg_temp.line_extent() AS both_small;
+SET vexec.min_rows=1;
 SET work_mem='1MB';
 SELECT pg_temp.line_extent() AS tight_budget;
 SET work_mem='16MB';

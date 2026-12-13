@@ -596,11 +596,16 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 	ListCell *lc;
 	bool have_stats;
 	bool indexed_only = false;
+	bool small_probe = point_scan->rows < vexec_min_rows;
 	Oid relid;
 
+	/* A full batch of local lines can prune a much larger indexed build.
+	 * Keep small lookups on their existing paths and require the indexed
+	 * estimate below, including its memory and index cost checks. */
 	if (root->parse->commandType != CMD_SELECT || root->parse->rowMarks ||
 		root->parse->hasModifyingCTE || points->baserestrictinfo || polygons->baserestrictinfo ||
-		point_scan->rows < vexec_min_rows ||
+		(small_probe && (point_scan->rows < vexec_batch_rows ||
+						 poly_scan->rows < vexec_min_rows || !polygons->indexlist)) ||
 		!vexec_declared_find(predicate->funcid, &bound) ||
 		bound.pack->minor < 5 || !VEXEC_KERNEL_PACK_HAS(bound.pack, estimate_point_extent) ||
 		!bound.pack->estimate_point_extent)
@@ -611,7 +616,8 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 	if (!have_stats)
 		return;
 	relid = root->simple_rte_array[points->relid]->relid;
-	if (!bound.pack->estimate_point_extent(relid, point->varattno, point->vartype,
+	if (small_probe ||
+		!bound.pack->estimate_point_extent(relid, point->varattno, point->vartype,
 										   point->vartypmod, &sample_box))
 	{
 		/* When a full polygon build would spill, the opposite orientation
@@ -649,6 +655,10 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 	restriction = make_opclause(overlap, BOOLOID, false, (Expr *) polygon,
 								(Expr *) constant, InvalidOid, guard->inputcollid);
 	fraction = clause_selectivity(root, (Node *) restriction, polygons->relid, JOIN_INNER, NULL);
+	/* For the below-threshold case, only pay for the extra scan when
+	 * pruning is expected to make the polygon side the smaller input. */
+	if (small_probe && poly_scan->rows * fraction >= point_scan->rows)
+		return;
 	filtered = makeNode(CustomPath);
 	filtered->path.pathtype = T_CustomScan;
 	filtered->path.parent = polygons;

@@ -1,0 +1,2 @@
+before,after,cpu,layout,mode,query,rows,pairs,plan,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,payload
+/work/s1,/work/s0,4,postgres,auto,length,150000,151,VecAgg VecScan,2.726,2.715,0.4,2.65,2.847,2.637,2.823,ascii

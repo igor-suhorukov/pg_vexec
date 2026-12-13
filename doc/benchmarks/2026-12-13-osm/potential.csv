@@ -1,0 +1,3 @@
+before,after,cpu,pairs,layout,mode,city,query,rows,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,before_plan,after_plan,sha256
+/work/s0,/work/s0,5,13,postgres,auto,berlin,pairs,5320,36.562,2.931,91.98,35.718,37.336,2.864,3.023,SpatialBoxJoin Seq Scan Seq Scan,SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan,bc38262ef9c2a2cd882f85c59b37eb1b08177e365e7c07027b5776daa812b14f
+/work/s0,/work/s0,5,13,postgres,auto,berlin,assignment,5292,39.459,4.453,88.71,38.875,41.338,4.32,4.529,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet Seq Scan,Aggregate Unique Sort Append SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan ProjectSet VecScan,c4b73c6968b712493745cf673f2213b5c5d3fd1d47011be29ae901685191a8a5

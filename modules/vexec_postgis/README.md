@@ -166,8 +166,12 @@ fetches for table sources that report their cost.
 For an unfiltered line–polygon intersection, the planner can also use
 `SpatialExtentFilter` when one index search costs less than scanning the
 polygon input and the full polygon build is estimated to fit in one
-in-memory block. The executor scans the visible lines to compute the
-search box, including lines added since ANALYZE.
+in-memory block. When only the polygon input reaches `vexec.min_rows`,
+the lines must fill at least one `vexec.batch_rows` batch and pruning
+must be expected to leave fewer polygons than lines. This allowed
+[Berlin's H3 assignment](../../doc/benchmarks/2026-12-13-osm/README.md)
+to use one GiST search at the default thresholds. The executor scans the
+visible lines to compute the search box, including lines added since ANALYZE.
 
 For both point and line extents, the polygon lookup can use a GiST or
 SP-GiST index whose leading key supports the pack's 2-D `&&` operator.
