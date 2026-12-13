@@ -2241,9 +2241,8 @@ saop_lookup(VexecEval *ev, VexecExpr *e, VexecVec *x, const uint64 *compute, uin
 			vexec_bits_or_into(found, compute, n);
 	}
 	else if (h->key == VEXEC_SAOP_INT && width == 4 && set->bits &&
-			 set->min >= PG_INT32_MIN && set->max <= PG_INT32_MAX &&
-			 set->max - set->min == set->nkeys - 1)
-		vexec_inset_range_i4(x->values, set->min, set->max, compute, found, n);
+			 set->min >= PG_INT32_MIN && set->max <= PG_INT32_MAX)
+		vexec_inset_bitmap_i4(set, x->values, compute, found, n);
 	else if (h->key == VEXEC_SAOP_INT && width == 4)
 	{
 		const int32 *v = x->values;

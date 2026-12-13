@@ -61,46 +61,90 @@ vexec_inset_create(MemoryContext mcxt, VexecInSetKind kind, int maxkeys)
 	return s;
 }
 
+/* All 64 values must be live. Each sign bit represents one comparison. */
+#ifdef __SSE2__
+static inline uint64
+range_word_i4(const int32 *v, int32 lo, int32 hi)
+{
+	__m128i		lower = _mm_set1_epi32(lo);
+	__m128i		upper = _mm_set1_epi32(hi);
+	uint64		word = 0;
+
+	for (int j = 0; j < 64; j += 4)
+	{
+		__m128i		x = _mm_loadu_si128((const __m128i *) (v + j));
+		__m128i		outside = _mm_or_si128(_mm_cmpgt_epi32(lower, x),
+										   _mm_cmpgt_epi32(x, upper));
+
+		word |= (uint64) _mm_movemask_ps(_mm_castsi128_ps(outside)) << j;
+	}
+	return ~word;
+}
+#endif
+
 /*
- * A bitmap with as many distinct keys as values in its span is exactly
- * an inclusive range, even with duplicates or NULLs in the original array.
- * Only read a full word of values when all 64 probes are live.
+ * With no prior range check, steer out-of-range offsets to word zero
+ * and discard the bit. Unsigned subtraction also rejects values below lo.
+ */
+static inline uint64
+bitmap_word_i4(const uint64 *bits, const int32 *v, uint64 mask,
+			   int32 lo, uint32 span, bool in_range)
+{
+	uint64		word = 0;
+
+	for (; mask; mask &= mask - 1)
+	{
+		int			j = pg_rightmost_one_pos64(mask);
+		uint32		pos = (uint32) v[j] - (uint32) lo;
+		uint32		valid = in_range || pos <= span;
+		uint32		index = (pos >> 6) & -valid;
+
+		word |= ((bits[index] >> (pos & 63)) & valid) << j;
+	}
+	return word;
+}
+
+/*
+ * The caller checked that both endpoints fit int4. Bitmap spans are
+ * bounded by VEXEC_INSET_BITMAP_BITS. With as many distinct non-NULL
+ * keys as values in the range, the range check alone is exact.
  */
 void
-vexec_inset_range_i4(const int32 *values, int32 lo, int32 hi,
-					 const uint64 *active, uint64 *found, int nrows)
+vexec_inset_bitmap_i4(const VexecInSet *s, const int32 *values,
+					  const uint64 *active, uint64 *found, int nrows)
 {
+	int32		lo = s->min;
+	int32		hi = s->max;
+	bool		dense = hi - lo == s->nkeys - 1;
+
 	for (int w = 0; w < VEXEC_WORDS(nrows); w++)
 	{
 		const int32 *v = values + 64 * w;
 		uint64		mask = active[w];
-		uint64		word = 0;
 
 #ifdef __SSE2__
 		if (mask == ~UINT64CONST(0))
 		{
-			__m128i		lower = _mm_set1_epi32(lo);
-			__m128i		upper = _mm_set1_epi32(hi);
-
-			for (int j = 0; j < 64; j += 4)
-			{
-				__m128i		x = _mm_loadu_si128((const __m128i *) (v + j));
-				__m128i		outside = _mm_or_si128(_mm_cmpgt_epi32(lower, x),
-												   _mm_cmpgt_epi32(x, upper));
-
-				word |= (uint64) _mm_movemask_ps(_mm_castsi128_ps(outside)) << j;
-			}
-			found[w] = ~word;
+			mask = range_word_i4(v, lo, hi);
+			found[w] = dense || !mask ? mask :
+				bitmap_word_i4(s->bits, v, mask, lo, hi - lo, true);
 			continue;
 		}
 #endif
-		for (; mask; mask &= mask - 1)
+		if (dense)
 		{
-			int			j = pg_rightmost_one_pos64(mask);
+			uint64		word = 0;
 
-			word |= (uint64) (v[j] >= lo && v[j] <= hi) << j;
+			for (; mask; mask &= mask - 1)
+			{
+				int			j = pg_rightmost_one_pos64(mask);
+
+				word |= (uint64) (v[j] >= lo && v[j] <= hi) << j;
+			}
+			found[w] = word;
 		}
-		found[w] = word;
+		else
+			found[w] = bitmap_word_i4(s->bits, v, mask, lo, hi - lo, false);
 	}
 }
 

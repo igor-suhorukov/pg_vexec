@@ -64,3 +64,38 @@ python3 bench.py /tmp/s0 /tmp/s0 --cpu 4 --rows 300000 --pairs 7 --modes auto
 python3 bench.py /tmp/s0 /tmp/s1 --cpu 4 --rows 300000 --pairs 23 --modes auto
 python3 bench.py /tmp/s1 /tmp/s0 --cpu 6 --rows 300000 --pairs 31 --modes force --layout arrow
 ```
+
+## 2. Gapped integer bitmaps
+
+DuckDB's `PrefixRangeBitmap::LookupKeys` in
+`src/planner/filter/table_filter_prefix_range_function.cpp` masks an
+out-of-range key's word index and discards the bit. A [scalar trial](scalar2.csv)
+saved 54% for a random input with 32 odd keys. It cost 29% on a
+mostly nonmatching series because every miss paid for a lookup.
+[Checking the range first](range2.csv) on full active words removed
+that loss, but cost 3.4% on the nullable consecutive control. The final
+version keeps the previous range-only loop for partial words of a
+consecutive list. For gapped lists, full SSE2 words check the range first
+and only look up possible matches. Partial words use masked indexing
+on the active rows. Neither path branches on the membership bit.
+
+Against `dafb9e0`, [31 pairs](trial2.csv) and
+[31 reversed pairs](reverse2.csv) gave the following results. Both
+revisions passed the extended vexec_scan tests in both layouts.
+
+| 300,000 rows | PostgreSQL auto, ms | Arrow force, ms |
+|---|---:|---:|
+| 32 odd keys, random input | 2.197 → 1.014 | 2.289 → 1.045 |
+| 32 odd keys, nullable | 2.309 → 1.248 | 2.401 → 1.281 |
+| 32 odd keys, series | 0.238 → 0.134 | 0.239 → 0.135 |
+| 342 keys, random input | 1.982 → 1.113 | 2.054 → 1.140 |
+| 342 keys, WHERE with heap prefilter | 3.244 → 3.283 | 3.391 → 3.339 |
+| Nullable consecutive control | 1.196 → 1.189 | 1.241 → 1.236 |
+
+Use the following commands for s1 and s2, the first and second changes.
+The two earlier prototypes used 21 pairs with the first command.
+
+```sh
+python3 bench.py /tmp/s1 /tmp/s2 --cpu 4 --rows 300000 --pairs 31 --modes auto
+python3 bench.py /tmp/s2 /tmp/s1 --cpu 6 --rows 300000 --pairs 31 --modes force --layout arrow
+```

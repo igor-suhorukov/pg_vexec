@@ -199,6 +199,11 @@ COPY (SELECT vexec_check('SELECT id FROM vs WHERE id%13=0 AND
 COPY (SELECT vexec_check('SELECT count(*) FROM vs WHERE
    i4 = ANY (ARRAY[4294967292,4294967293,4294967294,4294967295,4294967296,
                    4294967297,4294967298,4294967299,4294967300])')) TO STDOUT;
+-- Gaps on either side of bitmap word boundaries, including inactive rows.
+COPY (SELECT vexec_check('SELECT a, a IN (1,3,5,64,65,66,128,129,1025),
+    a NOT IN (1,3,5,64,65,66,128,129,1025,NULL) FROM edge1025')) TO STDOUT;
+COPY (SELECT vexec_check('SELECT id, i4 = ANY (ARRAY[-500,-499,-437,-436,
+   -435,-372,-371,499,499,NULL]) FROM vs WHERE id%3<>0')) TO STDOUT;
 SELECT vexec_check('SELECT count(*) FROM vs WHERE i2 IN (1, 2, 3, 4, 5, 6, 7, 8, -100, 99)');
 SELECT vexec_check('SELECT count(*) FROM vs WHERE i4 IN (-500, -463, 1, 2, 3, 37, 74, 111, 148, NULL)');
 SELECT vexec_check('SELECT count(*) FROM vs WHERE i4 NOT IN (-500, -463, 1, 2, 3, 37, 74, 111, 148)');
