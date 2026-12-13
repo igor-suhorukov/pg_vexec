@@ -1,0 +1,66 @@
+# Integer IN lists on PostgreSQL 19
+
+Baseline `8ff0816`, PostgreSQL `origin/REL_19_STABLE` at
+`29552d60514c85a069245110f3754f21ea8be32e`, PostGIS 3.7.0, GCC 14.2,
+Ryzen 9 9955HX3D. The reference for the experiments was the local
+DuckDB checkout at `bdceff3c1f15dae2dff269d4fb7fcc41e09ab206`.
+All timings below measure pg_vexec against its parent build unless
+otherwise indicated.
+
+## Method
+
+Use the same release PostgreSQL build with ICU, libxml, LZ4 and Zstd,
+and separate PGXS installations for the revisions under test. Build
+with [build.sh](../../../test/vexec/build.sh) using the installation's
+`PG_CONFIG`. Create fresh C locale, UTF8 instances, sharing the postgres
+executable via a hard link. Preload `vexec_postgis,vexec`, install vexec,
+postgis and vexec_postgis, use 256 MB shared buffers, 384 MB temp buffers,
+disable autovacuum and fsync on these disposable instances and connect
+over private sockets. Verify the loaded libraries in the postmaster's
+memory map. Set PGUSER and PGDATABASE to postgres.
+
+[bench.py](bench.py) uses the existing [paired driver](../2026-12-12-expressions-and-aggregates/paired.py).
+Each backend runs on the same logical CPU, with JIT and parallel query
+disabled. It checks results and plan node names, warms up for three
+pairs, alternates order and reads execution milliseconds from EXPLAIN
+ANALYZE with node timing off. The CSV files include medians and the
+10th and 90th percentiles. Columns follow socket order, so the changed
+build comes **first** in reverse runs. Each pair of sessions creates
+identical temporary tables. The sorted input cycles through 64 keys in
+order. The miss control uses full-width hashes. The sparse case passes
+one row in 64 to the list. The [same-build control](base.csv) ran seven
+pairs with two connections to s0.
+
+## 1. Consecutive integer keys
+
+DuckDB's `src/optimizer/filter_combiner.cpp` recognizes consecutive
+integer lists in `TryPushdownDenseInFilter`. In pg_vexec the existing
+set already counts distinct non-NULL values and records both bounds.
+Comparing the count with the inclusive span proves contiguity without
+sorting. Keep the SQL NULL and NOT IN logic in the existing evaluator.
+For a fixed int4 vector with both endpoints in range, compare complete
+active words four rows at a time on SSE2. Partial words use only the
+set bits. No planner or heap filter thresholds changed.
+
+In the same-build run a filtered count on 32 consecutive keys took
+2.013 ms versus 0.870 ms for BETWEEN. The [23-pair comparison](trial1.csv)
+and [31-pair reverse run](reverse1.csv) gave the following times.
+
+| 300,000 rows | PostgreSQL auto, ms | Arrow force, ms |
+|---|---:|---:|
+| 32 keys, random input | 2.019 → 0.854 | 2.103 → 0.889 |
+| 32 keys, sorted runs | 1.068 → 0.856 | 1.114 → 0.884 |
+| 32 keys, nullable | 2.142 → 1.191 | 2.227 → 1.237 |
+| Sparse input | 1.287 → 1.267 | 1.332 → 1.323 |
+| 400 keys | 2.336 → 0.946 | 2.437 → 0.973 |
+| WHERE with heap prefilter | 3.637 → 3.499 | 3.841 → 3.671 |
+
+The heap reader still checks the list before vector evaluation. The
+larger gains apply to aggregate FILTER and other vector expressions.
+Both revisions passed the expanded vexec_scan regression.
+
+```sh
+python3 bench.py /tmp/s0 /tmp/s0 --cpu 4 --rows 300000 --pairs 7 --modes auto
+python3 bench.py /tmp/s0 /tmp/s1 --cpu 4 --rows 300000 --pairs 23 --modes auto
+python3 bench.py /tmp/s1 /tmp/s0 --cpu 6 --rows 300000 --pairs 31 --modes force --layout arrow
+```

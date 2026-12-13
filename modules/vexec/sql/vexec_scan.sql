@@ -190,6 +190,15 @@ SELECT vexec_check('SELECT count(*) FROM vs WHERE i4 = ANY (NULL::int4[])');
 -- node decides every row, then on, so that the reader's check of = ANY
 -- looks its values up first
 SET vexec.enable_prefilter = off;
+-- Consecutive distinct keys, a partial last word, NULLs and int8 bounds.
+COPY (SELECT vexec_check('SELECT a FROM edge1025 WHERE a IN (1025,1018,1019,1020,1021,1022,1023,1024,1017)')) TO STDOUT;
+COPY (SELECT vexec_check('SELECT id, i4 IN (-3,-2,-1,0,1,2,3,NULL,-3),
+   i4 NOT IN (-3,-2,-1,0,1,2,3,3,0) FROM vs')) TO STDOUT;
+COPY (SELECT vexec_check('SELECT id FROM vs WHERE id%13=0 AND
+   i4 = ANY (ARRAY[-2,-1,0,1,2,3,4,5,6]::bigint[])')) TO STDOUT;
+COPY (SELECT vexec_check('SELECT count(*) FROM vs WHERE
+   i4 = ANY (ARRAY[4294967292,4294967293,4294967294,4294967295,4294967296,
+                   4294967297,4294967298,4294967299,4294967300])')) TO STDOUT;
 SELECT vexec_check('SELECT count(*) FROM vs WHERE i2 IN (1, 2, 3, 4, 5, 6, 7, 8, -100, 99)');
 SELECT vexec_check('SELECT count(*) FROM vs WHERE i4 IN (-500, -463, 1, 2, 3, 37, 74, 111, 148, NULL)');
 SELECT vexec_check('SELECT count(*) FROM vs WHERE i4 NOT IN (-500, -463, 1, 2, 3, 37, 74, 111, 148)');

@@ -14,9 +14,15 @@
  */
 #include "postgres.h"
 
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
+
+#include "port/pg_bitutils.h"
 #include "utils/memutils.h"
 
 #include "vexec.h"
+#include "batch/batch.h"
 #include "expr/inset.h"
 
 /* A set for at most maxkeys keys, empty, in mcxt. */
@@ -53,6 +59,49 @@ vexec_inset_create(MemoryContext mcxt, VexecInSetKind kind, int maxkeys)
 			break;
 	}
 	return s;
+}
+
+/*
+ * A bitmap with as many distinct keys as values in its span is exactly
+ * an inclusive range, even with duplicates or NULLs in the original array.
+ * Only read a full word of values when all 64 probes are live.
+ */
+void
+vexec_inset_range_i4(const int32 *values, int32 lo, int32 hi,
+					 const uint64 *active, uint64 *found, int nrows)
+{
+	for (int w = 0; w < VEXEC_WORDS(nrows); w++)
+	{
+		const int32 *v = values + 64 * w;
+		uint64		mask = active[w];
+		uint64		word = 0;
+
+#ifdef __SSE2__
+		if (mask == ~UINT64CONST(0))
+		{
+			__m128i		lower = _mm_set1_epi32(lo);
+			__m128i		upper = _mm_set1_epi32(hi);
+
+			for (int j = 0; j < 64; j += 4)
+			{
+				__m128i		x = _mm_loadu_si128((const __m128i *) (v + j));
+				__m128i		outside = _mm_or_si128(_mm_cmpgt_epi32(lower, x),
+												   _mm_cmpgt_epi32(x, upper));
+
+				word |= (uint64) _mm_movemask_ps(_mm_castsi128_ps(outside)) << j;
+			}
+			found[w] = ~word;
+			continue;
+		}
+#endif
+		for (; mask; mask &= mask - 1)
+		{
+			int			j = pg_rightmost_one_pos64(mask);
+
+			word |= (uint64) (v[j] >= lo && v[j] <= hi) << j;
+		}
+		found[w] = word;
+	}
 }
 
 static void
