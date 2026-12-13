@@ -126,6 +126,14 @@ The executor stops trying this shortcut if the first 32 attempts decide no
 pairs. EXPLAIN ANALYZE reports `Prepared Build Rows` or `Prepared Probe Rows`
 and counts both positive and negative decisions under `Prepared Predicate Tests`.
 
+When an inner join builds on eligible polygons and a line has several
+box candidates, the executor can fetch and decompress the line once for
+all their predicate checks. It keeps at most one such line per join,
+subject to the block's remaining preparation budget and a 1 MiB size
+limit. EXPLAIN ANALYZE reports `Detoasted Probe Rows` when this happens.
+See the [Thailand measurements](../../doc/benchmarks/2026-12-13-osm/README.md#reusing-toasted-lines)
+for the difference between a fresh load and an analyzed join.
+
 `SpatialBoxJoin` also supports inner joins, `EXISTS`, and `NOT EXISTS` with these
 PostGIS predicates on columns declaring the same positive SRID.
 

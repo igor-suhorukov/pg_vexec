@@ -165,3 +165,134 @@ python3 "$t" "$c" "$d" --cpu 7 --pairs 61 --queries loader:4 pairs
 python3 "$t" "$d" "$c" --cpu 4 --pairs 61 --queries loader:4 pairs
 psql -X -h "$d" -f ../2026-12-12-osm-refinement/verify.sql
 ```
+
+## Reusing toasted lines
+
+PostgreSQL resets its per-tuple memory after each pair. A single
+spatial probe could therefore fetch and expand the same compressed
+or externally stored way for every candidate polygon.
+[Counting repeated bytes](reuse.sql)
+on Thailand gives 1,597 LZ4-compressed ways with 3,265 matches and
+14,153,280 bytes of repeated uncompressed geometry in those matches
+alone. This is a measure of opportunity, excluding nonmatching candidates.
+
+For inner joins with type-selected build preparation, retain at most
+one expanded probe key when at least two boxes match. Charge its
+allocation against the remaining block budget before detoasting and
+cap the input at 1 MiB uncompressed. Only the predicate slot sees
+the copy. A suspended batch keeps its key and the next probe releases
+it. A block reset also drops the key. The regression test exercises
+100 external probes, inline probes, NULLs, multiple candidate batches,
+projection and PostGIS rechecks.
+
+On the original analyzed loader table, [before](probe_before.txt) and
+[after](probe_after.txt) had the same 29,459 candidates, 28,110 prepared
+decisions, 1,349 exact checks and 25,713 returned pairs. The latter
+cached 1,652 probes. Shared buffer accesses fell from 19,171 to 14,356.
+Comparing just this change against `f78c941`, the [29-pair run](reuse.csv)
+reduced join time from 27.971 to 25.199 ms and the assignment SELECT
+from 33.933 to 30.682 ms. The [31-pair reverse run](guard7rev.csv)
+saved 11.4% and 9.3% respectively. The fresh and 4 MB plans indexed
+the ways, so the new cache was inactive. They were 5.3% and 2.6%
+slower in the first comparison and 1.3% slower and 0.5% faster
+in the second. See the library swaps below.
+
+### Three spatial changes together
+
+The [regional run](regional.csv) used 27 pairs, the [Moscow run](full.csv)
+nine. These compare `d245fd3` with all three spatial changes.
+[Arrow](arrow7.csv) and the [Arrow repeat](arrow_repeat.csv) use the
+same result checks. All outputs matched native PostGIS.
+
+| Query | Before | After | Time saved |
+|---|---:|---:|---:|
+| Berlin H3 assignment | 38.251 | 4.743 | 87.6% |
+| Moscow H3 assignment | 907.903 | 874.366 | 3.7% |
+| Moscow H3 join | 510.549 | 470.234 | 7.9% |
+| Moscow literal filter | 229.148 | 205.746 | 10.2% |
+| Moscow graph | 187.655 | 183.455 | 2.2% |
+| Thailand H3 assignment | 32.744 | 29.492 | 9.9% |
+| Thailand H3 join | 27.243 | 24.146 | 11.4% |
+
+The [Thailand controls](thai.csv) and [reverse](thai_reverse.csv) kept
+the original array column. The fresh SELECT was 0.4% slower and 0.1%
+faster. At 4 MB assignment was 0.9% and 1.0% faster. A separate graph
+measurement gave 6.088 → 6.592 ms for Thailand and 0.364 → 0.379 ms for
+Berlin. After [swapping both extension libraries](swaps.csv) between
+two installations, the median of four candidate/baseline ratios was
+0.958 for the Thailand graph, 1.001 for Berlin, 1.007 for fresh
+Thailand assignment, 1.003 at 4 MB and 0.918 for analyzed assignment.
+Timing variation in the short graph and fresh queries exceeded those
+differences and the slower times did not consistently follow the library.
+
+### Advice for the import
+
+The real staging table is fresh. At 128 MB work_mem, random_page_cost
+1.1 and up to six parallel workers, the [COPY FREEZE trial](staging.csv)
+kept a parallel nested loop on both builds. The median wall time for
+the initial assignment CTAS, excluding COPY and rollback, was 170.845 →
+171.879 ms. Analyzing only the line column cost 21.942 ms and still
+left a nested loop, with 169.462 ms total. Test a transaction-local
+`enable_nestloop=off` around just this assignment statement and restore
+the previous value immediately afterwards. That gave a SpatialBoxJoin
+and 73.994 ms on the same build. Most of that gain was plan selection.
+[Holding the box plan fixed](load.txt) gave server times of 73.507 →
+70.580 ms and 76.876 → 74.574 ms with duplicate existing assignments.
+The tests compared the ordered arrays against native answers. The
+experiment changed no application SQL or server defaults.
+
+### Regression checks and reproduction
+
+All 50 core, 12 metamorphic and 14 pack tests passed. PostgreSQL's
+243 tests passed in each of installed, off and explain modes. In the
+[PostGIS 3.7.0 suite](release.csv) the builds gave identical outputs
+within every mode. Of 139 checks including two uninstall checks,
+auto had three expected-plan differences, force nine and off zero on
+each build. Replacing only the two vector scan node names gave exact
+agreement with off on all 137 captured outputs. Wall times varied with
+run order. For auto, medians in seconds were 7.598 → 7.777 and 7.600 →
+7.543 reversed. For force they were 7.413 → 7.651 and 8.438 → 7.907.
+These short runs check correctness and are insufficient for small
+suite-wide timing claims.
+
+The [382-query control](general7.csv) and [reverse](general7rev.csv)
+kept the same answers and plan names. Their median time ratios were
+1.0043 and 1.0000. I repeated sensitive cases after swapping the
+libraries. The [swap measurements](swaps.csv) put `lazy` and
+`scan_count` within 0.4% of baseline at the median. The short
+`series_mod4_n1` case still took 1–2 microseconds longer across all
+four 401-pair repeats, prompting a separate series experiment.
+
+The following commands use the variables above and the same private
+socket layout. For the [PostGIS runner](../2026-12-12-osm-refinement/postgis.py)
+use the earlier release setup with the servers on CPU 10 and the runner
+on CPU 11. Run two measured pairs in each enabled mode and one off,
+then three in each enabled mode with hosts reversed.
+
+```sh
+e=/work/s7
+psql -X -h "$d" -f reuse.sql
+psql -X -h "$e" -f reuse.sql
+python3 "$t" "$d" "$e" --cpu 5 --pairs 29 --queries pairs loader delta_loader fresh_loader loader:4
+python3 "$t" "$e" "$d" --cpu 4 --pairs 31 --queries pairs loader delta_loader fresh_loader loader:4
+python3 "$r" "$a" "$e" --cpu 5 --pairs 9 --cities moscow
+python3 "$r" "$a" "$e" --cpu 5 --pairs 27 --queries pairs assignment graph filter rect bbox
+python3 "$r" "$e" "$a" --cpu 6 --layout arrow --pairs 27 --queries pairs assignment graph filter
+python3 "$r" "$a" "$e" --cpu 4 --layout arrow --pairs 51 --cities thailand --queries graph filter
+python3 "$t" "$a" "$e" --cpu 5 --pairs 29 --queries pairs loader fresh_loader loader:4 delta_loader pt mids centres scratch bbox coord
+python3 "$t" "$e" "$a" --cpu 6 --pairs 29 --queries fresh_loader loader:4 pairs loader delta_loader
+python3 staging.py "$a" "$e"
+python3 ../2026-12-12-osm-spatial/load.py "$a" "$e" --pairs 13 --no-nestloop
+python3 "$g" "$a" "$e" --cpu 4 --pairs 23 --modes auto
+python3 "$g" "$e" "$a" --cpu 6 --pairs 23 --modes auto
+```
+
+For each swap trial start with two stopped servers x and y. Copy
+`vexec.so` and `vexec_postgis.so` together from build 0 (baseline)
+or 7 (three spatial changes) per the x and y columns. Restart both
+servers, run the indicated queries with x first and y second, then
+stop both before changing libraries. Trial 5 uses two baselines.
+Use the regional driver for graph, the Thailand driver for fresh and
+the general driver in auto mode for check and short. The general
+controls use fresh databases with vexec installed and 384 MB shared
+buffers. Discard runs where two timing drivers share a pinned CPU.

@@ -1,0 +1,6 @@
+0 ['Aggregate', 'Unique', 'Merge Append', 'Sort', 'SpatialBoxJoin', 'VecScan', 'Seq Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+1 ['Aggregate', 'Unique', 'Merge Append', 'Sort', 'SpatialBoxJoin', 'VecScan', 'Seq Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+seeded False ways 12710 pairs 13 work_mem_MB 128 median_ms 73.507 70.58 p10_p90 (73.19, 74.103) (69.824, 72.001)
+0 ['Aggregate', 'Unique', 'Merge Append', 'Sort', 'SpatialBoxJoin', 'VecScan', 'Seq Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+1 ['Aggregate', 'Unique', 'Merge Append', 'Sort', 'SpatialBoxJoin', 'VecScan', 'Seq Scan', 'Incremental Sort', 'Gather Merge', 'Sort', 'ProjectSet', 'VecScan']
+seeded True ways 12710 pairs 13 work_mem_MB 128 median_ms 76.876 74.574 p10_p90 (75.548, 79.154) (72.398, 77.378)

@@ -1,0 +1,37 @@
+SET
+ compression | ways  | matches | repeated_bytes
+-------------+-------+---------+----------------
+ lz4         |  1597 |    3265 |       14153280
+             | 11113 |   22448 |        8469392
+(2 rows)
+
+SET
+                                                         QUERY PLAN
+----------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (SpatialBoxJoin)  (cost=5731.53..645427.81 rows=107133 width=10) (actual rows=25713.00 loops=1)
+   Filter: st_intersects(linestring, bounds)
+   Build Blocks: 1
+   Box Candidates: 29459
+   Candidate Batches: 12719
+   Joined Tuples Formed: 25713
+   Spilled Rows: 0
+   Prepared Predicate Tests: 28110
+   Prepared Build Rows: 125
+   Prepared Bytes: 589000
+   Exact Predicate Tests: 1349
+   Buffers: shared hit=19171
+   ->  Seq Scan on preimport_ways_32767 wl  (cost=0.00..2524.10 rows=12710 width=1676) (actual rows=12710.00 loops=1)
+         Buffers: shared hit=2397
+   ->  Custom Scan (SpatialExtentFilter)  (cost=2555.88..5700.29 rows=807 width=1594) (actual rows=854.00 loops=1)
+         Extent Index: h3_3_bounds_bbox_complex_bounds_idx
+         Extent Index Searches: 1
+         Rows Outside Probe Extent: 0
+         Buffers: shared hit=6057
+         ->  Seq Scan on h3_3_bounds_complex h3b  (cost=0.00..10724.80 rows=41380 width=1594) (never executed)
+         ->  Seq Scan on preimport_ways_32767 wl  (cost=0.00..2524.10 rows=12710 width=1676) (actual rows=12710.00 loops=1)
+               Buffers: shared hit=2397
+ Planning:
+   Buffers: shared hit=103
+ Planning Time: 0.446 ms
+ Execution Time: 41.073 ms
+(26 rows)

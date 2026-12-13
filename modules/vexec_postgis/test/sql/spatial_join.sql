@@ -591,4 +591,32 @@ ANALYZE roads;
 SELECT tree,prepared,checks>0 AS rechecked,agrees
 FROM pg_temp.check_pairs('SELECT a.id AS aid,r.id AS rid FROM areas a
   JOIN roads r ON ST_Intersects(r.g,a.g)');
+-- Reuse each toasted line across two candidate batches. Alternate cached
+-- and inline probes, including boundary rechecks and rows with no hits.
+TRUNCATE areas,roads;
+ALTER TABLE roads ALTER COLUMN g SET STORAGE EXTERNAL;
+INSERT INTO areas SELECT i,ST_MakeEnvelope(0,0,8,8,4326)
+  FROM generate_series(1,70)i;
+INSERT INTO roads SELECT i,ST_SetSRID(
+  CASE i%5 WHEN 2 THEN ST_Segmentize('LINESTRING(1 2,7 2)'::geometry,0.01)
+           WHEN 1 THEN 'LINESTRING(1 3,2 3)'::geometry
+           WHEN 0 THEN ST_Segmentize('LINESTRING(-1 0,9 0)'::geometry,0.01)
+           WHEN 3 THEN 'LINESTRING(-4 0,-2 1)'::geometry
+           ELSE NULL END,4326) FROM generate_series(1,250)i;
+ANALYZE areas;
+ANALYZE roads;
+CREATE TEMP VIEW toasted_pairs AS SELECT a.id AS aid,r.id AS rid,ST_NPoints(r.g) AS n
+  FROM areas a JOIN roads r ON ST_Intersects(a.g,r.g);
+CREATE FUNCTION pg_temp.probe_reuse() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE toasted_pairs' INTO p;
+  p := jsonb_path_query_first(p,'$.** ? (@."Custom Plan Provider" == "SpatialBoxJoin")');
+  RETURN (p->>'Detoasted Probe Rows')::int=100 AND (p->>'Candidate Batches')::int=300;
+END $$;
+SELECT pg_temp.probe_reuse() AS once_per_probe;
+SELECT tree,prepared,checks>0 AS rechecked,agrees FROM pg_temp.check_pairs('TABLE toasted_pairs');
+SET vexec.batch_format=arrow;
+SELECT tree,prepared,agrees FROM pg_temp.check_pairs('TABLE toasted_pairs');
+RESET vexec.batch_format;
 RESET work_mem;

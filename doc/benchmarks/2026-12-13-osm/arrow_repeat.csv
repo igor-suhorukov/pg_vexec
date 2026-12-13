@@ -1,0 +1,3 @@
+before,after,cpu,pairs,layout,mode,city,query,rows,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,before_plan,after_plan,sha256
+/work/s0,/work/s7,4,51,arrow,auto,thailand,graph,6684,8.617,8.524,1.08,8.435,9.353,8.348,9.153,Sort VecBitmapHeapScan Bitmap Index Scan,Sort VecBitmapHeapScan Bitmap Index Scan,ee37109e7950fafea87116f87331dc7000fd2af37bafa5bea94595668076d9e6
+/work/s0,/work/s7,4,51,arrow,auto,thailand,filter,8988,10.819,10.702,1.08,10.717,10.914,10.639,10.793,Seq Scan,Seq Scan,9d5d4a3d18783b1a857904a5ee33ab2005d05a59208db447d4c9f834ba636112

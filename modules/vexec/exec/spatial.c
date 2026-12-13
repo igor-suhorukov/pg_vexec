@@ -5,6 +5,7 @@
 
 #include <math.h>
 
+#include "access/detoast.h"
 #include "access/genam.h"
 #include "access/stratnum.h"
 #include "access/table.h"
@@ -37,6 +38,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/selfuncs.h"
+#include "varatt.h"
 
 #include "vexec.h"
 #include "vexec_kernels.h"
@@ -114,6 +116,10 @@ typedef struct SpatialState
 	SpatialGrid grid;
 	uint64		grid_blocks;
 #endif
+	bool		cache_probe;
+	struct varlena *detoasted_probe;
+	Size		probe_charge;
+	uint64		cached_probes;
 } SpatialState;
 
 static VexecJoinBoxReader
@@ -945,6 +951,45 @@ prepare_probe_key(SpatialState *s)
 	}
 }
 
+/* Repeated checks against prepared build keys can fetch and decompress
+ * the same probe many times. Only replace the predicate slot's copy,
+ * leaving the projected value in the child slot untouched. */
+static pg_noinline void
+cache_probe_datum(SpatialState *s)
+{
+	int k = s->probe_key - 1;
+	Datum value = s->keys->tts_values[k];
+	struct varlena *v = (struct varlena *) DatumGetPointer(value);
+	MemoryContext old;
+	Size size;
+
+	/* A suspended walk keeps the same key. Only the first batch of a
+	 * new probe gets here, after the slot has been filled again. */
+	if (s->detoasted_probe)
+	{
+		s->prepare_budget += s->probe_charge;
+		pfree(s->detoasted_probe);
+		s->detoasted_probe = NULL;
+	}
+	if (s->nhits < 2 || s->keys->tts_isnull[k] ||
+		!(VARATT_IS_EXTERNAL_ONDISK(v) || VARATT_IS_COMPRESSED(v)))
+		return;
+	size = toast_raw_datum_size(value);
+	if (size > 1024 * 1024)
+		return;
+	/* Budget the AllocSet size class plus the same chunk overhead as
+	 * retained build keys. Large chunks may actually use less. */
+	s->probe_charge = pg_nextpower2_size_t(MAXALIGN(size)) + 16;
+	if (s->probe_charge > s->prepare_budget)
+		return;
+	s->prepare_budget -= s->probe_charge;
+	old = MemoryContextSwitchTo(s->tuples);
+	s->detoasted_probe = detoast_attr(v);
+	MemoryContextSwitchTo(old);
+	s->keys->tts_values[k] = PointerGetDatum(s->detoasted_probe);
+	s->cached_probes++;
+}
+
 /* Traverse left to right and suspend at a leaf when the candidate buffer
  * fills. Exact checks consume these positions only as the parent asks for
  * matches, including when LIMIT stops partway through the batch. */
@@ -1001,6 +1046,8 @@ done:
 	s->candidates += s->nhits;
 	if (s->prepare_probe && first_batch && s->nhits >= MIN_PROBE_HITS && s->undecided < MAX_UNDECIDED)
 		prepare_probe_key(s);
+	if (s->cache_probe && first_batch && (s->nhits > 1 || s->detoasted_probe))
+		cache_probe_datum(s);
 }
 
 /* Keep retained geometry and edge indexes for this build block only. */
@@ -1259,6 +1306,7 @@ next_partition:
 		s->spill = NULL;
 	}
 	MemoryContextReset(s->tuples);
+	s->detoasted_probe = NULL;
 	s->nrows = s->remaining = 0;
 	while (s->nrows < s->capacity && !s->build_done)
 	{
@@ -1432,6 +1480,8 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 				int32 typmod = TupleDescAttr(build, s->build_key - 1)->atttypmod;
 
 				s->prepare_build = pack->spatial_key(binding.decl, s->build_arg, typmod, s->probe_typmod);
+				s->cache_probe = s->prepare_build && s->jointype == JOIN_INNER &&
+					TupleDescAttr(desc, s->probe_key - 1)->attlen == -1;
 				if (!s->prepare_build)
 					s->prepare_probe = pack->spatial_key(binding.decl, 1 - s->build_arg, s->probe_typmod, typmod);
 				if (s->prepare_probe)
@@ -1723,6 +1773,8 @@ spatial_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyUInteger("Prepared Predicate Tests", NULL, s->prepared_tests, es);
 		if (s->prepared_probes)
 			ExplainPropertyUInteger("Prepared Probe Rows", NULL, s->prepared_probes, es);
+		if (s->cached_probes)
+			ExplainPropertyUInteger("Detoasted Probe Rows", NULL, s->cached_probes, es);
 		if (s->prepared_rows)
 		{
 			ExplainPropertyUInteger("Prepared Build Rows", NULL, s->prepared_rows, es);
