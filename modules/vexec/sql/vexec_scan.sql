@@ -581,6 +581,12 @@ COPY (SELECT vexec_check('SELECT extract(isoyear FROM t), date_part(''week'',t),
     extract(year FROM t), date_part(''month'',t), extract(day FROM t) FROM vday')) TO STDOUT;
 COPY (SELECT vexec_check('SELECT date_part(''dow'',t), extract(isodow FROM t) FROM vday')) TO STDOUT;
 COPY (SELECT vexec_check('SELECT extract(doy FROM t::date), date_part(''doy'',t) FROM vday')) TO STDOUT;
+-- Remainders on both sides of a minute, with fractional seconds.
+INSERT INTO vday VALUES (101, '1999-12-31 23:58:59.999999'), (102, '1999-12-31 23:59:00'),
+    (103, '1999-12-31 23:59:00.000001'), (104, '2000-01-01 01:02:03.456789');
+COPY (SELECT vexec_check('SELECT i, extract(hour FROM t), extract(minute FROM t),
+    extract(second FROM t), date_part(''milliseconds'',t), date_part(''microseconds'',t)
+    FROM vday')) TO STDOUT;
 DROP TABLE vday;
 -- The end of a 400-year cycle, leap and common centuries, BC and date limits.
 CREATE TEMP TABLE vcalendar (d date);

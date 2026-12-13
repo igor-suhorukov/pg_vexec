@@ -381,6 +381,18 @@ extract_date(VexecKernelCall *kc)
 	}
 }
 
+/*
+ * MIN_TIMESTAMP is midnight on Julian day zero. Count microseconds
+ * from there so the remainder is nonnegative even before 2000. The
+ * difference fits uint64 across the timestamp range, but not int64.
+ * Each enclosing unit divides a day for timestamps and UTC.
+ */
+static inline uint64
+clock_offset(Timestamp t, uint64 unit)
+{
+	return ((uint64) t - (uint64) MIN_TIMESTAMP) % unit;
+}
+
 static void
 extract_ts(VexecKernelCall *kc)
 {
@@ -431,64 +443,6 @@ extract_ts(VexecKernelCall *kc)
 			else
 				ir = t - epoch;
 		}
-		else if (f->val == DTK_MICROSEC || f->val == DTK_MILLISEC || f->val == DTK_SECOND ||
-				 f->val == DTK_MINUTE || f->val == DTK_HOUR)
-		{
-			/*
-			 * F10 (§3.31): a field within the day from the time of day, as
-			 * timestamp2tm() takes it -- the remainder modulo a day, taken
-			 * upward -- and dt2time() splits it; a timestamp whose day it
-			 * refuses, PostgreSQL's evaluator
-			 */
-			int64		tod = t % USECS_PER_DAY;
-			int64		day = t / USECS_PER_DAY;
-			int64		sec;
-			int64		us;
-
-			if (tod < 0)
-			{
-				tod += USECS_PER_DAY;
-				day -= 1;
-			}
-			day += POSTGRES_EPOCH_JDATE;
-			if (day < 0 || day > (int64) PG_INT32_MAX)
-			{
-				vexec_fail(kc, i);	/* "timestamp out of range" */
-				continue;
-			}
-			sec = tod % USECS_PER_MINUTE / USECS_PER_SEC;
-			us = tod % USECS_PER_SEC;
-			switch (f->val)
-			{
-				case DTK_HOUR:
-					ir = tod / USECS_PER_HOUR;
-					break;
-				case DTK_MINUTE:
-					ir = tod % USECS_PER_HOUR / USECS_PER_MINUTE;
-					break;
-				case DTK_MILLISEC:
-					if (as_float)
-					{
-						fr = sec * 1000.0 + us / 1000.0;
-						have_float = true;
-					}
-					else
-						ir = tod % USECS_PER_MINUTE;
-					break;
-				case DTK_SECOND:
-					if (as_float)
-					{
-						fr = sec + us / 1000000.0;
-						have_float = true;
-					}
-					else
-						ir = tod % USECS_PER_MINUTE;
-					break;
-				default:		/* DTK_MICROSEC */
-					ir = tod % USECS_PER_MINUTE;
-					break;
-			}
-		}
 		else
 		{
 			/* As in timestamp2tm(), reject negative Julian days. */
@@ -497,7 +451,33 @@ extract_ts(VexecKernelCall *kc)
 				vexec_fail(kc, i);	/* "timestamp out of range" */
 				continue;
 			}
-			ir = calendar_field(f->val, timestamp_day(t) + POSTGRES_EPOCH_JDATE);
+			switch (f->val)
+			{
+				case DTK_HOUR:
+					ir = clock_offset(t, USECS_PER_DAY) / USECS_PER_HOUR;
+					break;
+				case DTK_MINUTE:
+					ir = clock_offset(t, USECS_PER_HOUR) / USECS_PER_MINUTE;
+					break;
+				case DTK_MICROSEC:
+				case DTK_MILLISEC:
+				case DTK_SECOND:
+					ir = clock_offset(t, USECS_PER_MINUTE);
+					if (as_float && f->val != DTK_MICROSEC)
+					{
+						/* Preserve timestamp_part_common's FP rounding. */
+						int64		sec = ir / USECS_PER_SEC;
+						int64		us = ir % USECS_PER_SEC;
+
+						fr = f->val == DTK_SECOND ? sec + us / 1000000.0 :
+							sec * 1000.0 + us / 1000.0;
+						have_float = true;
+					}
+					break;
+				default:
+					ir = calendar_field(f->val, timestamp_day(t) + POSTGRES_EPOCH_JDATE);
+					break;
+			}
 		}
 		if (as_float)
 			((float8 *) kc->result->values)[i] = have_float ? fr : (float8) ir;
