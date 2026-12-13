@@ -1,0 +1,4 @@
+city,query,pairs,plan,baseline1_ms,build1_ms,baseline2_ms,build2_ms,baseline3_ms,build3_ms,baseline4_ms,build4_ms,median_ratio
+,fresh_loader,29,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan VecScan ProjectSet VecScan,56.56,56.44,59.713,61.536,60.447,60.303,59.047,58.831,0.99775
+,loader:4,29,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet VecScan,65.165,65.718,67.189,67.629,68.413,69.009,68.01,67.587,1.00752
+,loader,29,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan ProjectSet VecScan,40.867,38.343,46.295,43.486,44.78,41.852,47.723,45.5,0.93878

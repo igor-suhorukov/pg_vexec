@@ -1,0 +1,53 @@
+case,round,rows,stats_wall_ms,planning_ms,execution_ms,total_wall_ms,plan
+before,0,12710,0,0.197,180.789,181.277,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,0,12710,0,0.198,181.069,181.7,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+no_loop,0,12710,0,0.179,75.596,76.205,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+line_stats,0,12710,22.076,0.336,150.43,173.213,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan
+line_stats,1,12710,26.973,0.347,149.267,177.191,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan
+no_loop,1,12710,0,0.19,76.401,77.027,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,1,12710,0,0.188,183.17,183.942,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+before,1,12710,0,0.208,183.405,184.174,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+before,2,12710,0,0.191,181.48,181.967,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,2,12710,0,0.214,182.049,182.713,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+no_loop,2,12710,0,0.188,76.404,77.021,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+line_stats,2,12710,26.632,0.355,150.221,177.793,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan
+line_stats,3,12710,23.355,0.495,148.716,173.2,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan
+no_loop,3,12710,0,0.23,78.34,79.025,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,3,12710,0,0.185,180.685,181.323,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+before,3,12710,0,0.372,185.689,186.604,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+before,4,12710,0,0.192,182.58,183.069,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,4,12710,0,0.207,184.06,184.697,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+no_loop,4,12710,0,0.181,77.715,78.348,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+line_stats,4,12710,27.352,0.345,149.657,177.982,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan
+line_stats,5,12710,36.373,0.57,153.451,190.92,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan
+no_loop,5,12710,0,0.194,78.324,79.045,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,5,12710,0,0.234,182.79,183.439,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+before,5,12710,0,0.199,186.339,187.183,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+before,6,12710,0,0.265,185.255,185.891,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,6,12710,0,0.204,183.27,184.266,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+no_loop,6,12710,0,0.337,81.93,82.878,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+line_stats,6,12710,30.787,0.384,155.881,187.499,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan
+line_stats,7,12710,26.623,0.333,152.124,179.431,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan
+no_loop,7,12710,0,0.182,74.618,75.284,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,7,12710,0,0.201,176.26,176.844,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+before,7,12710,0,0.205,184.112,184.719,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+before,8,12710,0,0.19,173.493,173.927,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,8,12710,0,0.201,186.727,187.436,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+no_loop,8,12710,0,0.226,77.055,77.735,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+line_stats,8,12710,21.41,0.351,154.362,176.628,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan
+line_stats,9,12710,26.831,0.349,156.421,184.15,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan
+no_loop,9,12710,0,0.28,93.545,94.316,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,9,12710,0,0.205,183.404,184.03,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+before,9,12710,0,0.22,182.965,183.538,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+before,10,12710,0,0.185,179.655,180.094,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,10,12710,0,0.376,182.79,183.718,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+no_loop,10,12710,0,0.276,81.382,82.215,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+line_stats,10,12710,32.589,0.376,150.356,183.746,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan
+line_stats,11,12710,22.684,0.332,150.666,174.092,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan
+no_loop,11,12710,0,0.23,78.664,79.355,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,11,12710,0,0.24,178.152,179.088,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+before,11,12710,0,0.25,178.775,179.562,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+before,12,12710,0,0.197,183.908,184.406,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+after,12,12710,0,0.539,187.93,189.314,Aggregate Unique Merge Append Gather Merge Sort Nested Loop VecScan Index Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+no_loop,12,12710,0,0.191,78.194,78.828,Aggregate Unique Merge Append Sort SpatialBoxJoin VecScan Seq Scan Incremental Sort Gather Merge Sort ProjectSet VecScan
+line_stats,12,12710,29.747,0.339,152.679,183.239,Aggregate Unique Merge Append Gather Merge Sort Nested Loop Seq Scan Index Scan Incremental Sort Gather Merge Sort ProjectSet Seq Scan

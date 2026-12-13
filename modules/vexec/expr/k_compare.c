@@ -158,12 +158,59 @@ pack_bytes64(const uint8 *t)
 		default: CMP_WORDS(F##_GE, XV, YV); break; \
 	}
 
+#define CMP_CONST(F, CT, A, Y) CMP_SWITCH(F, (CT) (A)[base + j], Y)
+
+#ifdef __SSE2__
+/*
+ * A signed int4 comparison already produces 0 or -1 in every SSE2 lane.
+ * Signed saturation preserves both values through both narrowing steps.
+ * Pack straight into one 16-bit mask without a temporary byte array.
+ */
+static inline __m128i
+compare_i4(const int32 *a, __m128i b, int op)
+{
+	__m128i		x = _mm_loadu_si128((const __m128i *) a);
+
+	if (op == OP_EQ || op == OP_NE)
+		return _mm_cmpeq_epi32(x, b);
+	if (op == OP_GT || op == OP_LE)
+		return _mm_cmpgt_epi32(x, b);
+	return _mm_cmpgt_epi32(b, x);
+}
+
+static inline void
+compare_i4_const(const int32 *a, int32 value, uint64 *out, int nfull, int op)
+{
+	__m128i		b = _mm_set1_epi32(value);
+	uint64		invert = (op == OP_NE || op == OP_LE || op == OP_GE) ? ~UINT64CONST(0) : 0;
+
+	for (int w = 0; w < nfull; w++)
+	{
+		uint64		word = 0;
+
+		for (int k = 0; k < 64; k += 16)
+		{
+			const int32 *p = a + w * 64 + k;
+			__m128i		lo = _mm_packs_epi32(compare_i4(p, b, op), compare_i4(p + 4, b, op));
+			__m128i		hi = _mm_packs_epi32(compare_i4(p + 8, b, op), compare_i4(p + 12, b, op));
+
+			word |= (uint64) _mm_movemask_epi8(_mm_packs_epi16(lo, hi)) << k;
+		}
+		out[w] = word ^ invert;
+	}
+}
+
+#define I4_CONST(F, CT, A, Y) compare_i4_const(A, Y, out, nfull, op)
+#else
+#define I4_CONST CMP_CONST
+#endif
+
 /*
  * One loop per pair of C types and operator, computing every row of the
  * batch 64 at a time into the result's bits; a constant side read once.
  * The last word, part of one, row by row.
  */
-#define DEFINE_CMP(NAME, LT, RT, CT, CMP, F) \
+#define DEFINE_CMP_RIGHT(NAME, LT, RT, CT, CMP, F, RIGHT) \
 static void \
 NAME(VexecKernelCall *kc) \
 { \
@@ -198,7 +245,7 @@ NAME(VexecKernelCall *kc) \
 	{ \
 		const CT	y = (CT) b[0]; \
 		\
-		CMP_SWITCH(F, (CT) a[base + j], y); \
+		RIGHT(F, CT, a, y); \
 	} \
 	else \
 	{ \
@@ -222,6 +269,9 @@ NAME(VexecKernelCall *kc) \
 	} \
 }
 
+#define DEFINE_CMP(NAME, LT, RT, CT, CMP, F) \
+	DEFINE_CMP_RIGHT(NAME, LT, RT, CT, CMP, F, CMP_CONST)
+
 /*
  * The integers compared in the narrower common width where both fit it, the
  * comparison the same: a wider lane fits fewer to an instruction
@@ -230,7 +280,7 @@ DEFINE_CMP(cmp_i2_i2, int16, int16, int16, INT_CMP, I)
 DEFINE_CMP(cmp_i2_i4, int16, int32, int32, INT_CMP, I)
 DEFINE_CMP(cmp_i2_i8, int16, int64, int64, INT_CMP, I)
 DEFINE_CMP(cmp_i4_i2, int32, int16, int32, INT_CMP, I)
-DEFINE_CMP(cmp_i4_i4, int32, int32, int32, INT_CMP, I)
+DEFINE_CMP_RIGHT(cmp_i4_i4, int32, int32, int32, INT_CMP, I, I4_CONST)
 DEFINE_CMP(cmp_i4_i8, int32, int64, int64, INT_CMP, I)
 DEFINE_CMP(cmp_i8_i2, int64, int16, int64, INT_CMP, I)
 DEFINE_CMP(cmp_i8_i4, int64, int32, int64, INT_CMP, I)

@@ -1,0 +1,12 @@
+before,after,cpu,pairs,query,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,before_plan,after_plan
+/work/s0,/work/sd,5,27,pairs,30.474,28.964,4.96,28.416,43.418,25.559,35.697,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan,SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan
+/work/s0,/work/sd,5,27,loader,35.235,32.304,8.32,34.173,41.181,31.448,36.44,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan SpatialExtentFilter Seq Scan Seq Scan ProjectSet VecScan
+/work/s0,/work/sd,5,27,fresh_loader,55.628,57.436,-3.25,49.835,59.921,51.03,61.654,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan VecScan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan VecScan ProjectSet VecScan
+/work/s0,/work/sd,5,27,loader:4,55.733,59.557,-6.86,51.401,62.37,53.497,65.503,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet VecScan
+/work/s0,/work/sd,5,27,delta_loader,79.848,80.613,-0.96,67.991,85.059,77.987,83.173,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet VecScan,Aggregate Unique Sort Append SpatialBoxJoin Seq Scan Seq Scan ProjectSet VecScan
+/work/s0,/work/sd,5,27,pt,7.571,7.481,1.19,7.276,7.742,7.314,7.83,Aggregate SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan,Aggregate SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan
+/work/s0,/work/sd,5,27,mids,7.014,7.063,-0.7,6.883,7.406,6.884,7.533,Aggregate SpatialBoxJoin VecScan Seq Scan,Aggregate SpatialBoxJoin VecScan Seq Scan
+/work/s0,/work/sd,5,27,centres,7.522,6.676,11.25,6.245,9.951,5.738,10.057,SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan,SpatialBoxJoin VecScan SpatialExtentFilter Seq Scan VecScan
+/work/s0,/work/sd,5,27,scratch,31.051,30.957,0.3,30.196,31.314,30.221,31.2,Aggregate SpatialBoxJoin VecScan Seq Scan,Aggregate SpatialBoxJoin VecScan Seq Scan
+/work/s0,/work/sd,5,27,bbox,2.489,2.514,-1.0,2.236,6.166,2.175,3.858,Aggregate Seq Scan,Aggregate Seq Scan
+/work/s0,/work/sd,5,27,coord,1.458,1.453,0.34,1.442,1.712,1.427,1.497,VecAgg VecScan,VecAgg VecScan

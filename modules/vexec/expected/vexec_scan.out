@@ -218,6 +218,26 @@ SELECT vexec_check('SELECT id, i2 > 0, b AND i2 > 0, b OR i2 > 0 FROM vs WHERE i
  (1,,,) | (2,f,f,f) | (3,f,f,f) | (64,,,)
 (1 row)
 
+-- Signed four-byte comparisons pack 16 lanes at a time. Check row
+-- identity, nullable inputs, dates, endpoints and the partial final word.
+DO $$
+DECLARE q text; fmt text; ref text;
+BEGIN
+  SET LOCAL vexec.batch_rows=1024;
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT id,i4=0,i4<>0,i4<0,i4<=0,i4>0,i4>=0 FROM vs',
+    'SELECT id,d<date ''2002-06-01'',d>=date ''2002-06-01'' FROM vs',
+    'SELECT a,a=1025,a<>1025,a<1025,a<=1025,a>1025,a>=1025 FROM edge1025',
+    'SELECT id,i4<''-2147483648''::int4,i4<=2147483647,i4>2147483647 FROM vs']
+  LOOP
+    ref := vexec_run(q,'off','postgres');
+    FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+      IF ref LIKE 'ERROR %' OR vexec_run(q,'force',fmt) IS DISTINCT FROM ref THEN
+        RAISE EXCEPTION 'four-byte comparison mismatch in % for %',fmt,q;
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;
 -- NULL tests on a nullable expression, constants and both sides of a
 -- word boundary. A failing child still goes through ordered replay.
 DO $$

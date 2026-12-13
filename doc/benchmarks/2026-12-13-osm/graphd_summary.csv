@@ -1,0 +1,9 @@
+city,query,pairs,plan,baseline1_ms,build1_ms,baseline2_ms,build2_ms,baseline3_ms,build3_ms,baseline4_ms,build4_ms,median_ratio
+berlin,graph,61,Sort Bitmap Heap Scan Bitmap Index Scan,0.364,0.385,0.419,0.392,0.418,0.408,0.412,0.422,1.00017
+berlin,filter,61,Seq Scan,1.585,1.576,1.698,1.694,1.657,1.658,1.728,1.729,0.99911
+berlin,rect,61,Seq Scan,1.363,1.352,1.477,1.467,1.466,1.474,1.494,1.495,0.99695
+berlin,bbox,61,Seq Scan,0.43,0.429,0.46,0.461,0.47,0.48,0.466,0.466,1.00109
+thailand,graph,61,Sort VecBitmapHeapScan Bitmap Index Scan,7.864,8.048,7.645,6.901,8.382,8.355,7.296,7.827,1.01009
+thailand,filter,61,VecScan,10.412,10.044,8.937,8.634,9.382,9.187,9.85,9.657,0.97266
+thailand,rect,61,VecScan,9.044,9.033,9.091,9.072,9.13,8.942,9.239,9.318,0.99835
+thailand,bbox,61,Seq Scan,2.451,2.381,2.285,2.354,2.041,2.062,2.366,2.439,1.02024

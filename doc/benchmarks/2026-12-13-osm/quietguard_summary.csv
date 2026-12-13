@@ -1,0 +1,4 @@
+city,query,pairs,plan,baseline1_ms,build1_ms,baseline2_ms,build2_ms,baseline3_ms,build3_ms,baseline4_ms,build4_ms,baseline5_ms,build5_ms,median_ratio
+thailand,graph,151,Sort VecBitmapHeapScan Bitmap Index Scan,5.898,5.871,6.368,6.065,5.963,5.769,6.206,6.196,5.897,6.041,0.98144
+thailand,filter,151,VecScan,7.461,7.178,7.782,7.535,7.374,7.165,7.763,7.514,7.438,7.402,0.96809
+thailand,bbox,151,Seq Scan,1.95,1.922,2.038,2.076,1.925,1.951,2.051,2.018,1.944,1.919,0.99957

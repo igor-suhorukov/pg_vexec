@@ -1,0 +1,6 @@
+city,query,pairs,plan,baseline1_ms,build1_ms,baseline2_ms,build2_ms,baseline3_ms,build3_ms,baseline4_ms,build4_ms,baseline5_ms,build5_ms,median_ratio
+,i4_sparse,401,VecAgg VecScan,0.758,0.737,0.758,0.741,0.774,0.758,0.796,0.765,0.76,0.754,0.97493
+,i2_sparse,401,VecAgg VecScan,0.748,0.73,0.753,0.734,0.765,0.751,0.783,0.759,0.749,0.745,0.97535
+,f4_sparse,401,VecAgg VecScan,0.757,0.731,0.749,0.727,0.764,0.742,0.779,0.745,0.738,0.736,0.96814
+,f8_sparse,401,VecAgg VecScan,0.735,0.704,0.732,0.706,0.749,0.72,0.765,0.729,0.736,0.737,0.95955
+,series_mod4_n1,401,VecAgg VecSeries,0.097,0.078,0.098,0.079,0.101,0.082,0.098,0.08,0.099,0.1,0.809

@@ -5,6 +5,45 @@ Baseline `d245fd3`, PostgreSQL `origin/REL_19_STABLE` at
 GEOS 3.13.1, GCC 14.2, AMD Ryzen 9 9955HX3D. All times are median
 server execution milliseconds. Lower is better.
 
+## Results with all five changes
+
+The H3 assignment SELECT includes the spatial join, UNION to remove
+duplicates and ordered arrays. All results matched native PostGIS.
+Berlin is the metro extract. Moscow uses the full city file. Thailand
+is partition 32767, the set of long ways that actually goes through
+the special assignment stage. The other two regions exercise the same
+SQL on every line in their respective extracts.
+
+| Analyzed input | Ways | H3 join, ms | Assignment, ms | Assignment time saved |
+|---|---:|---:|---:|---:|
+| Berlin metro | 5,292 | 36.293 → 2.767 | 39.169 → 4.112 | 89.5% |
+| Moscow city | 1,234,938 | 562.655 → 531.556 | 982.063 → 925.934 | 5.7% |
+| Thailand 32767 | 12,710 | 27.160 → 24.271 | 32.629 → 29.442 | 9.8% |
+
+The [41-pair repeat](quietd.csv) ran alone on CPU 4, with the new
+build first. The [full Moscow comparison](fulld.csv) used nine pairs
+on CPU 5. The original [27-pair regional run](regionald.csv) on
+CPU 5 also saved 90.0% in Berlin and 7.4% in Thailand. Other tests ran
+concurrently on different CPUs in that run and during the Moscow run.
+The original [typed Thailand table](quiet_thaid.csv), with its array
+column, took 34.206 → 31.204 ms. The [earlier comparison](thaid.csv)
+gave 35.235 → 32.304 ms.
+
+For the actual fresh import, the [final COPY FREEZE trial](stagingd.csv)
+took 183.538 → 183.718 ms with the default parallel nested loop. The
+extension changes alone gave no measurable improvement there.
+With just the line column analyzed, CTAS plus ANALYZE took 177.982 ms.
+On the final build, locally discouraging nested loops for this
+assignment gave a box join and 78.828 ms. These are median wall times
+over 13 rounds, excluding COPY and rollback. See [import advice](#advice-for-the-import)
+for the settings and an independent run. The application and server
+defaults were left unchanged.
+
+Moscow's routing query took 203.846 → 195.700 ms and its literal
+filter took 244.834 → 227.765 ms. For the smaller graph queries the
+differences depended on the server and trial. See the
+[final checks](#final-checks) before interpreting individual timings.
+
 ## Indexed build for a local batch of lines
 
 One GiST search can make the 41,380-row global polygon table the
@@ -349,3 +388,98 @@ on x/y, then build/baseline twice, then baseline/build. Set CPU to
 auto mode or 401 pairs for the five named sparse controls. The fifth
 sparse trial uses two baseline libraries on CPU 3. Each pair of time
 columns is reordered to show the baseline first. Ratios exclude trial 5.
+
+## Packing signed integer comparisons
+
+The slow control was `min(a) FILTER (WHERE k<7), max(a) FILTER (WHERE
+k>30)` on 150,000 rows. Both filters compare a signed four-byte
+column with a constant. The GCC 14.2 assembly showed a sequence of
+unpacks to narrow the comparison lanes, stores to a 64-byte array
+and a second loop reading it back into a bit mask. A [16-byte
+array experiment](cmpc.csv) saved just 0.8% for `i4_sparse`.
+
+The SSE2 implementation takes advantage of comparisons already
+returning all zeros or all ones. Both signed saturation steps preserve
+these values. A movemask gives 16 bits, and one XOR per 64-bit word
+handles the complemented operators. This applies to signed four-byte
+values with a right constant, including dates in a common epoch.
+The scalar tail, mixed widths, two columns, two constants and other
+platforms use their previous paths.
+
+Compared with `4dda77f` in [81 pairs](cmpd.csv), filtered int4 min/max
+took 0.738 → 0.695 ms and two aggregates filtered by the sign of
+a hash took 0.569 → 0.524 ms. [Reversing the builds](cmpdb.csv)
+on CPU 6 gave 0.793 → 0.758 ms and 0.630 → 0.596 ms respectively.
+The [reverse baseline trial](cmpdrev.csv) used `d245fd3` as control.
+
+### Final checks
+
+All 50 core tests and 12 metamorphic cases passed with SSE2 and again
+with just k_compare.o rebuilt using `COPT="-Werror -U__SSE2__"` to
+exercise the portable implementation. The new scan checks compare
+all six operators with native PostgreSQL in both layouts, including
+NULLs, signed endpoints, dates and a partial final word. The pack
+passed 14 tests, and the 49,152-line differential check matched in
+both layouts. The three PostgreSQL runs each passed all 243 tests.
+The final [PostGIS suite](released.csv) repeated one measured pair
+per mode plus warmup. All captured output hashes match both the
+baseline and the previous run, including the existing 3 auto and
+9 force plan-name differences. Off had zero differences.
+
+For each of the [382 general queries](swapd_summary.csv) I took the
+median of the four library swap ratios described above. The median
+across queries was 1.0005 and the geometric mean was 0.9830. Fifty
+queries took at least 2% less time in all four trials. None took
+over 2% more time in all four. In [401-pair repeats](sparsed_summary.csv)
+`i4_sparse` saved 2.5% and `series_mod4_n1` saved 19.1%. I reran
+[every query with a median ratio above 1.02](repeatd_summary.csv)
+for 131 pairs per swap. All were within 0.8% of baseline at the
+median except the native index lookup, which took 2–3 microseconds
+including on identical builds.
+
+The first fresh and 4 MB Thailand SELECTs were 3.3% and 6.9% slower.
+The 41-pair repeat put them within 0.7%. Over [four swaps](freshd_summary.csv)
+they moved by −0.2% and +0.8%, respectively. In the [regional
+swaps](graphd_summary.csv) Berlin graph moved by +0.02% and Thailand
+graph by +1.0%, with individual changes in both directions. The
+[Arrow comparison](arrowd.csv) showed a 16% slower Thailand graph
+run. [Repeating with swaps](arrowguard_summary.csv) gave −0.8% for
+that query and less than 1% movement for the other three controls.
+
+The isolated regional repeat also had a slower Thailand graph
+(6.072 → 6.399 ms). I reran the Thailand graph, literal and box
+filters for [151 pairs per swap](quietguard_summary.csv) without other
+benchmarks running. The median changes were −1.9%, −3.2% and −0.04%.
+The graph varied by 2.4% even with the same libraries on both servers.
+These timings bound what could be distinguished on this machine.
+
+### Running the final comparison
+
+Use the variables and setup under [reproduction](#reproduction).
+Here `s` is the series change, `z` the final build and `a` the
+original baseline. The discarded comparison trial used the same
+commands with the 16-byte implementation in place of `z`.
+
+```sh
+z=/work/sd
+q='i4_sparse i2_sparse f4_sparse f8_sparse i4_random i4_filter16 i4_filter48 i4_range lazy scan_count series_mod4_n1'
+python3 "$g" "$s" "$z" --cpu 5 --pairs 81 --modes auto --queries $q
+python3 "$g" "$z" "$s" --cpu 6 --pairs 81 --modes auto --queries $q
+python3 "$g" "$z" "$a" --cpu 6 --pairs 81 --modes auto --queries $q
+python3 "$r" "$a" "$z" --cpu 5 --pairs 9 --cities moscow
+python3 "$r" "$a" "$z" --cpu 5 --pairs 27 --queries pairs assignment graph filter rect bbox
+python3 "$r" "$z" "$a" --cpu 6 --layout arrow --pairs 23 --queries pairs assignment graph filter
+python3 "$t" "$a" "$z" --cpu 5 --pairs 27 --queries pairs loader fresh_loader loader:4 delta_loader pt mids centres scratch bbox coord
+python3 staging.py "$a" "$z"
+python3 "$r" "$z" "$a" --cpu 4 --pairs 41 --cities berlin thailand --queries graph filter pairs assignment
+python3 "$t" "$z" "$a" --cpu 4 --pairs 41 --queries fresh_loader loader:4 loader
+```
+
+Use the same four library swaps as in the [series experiment](#integer-series).
+Read the query names from each summary CSV and pass them after
+`--queries`. General trials use CPUs 3, 2, 3, 2. Regional and loader
+trials use 4, 6, 4, 6. Where a fifth column pair is present, use
+baseline on both servers and the first CPU. Pass the CSV pair count
+to the driver, with auto mode and the PostgreSQL layout except for
+`arrowguard` which uses Arrow. Use the regional driver's `--cities`
+with the named regions in the CSV. The loader driver takes no city.

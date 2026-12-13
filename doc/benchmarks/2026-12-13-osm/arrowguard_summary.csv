@@ -1,0 +1,5 @@
+city,query,pairs,plan,baseline1_ms,build1_ms,baseline2_ms,build2_ms,baseline3_ms,build3_ms,baseline4_ms,build4_ms,median_ratio
+thailand,graph,61,Sort VecBitmapHeapScan Bitmap Index Scan,11.945,11.817,10.716,10.59,10.143,10.098,9.291,9.281,0.99242
+thailand,filter,61,Seq Scan,14.411,14.208,11.967,11.936,12.188,11.987,11.513,11.494,0.99166
+moscow_sample,graph,61,Sort Seq Scan,11.245,10.979,8.874,8.887,8.543,8.657,8.868,8.848,0.9996
+moscow_sample,filter,61,Seq Scan,12.411,12.418,11.336,11.41,10.608,10.599,11.1,11.052,0.99986

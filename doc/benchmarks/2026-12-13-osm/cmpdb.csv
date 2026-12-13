@@ -1,0 +1,12 @@
+before,after,cpu,layout,mode,query,rows,pairs,plan,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,payload
+/work/sd,/work/sb,6,postgres,auto,i4_sparse,150000,81,VecAgg VecScan,0.758,0.793,-4.6,0.745,0.768,0.784,0.806,ascii
+/work/sd,/work/sb,6,postgres,auto,i2_sparse,150000,81,VecAgg VecScan,0.797,0.82,-2.9,0.751,0.883,0.793,0.928,ascii
+/work/sd,/work/sb,6,postgres,auto,f4_sparse,150000,81,VecAgg VecScan,0.808,0.84,-4.0,0.765,0.882,0.802,0.91,ascii
+/work/sd,/work/sb,6,postgres,auto,f8_sparse,150000,81,VecAgg VecScan,0.733,0.767,-4.6,0.719,0.745,0.754,0.779,ascii
+/work/sd,/work/sb,6,postgres,auto,i4_random,150000,81,VecAgg VecScan,0.596,0.63,-5.7,0.576,0.636,0.613,0.668,ascii
+/work/sd,/work/sb,6,postgres,auto,i4_filter16,150000,81,VecAgg VecScan,0.724,0.752,-3.9,0.693,0.749,0.724,0.784,ascii
+/work/sd,/work/sb,6,postgres,auto,i4_filter48,150000,81,VecAgg VecScan,0.752,0.785,-4.4,0.735,0.803,0.772,0.833,ascii
+/work/sd,/work/sb,6,postgres,auto,i4_range,150000,81,VecAgg VecScan,0.572,0.577,-0.9,0.56,0.603,0.564,0.607,ascii
+/work/sd,/work/sb,6,postgres,auto,lazy,150000,81,VecAgg Seq Scan,8.175,8.543,-4.5,7.642,9.378,7.703,11.546,ascii
+/work/sd,/work/sb,6,postgres,auto,scan_count,150000,81,VecAgg VecScan,0.158,0.16,-1.3,0.153,0.16,0.155,0.163,ascii
+/work/sd,/work/sb,6,postgres,auto,series_mod4_n1,150000,81,VecAgg VecSeries,0.08,0.081,-1.2,0.077,0.086,0.077,0.084,ascii
