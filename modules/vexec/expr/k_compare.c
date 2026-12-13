@@ -101,12 +101,36 @@ typedef struct CmpInfo
 #define I_LE(a, b)	((a) <= (b))
 #define I_GT(a, b)	((a) > (b))
 #define I_GE(a, b)	((a) >= (b))
-#define F_EQ(a, b)	float8_eq(a, b)
-#define F_NE(a, b)	float8_ne(a, b)
-#define F_LT(a, b)	float8_lt(a, b)
-#define F_LE(a, b)	float8_le(a, b)
-#define F_GT(a, b)	float8_gt(a, b)
-#define F_GE(a, b)	float8_ge(a, b)
+
+/*
+ * Compute the NaN cases alongside the ordered comparisons so the compiler
+ * can vectorize a whole word and hoist a constant's NaN test. PostgreSQL
+ * orders NaNs above all other values and treats two NaNs as equal.
+ */
+static inline bool
+cmp_float_eq(float8 a, float8 b)
+{
+	bool		left_nan = isnan(a);
+	bool		right_nan = isnan(b);
+
+	return (a == b) | (left_nan & right_nan);
+}
+
+static inline bool
+cmp_float_lt(float8 a, float8 b)
+{
+	bool		left_nan = isnan(a);
+	bool		right_nan = isnan(b);
+
+	return (a < b) | (!left_nan & right_nan);
+}
+
+#define F_EQ(a, b)	cmp_float_eq(a, b)
+#define F_NE(a, b)	(!cmp_float_eq(a, b))
+#define F_LT(a, b)	cmp_float_lt(a, b)
+#define F_LE(a, b)	(!cmp_float_lt(b, a))
+#define F_GT(a, b)	cmp_float_lt(b, a)
+#define F_GE(a, b)	(!cmp_float_lt(a, b))
 
 /*
  * X7 (§3.18): a word's 64 rows compared into a byte each, 0 or all ones --

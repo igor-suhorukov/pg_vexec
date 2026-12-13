@@ -343,6 +343,36 @@ SELECT vexec_check(format('SELECT x, y FROM vfl WHERE y = ANY (%L::float4[])',
 SELECT vexec_check(format('SELECT x, y FROM vfl WHERE x <> ALL (%L::float8[])',
 	'{NaN,0,Infinity,' || (SELECT string_agg(g::text, ',') FROM generate_series(2, 70) g) || '}'));
 
+-- Cover complete comparison words and a partial batch. Include a double
+-- between two adjacent real values to detect accidental narrowing.
+CREATE TEMP TABLE float_pairs AS
+SELECT i, a[i%9+1] x, a[(i/9)%9+1]::real y
+FROM generate_series(1,2051) i,
+     (SELECT ARRAY['-Infinity'::float8,-1,'-0',0,1,1.00000001,'Infinity','NaN',NULL]::float8[] a) s;
+DO $$
+DECLARE q text; fmt text; ref text;
+BEGIN
+  SET LOCAL vexec.batch_rows=1024;
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT i,x=y,x<>y,x<y,x<=y,x>y,x>=y FROM float_pairs',
+    'SELECT i,y=x,y<>x,y<x,y<=x,y>x,y>=x FROM float_pairs',
+    'SELECT i,y=1.00000001::float8,y<1.00000001::float8,y>=1.00000001::float8,
+            x>0::real,x<=0::real,x<>0::real FROM float_pairs',
+    'SELECT i,x=''NaN''::float8,x<>''NaN''::float8,x<''NaN''::float8,
+            x<=''NaN''::float8,x>''NaN''::float8,x>=''NaN''::float8 FROM float_pairs',
+    'SELECT i,''NaN''::real=y,''NaN''::real<>y,''NaN''::real<y,
+            ''NaN''::real<=y,''NaN''::real>y,''NaN''::real>=y FROM float_pairs']
+  LOOP
+    ref := vexec_run(q,'off','postgres');
+    FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+      IF ref LIKE 'ERROR %' OR vexec_run(q,'force',fmt) IS DISTINCT FROM ref THEN
+        RAISE EXCEPTION 'float comparison mismatch in % for %',fmt,q;
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+DROP TABLE float_pairs;
+
 -- collations: bytes, varstr_cmp, and a nondeterministic one left to fmgr
 CREATE COLLATION vexec_und (provider = icu, locale = 'und');
 CREATE COLLATION vexec_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
