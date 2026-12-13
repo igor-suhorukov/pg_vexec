@@ -18,6 +18,10 @@ SELECT i, (hashint4(i) & 63) - 32 AS k, (i % 64) - 32 AS seq,
        (hashint4(i) & 1023) - 512 AS wide, hashint4(i) AS fullrange
 FROM generate_series(1,{rows}) i;
 ANALYZE probes;
+CREATE TEMP TABLE rare AS
+SELECT CASE WHEN i%32=0 THEN k END k, CASE WHEN i%2=0 THEN k END half,
+       NULL::int AS empty, 0::int AS same, i FROM probes;
+ANALYZE rare;
 """
 queries = paired.ALL_QUERIES = {}
 
@@ -41,8 +45,25 @@ for label, keys in [
         f"SELECT count(*) FILTER (WHERE seq=-1 AND {column} IN ({keys})) FROM probes")
     queries[f"{label}_series"] = (
         f"SELECT count(*) FILTER (WHERE i IN ({keys})) FROM generate_series(1,{{rows}}) i")
+    if label in ("two", "four", "eight"):
+        queries[f"{label}_early"] = (
+            f"SELECT count(*) FILTER (WHERE k IN (0,{','.join(keys.split(',')[1:])})) "
+            "FROM probes WHERE k=0")
+        queries[f"{label}_wide_heap"] = (
+            f"SELECT count(*) FROM probes WHERE wide IN ({keys})")
+        queries[f"{label}_full_heap"] = (
+            f"SELECT count(*) FROM probes WHERE fullrange IN ({keys})")
 
 queries.update({
+    "heap_first": "SELECT sum(i) FROM probes WHERE i IN (1,2,3,4,5,6,7,8)",
+    "heap_payload": f"SELECT sum(i) FROM probes WHERE k IN ({odds})",
+    "heap_limit": "SELECT k FROM probes WHERE k IN (1,2,3,4) LIMIT 1",
+    "heap_null": f"SELECT count(*) FROM probes WHERE nullable IN ({odds})",
+    "heap_rare": f"SELECT count(*) FROM rare WHERE k IN ({odds})",
+    "heap_half": f"SELECT count(*) FROM rare WHERE half IN ({odds})",
+    "heap_empty": f"SELECT count(*) FROM rare WHERE empty IN ({odds})",
+    "heap_same": "SELECT count(*) FROM rare WHERE same IN (0,1,2,3,4,5,6,7)",
+    "heap_late": "SELECT count(*) FROM rare WHERE i IN (1,2,3,4)",
     "dense_long": f"SELECT count(*) FILTER (WHERE wide IN ({literals(-200, 200)})) FROM probes",
     "dense_not": f"SELECT count(*) FILTER (WHERE k NOT IN ({dense})) FROM probes",
     "dense_mixed": f"SELECT count(*) FILTER (WHERE k IN ({dense},NULL,-16)) FROM probes",

@@ -140,6 +140,7 @@
 #include "exec/exec.h"
 #include "plan/plan.h"
 #include "expr/expr.h"
+#include "expr/inset.h"
 #include "expr/kernel.h"
 #include "source/source.h"
 
@@ -468,6 +469,26 @@ needed_attrs(CustomScan *cscan, bool *need_tid)
 	return attrs;
 }
 
+/* For one cached int4 column, a scalar IN check disables the page
+ * reader's fixed-width loop and the vector qual still has to run. */
+static bool
+vector_in_only(VexecScanState *s, TupleDesc desc)
+{
+	VexecExpr  *qual;
+	VexecSaop  *list;
+
+	if (s->nattrs != 1 || s->need_tid || s->node.nquals != 1 ||
+		s->maxattr > desc->firstNonCachedOffsetAttr || s->batch_rows < vexec_batch_rows)
+		return false;
+	qual = s->node.quals[0].eager;
+	if (!qual || qual->kind != VE_SAOP || !qual->useOr ||
+		qual->funcid != F_INT4EQ || qual->args[0]->kind != VE_VAR)
+		return false;
+	list = qual->saop;
+	return (list->nelems >= 2 && list->nelems < VEXEC_INSET_MIN) ||
+		(list->hash && list->hash->set->bits);
+}
+
 static void
 scan_begin(CustomScanState *css, EState *estate, int eflags)
 {
@@ -608,7 +629,8 @@ scan_begin(CustomScanState *css, EState *estate, int eflags)
 	}
 
 	/* X3: the quals heap's page reader checks before deforming a tuple */
-	if (s->heap_pages && !s->bitmap && vexec_enable_prefilter && cscan->scan.plan.qual != NIL)
+	if (s->heap_pages && !s->bitmap && vexec_enable_prefilter &&
+		cscan->scan.plan.qual != NIL && !vector_in_only(s, desc))
 	{
 		bool		varlena = false;
 

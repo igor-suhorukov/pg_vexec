@@ -1,0 +1,5 @@
+before,after,cpu,layout,mode,query,rows,pairs,plan,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,payload
+/tmp/s2,/tmp/s5,5,postgres,auto,heap_payload,300000,55,VecAgg VecScan,3.845,3.858,-0.3,3.832,3.861,3.842,3.873,ascii
+/tmp/s2,/tmp/s5,5,postgres,auto,heap_empty,300000,55,Aggregate VecScan,3.199,3.083,3.6,3.188,3.213,3.074,3.103,ascii
+/tmp/s2,/tmp/s5,5,postgres,auto,heap_rare,300000,55,VecAgg VecScan,2.532,2.42,4.4,2.52,2.545,2.337,2.451,ascii
+/tmp/s2,/tmp/s5,5,postgres,auto,heap_limit,300000,55,Limit Seq Scan,0.003,0.004,-33.3,0.002,0.005,0.002,0.005,ascii

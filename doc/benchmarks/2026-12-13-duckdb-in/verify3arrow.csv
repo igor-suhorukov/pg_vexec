@@ -1,0 +1,5 @@
+before,after,cpu,layout,mode,query,rows,pairs,plan,before_ms,after_ms,reduction_pct,before_p10,before_p90,after_p10,after_p90,payload
+/tmp/s2,/tmp/s5,4,arrow,force,heap_payload,300000,71,VecAgg VecScan,3.852,3.858,-0.2,3.837,3.873,3.841,3.877,ascii
+/tmp/s2,/tmp/s5,4,arrow,force,heap_null,300000,71,VecAgg VecScan,3.557,1.237,65.2,3.547,3.569,1.224,1.246,ascii
+/tmp/s2,/tmp/s5,4,arrow,force,heap_limit,300000,71,Limit VecScan,0.011,0.011,0.0,0.006,0.011,0.006,0.012,ascii
+/tmp/s2,/tmp/s5,4,arrow,force,heap_half,300000,71,VecAgg VecScan,4.154,2.791,32.8,4.007,4.211,2.74,2.813,ascii

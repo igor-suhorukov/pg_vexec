@@ -99,3 +99,51 @@ The two earlier prototypes used 21 pairs with the first command.
 python3 bench.py /tmp/s1 /tmp/s2 --cpu 4 --rows 300000 --pairs 31 --modes auto
 python3 bench.py /tmp/s2 /tmp/s1 --cpu 6 --rows 300000 --pairs 31 --modes force --layout arrow
 ```
+
+## 3. One-column heap scans
+
+DuckDB's `CreateAdaptiveInFilter` in `src/optimizer/filter_combiner.cpp`
+can keep the residual predicate while making the scan filter optional.
+I tested the cost of pg_vexec's prefilter with the second change
+(`89aa73f`). A [one-word scalar bitmap prototype](mask3.csv) improved
+the eight-key WHERE query from 2.440 to 2.213 ms. [Disabling the prefilter](nofilter.csv)
+on the same parent took 0.994 ms. Only the latter strategy is used, and
+only for the specific scans below.
+
+Checking a tuple early can avoid deforming expensive output columns.
+When the input is just one cached int4 column, the scalar check disables
+the page reader's fixed-width loop and the executor still runs the vector
+predicate. Leave this check to the vector evaluator for a single compiled
+int4 equality ANY on that column, with 2–8 constants or an integer bitmap.
+Keep scalar prefilter eligibility for other columns, other quals, TIDs,
+uncached offsets, smaller initial batches requested by LIMIT, non-bitmap
+long lists and other types. The planner and the prefilter setting are
+unchanged. EXPLAIN VERBOSE omits the Prefilter line for eligible scans.
+
+[41 auto pairs](skip3.csv) and [41 reversed force pairs](reverse3.csv)
+compared s2 with s5. The vexec_heap and vexec_scan regressions passed,
+including plan checks with and without an extra column.
+
+| 300,000 rows | PostgreSQL auto, ms | Arrow force, ms |
+|---|---:|---:|
+| 32 consecutive keys | 3.495 → 0.845 | 3.637 → 0.890 |
+| 32 odd keys | 3.684 → 1.039 | 3.823 → 1.073 |
+| 342 keys | 3.198 → 1.126 | 3.337 → 1.176 |
+| Eight keys | 2.454 → 0.992 | 2.594 → 1.054 |
+| 50% NULL probes | 4.100 → 2.815 | 4.363 → 2.942 |
+| 96.875% NULL probes | 2.540 → 2.397 | 2.671 → 2.515 |
+
+The two-column control was 5.7% and 5.9% slower in those runs. The
+[55-pair auto repeat](verify3.csv) gave 3.845 → 3.858 ms and the
+[71-pair Arrow repeat](verify3arrow.csv) 3.852 → 3.858 ms. The forced
+LIMIT 1 repeat gave 0.011 ms on both. Auto used a native scan for LIMIT 1.
+
+```sh
+q="dense_heap odds_heap holes_heap two_heap two_wide_heap two_full_heap
+   four_heap four_wide_heap four_full_heap eight_heap eight_wide_heap
+   eight_full_heap one dense_random count"
+PGOPTIONS='-c vexec.enable_prefilter=off' python3 bench.py /tmp/s2 /tmp/s2 --cpu 4 --rows 300000 --pairs 17 --modes auto --queries $q
+q="$q heap_first heap_payload heap_limit heap_null heap_rare heap_half heap_empty heap_same heap_late"
+python3 bench.py /tmp/s2 /tmp/s5 --cpu 4 --rows 300000 --pairs 41 --modes auto --queries $q
+python3 bench.py /tmp/s5 /tmp/s2 --cpu 6 --rows 300000 --pairs 41 --modes force --layout arrow --queries $q
+```
