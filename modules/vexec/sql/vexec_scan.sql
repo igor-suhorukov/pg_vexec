@@ -582,6 +582,16 @@ COPY (SELECT vexec_check('SELECT extract(isoyear FROM t), date_part(''week'',t),
 COPY (SELECT vexec_check('SELECT date_part(''dow'',t), extract(isodow FROM t) FROM vday')) TO STDOUT;
 COPY (SELECT vexec_check('SELECT extract(doy FROM t::date), date_part(''doy'',t) FROM vday')) TO STDOUT;
 DROP TABLE vday;
+-- The end of a 400-year cycle, leap and common centuries, BC and date limits.
+CREATE TEMP TABLE vcalendar (d date);
+INSERT INTO vcalendar VALUES ('4714-11-24 BC'), ('0001-12-31 BC'), ('0001-01-01'),
+    ('1900-02-28'), ('1900-03-01'), ('1999-12-31'), ('2000-01-01'), ('2000-02-29'),
+    ('2100-03-01'), ('2399-12-31'), ('2400-01-01'), ('5874897-12-31'), (NULL);
+COPY (SELECT vexec_check('SELECT d, extract(year FROM d), extract(quarter FROM d),
+    extract(month FROM d), extract(day FROM d), extract(doy FROM d),
+    extract(decade FROM d), extract(century FROM d), extract(millennium FROM d)
+    FROM vcalendar')) TO STDOUT;
+DROP TABLE vcalendar;
 -- The last representable day and the first one past the limit.
 CREATE TEMP TABLE vcast_dates (d date);
 INSERT INTO vcast_dates VALUES ('294276-12-31'), ('294277-01-01'), ('infinity'), ('-infinity'), (NULL);

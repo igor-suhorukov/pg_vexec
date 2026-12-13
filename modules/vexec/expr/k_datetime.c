@@ -229,22 +229,75 @@ ts_to_date(VexecKernelCall *kc)
 
 /* ---- fields ---- */
 
+/*
+ * Gregorian years repeat every 400 years. Keep the January offsets of
+ * one cycle and two month/day calendars instead of one entry per day
+ * of the cycle. Build them once per backend, on first calendar use.
+ */
+#define DAYS_PER_CYCLE 146097
+static uint32 year_start[401];
+static struct
+{
+	uint8		month;
+	uint8		day;
+} month_day[2][366];
+
+static void
+init_calendar(void)
+{
+	if (year_start[400] != 0)
+		return;
+	for (int leap = 0; leap <= 1; leap++)
+	{
+		int			i = 0;
+
+		for (int m = 1; m <= MONTHS_PER_YEAR; m++)
+			for (int d = 1; d <= day_tab[leap][m - 1]; d++, i++)
+			{
+				month_day[leap][i].month = m;
+				month_day[leap][i].day = d;
+			}
+	}
+	for (int y = 0; y <= 400; y++)
+		year_start[y] = date2j(2000 + y, 1, 1) - POSTGRES_EPOCH_JDATE;
+	Assert(year_start[400] == DAYS_PER_CYCLE);
+}
+
 /* extract_date()'s and timestamp_part_common()'s year-based fields. */
 static int64
-calendar_field(int val, int julian)
+year_field(int val, int julian)
 {
-	int			year,
-				mon,
-				mday;
+	uint32		days,
+				day,
+				y,
+				doy;
+	int			year;
+	bool		leap;
 	int64		r;
 
-	/* The weekday only needs the day number. Sunday is 0 or ISO 7. */
-	if (val == DTK_DOW || val == DTK_ISODOW)
+	if (val == DTK_ISOYEAR || val == DTK_WEEK)
 	{
-		r = j2day(julian);
-		return (val == DTK_ISODOW && r == 0) ? 7 : r;
+		int			mon,
+					mday;
+
+		j2date(julian, &year, &mon, &mday);
+		if (val == DTK_WEEK)
+			return date2isoweek(year, mon, mday);
+		r = date2isoyear(year, mon, mday);
+		return r <= 0 ? r - 1 : r;
 	}
-	j2date(julian, &year, &mon, &mday);
+
+	/* Start 17 cycles before 2000 so even Julian day zero has a
+	 * nonnegative offset. The last finite date still fits uint32. */
+	days = (uint32) julian + (17 * DAYS_PER_CYCLE - POSTGRES_EPOCH_JDATE);
+	day = days % DAYS_PER_CYCLE;
+	/* Ignoring at most 97 leap days overestimates the year by at most
+	 * one. The final January offset covers an initial estimate of 400. */
+	y = day / 365;
+	y -= day < year_start[y];
+	year = (int) (days / DAYS_PER_CYCLE * 400 + y) + (2000 - 17 * 400);
+	doy = day - year_start[y];
+	leap = year_start[y + 1] - year_start[y] == 366;
 	switch (val)
 	{
 		case DTK_YEAR:
@@ -255,21 +308,30 @@ calendar_field(int val, int julian)
 			return year > 0 ? (year + 99) / 100 : -((99 - (year - 1)) / 100);
 		case DTK_MILLENNIUM:
 			return year > 0 ? (year + 999) / 1000 : -((999 - (year - 1)) / 1000);
-		case DTK_ISOYEAR:
-			r = date2isoyear(year, mon, mday);
-			return r <= 0 ? r - 1 : r;
-		case DTK_WEEK:
-			return date2isoweek(year, mon, mday);
 		case DTK_QUARTER:
-			return (mon - 1) / 3 + 1;
+			return (month_day[leap][doy].month - 1) / 3 + 1;
 		case DTK_MONTH:
-			return mon;
+			return month_day[leap][doy].month;
 		case DTK_DAY:
-			return mday;
+			return month_day[leap][doy].day;
 		case DTK_DOY:
-			return julian - date2j(year, 1, 1) + 1;
+			return doy + 1;
 	}
 	return 0;
+}
+
+static inline int64
+calendar_field(int val, int julian)
+{
+	int64		r;
+
+	/* The weekday only needs the day number. Sunday is 0 or ISO 7. */
+	if (val == DTK_DOW || val == DTK_ISODOW)
+	{
+		r = j2day(julian);
+		return (val == DTK_ISODOW && r == 0) ? 7 : r;
+	}
+	return year_field(val, julian);
 }
 
 /* A growing field: an infinite date or timestamp gives an infinity. */
@@ -494,15 +556,17 @@ field_bind(VexecExpr *call, const void *info)
 			case DTK_DAY:
 			case DTK_MONTH:
 			case DTK_QUARTER:
-			case DTK_WEEK:
 			case DTK_YEAR:
 			case DTK_DECADE:
 			case DTK_CENTURY:
 			case DTK_MILLENNIUM:
+			case DTK_DOY:
+				init_calendar();
+				break;
+			case DTK_WEEK:
 			case DTK_ISOYEAR:
 			case DTK_DOW:
 			case DTK_ISODOW:
-			case DTK_DOY:
 				break;
 			case DTK_JULIAN:
 				/* a date's is an integer; a timestamp's has a fraction */
