@@ -66,6 +66,12 @@ order so nearby winners can reuse decoded pages, then evaluates the output
 in sort order. `EXPLAIN (ANALYZE, VERBOSE)` reports `Late Fetch Batches`
 when multiple rows were fetched together.
 
+For a threaded fetch of at least 16 uncached columns, the reader can skip
+to the requested row in an unindexed page larger than 8,192 rows and
+materialize at most 256 rows from there. This saves work when winners are
+scattered across row groups. A subsequent miss on a cached column in the
+same row group restores full-page caching for that fetch.
+
 Each row group is pruned by its statistics against the spec's quals:
 comparisons of a column with a constant (commuted too, and across the types
 of a btree family), `= ANY`, `IS [NOT] NULL`, boolean columns, AND and OR;

@@ -490,9 +490,10 @@ extern int	vpq_reader_read_page(vpq_reader *reader, int rg, int col, int64_t row
  * engine's own -- chunks[i], firsts[i], nrows[i], indexed[i] and rcs[i] its
  * results, NULL chunks where none -- VPQ_ERROR where one of them failed, its
  * message vpq_error()'s, the chunks read by the others the caller's to
- * release.
+ * release. With sparse set, a large page without an offset index can
+ * return a smaller range containing the requested row.
  */
-extern int	vpq_reader_read_pages(vpq_reader *reader, int rg, int n, const int *cols, int64_t row, int threads,
+extern int	vpq_reader_read_pages(vpq_reader *reader, int rg, int n, const int *cols, int64_t row, int threads, bool sparse,
 								  vpq_chunk **chunks, int64_t *firsts, int64_t *nrows, bool *indexed, int *rcs);
 
 /*

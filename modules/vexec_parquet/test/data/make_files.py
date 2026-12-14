@@ -67,6 +67,18 @@ pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64()), "l": pa.array([[1, 
 # that read a column's page alone (external_arrow)
 pq.write_table(t, os.path.join(out, "paged.parquet"), row_group_size=400, compression="snappy",
                write_page_index=True, data_page_size=2048)
+# Wide point reads over large, unindexed pages, including dictionary and
+# plain byte arrays, fixed-size binary, nullable integers and bitmaps.
+wide = range(65536)
+fields = {"id": pa.array(wide, pa.int32()),
+          "label": pa.array(nul([f"key{i % 13}" for i in wide])),
+          "payload": pa.array(nul([f"row {i} é" for i in wide], 11)),
+          "fixed": pa.array([i.to_bytes(4, "little") for i in wide], pa.binary(4)),
+          "flag": pa.array(nul([i % 2 == 1 for i in wide]))}
+fields.update({f"v{k}": pa.array(nul([i * k for i in wide], k + 4), pa.int64())
+               for k in range(1, 13)})
+pq.write_table(pa.table(fields), os.path.join(out, "wide.parquet"), row_group_size=16384,
+               use_dictionary=["label"], write_page_index=False, compression="zstd")
 # text for the databases not UTF-8 (the encodings test): empty strings
 # among ASCII's, Latin-1's letters and NULLs
 texts = ["", "abc", "é", "", "üü x", None, "", "z"] * 125

@@ -1012,6 +1012,7 @@ fetch_pages(int64 r, int natts, bool some, const Bitmapset *attrs)
 	int		   *rcs;
 	int			n = 0;
 	int			rc;
+	bool		first = true;
 
 	for (int i = 0; i < natts && i < fc.natts; i++)
 	{
@@ -1020,6 +1021,8 @@ fetch_pages(int64 r, int natts, bool some, const Bitmapset *attrs)
 		if (fc.t->cols[i].kind == VPQ_K_DROPPED || (some && !bms_is_member(i + 1, attrs)) || fc.rcols[i].fcol < 0 ||
 			c->whole || (c->chunk != NULL && r >= c->first && r < c->first + c->rows))
 			continue;
+		if (c->chunk)
+			first = false;
 		at[n] = i;
 		cols[n++] = fc.rcols[i].fcol;
 	}
@@ -1035,7 +1038,10 @@ fetch_pages(int64 r, int natts, bool some, const Bitmapset *attrs)
 	rows = palloc0(sizeof(int64_t) * n);
 	indexed = palloc0(sizeof(bool) * n);
 	rcs = palloc0(sizeof(int) * n);
-	rc = vpq_reader_read_pages(fc.reader, fc.rg, n, cols, r, vpq_fetch_threads, chunks, firsts, rows, indexed, rcs);
+	/* Wide, isolated fetches often discard most of each decoded page.
+	 * On the next miss in this row group cache full pages as usual. */
+	rc = vpq_reader_read_pages(fc.reader, fc.rg, n, cols, r, vpq_fetch_threads,
+							   first && n >= 16, chunks, firsts, rows, indexed, rcs);
 	if (rc != VPQ_OK)
 	{
 		for (int k = 0; k < n; k++)

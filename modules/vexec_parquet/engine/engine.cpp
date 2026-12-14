@@ -5413,7 +5413,8 @@ struct IndexedPageCursor
 
 static int
 read_page(const PageRanges &ranges, vpq_reader *reader, int rg, int col, int64_t row, vpq_chunk **chunk,
-					 int64_t *first, int64_t *nrows, bool *indexed, IndexedPageCursor *cursor = nullptr)
+					 int64_t *first, int64_t *nrows, bool *indexed, IndexedPageCursor *cursor = nullptr,
+					 bool sparse = false)
 {
 	ENGINE_TRY
 	{
@@ -5542,6 +5543,26 @@ read_page(const PageRanges &ranges, vpq_reader *reader, int rg, int col, int64_t
 			if (rr->ReadRecords(1) != 1 || page_first < 0 || page_first > row || row >= page_first + page_rows)
 				return fail("no page of row " + std::to_string(row) + " of a column chunk of " +
 							std::to_string(rg_rows) + " rows");
+			/* A late fetch may need just one row from each of many large
+			 * pages. Skip to it and retain a small forward window for
+			 * adjacent TIDs. The first record located the page, so discard
+			 * it only when we need to advance. Binary builders have their
+			 * own reset, separate from the levels and fixed-width values. */
+			if (sparse && page_rows > 8192)
+			{
+				int64_t skip = row - page_first;
+
+				if (skip > 0)
+				{
+					if (auto *br = dynamic_cast<parquet::internal::BinaryRecordReader *>(rr.get()))
+						br->GetBuilderChunks();
+					rr->Reset();
+					if ((skip > 1 && rr->SkipRecords(skip - 1) != skip - 1) || rr->ReadRecords(1) != 1)
+						return fail("a data page of fewer rows than its header says");
+				}
+				page_first = row;
+				page_rows = std::min<int64_t>(page_rows - skip, 256);
+			}
 			if (page_rows > 1 && rr->ReadRecords(page_rows - 1) != page_rows - 1)
 				return fail("a data page of fewer rows than its header says");
 		}
@@ -5773,7 +5794,7 @@ vpq_reader_indexed_span(vpq_reader *r, int rg, const int *cols, int ncols,
 }
 
 extern "C" int
-vpq_reader_read_pages(vpq_reader *reader, int rg, int n, const int *cols, int64_t row, int threads,
+vpq_reader_read_pages(vpq_reader *reader, int rg, int n, const int *cols, int64_t row, int threads, bool sparse,
 					  vpq_chunk **chunks, int64_t *firsts, int64_t *nrows, bool *indexed, int *rcs)
 {
 	ENGINE_TRY
@@ -5792,7 +5813,8 @@ vpq_reader_read_pages(vpq_reader *reader, int rg, int n, const int *cols, int64_
 		/* OT4: the backend waits for the threads' reads under VPQ_WAIT_FETCH */
 		WaitScope	fetch_wait(VPQ_WAIT_FETCH);
 		arrow::Status st = arrow::internal::ParallelFor(n, [&](int i) {
-			rcs[i] = read_page(ranges, reader, rg, cols[i], row, &chunks[i], &firsts[i], &nrows[i], &indexed[i]);
+			rcs[i] = read_page(ranges, reader, rg, cols[i], row, &chunks[i], &firsts[i], &nrows[i], &indexed[i],
+							   nullptr, sparse);
 			if (rcs[i] == VPQ_ERROR)
 				errs[i] = vpq_error();
 			return arrow::Status::OK();

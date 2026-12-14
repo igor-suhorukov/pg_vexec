@@ -73,6 +73,29 @@ SELECT count(*) AS rows, (SELECT count(*) FROM ((TABLE fetched_paged EXCEPT ALL
 	(SELECT * FROM arrow_all WHERE id % 37 = 0 OR id IN (0, 399, 400, 999))) UNION ALL
 	((SELECT * FROM arrow_all WHERE id % 37 = 0 OR id IN (0, 399, 400, 999)) EXCEPT ALL TABLE fetched_paged)) x) AS differ
 FROM fetched_paged;
+-- Wide point reads without an offset index. Each row group starts a new
+-- cache. Read the first, second, middle and last records, with NULLs,
+-- adjacent hits and another miss beyond the forward window.
+SELECT :'data' || '/wide.parquet' AS wide_file \gset
+SELECT vexec_parquet.column_list(:'wide_file') AS wide_cols \gset
+CREATE TABLE wide_fetch (:wide_cols) USING vexec_parquet WITH (location = :'wide_file');
+CREATE TEMP TABLE wide_ref AS SELECT ctid AS tid, w.* FROM wide_fetch w
+  WHERE id IN (0, 1, 16385, 16386, 40003, 40004, 40258, 40259, 45000, 65535);
+SET enable_seqscan = off;
+DO $$
+BEGIN
+  PERFORM * FROM vexec_parquet.fetch_stats(true);
+  CREATE TEMP TABLE wide_got AS SELECT ctid AS tid, w.* FROM wide_fetch w
+    WHERE ctid = ANY (ARRAY(SELECT tid FROM wide_ref));
+  IF NOT (SELECT fetches = 10 AND indexed = 0 AND kept > 0 AND whole = 0
+          FROM vexec_parquet.fetch_stats())
+  THEN RAISE EXCEPTION 'expected point reads with page reuse'; END IF;
+  IF EXISTS ((TABLE wide_ref EXCEPT ALL TABLE wide_got)
+             UNION ALL (TABLE wide_got EXCEPT ALL TABLE wide_ref))
+  THEN RAISE EXCEPTION 'wide point reads differ'; END IF;
+END $$;
+RESET enable_seqscan;
+DROP TABLE wide_fetch, wide_ref, wide_got;
 -- Preserve the Arrow dictionary across the batch source boundary.
 SET vexec.mode = force;
 SET vexec.batch_dictionary = on;
