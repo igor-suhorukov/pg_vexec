@@ -183,5 +183,20 @@ vexec_integer_like(Expr *expr, Expr **arg, void **extra)
 			high = high > (limit - 9) / 10 ? limit : high * 10 + 9;
 		}
 	}
+	/* For a nonzero prefix d, the next range begins at 10*d times
+	 * the current scale, and this one ends below (d+1) times that
+	 * scale. A factor-of-two bucket can intersect at most one range.
+	 * Store the first range reaching the bucket, or nranges for none. */
+	if (p->nranges > 1)
+	{
+		int k = 0;
+
+		for (int bit = 0; bit < 64; bit++)
+		{
+			while (k < p->nranges && p->high[k] < (UINT64CONST(1) << bit))
+				k++;
+			p->interval[bit] = k;
+		}
+	}
 	return &integer_like_def;
 }

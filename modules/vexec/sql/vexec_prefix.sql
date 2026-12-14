@@ -5,6 +5,12 @@ SELECT n AS i8, CASE WHEN n BETWEEN -2147483648 AND 2147483647 THEN n::int END i
 FROM (SELECT generate_series(-2048::bigint,2048) n UNION ALL
  SELECT * FROM (VALUES (NULL::bigint),(-32768), (32767),(-2147483648),(2147483647),
  ('-9223372036854775808'::bigint),('9223372036854775807'::bigint),(100000),(1000000),(1000009)) v) t;
+-- Exercise both sides of the boundaries between binary buckets.
+INSERT INTO prefix_input(i8)
+SELECT DISTINCT x FROM (
+  SELECT sign*(1::bigint << bit)+delta AS x
+  FROM generate_series(11,62) bit, (VALUES (-1),(1)) s(sign), generate_series(-1,1) delta
+) t WHERE NOT EXISTS (SELECT 1 FROM prefix_input WHERE i8=x);
 ANALYZE prefix_input;
 CREATE FUNCTION prefix_answer(q text,m text,f text) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE r text;
@@ -20,7 +26,7 @@ DO $$
 DECLARE pattern text; op text; q text; ref text; f text; p jsonb; col text;
 BEGIN
   SET LOCAL max_parallel_workers_per_gather=0;
-  FOREACH pattern IN ARRAY ARRAY['0%','00%','-0%','1%','10%','100000%','-1%',
+  FOREACH pattern IN ARRAY ARRAY['0%','00%','-0%','1%','10%','100000%','-1%','2%','-4%','8%','9%','-92%',
     '0','00','-0','-','+1','01','10','-17','32767','-32768','2147483648','-2147483648',
     '9223372036854775807','9223372036854775808','-9223372036854775808','18446744073709551616',
     '%0%','%00%','%01%','%007%','%7%','%17%','%9223372036854775808%','%_1%','%1%2%','%%',

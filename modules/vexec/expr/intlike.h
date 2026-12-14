@@ -2,6 +2,8 @@
 #ifndef VEXEC_INTEGER_LIKE_H
 #define VEXEC_INTEGER_LIKE_H
 
+#include "port/pg_bitutils.h"
+
 /* Shared by the expression kernel and heap's pre-deformation checks. */
 typedef struct VexecIntegerLike
 {
@@ -16,6 +18,7 @@ typedef struct VexecIntegerLike
 	uint64		modulus;
 	uint64		minimum;
 	uint64		digits;
+	uint8		interval[64];
 } VexecIntegerLike;
 
 extern bool vexec_integer_contains(const VexecIntegerLike *p, uint64 magnitude);
@@ -35,16 +38,11 @@ vexec_integer_like_matches(const VexecIntegerLike *p, int64 value)
 	}
 	else if ((value < 0) == p->negative)
 	{
-		for (int k = 0; k < p->nranges; k++)
-		{
-			/* The ranges are disjoint and increasing. Only the first
-			 * upper bound that reaches this value needs a lower check. */
-			if (magnitude <= p->high[k])
-			{
-				match = magnitude >= p->low[k];
-				break;
-			}
-		}
+		/* Include zero in the first bucket. A single interval already
+		 * has index zero for every input. */
+		int k = p->interval[pg_leftmost_one_pos64(magnitude | 1)];
+
+		match = k < p->nranges && magnitude >= p->low[k] && magnitude <= p->high[k];
 	}
 	return match != p->negate;
 }
