@@ -563,6 +563,18 @@ static const VexecRadiusJoin dwithin = {
 };
 
 static VexecJoinBoxReader
+point_distance_boxes(int32 a, int32 b, double radius)
+{
+	if ((a & 255) != (GS_POINT << 2) || (b & 255) != (GS_POINT << 2))
+		return NULL;
+	return distance_boxes(a, b, radius);
+}
+
+static const VexecRadiusJoin distance_join = {
+	"st_distance", "geometry", "ST_Distance", LIB, point_distance_boxes
+};
+
+static VexecJoinBoxReader
 guarded_join_boxes(const VexecKernelDecl *predicate, const VexecKernelDecl *guard)
 {
 	if (predicate->fn == pf_intersects && strcmp(guard->symbol, "gserialized_overlaps_2d") == 0)
@@ -674,6 +686,7 @@ static const VexecKernelPack pack = {
 	.decoded_fields = &gs_metrics_fields,
 	.spatial_key = spatial_key,
 	.estimate_indexed_extent = estimate_indexed_extent,
+	.distance_join = &distance_join,
 };
 
 /*

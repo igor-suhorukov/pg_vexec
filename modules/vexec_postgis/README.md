@@ -153,6 +153,16 @@ PostGIS predicates on columns declaring the same positive SRID.
   used by PostGIS's distance routine. Other radii and the `geography`
   overload use PostgreSQL's ordinary plans.
 
+For inner joins, `ST_Distance(a.geom, b.geom) <= 500.0` and its commuted
+form can use the same box search on 2-D `Point` columns with matching
+positive SRIDs. PostgreSQL still evaluates the original comparison for
+every candidate. The radius has the same restrictions as above. In auto
+mode the planner considers unfiltered inputs without a row goal, builds
+on the smaller side (at least 64 estimated rows), and requires statistics
+on the larger side. The search diameter must be less than half its longer
+axis. Statistics affect the plan choice only. The exact test and the boxes
+use the current rows.
+
 For a spatial `EXISTS`, the executor indexes a block of outer rows and
 returns each one at its first match. A match bit follows each physical row
 through its block, preserving duplicates when multiple shapes or partitions

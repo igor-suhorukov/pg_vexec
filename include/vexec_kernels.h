@@ -125,7 +125,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			17
+#define VEXEC_KERNELS_MINOR			18
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -259,7 +259,8 @@ typedef struct VexecBox2D
 
 typedef bool (*VexecJoinBoxReader) (Datum value, VexecBox2D *box);
 
-/* A strict Boolean predicate (type, type, float8). A reader certifies
+/* A strict Boolean predicate (type, type, float8) or a strict float8
+ * distance (type, type) compared to a constant. A reader certifies
  * pruning with one probe box expanded by the constant radius. The
  * original predicate evaluates every candidate. This is a join capability
  * only: it grants no permission to evaluate scalar calls ahead of order. */
@@ -350,11 +351,22 @@ typedef struct VexecKernelPack
 	bool (*estimate_indexed_extent) (const VexecKernelDecl *decl, Oid relation,
 									 AttrNumber attno, Oid type, int32 typmod,
 									 int32 indexed_typmod, Datum *extent);
+	/* Minor 18. Box pruning for distance(a,b) <= radius. The original
+	 * comparison, including its NULL semantics, remains the join qual. */
+	const VexecRadiusJoin *distance_join;
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */
 #define VEXEC_KERNEL_PACK_HAS(pack, member) \
 	((pack)->size >= offsetof(VexecKernelPack, member) + sizeof((pack)->member))
+
+static inline const VexecRadiusJoin *
+vexec_pack_radius(const VexecKernelPack *pack, bool distance)
+{
+	if (distance)
+		return pack->minor >= 18 && VEXEC_KERNEL_PACK_HAS(pack, distance_join) ? pack->distance_join : NULL;
+	return pack->minor >= 8 && VEXEC_KERNEL_PACK_HAS(pack, radius_join) ? pack->radius_join : NULL;
+}
 
 static inline const VexecDecodedOps *
 vexec_pack_decoded(const VexecKernelPack *pack, const VexecKernelDecl *decl)
@@ -426,11 +438,11 @@ vexec_register_kernel_pack(const VexecKernelPack *pack)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("a vexec kernel pack must name itself, its extension, a version of it, and its declarations")));
-	if (pack->minor >= 8 && VEXEC_KERNEL_PACK_HAS(pack, radius_join) && pack->radius_join)
+	for (i = 0; i < 2; i++)
 	{
-		const VexecRadiusJoin *join = pack->radius_join;
+		const VexecRadiusJoin *join = vexec_pack_radius(pack, i != 0);
 
-		if (!join->name || !join->type || !join->symbol || !join->library || !join->boxes)
+		if (join && (!join->name || !join->type || !join->symbol || !join->library || !join->boxes))
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("incomplete radius join declaration in vexec kernel pack \"%s\"", pack->name)));

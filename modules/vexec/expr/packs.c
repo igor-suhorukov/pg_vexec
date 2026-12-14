@@ -239,8 +239,8 @@ facts_match(const ProcFacts *f, const char *name, int nargs, const char *const *
 }
 
 /* Called at planning and executor startup, never in the probe loop. */
-const VexecRadiusJoin *
-vexec_radius_join_find(Oid funcid)
+const VexecKernelPack *
+vexec_radius_pack_find(Oid funcid, bool distance)
 {
 	const VexecKernelRegistry *reg = vexec_find_kernel_registry();
 	ProcFacts	f;
@@ -250,15 +250,15 @@ vexec_radius_join_find(Oid funcid)
 	for (int p = 0; p < reg->npacks; p++)
 	{
 		const VexecKernelPack *pack = reg->packs[p];
+		const VexecRadiusJoin *join = vexec_pack_radius(pack, distance);
 
-		if (pack->minor >= 8 && VEXEC_KERNEL_PACK_HAS(pack, radius_join) && pack->radius_join)
+		if (join)
 		{
-			const VexecRadiusJoin *join = pack->radius_join;
 			const char *types[] = {join->type, join->type, "float8"};
 
 			if (strcmp(pack->extension, f.extname) == 0 && version_named(pack, f.extversion) &&
-				facts_match(&f, join->name, lengthof(types), types, join->symbol, join->library))
-				return join;
+				facts_match(&f, join->name, distance ? 2 : 3, types, join->symbol, join->library))
+				return pack;
 		}
 	}
 	return NULL;

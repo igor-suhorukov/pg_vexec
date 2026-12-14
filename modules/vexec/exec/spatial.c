@@ -122,8 +122,62 @@ typedef struct SpatialState
 	uint64		cached_probes;
 } SpatialState;
 
+/* Only the built-in inclusive float8 operators. Leave the OpExpr in the
+ * plan so permissions, argument order and the exact comparison are intact. */
+static FuncExpr *
+distance_call(OpExpr *op, Const **limit)
+{
+	Node *call, *bound;
+
+	if (op->opno >= FirstNormalObjectId || list_length(op->args) != 2)
+		return NULL;
+	call = linitial(op->args);
+	bound = lsecond(op->args);
+	if (IsA(call, Const) && IsA(bound, FuncExpr) && get_opcode(op->opno) == F_FLOAT8GE)
+	{
+		call = lsecond(op->args);
+		bound = linitial(op->args);
+	}
+	else if (!IsA(call, FuncExpr) || !IsA(bound, Const) || get_opcode(op->opno) != F_FLOAT8LE)
+		return NULL;
+	if (list_length(((FuncExpr *) call)->args) != 2 || ((FuncExpr *) call)->funcresulttype != FLOAT8OID)
+		return NULL;
+	*limit = (Const *) bound;
+	return (FuncExpr *) call;
+}
+
 static VexecJoinBoxReader
-box_reader(FuncExpr *predicate, OpExpr *guard, double *probe_radius)
+radius_reader(FuncExpr *predicate, Const *limit, double *probe_radius,
+			  const VexecKernelPack **binding)
+{
+	Var *a = linitial_node(Var, predicate->args);
+	Var *b = lsecond_node(Var, predicate->args);
+	Const *c = limit ? limit : lthird(predicate->args);
+	const VexecKernelPack *pack;
+	const VexecRadiusJoin *join;
+	VexecJoinBoxReader reader;
+	double radius;
+
+	if (!IsA(c, Const) || c->consttype != FLOAT8OID || c->constisnull ||
+		!func_strict(predicate->funcid) || func_volatile(predicate->funcid) != PROVOLATILE_IMMUTABLE)
+		return NULL;
+	radius = DatumGetFloat8(c->constvalue);
+	if (!isfinite(radius) || radius < 0)
+		return NULL;
+	pack = vexec_radius_pack_find(predicate->funcid, limit != NULL);
+	if (!pack)
+		return NULL;
+	join = limit ? pack->distance_join : pack->radius_join;
+	reader = join->boxes(a->vartypmod, b->vartypmod, radius);
+	if (reader && probe_radius)
+		*probe_radius = nextafter(radius, INFINITY);
+	if (binding)
+		*binding = pack;
+	return reader;
+}
+
+static VexecJoinBoxReader
+box_reader(FuncExpr *predicate, OpExpr *guard)
 {
 	VexecDeclared bound;
 	Var		   *a = linitial_node(Var, predicate->args);
@@ -131,26 +185,6 @@ box_reader(FuncExpr *predicate, OpExpr *guard, double *probe_radius)
 
 	if (!func_strict(predicate->funcid) || func_volatile(predicate->funcid) != PROVOLATILE_IMMUTABLE)
 		return NULL;
-	if (list_length(predicate->args) == 3)
-	{
-		Const *c = lthird(predicate->args);
-		const VexecRadiusJoin *join;
-		VexecJoinBoxReader reader;
-		double radius;
-
-		if (guard || !IsA(c, Const) || c->consttype != FLOAT8OID || c->constisnull)
-			return NULL;
-		radius = DatumGetFloat8(c->constvalue);
-		if (!isfinite(radius) || radius < 0)
-			return NULL;
-		join = vexec_radius_join_find(predicate->funcid);
-		if (!join)
-			return NULL;
-		reader = join->boxes(a->vartypmod, b->vartypmod, radius);
-		if (reader && probe_radius)
-			*probe_radius = nextafter(radius, INFINITY);
-		return reader;
-	}
 	if (!vexec_declared_find(predicate->funcid, &bound) ||
 		bound.pack->minor < 3 ||
 		bound.pack->size < offsetof(VexecKernelPack, join_boxes) + sizeof(bound.pack->join_boxes) ||
@@ -444,8 +478,9 @@ extent_probe_cost(PlannerInfo *root, RelOptInfo *join, IndexPath *ip,
 
 static void
 add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Path *build,
-			 Var *a, Var *b, FuncExpr *predicate, OpExpr *guard, JoinPathExtraData *extra, double candidates)
+			 Var *a, Var *b, Expr *qual, OpExpr *guard, JoinPathExtraData *extra, double candidates)
 {
+	FuncExpr *predicate = IsA(qual, FuncExpr) ? (FuncExpr *) qual : NULL;
 	CustomPath *path;
 	QualCost test;
 	Cost packing, traversal, descent, routing = 0;
@@ -526,7 +561,7 @@ add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Pa
 		rechecks * (cpu_tuple_cost + test.per_tuple) + (candidates - rechecks) * cpu_operator_cost;
 	/* Each block or routed partition starts a new run for a probe. Allow
 	 * for the first call and the call that constructs its prepared index. */
-	if (type == JOIN_INNER && list_length(predicate->args) == 2)
+	if (type == JOIN_INNER && predicate && list_length(predicate->args) == 2)
 	{
 		double repeats = candidates - 2 * probes;
 		VexecDeclared binding;
@@ -555,7 +590,7 @@ add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Pa
 	path->flags = CUSTOMPATH_SUPPORT_PROJECTION;
 	path->methods = &spatial_path;
 	path->custom_paths = list_make2(probe, build);
-	path->custom_private = lappend(list_make5(a, b, predicate, guard, makeInteger(type)), makeInteger(partition));
+	path->custom_private = lappend(list_make5(a, b, qual, guard, makeInteger(type)), makeInteger(partition));
 	/* For a fully consumed join, choose the cheapest complete traversal of
 	 * these equivalent trees. Their common exact-recheck cost can be large
 	 * enough to hide repeated scans and spills within add_path's 1% tie,
@@ -652,7 +687,7 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 		return;
 	guard = (OpExpr *) make_opclause(overlap, BOOLOID, false, (Expr *) polygon,
 									 (Expr *) point, InvalidOid, predicate->inputcollid);
-	if (!box_reader(predicate, guard, NULL))
+	if (!box_reader(predicate, guard))
 		return;
 
 	get_typlenbyval(point->vartype, &typlen, &typbyval);
@@ -691,7 +726,7 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 		candidates = box_candidates(points, polygons, join, ri);
 		candidates = Min(candidates, point_scan->rows * filtered->path.rows);
 		add_box_join(root, join, JOIN_INNER, point_scan, &filtered->path, point, polygon,
-					 predicate, NULL, extra, candidates);
+					 ri->clause, NULL, extra, candidates);
 	}
 
 	if (indexed_only)
@@ -730,12 +765,39 @@ consider_extent(PlannerInfo *root, RelOptInfo *join, RelOptInfo *polygons,
 	}
 }
 
+/* A large search disk can cover nearly every pair. Use the larger
+ * input's statistics only to choose a plan, never to prune a row. */
+static bool
+selective_radius(PlannerInfo *root, const VexecKernelPack *pack, VexecJoinBoxReader reader,
+				 Var *point, double radius)
+{
+	VariableStatData stats;
+	bool have_stats;
+	Datum extent;
+	VexecBox2D box;
+	Oid relid = root->simple_rte_array[point->varno]->relid;
+
+	if (!pack->estimate_point_extent)
+		return false;
+	examine_variable(root, (Node *) point, point->varno, &stats);
+	have_stats = HeapTupleIsValid(stats.statsTuple) && stats.acl_ok;
+	ReleaseVariableStats(stats);
+	if (!have_stats ||
+		!pack->estimate_point_extent(relid, point->varattno, point->vartype,
+									 point->vartypmod, &extent) ||
+		!reader(extent, &box))
+		return false;
+	/* Require the diameter to cover less than half the longer axis. */
+	return Max(box.xmax - box.xmin, box.ymax - box.ymin) > 4 * radius;
+}
+
 void
 vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 					   RelOptInfo *inner, JoinType type, JoinPathExtraData *extra, VexecPlanState *ps)
 {
 	RestrictInfo *ri;
 	FuncExpr   *predicate;
+	Const	   *limit = NULL;
 	OpExpr	   *guard = NULL;
 	Var		   *a,
 			   *b;
@@ -769,10 +831,15 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 			return;
 		guard = (OpExpr *) box->clause;
 	}
-	if (ri->pseudoconstant || ri->security_level || !IsA(ri->clause, FuncExpr))
+	if (ri->pseudoconstant || ri->security_level)
 		return;
-	predicate = (FuncExpr *) ri->clause;
-	if ((list_length(predicate->args) != 2 && list_length(predicate->args) != 3) ||
+	if (IsA(ri->clause, FuncExpr))
+		predicate = (FuncExpr *) ri->clause;
+	else if (!guard && type == JOIN_INNER && IsA(ri->clause, OpExpr))
+		predicate = distance_call((OpExpr *) ri->clause, &limit);
+	else
+		return;
+	if (!predicate || (list_length(predicate->args) != 2 && list_length(predicate->args) != 3) ||
 		!IsA(linitial(predicate->args), Var) ||
 		!IsA(lsecond(predicate->args), Var) || !plain_input(root, outer) ||
 		!plain_input(root, inner))
@@ -807,12 +874,34 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	if (a->varno != outer->relid || b->varno != inner->relid ||
 		a->varattno <= 0 || b->varattno <= 0 ||
 		!list_member(probe->pathtarget->exprs, a) || !list_member(build->pathtarget->exprs, b) ||
-		(ps->mode == VEXEC_MODE_AUTO && Max(probe->rows, build->rows) < vexec_min_rows) ||
-		!box_reader(predicate, guard, NULL))
+		(ps->mode == VEXEC_MODE_AUTO && Max(probe->rows, build->rows) < vexec_min_rows))
 		return;
 
-	if (!guard && type == JOIN_INNER && list_length(predicate->args) == 2)
-		consider_extent(root, join, outer, inner, a, b, ri, extra);
+	if (limit || list_length(predicate->args) == 3)
+	{
+		const VexecKernelPack *pack;
+		VexecJoinBoxReader reader;
+
+		if (guard)
+			return;
+		reader = radius_reader(predicate, limit, NULL, &pack);
+		if (!reader)
+			return;
+		/* Build on the smaller side. The scalar comparison's generic
+		 * selectivity can otherwise make sorting the larger side look cheap. */
+		if (limit && ps->mode == VEXEC_MODE_AUTO &&
+			(root->tuple_fraction > 0 || outer->baserestrictinfo || inner->baserestrictinfo ||
+			 build->rows > probe->rows || build->rows < HIT_BATCH ||
+			 !selective_radius(root, pack, reader, a, DatumGetFloat8(limit->constvalue))))
+			return;
+	}
+	else
+	{
+		if (!box_reader(predicate, guard))
+			return;
+		if (!guard && type == JOIN_INNER)
+			consider_extent(root, join, outer, inner, a, b, ri, extra);
+	}
 
 	/* Pack preserved rows for EXISTS and NOT EXISTS. Each physical outer
 	 * row owns one match bit in its block, including when partitions spill. */
@@ -830,7 +919,7 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 		build = outer->cheapest_total_path;
 	}
 	candidates = box_candidates(inner, outer, join, ri);
-	add_box_join(root, join, type, probe, build, a, b, predicate, guard,
+	add_box_join(root, join, type, probe, build, a, b, ri->clause, guard,
 				 extra, candidates);
 	ps->joins_built = true;
 }
@@ -1446,21 +1535,26 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 {
 	SpatialState *s = (SpatialState *) css;
 	CustomScan *scan = (CustomScan *) css->ss.ps.plan;
-	FuncExpr   *f = castNode(FuncExpr, llast(scan->scan.plan.qual));
+	Expr	   *qual = llast(scan->scan.plan.qual);
+	Const	   *limit = NULL;
+	FuncExpr   *f = IsA(qual, OpExpr) ? distance_call((OpExpr *) qual, &limit) : castNode(FuncExpr, qual);
 	OpExpr	   *guard = list_length(scan->scan.plan.qual) == 2 ?
 		linitial_node(OpExpr, scan->scan.plan.qual) : NULL;
 	int			max_leaves = 1;
 
 	outerPlanState(css) = ExecInitNode(outerPlan(scan), estate, flags | EXEC_FLAG_REWIND);
 	innerPlanState(css) = ExecInitNode(innerPlan(scan), estate, flags);
-	s->reader = box_reader(f, guard, &s->probe_radius);
+	if (!f)
+		elog(ERROR, "invalid spatial join comparison");
+	s->reader = limit || list_length(f->args) == 3 ?
+		radius_reader(f, limit, &s->probe_radius, NULL) : box_reader(f, guard);
 	s->strict = func_strict(f->funcid);
 	s->probe_key = linitial_int(scan->custom_private);
 	s->build_key = lsecond_int(scan->custom_private);
 	s->jointype = lthird_int(scan->custom_private);
 	s->can_partition = list_nth_int(scan->custom_private, 3);
 	s->disk_probe = ExecInitExtraTupleSlot(estate, ExecGetResultType(outerPlanState(css)), &TTSOpsMinimalTuple);
-	if (!guard && s->reader && list_length(f->args) == 2)
+	if (!guard && !limit && s->reader && list_length(f->args) == 2)
 	{
 		VexecDeclared binding;
 		Var *first = linitial_node(Var, f->args);
@@ -1840,7 +1934,7 @@ extent_begin(CustomScanState *css, EState *estate, int flags)
 
 	outerPlanState(css) = ExecInitNode(outerPlan(plan), estate, flags);
 	innerPlanState(css) = ExecInitNode(innerPlan(plan), estate, flags);
-	s->reader = box_reader(lsecond_node(FuncExpr, plan->custom_private), NULL, NULL);
+	s->reader = box_reader(lsecond_node(FuncExpr, plan->custom_private), NULL);
 	s->polygon_key = linitial_int(linitial(plan->custom_private));
 	s->point_key = lsecond_int(linitial(plan->custom_private));
 	if (list_length(plan->custom_private) == 5 && s->reader)

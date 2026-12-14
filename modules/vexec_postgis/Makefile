@@ -21,7 +21,7 @@ EXTENSION = vexec_postgis
 DATA = vexec_postgis--1.0.sql
 
 REGRESS = reader declarations answers plans decoded nd_count box3d_count xy_count point_dump computed_columns prepared_points spatial_join versions
-REGRESS += metrics batch_extent
+REGRESS += metrics batch_extent radius_join
 REGRESS_OPTS = --inputdir=test --outputdir=test
 
 PG_CONFIG ?= pg_config
