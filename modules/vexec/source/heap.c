@@ -1398,10 +1398,10 @@ dense_base(Page page, OffsetNumber lineoff, int attno)
 	return (const char *) tup + tup->t_hoff;
 }
 
-/* A measure and a four-byte key. Keep the widths, offsets and destinations
- * constant across the page. */
+/* One column, optionally paired with a four-byte field. Keep widths,
+ * offsets and destinations constant across the page. */
 static pg_always_inline int
-copy_dense_pair(Page page, const OffsetNumber *visible, int take, int attno,
+copy_dense_values(Page page, const OffsetNumber *visible, int take, int attno,
 				int off0, int off1, int width, char *dst0, char *dst1)
 {
 	int			i;
@@ -1413,7 +1413,8 @@ copy_dense_pair(Page page, const OffsetNumber *visible, int take, int attno,
 		if (unlikely(!base))
 			break;
 		memcpy(dst0 + (Size) i * width, base + off0, width);
-		memcpy(dst1 + (Size) i * 4, base + off1, 4);
+		if (dst1)
+			memcpy(dst1 + (Size) i * 4, base + off1, 4);
 	}
 	return i;
 }
@@ -1441,16 +1442,17 @@ read_dense_run(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 		dst[c] = (char *) v->values + (Size) row * width[c];
 	}
 	/* The four-byte column can precede or follow the other one. */
-	if (ncols == 2 && (width[1] == 4 || width[0] == 4))
+	if (ncols == 1 || (ncols == 2 && (width[1] == 4 || width[0] == 4)))
 	{
-		int			k = width[1] == 4 ? 1 : 0;
-		int			v = 1 - k;
+		int			v = (ncols == 1 || width[1] == 4) ? 0 : 1;
+		int			off1 = ncols == 1 ? 0 : off[1 - v];
+		char	   *dst1 = ncols == 1 ? NULL : dst[1 - v];
 
 		if (width[v] == 2)
-			return copy_dense_pair(page, visible, take, attno, off[v], off[k], 2, dst[v], dst[k]);
+			return copy_dense_values(page, visible, take, attno, off[v], off1, 2, dst[v], dst1);
 		if (width[v] == 4)
-			return copy_dense_pair(page, visible, take, attno, off[v], off[k], 4, dst[v], dst[k]);
-		return copy_dense_pair(page, visible, take, attno, off[v], off[k], 8, dst[v], dst[k]);
+			return copy_dense_values(page, visible, take, attno, off[v], off1, 4, dst[v], dst1);
+		return copy_dense_values(page, visible, take, attno, off[v], off1, 8, dst[v], dst1);
 	}
 	for (i = 0; i < take; i++)
 	{
