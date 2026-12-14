@@ -269,6 +269,7 @@ list available operations, run `CREATE EXTENSION vexec;` in your database.
 
 ## Further reading
 
+- Try the opt-in [ASOF join for indexed time-series lookups](doc/benchmarks/2026-12-14-asof/README.md#using-the-experimental-operator) and review its measurements and limitations.
 - See how the extension works with PostgreSQL and the Apache Cloudberry port in the [architecture overview](doc/vectorized-postgresql-extension.md).
 - Compare query timings across configurations in the [ClickBench and TPC-H measurements](doc/vectorized-postgresql-extension.md#measurements).
 - To build a Docker image yourself, use the [base image Dockerfile](docker/simple/Dockerfile.base), [Parquet image Dockerfile](docker/simple/Dockerfile.execparquet), [full image Dockerfile](docker/simple/Dockerfile.full), or [ML image Dockerfile](docker/simple/Dockerfile.ml).

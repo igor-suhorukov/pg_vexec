@@ -490,6 +490,10 @@ vexec_planner_shutdown(PlannerGlobal *glob, Query *parse, const char *query_stri
 	if (ps != NULL)
 		vexec_insert_finish_plan(pstmt);
 
+	if (vexec_enable_asof_join && ps && ps->gate_open &&
+		(ps->mode == VEXEC_MODE_AUTO || ps->mode == VEXEC_MODE_FORCE))
+		vexec_asof_finish_plan(glob, parse, pstmt);
+
 	if (vexec_debug_check_plans || vexec_debug_require_vector)
 		nodes = vexec_check_plan(pstmt, ps ? ps->mode : VEXEC_MODE_OFF);
 

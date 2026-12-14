@@ -87,6 +87,7 @@ bool		vexec_enable_group_topk = true;
 bool		vexec_enable_shared_exprs = true;
 bool		vexec_enable_row_memo = true;
 bool		vexec_aggregate_statistics = true;
+bool		vexec_enable_asof_join = false;
 bool		vexec_enable_hashjoin = true;
 bool		vexec_enable_join_filter = true;
 bool		vexec_enable_sort = true;
@@ -594,6 +595,10 @@ define_settings(void)
 							 "a file, a group -- from its statistics where they are exact.",
 							 &vexec_aggregate_statistics, true,
 							 PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec.enable_asof_join",
+							 "Enables experimental batched ASOF lookup for indexed LEFT JOIN LATERAL.",
+							 NULL, &vexec_enable_asof_join, false,
+							 PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.enable_hashjoin",
 							 "Enables vector hash joins.",
 							 NULL, &vexec_enable_hashjoin, true,

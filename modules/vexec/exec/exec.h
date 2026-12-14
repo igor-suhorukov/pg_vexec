@@ -581,6 +581,7 @@ extern const CustomScanMethods *vexec_ingest_methods(void);
 extern const CustomScanMethods *vexec_motion_send_methods(void);
 extern const CustomScanMethods *vexec_motion_recv_methods(void);
 extern const CustomScanMethods *vexec_stream_window_methods(void);
+extern const CustomScanMethods *vexec_asof_methods(void);
 extern const CustomScanMethods *vexec_interval_methods(void);
 extern const CustomScanMethods *vexec_spatial_methods(void);
 extern const CustomScanMethods *vexec_extent_methods(void);

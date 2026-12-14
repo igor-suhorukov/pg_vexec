@@ -118,7 +118,8 @@ OBJS = \
 	plan/window.o \
 	source/heap.o \
 	source/prefilter.o \
-	source/registry.o
+	source/registry.o \
+	exec/asof.o
 PGFILEDESC = "vexec - a vectorized planner and executor for PostgreSQL 19"
 
 EXTENSION = vexec
@@ -132,6 +133,7 @@ HEADERS = ../../include/vexec_table.h ../../include/vexec_window.h batch/arrow_a
 	../../include/vexec_sink.h ../../include/vexec_device.h ../../include/vexec_device_format.h
 
 REGRESS = vexec_settings vexec_oracle vexec_explain vexec_layouts vexec_ipc vexec_egress vexec_ingest vexec_insert vexec_frames vexec_scan vexec_agg vexec_join vexec_heap vexec_sort vexec_packs vexec_source vexec_regex vexec_otel vexec_rewrites vexec_invariants vexec_indexpaths vexec_costs vexec_prefix vexec_short_queries vexec_limits
+REGRESS += vexec_asof
 REGRESS += vexec_series
 REGRESS += vexec_buffer_udf
 REGRESS += vexec_table_udf

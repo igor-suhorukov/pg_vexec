@@ -140,6 +140,7 @@ extern PGDLLIMPORT bool vexec_enable_group_topk;
 extern PGDLLIMPORT bool vexec_enable_shared_exprs;
 extern PGDLLIMPORT bool vexec_enable_row_memo;
 extern PGDLLIMPORT bool vexec_aggregate_statistics;
+extern PGDLLIMPORT bool vexec_enable_asof_join;
 extern PGDLLIMPORT bool vexec_enable_hashjoin;
 extern PGDLLIMPORT bool vexec_enable_join_filter;
 extern PGDLLIMPORT bool vexec_enable_sort;

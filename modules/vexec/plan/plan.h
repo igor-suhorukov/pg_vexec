@@ -280,6 +280,7 @@ extern void vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel,
 									JoinType jointype, JoinPathExtraData *extra,
 									VexecPlanState *ps);
 extern const char *vexec_orca_hashjoin_refusal(HashJoin *hj);
+extern void vexec_asof_finish_plan(PlannerGlobal *glob, Query *parse, PlannedStmt *pstmt);
 extern void vexec_join_finish_plan(PlannedStmt *pstmt);
 extern Plan *vexec_build_hashjoin_from_hashjoin(HashJoin *hj);
 
