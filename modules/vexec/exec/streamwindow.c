@@ -20,6 +20,7 @@
 #include "utils/lsyscache.h"
 
 #include "vexec.h"
+#include "pg_otel_probe_api.h"
 #include "exec/exec.h"
 #include "expr/kernel.h"
 #include "plan/plan.h"
@@ -514,6 +515,26 @@ static const CustomExecMethods stream_exec_methods = {
 	.CustomName = "StreamingWindow", .BeginCustomScan = stream_begin, .ExecCustomScan = stream_exec,
 	.ReScanCustomScan = stream_rescan, .EndCustomScan = stream_end, .ExplainCustomScan = stream_explain
 };
+
+static void
+stream_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
+{
+	const StreamState *s = (const StreamState *) ps;
+
+	attrs->add_int(attrs, "vexec.streaming_window.partition_keys", s->npartkeys);
+	attrs->add_bool(attrs, "vexec.streaming_window.ranks", s->ranks);
+	if (s->ranks)
+		attrs->add_int(attrs, "vexec.streaming_window.peer_keys", s->nkeys - s->npartkeys);
+	if (s->width > 0)
+		attrs->add_int(attrs, "vexec.streaming_window.frame_rows", s->width);
+}
+
+void
+vexec_stream_window_report_install(void)
+{
+	pg_otel_probe_register_node_reporter(&stream_exec_methods, stream_report,
+										 PG_OTEL_PROBE_ABORT_SAFE);
+}
 
 static Node *
 stream_create(CustomScan *scan)

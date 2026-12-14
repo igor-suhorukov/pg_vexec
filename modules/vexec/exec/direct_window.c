@@ -13,6 +13,7 @@
 #include "utils/datum.h"
 #include "utils/lsyscache.h"
 
+#include "pg_otel_probe_api.h"
 #include "exec/exec.h"
 #include "exec/vector_udf.h"
 #include "expr/kernel.h"
@@ -531,21 +532,39 @@ window_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyInteger("Window Kernel Calls", NULL, s->calls, es);
 	}
 }
+static void
+window_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
+{
+	const DirectWindow *s = (const DirectWindow *) ps;
+
+	attrs->add_int(attrs, "vexec.window_function.borrowed_batches", s->borrowed);
+	attrs->add_int(attrs, "vexec.window_function.replayed_rows", s->replayed);
+	attrs->add_int(attrs, "vexec.window_function.kernel_calls", s->calls);
+}
+
+static const CustomExecMethods window_exec_methods = {
+	.CustomName = "VecWindowFunction",
+	.BeginCustomScan = window_begin,
+	.ExecCustomScan = window_exec,
+	.ReScanCustomScan = window_rescan,
+	.EndCustomScan = window_end,
+	.ExplainCustomScan = window_explain
+};
+
+void
+vexec_udf_window_report_install(void)
+{
+	pg_otel_probe_register_node_reporter(&window_exec_methods, window_report,
+										 PG_OTEL_PROBE_ABORT_SAFE);
+}
+
 static Node *
 window_create(CustomScan *scan)
 {
-	static const CustomExecMethods methods = {
-		.CustomName = "VecWindowFunction",
-		.BeginCustomScan = window_begin,
-		.ExecCustomScan = window_exec,
-		.ReScanCustomScan = window_rescan,
-		.EndCustomScan = window_end,
-		.ExplainCustomScan = window_explain
-	};
 	DirectWindow *s = palloc0(sizeof(*s));
 
 	NodeSetTag(s, T_CustomScanState);
-	s->node.css.methods = &methods;
+	s->node.css.methods = &window_exec_methods;
 	s->node.kind = VEXEC_NODE_INGEST;
 	return (Node *) s;
 }

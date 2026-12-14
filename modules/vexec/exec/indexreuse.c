@@ -19,6 +19,7 @@
 #include "optimizer/optimizer.h"
 #include "utils/lsyscache.h"
 
+#include "pg_otel_probe_api.h"
 #include "exec/exec.h"
 #include "plan/plan.h"
 
@@ -209,18 +210,34 @@ index_reuse_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyInteger("Runtime Key Reuses", NULL, ((IndexReuseState *) css)->reuses, es);
 }
 
+static void
+index_reuse_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
+{
+	const IndexReuseState *s = (const IndexReuseState *) ps;
+
+	attrs->add_int(attrs, "vexec.index_runtime_key_reuses", s->reuses);
+}
+
+static const CustomExecMethods index_reuse_exec_methods = {
+	.CustomName = "IndexRuntimeKeyReuse", .BeginCustomScan = index_reuse_begin,
+	.ExecCustomScan = index_reuse_exec, .ReScanCustomScan = index_reuse_rescan,
+	.EndCustomScan = index_reuse_end, .ExplainCustomScan = index_reuse_explain
+};
+
+void
+vexec_index_reuse_report_install(void)
+{
+	pg_otel_probe_register_node_reporter(&index_reuse_exec_methods, index_reuse_report,
+										 PG_OTEL_PROBE_ABORT_SAFE);
+}
+
 static Node *
 index_reuse_create(CustomScan *scan)
 {
-	static const CustomExecMethods exec = {
-		.CustomName = "IndexRuntimeKeyReuse", .BeginCustomScan = index_reuse_begin,
-		.ExecCustomScan = index_reuse_exec, .ReScanCustomScan = index_reuse_rescan,
-		.EndCustomScan = index_reuse_end, .ExplainCustomScan = index_reuse_explain
-	};
 	IndexReuseState *s = palloc0(sizeof(*s));
 
 	NodeSetTag(s, T_CustomScanState);
-	s->css.methods = &exec;
+	s->css.methods = &index_reuse_exec_methods;
 	return (Node *) s;
 }
 

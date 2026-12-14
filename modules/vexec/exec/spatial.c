@@ -20,6 +20,7 @@
 #include "commands/explain_state.h"
 #include "commands/explain_format.h"
 #include "executor/executor.h"
+#include "executor/instrument.h"
 #include "miscadmin.h"
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
@@ -42,6 +43,7 @@
 
 #include "vexec.h"
 #include "vexec_kernels.h"
+#include "pg_otel_probe_api.h"
 #include "exec/exec.h"
 #include "exec/spatial.h"
 #include "expr/kernel.h"
@@ -1909,6 +1911,20 @@ static const CustomExecMethods spatial_exec_methods = {
 	.ExplainCustomScan = spatial_explain
 };
 
+static void
+spatial_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
+{
+	const SpatialState *s = (const SpatialState *) ps;
+
+	attrs->add_int(attrs, "vexec.spatial.join.build_blocks", s->blocks_built);
+	attrs->add_int(attrs, "vexec.spatial.join.box_candidates", s->candidates);
+	attrs->add_int(attrs, "vexec.spatial.join.candidate_batches", s->candidate_batches);
+	attrs->add_int(attrs, "vexec.spatial.join.joined_tuples", s->tuples_formed);
+	attrs->add_int(attrs, "vexec.spatial.join.prepared_tests", s->prepared_tests);
+	attrs->add_int(attrs, "vexec.spatial.join.exact_tests", s->exact_tests);
+	attrs->add_int(attrs, "vexec.spatial.join.spilled_rows", s->spilled_rows);
+}
+
 static Node *
 spatial_create(CustomScan *scan)
 {
@@ -2218,6 +2234,15 @@ static const CustomExecMethods extent_exec_methods = {
 	.ExplainCustomScan = extent_explain
 };
 
+static void
+extent_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
+{
+	const ExtentState *s = (const ExtentState *) ps;
+
+	attrs->add_int(attrs, "vexec.spatial.extent.rows_skipped", s->skipped);
+	attrs->add_int(attrs, "vexec.spatial.extent.index_searches", s->index_searches);
+}
+
 static Node *
 extent_create(CustomScan *scan)
 {
@@ -2380,16 +2405,43 @@ count_rescan(CustomScanState *css)
 		ExecReScan(outerPlanState(css));
 }
 
+static const CustomExecMethods count_exec_methods = {
+	.CustomName = "SpatialCellCount", .BeginCustomScan = count_begin,
+	.ExecCustomScan = count_exec, .ReScanCustomScan = count_rescan, .EndCustomScan = count_end
+};
+
+static void
+count_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
+{
+	PlanState  *input = outerPlanState(ps);
+	double		skipped;
+
+	if (input == NULL || input->instrument == NULL || ps->instrument == NULL)
+		return;
+
+	/* Each input tuple is passed through or dropped when its count is zero. */
+	skipped = (input->instrument->ntuples + input->instrument->tuplecount) -
+		(ps->instrument->ntuples + ps->instrument->tuplecount);
+	if (skipped >= 0 && skipped < (double) PG_INT64_MAX)
+		attrs->add_int(attrs, "vexec.spatial.cell_count.empty_groups_skipped", (int64) skipped);
+}
+
+void
+vexec_spatial_report_install(void)
+{
+	pg_otel_probe_register_node_reporter(&spatial_exec_methods, spatial_report,
+										 PG_OTEL_PROBE_ABORT_SAFE);
+	pg_otel_probe_register_node_reporter(&extent_exec_methods, extent_report,
+										 PG_OTEL_PROBE_ABORT_SAFE);
+	pg_otel_probe_register_node_reporter(&count_exec_methods, count_report, 0);
+}
+
 static Node *
 count_create(CustomScan *scan)
 {
-	static const CustomExecMethods exec = {
-		.CustomName = "SpatialCellCount", .BeginCustomScan = count_begin,
-		.ExecCustomScan = count_exec, .ReScanCustomScan = count_rescan, .EndCustomScan = count_end
-	};
 	CustomScanState *s = makeNode(CustomScanState);
 
-	s->methods = &exec;
+	s->methods = &count_exec_methods;
 	return (Node *) s;
 }
 

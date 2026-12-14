@@ -13,6 +13,7 @@
 #include "utils/fmgroids.h"
 #include "utils/memutils.h"
 #include "utils/tuplestore.h"
+#include "pg_otel_probe_api.h"
 #include "exec/exec.h"
 #include "plan/plan.h"
 
@@ -91,7 +92,6 @@ series_fetch(VexecNode *node)
 			vexec_batch_add_slot(b, s->native_slot, node->input_attnos);
 		if (!b->nrows) return false;
 		vexec_batch_apply_config(b, &node->layout);
-		node->ran = true; node->stats.batches++; node->stats.rows_in += b->nrows;
 		return true;
 	}
 	if (!s->started)
@@ -118,9 +118,6 @@ series_fetch(VexecNode *node)
 	vexec_batch_begin_rows(b);
 	series_fill(s, b);
 	vexec_batch_apply_config(b, &node->layout);
-	node->ran = true;
-	node->stats.batches++;
-	node->stats.rows_in += b->nrows;
 	return true;
 }
 
@@ -182,6 +179,23 @@ static const CustomExecMethods execution = {
 	.CustomName = "VecSeries", .BeginCustomScan = series_begin, .ExecCustomScan = series_exec,
 	.EndCustomScan = series_end, .ReScanCustomScan = series_rescan, .ExplainCustomScan = series_explain
 };
+static void
+series_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
+{
+	const SeriesState *s = (const SeriesState *) ps;
+
+	vexec_node_report(ps, attrs, when);
+	attrs->add_bool(attrs, "vexec.series.native_fallback", s->native_mode);
+	attrs->add_int(attrs, "vexec.series.ctas_heap_batches", s->node.ctas_batches);
+}
+
+void
+vexec_series_report_install(void)
+{
+	pg_otel_probe_register_node_reporter(&execution, series_report,
+										 PG_OTEL_PROBE_ABORT_SAFE);
+}
+
 static Node *series_state(CustomScan *scan)
 {
 	SeriesState *s = palloc0(sizeof(*s));

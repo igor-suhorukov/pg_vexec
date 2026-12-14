@@ -120,3 +120,18 @@ RESET vexec.mode;
 
 DROP TABLE ot, ot2, osrc;
 DROP FUNCTION otel_keys(text);
+-- A producer registers against its executor methods and exports its counts.
+SET vexec.mode = force;
+DO $$
+DECLARE figures jsonb;
+BEGIN
+  SELECT jsonb_object_agg(key, value) INTO figures
+    FROM vexec_test.otel_report('SELECT i FROM generate_series(1, 10001) i')
+   WHERE name = 'VecSeries';
+  IF figures->>'vexec.rows_in' IS DISTINCT FROM '10001' OR
+     figures->>'vexec.series.native_fallback' IS DISTINCT FROM 'false' OR
+     figures->>'vexec.series.ctas_heap_batches' IS DISTINCT FROM '0' THEN
+    RAISE EXCEPTION 'unexpected VecSeries attributes: %', figures;
+  END IF;
+END $$;
+RESET vexec.mode;

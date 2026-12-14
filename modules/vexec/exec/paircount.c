@@ -32,6 +32,7 @@
 
 #include "vexec.h"
 #include "vexec_kernels.h"
+#include "pg_otel_probe_api.h"
 #include "exec/exec.h"
 #include "expr/kernel.h"
 #include "plan/plan.h"
@@ -645,18 +646,38 @@ pair_count_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	}
 }
 
+static void
+pair_count_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
+{
+	const PairCountState *s = (const PairCountState *) ps;
+
+	attrs->add_bool(attrs, "vexec.spatial.pair_count.packed_masks", s->batch_ops != NULL);
+	attrs->add_int(attrs, "vexec.spatial.pair_count.build_blocks", s->blocks);
+	attrs->add_int(attrs, "vexec.spatial.pair_count.pairs_tested", s->pairs_tested);
+	attrs->add_int(attrs, "vexec.spatial.pair_count.pairs_rechecked", s->rechecks);
+	attrs->add_int(attrs, "vexec.spatial.pair_count.values_decoded", s->decoded_values);
+}
+
+static const CustomExecMethods pair_count_exec_methods = {
+	.CustomName = "SpatialPairCount", .BeginCustomScan = pair_count_begin,
+	.ExecCustomScan = pair_count_exec, .ReScanCustomScan = pair_count_rescan,
+	.EndCustomScan = pair_count_end, .ExplainCustomScan = pair_count_explain
+};
+
+void
+vexec_pair_count_report_install(void)
+{
+	pg_otel_probe_register_node_reporter(&pair_count_exec_methods, pair_count_report,
+										 PG_OTEL_PROBE_ABORT_SAFE);
+}
+
 static Node *
 pair_count_create(CustomScan *scan)
 {
-	static const CustomExecMethods exec = {
-		.CustomName = "SpatialPairCount", .BeginCustomScan = pair_count_begin,
-		.ExecCustomScan = pair_count_exec, .ReScanCustomScan = pair_count_rescan,
-		.EndCustomScan = pair_count_end, .ExplainCustomScan = pair_count_explain
-	};
 	PairCountState *s = palloc0(sizeof(*s));
 
 	NodeSetTag(s, T_CustomScanState);
-	s->css.methods = &exec;
+	s->css.methods = &pair_count_exec_methods;
 	return (Node *) s;
 }
 

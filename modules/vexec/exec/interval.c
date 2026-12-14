@@ -23,6 +23,7 @@
 #include "utils/typcache.h"
 
 #include "vexec.h"
+#include "pg_otel_probe_api.h"
 #include "exec/exec.h"
 #include "plan/plan.h"
 
@@ -399,6 +400,21 @@ static const CustomExecMethods exec_methods = {
 	.ReScanCustomScan = interval_rescan,
 	.EndCustomScan = interval_end
 };
+
+static void
+interval_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
+{
+	const IntervalState *s = (const IntervalState *) ps;
+
+	attrs->add_int(attrs, "vexec.interval.build_block_capacity", s->room);
+}
+
+void
+vexec_interval_report_install(void)
+{
+	pg_otel_probe_register_node_reporter(&exec_methods, interval_report,
+										 PG_OTEL_PROBE_ABORT_SAFE);
+}
 
 static Node *
 interval_create(CustomScan *scan)

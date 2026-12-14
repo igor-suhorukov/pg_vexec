@@ -611,7 +611,19 @@ extern const CustomExecMethods *vexec_insert_exec_methods(void);
 extern const CustomExecMethods *vexec_ingest_exec_methods(void);
 extern const CustomExecMethods *vexec_motion_send_exec_methods(void);
 extern const CustomExecMethods *vexec_motion_recv_exec_methods(void);
+struct PgOtelProbeAttrs;
+extern void vexec_node_report(PlanState *ps, struct PgOtelProbeAttrs *attrs, int when);
 extern void vexec_report_install(void);
+extern void vexec_asof_report_install(void);
+extern void vexec_interval_report_install(void);
+extern void vexec_spatial_report_install(void);
+extern void vexec_pair_count_report_install(void);
+extern void vexec_set_project_report_install(void);
+extern void vexec_series_report_install(void);
+extern void vexec_table_report_install(void);
+extern void vexec_udf_window_report_install(void);
+extern void vexec_index_reuse_report_install(void);
+extern void vexec_stream_window_report_install(void);
 
 /*
  * What a vector node's span carries of its kind's own, beside the counts

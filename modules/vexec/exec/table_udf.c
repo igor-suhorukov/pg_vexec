@@ -17,6 +17,7 @@
 #include "utils/lsyscache.h"
 #include "utils/tuplestore.h"
 
+#include "pg_otel_probe_api.h"
 #include "exec/exec.h"
 #include "exec/vector_udf.h"
 #include "plan/plan.h"
@@ -174,9 +175,6 @@ table_fetch(VexecNode *node)
 	s->done = !b->nrows;
 	if (s->done)
 		return false;
-	node->ran = true;
-	node->stats.batches++;
-	node->stats.rows_in += b->nrows;
 	return true;
 }
 
@@ -241,17 +239,34 @@ table_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	vexec_node_explain_properties(&((TableState *) css)->node, ancestors, es);
 }
 
+static void
+table_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
+{
+	const TableState *s = (const TableState *) ps;
+
+	vexec_node_report(ps, attrs, when);
+	attrs->add_bool(attrs, "vexec.table_function.batch_producer", s->ops != NULL);
+}
+
+static const CustomExecMethods table_exec_methods = {
+	.CustomName = "VecTableFunction", .BeginCustomScan = table_begin,
+	.ExecCustomScan = table_exec, .EndCustomScan = table_end,
+	.ReScanCustomScan = table_udf_rescan, .ExplainCustomScan = table_explain
+};
+
+void
+vexec_table_report_install(void)
+{
+	pg_otel_probe_register_node_reporter(&table_exec_methods, table_report,
+										 PG_OTEL_PROBE_ABORT_SAFE);
+}
+
 static Node *
 table_state(CustomScan *scan)
 {
-	static const CustomExecMethods methods = {
-		.CustomName = "VecTableFunction", .BeginCustomScan = table_begin,
-		.ExecCustomScan = table_exec, .EndCustomScan = table_end,
-		.ReScanCustomScan = table_udf_rescan, .ExplainCustomScan = table_explain
-	};
 	TableState *s = palloc0(sizeof(*s));
 	NodeSetTag(s, T_CustomScanState);
-	s->node.css.methods = &methods;
+	s->node.css.methods = &table_exec_methods;
 	s->node.kind = VEXEC_NODE_INGEST;
 	return (Node *) s;
 }

@@ -1,5 +1,6 @@
 SET client_min_messages = warning;
 CREATE EXTENSION IF NOT EXISTS vexec;
+CREATE EXTENSION IF NOT EXISTS vexec_test;
 CREATE FUNCTION pg_temp.r(int) RETURNS TABLE(x int, y bigint)
 AS '$libdir/vexec_test','vexec_test_range' LANGUAGE C IMMUTABLE STRICT SUPPORT vexec.vector_function;
 SET vexec.batch_rows=1024;
@@ -20,3 +21,15 @@ BEGIN
     DROP TABLE tab_got;
   END LOOP;
 END $$;
+-- Input batches are counted once by the shared vector executor.
+SET vexec.mode = force;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT FROM vexec_test.otel_report('SELECT * FROM pg_temp.r(2053)')
+    WHERE name = 'VecTableFunction' AND key = 'vexec.rows_in' AND value = '2053'
+  ) THEN
+    RAISE EXCEPTION 'incorrect VecTableFunction input row count';
+  END IF;
+END $$;
+RESET vexec.mode;

@@ -11,6 +11,7 @@
 #include "utils/memutils.h"
 #include "vexec.h"
 #include "vexec_kernels.h"
+#include "pg_otel_probe_api.h"
 #include "exec/exec.h"
 #include "plan/plan.h"
 
@@ -206,14 +207,37 @@ static void explain(CustomScanState *css,List *ancestors,ExplainState *es)
  ExplainPropertyBool("Batch Producer",s->producer!=NULL,es);
  if (es->analyze) ExplainPropertyInteger("Batches",NULL,s->node.stats.batches_out,es);
 }
+static const CustomExecMethods set_project_exec_methods = {
+	.CustomName = "VecSetProject",
+	.BeginCustomScan = begin,
+	.ExecCustomScan = exec,
+	.EndCustomScan = end,
+	.ReScanCustomScan = rescan,
+	.ExplainCustomScan = explain
+};
+
+static void
+set_project_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
+{
+	const SetProjectState *s = (const SetProjectState *) ps;
+
+	attrs->add_bool(attrs, "vexec.set_project.batch_producer", s->producer != NULL);
+	attrs->add_int(attrs, "vexec.batches_out", s->node.stats.batches_out);
+}
+
+void
+vexec_set_project_report_install(void)
+{
+	pg_otel_probe_register_node_reporter(&set_project_exec_methods, set_project_report,
+										 PG_OTEL_PROBE_ABORT_SAFE);
+}
+
 static Node *create(CustomScan *scan)
 {
- static const CustomExecMethods methods={.CustomName="VecSetProject",.BeginCustomScan=begin,
-  .ExecCustomScan=exec,.EndCustomScan=end,.ReScanCustomScan=rescan,.ExplainCustomScan=explain};
  SetProjectState *s=palloc0(sizeof(*s));
  NodeSetTag(s,T_CustomScanState);
  s->node.kind=VEXEC_NODE_RESULT;
- s->node.css.methods=&methods;
+ s->node.css.methods=&set_project_exec_methods;
  return (Node *)s;
 }
 const CustomScanMethods *vexec_set_project_methods(void)

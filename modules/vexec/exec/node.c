@@ -1718,7 +1718,7 @@ add_count(PgOtelProbeAttrs *attrs, const char *key, int64 value)
  * its source's own figures (OT5).  It reads the node's fields alone, and so
  * is safe on a failed statement's error path.
  */
-static void
+void
 vexec_node_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
 {
 	VexecNode  *node = (VexecNode *) ps;
@@ -1860,9 +1860,8 @@ vexec_aggjoin_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
 }
 
 /*
- * The reporter of every kind of vector node, and VecAggJoin's, from
- * _PG_init: entries of pg_otel_probe's registry, unused where pg_otel_probe
- * is not loaded.
+ * Register the reporters from _PG_init. The shared reporter covers nodes
+ * that only need VexecNode statistics. Other operators read their own state.
  */
 void
 vexec_report_install(void)
@@ -1887,4 +1886,15 @@ vexec_report_install(void)
 											 PG_OTEL_PROBE_ABORT_SAFE);
 	pg_otel_probe_register_node_reporter(vexec_aggjoin_exec_methods(), vexec_aggjoin_report,
 										 PG_OTEL_PROBE_ABORT_SAFE);
+
+	vexec_asof_report_install();
+	vexec_interval_report_install();
+	vexec_spatial_report_install();
+	vexec_pair_count_report_install();
+	vexec_set_project_report_install();
+	vexec_series_report_install();
+	vexec_table_report_install();
+	vexec_udf_window_report_install();
+	vexec_index_reuse_report_install();
+	vexec_stream_window_report_install();
 }

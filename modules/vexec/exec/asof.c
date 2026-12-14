@@ -26,6 +26,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 
+#include "pg_otel_probe_api.h"
 #include "exec/exec.h"
 #include "plan/plan.h"
 
@@ -480,21 +481,42 @@ asof_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	}
 }
 
+static void
+asof_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
+{
+	const AsOfState *s = (const AsOfState *) ps;
+
+	if (!s->built)
+		return;
+	attrs->add_bool(attrs, "vexec.asof.index_fallback", s->fallback);
+	attrs->add_int(attrs, "vexec.asof.quotes_read", s->count);
+	attrs->add_int(attrs, "vexec.asof.quote_array_bytes", sizeof(AsOfQuote) * (int64) s->capacity);
+	attrs->add_int(attrs, "vexec.asof.probe_batches", s->batches);
+}
+
+static const CustomExecMethods asof_exec_methods = {
+	.CustomName = "VecAsOfJoin",
+	.BeginCustomScan = asof_begin,
+	.ExecCustomScan = asof_exec,
+	.ReScanCustomScan = asof_rescan,
+	.EndCustomScan = asof_end,
+	.ExplainCustomScan = asof_explain
+};
+
+void
+vexec_asof_report_install(void)
+{
+	pg_otel_probe_register_node_reporter(&asof_exec_methods, asof_report,
+										 PG_OTEL_PROBE_ABORT_SAFE);
+}
+
 static Node *
 asof_create(CustomScan *scan)
 {
-	static const CustomExecMethods exec = {
-		.CustomName = "VecAsOfJoin",
-		.BeginCustomScan = asof_begin,
-		.ExecCustomScan = asof_exec,
-		.ReScanCustomScan = asof_rescan,
-		.EndCustomScan = asof_end,
-		.ExplainCustomScan = asof_explain
-	};
 	AsOfState  *s = palloc0(sizeof(*s));
 
 	NodeSetTag(s, T_CustomScanState);
-	s->css.methods = &exec;
+	s->css.methods = &asof_exec_methods;
 	return (Node *) s;
 }
 
