@@ -152,6 +152,7 @@ BEGIN
       'SELECT u,added FROM hp_fixed',
       'SELECT a,b FROM hp_fixed',
       'SELECT g,c,u FROM hp_fixed',
+      'SELECT a,c,added FROM hp_fixed',
       'SELECT a,b,c,u,added FROM hp_fixed',
       'SELECT added FROM hp_fixed',
       'SELECT a,c FROM hp_fixed LIMIT 1031',

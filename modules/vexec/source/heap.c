@@ -1426,6 +1426,13 @@ read_cached_width(VexecHeapReader *hr, VexecBatch *in, int row, int take, int nc
 	}
 }
 
+/* Keep the larger unrolled loop out of the one- and two-column reader. */
+static pg_noinline void
+read_cached_three(VexecHeapReader *hr, VexecBatch *in, int row, int take)
+{
+	read_cached_width(hr, in, row, take, 3);
+}
+
 /* Dispatch once per page so the compiler can unroll the column loop for
  * common narrow projections. Keep the same tuple checks in every case. */
 static pg_noinline void
@@ -1435,6 +1442,8 @@ read_cached_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 		read_cached_width(hr, in, row, take, 1);
 	else if (hr->ncols == 2)
 		read_cached_width(hr, in, row, take, 2);
+	else if (hr->ncols == 3)
+		read_cached_three(hr, in, row, take);
 	else
 		read_cached_width(hr, in, row, take, hr->ncols);
 }
