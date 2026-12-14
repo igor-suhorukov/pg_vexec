@@ -209,6 +209,11 @@ BEGIN
       'SELECT u FROM hp_fixed',
       'SELECT u,added FROM hp_fixed',
       'SELECT a,b FROM hp_fixed',
+      -- Both orders of a four-byte field and a dense fixed-width field.
+      'SELECT g,a FROM hp_fixed',
+      'SELECT g,b FROM hp_fixed',
+      'SELECT g,c FROM hp_fixed',
+      'SELECT a,added FROM hp_fixed',
       -- The first three rows are dense. The fourth has a NULL in a.
       'SELECT g,a,b FROM hp_fixed',
       'SELECT g,a,b FROM hp_fixed LIMIT 1025',

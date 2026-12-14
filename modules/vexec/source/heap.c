@@ -1383,9 +1383,43 @@ past_bound(VexecHeapReader *hr, HeapTupleHeader tup, uint32 len)
 /* Bound the per-page offset array for narrow projections. */
 #define MAX_CACHED_COLUMNS 8
 
-/* Copy a run of dense fixed-width values without testing each destination
- * for a validity map. Stop before the first tuple that needs deformation:
- * it can create a map for the rest of the batch. */
+/* Stop before a NULL bitmap or a missing attribute. The ordinary walk
+ * handles that tuple and any validity maps it creates for later rows. */
+static pg_always_inline const char *
+dense_base(Page page, OffsetNumber lineoff, int attno)
+{
+	ItemId		lpp = PageGetItemId(page, lineoff);
+	HeapTupleHeader tup = (HeapTupleHeader) PageGetItem(page, lpp);
+
+	Assert(ItemIdIsNormal(lpp));
+	if (unlikely(HeapTupleHeaderGetNatts(tup) < attno ||
+				 (tup->t_infomask & HEAP_HASNULL)))
+		return NULL;
+	return (const char *) tup + tup->t_hoff;
+}
+
+/* A measure and a four-byte key. Keep the widths, offsets and destinations
+ * constant across the page. */
+static pg_always_inline int
+copy_dense_pair(Page page, const OffsetNumber *visible, int take, int attno,
+				int off0, int off1, int width, char *dst0, char *dst1)
+{
+	int			i;
+
+	for (i = 0; i < take; i++)
+	{
+		const char *base = dense_base(page, visible[i], attno);
+
+		if (unlikely(!base))
+			break;
+		memcpy(dst0 + (Size) i * width, base + off0, width);
+		memcpy(dst1 + (Size) i * 4, base + off1, 4);
+	}
+	return i;
+}
+
+/* Copy dense fixed-width values without testing each destination for a
+ * validity map on every row. */
 static pg_always_inline int
 read_dense_run(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 			   int ncols, Page page, const int *off, const OffsetNumber *visible)
@@ -1406,17 +1440,24 @@ read_dense_run(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 			return 0;
 		dst[c] = (char *) v->values + (Size) row * width[c];
 	}
+	/* The four-byte column can precede or follow the other one. */
+	if (ncols == 2 && (width[1] == 4 || width[0] == 4))
+	{
+		int			k = width[1] == 4 ? 1 : 0;
+		int			v = 1 - k;
+
+		if (width[v] == 2)
+			return copy_dense_pair(page, visible, take, attno, off[v], off[k], 2, dst[v], dst[k]);
+		if (width[v] == 4)
+			return copy_dense_pair(page, visible, take, attno, off[v], off[k], 4, dst[v], dst[k]);
+		return copy_dense_pair(page, visible, take, attno, off[v], off[k], 8, dst[v], dst[k]);
+	}
 	for (i = 0; i < take; i++)
 	{
-		ItemId		lpp = PageGetItemId(page, visible[i]);
-		HeapTupleHeader tup = (HeapTupleHeader) PageGetItem(page, lpp);
-		const char *base;
+		const char *base = dense_base(page, visible[i], attno);
 
-		Assert(ItemIdIsNormal(lpp));
-		if (unlikely(HeapTupleHeaderGetNatts(tup) < attno ||
-					 (tup->t_infomask & HEAP_HASNULL)))
+		if (unlikely(!base))
 			break;
-		base = (const char *) tup + tup->t_hoff;
 		for (int c = 0; c < ncols; c++)
 		{
 			if (width[c] == 2)
