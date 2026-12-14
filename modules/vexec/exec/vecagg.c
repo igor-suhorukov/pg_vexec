@@ -505,6 +505,7 @@ struct VexecAggState
 	int64		sub_records;
 	VexecAggState *pair_count;	/* parent ranking complete groups */
 	int64		ranked_pairs;
+	int64		packed_runs;
 
 	/* F29 (§3.38): the records referenced where the exchange keeps them, and what they did */
 	bool		sub_refs;		/* this fill's sub-buffers hold references */
@@ -3556,17 +3557,77 @@ run_mark_bytes(const VexecVec *v, const int *rows, int nlist, uint8 *diff)
 	}
 }
 
+/* One packed pair per run while bypassing the partial group table.
+ * Compute the routing and deduplication hashes from the same text hash. */
+static void
+pack_pair_runs(VexecAggState *s, const int *rows, int nlist, const uint32 *dhash)
+{
+	const VexecVec *text = &s->node.in->cols[s->keys[0].col];
+	const VexecVec *arg = &s->node.in->cols[s->keys[1].col];
+
+	for (int i = 0; i < s->nruns; i++)
+	{
+		int			r = rows[s->run_begin[i]];
+		bool		knull = text->validity && !vexec_bit(text->validity, r);
+		bool		vnull = arg->validity && !vexec_bit(arg->validity, r);
+		const char *data = NULL;
+		Size		size = 0;
+		uint32		h = 0;
+		uint32		hash;
+		Datum		v = vnull ? 0 : vkey_value(arg, r);
+		Size		len = s->groupsize;
+		char	   *g;
+
+		if (!knull)
+		{
+			if (text->encoding == VEXEC_DICT)
+				vexec_vec_value_bytes(text->dictionary, text->codes[r], &data, &size);
+			else
+				vexec_vec_value_bytes(text, r, &data, &size);
+			h = dhash ? dhash[text->codes[r]] : vexec_hash_bytes(data, size);
+			len += MAXALIGN(VARHDRSZ + size);
+		}
+		hash = murmurhash32(pg_rotate_left32(h, 1) ^ (vnull ? 0 : (uint32) murmurhash64(v)));
+		g = vexec_pack_alloc(s->sink, s->deal(s->deal_arg, murmurhash32(h)), len);
+		memset(g, 0, s->groupsize);
+		*(uint32 *) g = hash;
+		*(uint32 *) (g + sizeof(uint32)) = (uint32) len;
+		group_keynulls(s, g)[0] = knull;
+		group_keynulls(s, g)[1] = vnull;
+		group_keys(s, g)[1] = v;
+		if (!knull)
+		{
+			varlena    *vl = (varlena *) (g + s->groupsize);
+
+			group_keys(s, g)[0] = UInt32GetDatum((uint32) s->groupsize);
+			SET_VARSIZE(vl, VARHDRSZ + size);
+			memcpy(VARDATA(vl), data, size);
+		}
+		addHyperLogLog(&s->passed_keys, murmurhash32(hash));
+	}
+	s->packed_runs += s->nruns;
+	s->passed_groups += s->nruns;
+	s->passed_since += s->nruns;
+	s->packed_groups += s->nruns;
+	s->bypassed_rows += nlist;
+	s->consecutive_rows += nlist - s->nruns;
+	s->rows_batched += nlist;
+	CHECK_FOR_INTERRUPTS();
+	ResetExprContext(s->tmpcontext);
+}
+
 /*
  * F32 (§3.38): the batch's rows of `rows` cut into runs of one key, over the
  * key columns before any row is hashed: integers and F10's scaled by their
  * values, a dictionary's by its codes, a text's by its length and then its
  * bytes, NULLs by their flags.  Then each run's first row alone hashed and
  * given its probe, as batch_keys() does -- so that a stage reading the hashes
- * reads the same -- and agg_runs() takes the runs.  False, nothing done, where
+ * reads the same -- and agg_runs() takes the runs, unless this step
+ * packed them directly (*packed). False, nothing done, where
  * a key is of another kind or layout.
  */
 static bool
-key_runs(VexecAggState *s, const int *rows, int nlist)
+key_runs(VexecAggState *s, const int *rows, int nlist, bool *packed)
 {
 	VexecBatch *in = s->node.in;
 	int			nk = s->nkeys;
@@ -3640,6 +3701,16 @@ key_runs(VexecAggState *s, const int *rows, int nlist)
 		return false;
 	s->run_begin[nruns] = nlist;
 	s->nruns = nruns;
+	if (s->pack_prefix && s->bypass && kinds[1] == RUN_KEY_INT &&
+		s->keys[1].typlen == 8 && s->keys[1].typbyval)
+	{
+		pack_pair_runs(s, rows, nlist, dhash[0]);
+		s->keys_runs = true;
+		s->run_batches++;
+		s->runs_total += nruns;
+		*packed = true;
+		return true;
+	}
 
 	for (int r = 0; r < nruns; r++)
 	{
@@ -4095,6 +4166,7 @@ agg_sum_expr_targets(VexecNode *node, const uint64 *active, const uint64 *redo)
 static void
 agg_batch(VexecAggState *s)
 {
+	bool		packed = false;
 	VexecNode  *node = &s->node;
 	VexecBatch *in = node->in;
 	int			n = in->nrows;
@@ -4205,9 +4277,9 @@ agg_batch(VexecAggState *s)
 	 */
 	if (s->strategy == AGG_HASHED && vexec_enable_key_runs && vexec_enable_consecutive_keys &&
 		all_batched && !any_redo && !s->any_lazy && !s->sorted && (!s->array_ok || s->array_decided) &&
-		key_runs(s, s->rows, nlist))
+		key_runs(s, s->rows, nlist, &packed))
 	{
-		if (agg_runs(s, nlist, n, taken))
+		if (packed || agg_runs(s, nlist, n, taken))
 			return;
 		goto batched;
 	}
@@ -7948,6 +8020,14 @@ vexec_agg_pack(VexecNode *node, VexecPackSink *sink, int npartitions,
 	s->sink = sink;
 	s->deal = deal;
 	s->deal_arg = arg;
+	/* Start high-diversity pairs in bypass. The ordinary sampling and
+	 * thaw rules resume combining if the input actually repeats. */
+	if (s->pack_prefix && s->may_freeze && vexec_partial_agg_bypass)
+	{
+		freeze(s);
+		s->bypass = true;
+		s->bypass_left = VEXEC_AGG_BYPASS_BATCHES;
+	}
 	if (s->pk_keyvals == NULL)
 	{
 		s->pk_keyvals = MemoryContextAllocZero(node->mcxt, sizeof(Datum) * Max(s->nkeys, 1));
@@ -10573,6 +10653,8 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	 * or merged in windows past the memory -- VERBOSE's: a final stage of
 	 * packed groups is not one the node's counts above run for
 	 */
+	if (s->packed_runs)
+		ExplainPropertyInteger("Pair Runs Packed", NULL, s->packed_runs, es);
 	if (s->ranked_pairs)
 		ExplainPropertyInteger("Packed Pairs Ranked", NULL, s->ranked_pairs, es);
 	if (es->analyze && es->verbose && (s->sub_runs > 0 || s->sub_windows > 0))

@@ -312,6 +312,8 @@ BEGIN
   EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) ' || q INTO p;
   IF NOT jsonb_path_exists(p, '$.**."Packed Pairs Ranked" ? (@ > 0)')
   THEN RAISE EXCEPTION 'expected direct ranking of retained pairs'; END IF;
+  IF NOT jsonb_path_exists(p, '$.**."Pair Runs Packed" ? (@ > 0)')
+  THEN RAISE EXCEPTION 'expected direct packing of pair runs'; END IF;
   EXECUTE 'CREATE TEMP TABLE pair_rank AS ' || q;
   IF EXISTS ((TABLE pair_ref EXCEPT ALL TABLE pair_rank)
              UNION ALL (TABLE pair_rank EXCEPT ALL TABLE pair_ref))
