@@ -13,6 +13,32 @@
 
 #include "expr/intlike.h"
 
+/* Visit all suffixes of the required width by removing one digit at a
+ * time. The single-digit case also visits the one printed zero of 0. */
+bool
+vexec_integer_contains(const VexecIntegerLike *p, uint64 magnitude)
+{
+	if (p->modulus == 10)
+	{
+		do
+		{
+			if (magnitude % 10 == p->digits)
+				return true;
+			magnitude /= 10;
+		} while (magnitude);
+	}
+	else
+	{
+		while (magnitude >= p->minimum)
+		{
+			if (magnitude % p->modulus == p->digits)
+				return true;
+			magnitude /= 10;
+		}
+	}
+	return false;
+}
+
 static void
 integer_like_kernel(VexecKernelCall *kc)
 {
@@ -100,12 +126,14 @@ vexec_integer_like(Expr *expr, Expr **arg, void **extra)
 	{
 		uint64 digits = 0;
 		uint64 modulus = 1;
+		bool contains = bytes[len - 1] == '%';
+		int end = contains ? len - 1 : len;
 
 		/* Even the magnitude of INT64_MIN has only 19 decimal digits.
 		 * 10^19 fits in uint64. Leave longer and nonliteral patterns to LIKE. */
-		if (len - 1 > 19)
+		if (end <= 1 || end - 1 > 19)
 			return NULL;
-		for (int i = 1; i < len; i++)
+		for (int i = 1; i < end; i++)
 		{
 			unsigned digit = (unsigned char) bytes[i] - '0';
 
@@ -116,6 +144,7 @@ vexec_integer_like(Expr *expr, Expr **arg, void **extra)
 		}
 		p = palloc0(sizeof(*p));
 		p->negate = op->opfuncid == F_TEXTNLIKE;
+		p->contains = contains;
 		p->digits = digits;
 		p->modulus = modulus;
 		p->minimum = modulus == 10 ? 0 : modulus / 10;

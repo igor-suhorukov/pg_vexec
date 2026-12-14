@@ -21,6 +21,7 @@ DECLARE pattern text; op text; q text; ref text; f text; p jsonb; col text;
 BEGIN
   SET LOCAL max_parallel_workers_per_gather=0;
   FOREACH pattern IN ARRAY ARRAY['0%','00%','-0%','1%','10%','100000%','-1%',
+    '%0%','%00%','%01%','%007%','%7%','%17%','%9223372036854775808%','%_1%','%1%2%','%%',
     '%0','%00','%007','%7','%17','%32768','%2147483648','%9223372036854775808',
     '%00000000000000000007','%_0','%+7','%-7','%7x',
     '32768%','-32768%','2147483648%','-2147483648%',
@@ -61,6 +62,11 @@ BEGIN
   IF p->0->'Plan'->>'Prefilter' IS DISTINCT FROM '1 of 1 quals' OR
      (p->0->'Plan'->>'Rows Prefiltered')::int<4000 THEN
     RAISE EXCEPTION 'integer suffix did not reach heap: %',p;
+  END IF;
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,TIMING OFF,FORMAT JSON) SELECT i8 FROM prefix_input WHERE i8::text COLLATE "C" LIKE ''%007%''' INTO p;
+  IF p->0->'Plan'->>'Prefilter' IS DISTINCT FROM '1 of 1 quals' OR
+     (p->0->'Plan'->>'Rows Prefiltered')::int<4000 THEN
+    RAISE EXCEPTION 'integer substring did not reach heap: %',p;
   END IF;
   -- Overflowing integer arguments and unvisited CASE arms keep ordered redo.
   q := 'SELECT CASE WHEN i8<>''9223372036854775807''::bigint THEN (i8+1)::text LIKE ''1%'' END FROM prefix_input';

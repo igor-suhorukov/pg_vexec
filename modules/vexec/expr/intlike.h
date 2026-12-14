@@ -7,14 +7,17 @@ typedef struct VexecIntegerLike
 {
 	bool		negative;
 	bool		negate;
+	bool		contains;
 	int			nranges;
 	uint64		low[20],
 				high[20];
-	/* A nonzero modulus selects a decimal suffix instead of prefix ranges. */
+	/* A nonzero modulus selects a decimal suffix or substring. */
 	uint64		modulus;
 	uint64		minimum;
 	uint64		digits;
 } VexecIntegerLike;
+
+extern bool vexec_integer_contains(const VexecIntegerLike *p, uint64 magnitude);
 
 static inline bool
 vexec_integer_like_matches(const VexecIntegerLike *p, int64 value)
@@ -26,7 +29,8 @@ vexec_integer_like_matches(const VexecIntegerLike *p, int64 value)
 	{
 		/* The leading % absorbs the sign. A value must have enough
 		 * digits, so 7 cannot match '%07' but -107 can. */
-		match = magnitude >= p->minimum && magnitude % p->modulus == p->digits;
+		match = p->contains ? vexec_integer_contains(p, magnitude) :
+			magnitude >= p->minimum && magnitude % p->modulus == p->digits;
 	}
 	else if ((value < 0) == p->negative)
 	{

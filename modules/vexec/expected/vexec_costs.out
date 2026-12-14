@@ -26,11 +26,13 @@ BEGIN
   SET LOCAL max_parallel_workers_per_gather=0;
   SET LOCAL vexec.mode=force;
   FOR q,node,lazy IN SELECT * FROM (VALUES
-    ('SELECT sum(i) FROM cost_input WHERE i::text LIKE ''%7%''','VecAgg',true),
+    ('SELECT sum(i) FROM cost_input WHERE i::text LIKE ''%7x%''','VecAgg',true),
+    ('SELECT sum(i) FROM cost_input WHERE i::text COLLATE "C" LIKE ''%7%''','VecAgg',false),
     ('SELECT sum(i) FROM cost_input WHERE i>100','VecAgg',false),
     ('SELECT i::text FROM cost_input ORDER BY i::text','VecSort',true),
     ('SELECT i FROM cost_input ORDER BY i','VecSort',false),
-    ('SELECT count(*) FROM cost_input a JOIN cost_input b USING(i) WHERE a.i::text LIKE ''%7%'' AND b.i::text LIKE ''%7%''','VecHashJoin',true),
+    ('SELECT count(*) FROM cost_input a JOIN cost_input b USING(i) WHERE a.i::text LIKE ''%7x%'' AND b.i::text LIKE ''%7x%''','VecHashJoin',true),
+    ('SELECT count(*) FROM cost_input a JOIN cost_input b USING(i) WHERE a.i::text COLLATE "C" LIKE ''%7%'' AND b.i::text COLLATE "C" LIKE ''%7%''','VecHashJoin',false),
     ('SELECT count(*) FROM cost_input a JOIN cost_input b USING(i)','VecHashJoin',false)
   ) t(query,kind,is_lazy)
   LOOP
