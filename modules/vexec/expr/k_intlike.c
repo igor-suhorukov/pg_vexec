@@ -89,8 +89,9 @@ vexec_integer_like(Expr *expr, Expr **arg, void **extra)
 	bool isvarlena, overflow = false;
 	text *pattern;
 	const char *bytes;
-	int len, start;
-	uint64 prefix = 0, limit, low, high;
+	int len, start, end;
+	bool leading, trailing;
+	uint64 digits = 0, limit, low, high;
 	VexecIntegerLike *p;
 
 	if (!IsA(expr, OpExpr))
@@ -120,82 +121,66 @@ vexec_integer_like(Expr *expr, Expr **arg, void **extra)
 	pattern = DatumGetTextPP(literal->constvalue);
 	bytes = VARDATA_ANY(pattern);
 	len = VARSIZE_ANY_EXHDR(pattern);
-	if (len < 2)
+	if (len == 0)
 		return NULL;
-	if (bytes[0] == '%')
-	{
-		uint64 digits = 0;
-		uint64 modulus = 1;
-		bool contains = bytes[len - 1] == '%';
-		int end = contains ? len - 1 : len;
-
-		/* Even the magnitude of INT64_MIN has only 19 decimal digits.
-		 * 10^19 fits in uint64. Leave longer and nonliteral patterns to LIKE. */
-		if (end <= 1 || end - 1 > 19)
-			return NULL;
-		for (int i = 1; i < end; i++)
-		{
-			unsigned digit = (unsigned char) bytes[i] - '0';
-
-			if (digit > 9)
-				return NULL;
-			digits = digits * 10 + digit;
-			modulus *= 10;
-		}
-		p = palloc0(sizeof(*p));
-		p->negate = op->opfuncid == F_TEXTNLIKE;
-		p->contains = contains;
-		p->digits = digits;
-		p->modulus = modulus;
-		p->minimum = modulus == 10 ? 0 : modulus / 10;
-		*arg = cast->arg;
-		*extra = p;
-		return &integer_like_def;
-	}
-	if (bytes[len-1] != '%')
+	leading = bytes[0] == '%';
+	trailing = bytes[len - 1] == '%';
+	start = leading || bytes[0] == '-' ? 1 : 0;
+	end = trailing ? len - 1 : len;
+	/* 10^19 fits in uint64 and even INT64_MIN prints only 19 digits.
+	 * Leave longer suffixes and nonliteral patterns to LIKE. */
+	if (end <= start || (leading && end - start > 19))
 		return NULL;
-	start = bytes[0] == '-' ? 1 : 0;
-	if (len-1 == start)
-		return NULL;
-	for (int i = start; i < len-1; i++)
+	for (int i = start; i < end; i++)
 	{
 		unsigned digit = (unsigned char) bytes[i] - '0';
 
 		if (digit > 9)
 			return NULL;
-		if (prefix > (UINT64_MAX-digit)/10)
+		if (digits > (UINT64_MAX - digit) / 10)
 			overflow = true;
 		else if (!overflow)
-			prefix = prefix*10 + digit;
+			digits = digits * 10 + digit;
 	}
 	p = palloc0(sizeof(*p));
-	p->negative = start != 0;
 	p->negate = op->opfuncid == F_TEXTNLIKE;
+	*arg = cast->arg;
+	*extra = p;
+	if (leading)
+	{
+		p->contains = trailing;
+		p->digits = digits;
+		p->modulus = 1;
+		for (int i = start; i < end; i++)
+			p->modulus *= 10;
+		p->minimum = p->modulus == 10 ? 0 : p->modulus / 10;
+		return &integer_like_def;
+	}
+	p->negative = start != 0;
 	limit = type == INT2OID ? PG_INT16_MAX : type == INT4OID ? PG_INT32_MAX : (uint64) PG_INT64_MAX;
 	limit += p->negative ? 1 : 0;
 	if (!overflow && bytes[start] == '0')
 	{
 		/* Integer output has no leading zeroes and never prints -0. */
-		if (!p->negative && len-start == 2)
+		if (!p->negative && end - start == 1)
 			p->nranges = 1;
 	}
 	else if (!overflow)
 	{
-		low = high = prefix;
+		low = high = digits;
 		while (low <= limit)
 		{
 			int k = p->nranges++;
 
 			Assert(k < lengthof(p->low));
 			p->low[k] = low;
-			p->high[k] = Min(high,limit);
-			if (low > limit/10)
+			p->high[k] = Min(high, limit);
+			/* Without a trailing %, only the literal itself can match. */
+			if (!trailing || low > limit / 10)
 				break;
 			low *= 10;
-			high = high > (limit-9)/10 ? limit : high*10+9;
+			high = high > (limit - 9) / 10 ? limit : high * 10 + 9;
 		}
 	}
-	*arg = cast->arg;
-	*extra = p;
 	return &integer_like_def;
 }
