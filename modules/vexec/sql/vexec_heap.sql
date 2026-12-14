@@ -122,6 +122,35 @@ SET vexec.heap_page_reader = off;
 EXPLAIN (COSTS OFF, VERBOSE) SELECT id, t FROM hp WHERE id < 10;
 RESET vexec.heap_page_reader;
 
+-- Unaligned short and four-byte headers, missing values, NULLs and TOAST.
+CREATE TEMP TABLE hp_var (k int2);
+INSERT INTO hp_var SELECT generate_series(1,67);
+ALTER TABLE hp_var ADD COLUMN name text DEFAULT 'old';
+INSERT INTO hp_var
+  SELECT nullif(i%31,3), CASE WHEN i%43<>2 THEN repeat('v',i%255) END
+  FROM generate_series(1,4099) i;
+ALTER TABLE hp_var ALTER COLUMN name SET STORAGE EXTERNAL;
+INSERT INTO hp_var SELECT 1,repeat(md5(i::text),150) FROM generate_series(1,4) i;
+ANALYZE hp_var;
+DO $$
+DECLARE fmt text; q text; result text;
+BEGIN
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    FOREACH q IN ARRAY ARRAY[
+      'SELECT name FROM hp_var',
+      'SELECT length(name) FROM hp_var LIMIT 1025',
+      'SELECT w FROM hw'
+    ] LOOP
+      result := heap_check(q);
+      IF result IS DISTINCT FROM 'same, vector scan' THEN
+        RAISE EXCEPTION 'heap varlena in % for %: %',fmt,q,result;
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+DROP TABLE hp_var;
+
 -- A NULL before a cached offset can move later values. The first NULL in
 -- the batch can be followed by ordinary rows. Old rows lack the last column.
 CREATE TEMP TABLE hp_fixed AS

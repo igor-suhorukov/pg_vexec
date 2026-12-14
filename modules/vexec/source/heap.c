@@ -1525,6 +1525,50 @@ read_cached_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 		read_cached_width(hr, in, row, take, hr->ncols);
 }
 
+/* The first varlena after the cached prefix can start at a different
+ * alignment in each row (short and external values need no padding).
+ * Bind the end of the prefix once and keep the original Datum pointer.
+ * Only called on pages the batch will pin. */
+static pg_noinline void
+read_page_column(VexecHeapReader *hr, VexecBatch *in, int row, int take)
+{
+	HeapScanDesc scan = hr->scan;
+	Page		page = BufferGetPage(scan->rs_cbuf);
+	const OffsetNumber *visible = scan->rs_vistuples + hr->index;
+	int			start = hr->walk_start;
+	int			align = TupleDescCompactAttr(hr->desc, start)->attalignby;
+	uint32		off = 0;
+	VexecVec   *v = &in->cols[0];
+	Datum	   *values = v->values;
+
+	if (start > 0)
+	{
+		CompactAttribute *prev = TupleDescCompactAttr(hr->desc, start - 1);
+
+		off = prev->attcacheoff + prev->attlen;
+	}
+	for (int i = 0; i < take; i++, row++)
+	{
+		ItemId		lpp = PageGetItemId(page, visible[i]);
+		HeapTupleHeader tup = (HeapTupleHeader) PageGetItem(page, lpp);
+		const char *base;
+		uint32		at;
+
+		Assert(ItemIdIsNormal(lpp));
+		if (unlikely(HeapTupleHeaderGetNatts(tup) < hr->maxattr ||
+					 (tup->t_infomask & HEAP_HASNULL)))
+		{
+			deform(hr, in, row, tup, true);
+			continue;
+		}
+		base = (const char *) tup + tup->t_hoff;
+		at = att_pointer_alignby(off, align, -1, base + off);
+		values[row] = PointerGetDatum(base + at);
+		if (v->validity)
+			vexec_bit_set(v->validity, row);
+	}
+}
+
 /*
  * The scan's next batch into `in`, whose columns are the reader's, in
  * their build shapes: up to vexec.batch_rows visible rows, from as many
@@ -1616,6 +1660,16 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 			bool		copies = hr->any_page_values && !page_values;
 			int			out = row;
 
+			if (page_values && hr->ncols == 1 && hr->kinds[0] == HC_VARLENA_PAGE &&
+				hr->maxattr == hr->walk_start + 1 && !hr->need_tid &&
+				!hr->checks_now && !hr->jf_now && hr->bound == NULL)
+			{
+				read_page_column(hr, in, row, take);
+				hr->page_values = true;
+				row += take;
+				hr->index += take;
+				continue;
+			}
 			page = BufferGetPage(scan->rs_cbuf);
 			for (i = 0; i < (int) take; i++)
 			{
