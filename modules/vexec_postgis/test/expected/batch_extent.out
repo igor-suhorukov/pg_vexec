@@ -1,0 +1,66 @@
+-- SPDX-License-Identifier: Apache-2.0
+\pset format unaligned
+BEGIN;
+SET LOCAL client_min_messages = warning;
+CREATE EXTENSION IF NOT EXISTS postgis;
+SET LOCAL vexec.mode = auto;
+CREATE TEMP TABLE "Fresh Batch" (id int, "Path" geometry(LineString,3857));
+CREATE TEMP TABLE areas (id int, shape geometry(Polygon,3857));
+INSERT INTO areas VALUES
+  (1, ST_MakeEnvelope(0,0,1,1,3857)),
+  (2, ST_MakeEnvelope(0,1.5,0.5,2,3857)),
+  (3, ST_MakeEnvelope(40,40,41,41,3857));
+CREATE INDEX ON areas USING gist(shape);
+\set extent_relation '"Fresh Batch"'
+\set extent_column Path
+\i batch_extent.sql
+-- SPDX-License-Identifier: Apache-2.0
+-- psql input: extent_relation (regclass), extent_column (geometry column).
+-- Use "indexed_geom && :batch_extent" alongside the exact inner join.
+-- Generate a scalar subquery so both scans see the same statement snapshot.
+-- Only identifiers and the declared SRID are resolved here. No data is read.
+\unset batch_extent
+SELECT format('(SELECT ST_SetSRID(ST_Extent(%I)::geometry, %s) FROM %I.%I)',
+              a.attname, postgis_typmod_srid(a.atttypmod), n.nspname, c.relname)
+       AS batch_extent
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE a.attrelid = :'extent_relation'::regclass
+  AND a.attname = :'extent_column' AND a.attnum > 0 AND NOT a.attisdropped
+  AND a.atttypid = 'geometry'::regtype AND a.atttypmod >= 0
+  AND postgis_typmod_srid(a.atttypmod) > 0
+\gset
+-- NULL and empty inputs produce no matches.
+INSERT INTO "Fresh Batch" VALUES (1,NULL), (2,'SRID=3857;LINESTRING EMPTY');
+SELECT :batch_extent IS NULL AS no_extent;
+no_extent
+t
+(1 row)
+-- Keep the touching endpoint and reject a box-only overlap.
+INSERT INTO "Fresh Batch" VALUES
+  (3,'SRID=3857;LINESTRING(0 0,2 2)'),
+  (4,'SRID=3857;LINESTRING(-1 -1,0 0)');
+PREPARE pairs AS
+SELECT f.id, a.id AS area FROM "Fresh Batch" f JOIN areas a
+  ON a.shape && :batch_extent AND ST_Intersects(f."Path",a.shape)
+ORDER BY 1,2;
+SELECT ST_SRID(:batch_extent), count(*) FROM areas WHERE shape && :batch_extent;
+st_srid|count
+3857|2
+(1 row)
+EXECUTE pairs;
+id|area
+3|1
+4|1
+(2 rows)
+-- Recompute the extent on each execution, even with the same prepared plan.
+INSERT INTO "Fresh Batch" VALUES (5,'SRID=3857;LINESTRING(39 39,41 41)');
+EXECUTE pairs;
+id|area
+3|1
+4|1
+5|3
+(3 rows)
+DEALLOCATE pairs;
+ROLLBACK;

@@ -192,6 +192,42 @@ Partial indexes and ND-only operator classes are ineligible. Look for
 using an existing SP-GiST index saved 41.5% on the way–cell join.
 GiST still gave the fastest result on that fixture.
 
+### Pruning an indexed join before ANALYZE
+
+For a large, geographically compact batch without statistics, psql can
+generate a scalar subquery for the batch extent. Run this example from
+the module directory with your own relation and geometry column. Both
+geometry columns must declare the same positive SRID. The indexed side
+needs a 2-D overlap index, such as GiST.
+
+```sql
+\set ON_ERROR_STOP on
+BEGIN;
+SET LOCAL vexec.mode = auto;
+\set extent_relation staging.tracks
+\set extent_column path
+\i batch_extent.sql
+
+SELECT t.id, a.id
+FROM staging.tracks t JOIN areas a
+  ON a.shape && :batch_extent
+ AND ST_Intersects(t.path, a.shape);
+COMMIT;
+```
+
+The [helper](batch_extent.sql) quotes the identifiers and reads the SRID
+from the column declaration. The extent is computed inside the join
+statement using its snapshot. Keep the original exact predicate. Use
+the same unfiltered table and column for the extent and the inner join.
+For a quoted name pass the relation as a regclass string and the column
+as its literal name, as in the [regression test](test/sql/batch_extent.sql).
+
+Look for a single index search feeding `SpatialBoxJoin` in
+`EXPLAIN (ANALYZE, BUFFERS)`. Measure the cost of the extra scan on your
+data. This is opt-in because a small input, a wide extent or a native
+nested loop can leave too little work to prune. Ordinary SQL and planner
+settings are unchanged when the helper is unused.
+
 To compare every pair and the loader’s grouped, ordered cell arrays on an existing OSM import, run
 this command from the module directory. Both tables must be on the search path. The benchmark keeps the session’s parallel and JIT settings and alternates native and automatic plans. Inputs without `h3_3_multi_regions` run the pair comparison alone.
 
