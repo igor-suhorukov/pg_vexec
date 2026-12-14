@@ -126,7 +126,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
-#include "expr/intprefix.h"
+#include "expr/intlike.h"
 
 #include "access/heapam.h"
 #include "access/htup_details.h"
@@ -954,8 +954,8 @@ check_passes(VexecHeapCheck *k, const char *p)
 		return false;
 	switch (k->kind)
 	{
-		case VEXEC_CHECK_INT_PREFIX:
-			return vexec_integer_prefix_matches(k->int_prefix, check_int(k, p));
+		case VEXEC_CHECK_INT_LIKE:
+			return vexec_integer_like_matches(k->int_like, check_int(k, p));
 		case VEXEC_CHECK_INT:
 			{
 				int64		v = check_int(k, p);

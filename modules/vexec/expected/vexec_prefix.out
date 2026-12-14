@@ -1,4 +1,4 @@
--- Fused decimal integer prefixes preserve integer output and LIKE semantics.
+-- Fused decimal integer patterns preserve integer output and LIKE semantics.
 CREATE TABLE prefix_input AS
 SELECT n AS i8, CASE WHEN n BETWEEN -2147483648 AND 2147483647 THEN n::int END i4,
  CASE WHEN n BETWEEN -32768 AND 32767 THEN n::smallint END i2
@@ -21,6 +21,8 @@ DECLARE pattern text; op text; q text; ref text; f text; p jsonb; col text;
 BEGIN
   SET LOCAL max_parallel_workers_per_gather=0;
   FOREACH pattern IN ARRAY ARRAY['0%','00%','-0%','1%','10%','100000%','-1%',
+    '%0','%00','%007','%7','%17','%32768','%2147483648','%9223372036854775808',
+    '%00000000000000000007','%_0','%+7','%-7','%7x',
     '32768%','-32768%','2147483648%','-2147483648%',
     '9223372036854775807%','9223372036854775808%','-9223372036854775808%',
     '9999999999999999999999999999999999999%','12_3%','%10%','1%%','+1%','',NULL] LOOP
@@ -29,7 +31,7 @@ BEGIN
       ref := prefix_answer(q,'off','postgres');
       FOREACH f IN ARRAY ARRAY['postgres','arrow'] LOOP
         IF ref IS DISTINCT FROM prefix_answer(q,'force',f) THEN
-          RAISE EXCEPTION 'integer prefix mismatch for % in %',q,f;
+          RAISE EXCEPTION 'integer LIKE mismatch for % in %',q,f;
         END IF;
       END LOOP;
       -- The same matcher now filters heap tuples before later attributes.
@@ -38,7 +40,7 @@ BEGIN
         ref := prefix_answer(q,'off','postgres');
         FOREACH f IN ARRAY ARRAY['postgres','arrow'] LOOP
           IF ref IS DISTINCT FROM prefix_answer(q,'force',f) THEN
-            RAISE EXCEPTION 'heap integer prefix mismatch: %, %',q,f;
+            RAISE EXCEPTION 'heap integer LIKE mismatch: %, %',q,f;
           END IF;
         END LOOP;
       END LOOP;
@@ -54,6 +56,11 @@ BEGIN
   IF p->0->'Plan'->>'Prefilter' IS DISTINCT FROM '1 of 1 quals' OR
      (p->0->'Plan'->>'Rows Prefiltered')::int<4000 THEN
     RAISE EXCEPTION 'integer prefix did not reach heap: %',p;
+  END IF;
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,TIMING OFF,FORMAT JSON) SELECT i8 FROM prefix_input WHERE i8::text COLLATE "C" LIKE ''%007''' INTO p;
+  IF p->0->'Plan'->>'Prefilter' IS DISTINCT FROM '1 of 1 quals' OR
+     (p->0->'Plan'->>'Rows Prefiltered')::int<4000 THEN
+    RAISE EXCEPTION 'integer suffix did not reach heap: %',p;
   END IF;
   -- Overflowing integer arguments and unvisited CASE arms keep ordered redo.
   q := 'SELECT CASE WHEN i8<>''9223372036854775807''::bigint THEN (i8+1)::text LIKE ''1%'' END FROM prefix_input';

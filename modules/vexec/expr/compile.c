@@ -869,11 +869,11 @@ compile_nullif(VexecCompileContext *cc, NullIfExpr *n)
 }
 
 static VexecExpr *
-compile_integer_prefix(VexecCompileContext *cc, Expr *expr)
+compile_integer_like(VexecCompileContext *cc, Expr *expr)
 {
 	Expr *arg;
 	void *extra;
-	const VexecKernelDef *kernel = vexec_integer_prefix(expr, &arg, &extra);
+	const VexecKernelDef *kernel = vexec_integer_like(expr, &arg, &extra);
 	VexecExpr *e;
 
 	if (!kernel)
@@ -1093,7 +1093,7 @@ compile_vector(VexecCompileContext *cc, Expr *expr)
 				set_opfuncid(op);
 				if (op->opretset)
 					return NULL;
-				e = compile_integer_prefix(cc, expr);
+				e = compile_integer_like(cc, expr);
 				if (e)
 					return e;
 				return compile_call(cc, expr, VE_CALL, op->opfuncid, op->args, op->inputcollid);

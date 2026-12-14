@@ -45,7 +45,7 @@ typedef enum VexecHeapCheckKind
 	VEXEC_CHECK_NULL,			/* IS NULL */
 	VEXEC_CHECK_INT_SET,		/* INT's equal to one of many: in `set` */
 	VEXEC_CHECK_BYTES_SET,		/* BYTES' of many: in `set` */
-	VEXEC_CHECK_INT_PREFIX,		/* integer -> text LIKE a decimal prefix */
+	VEXEC_CHECK_INT_LIKE,		/* integer -> text LIKE a decimal pattern */
 	VEXEC_CHECK_INT_MOD			/* int4 % positive constant = constant */
 } VexecHeapCheckKind;
 
@@ -64,7 +64,7 @@ typedef struct VexecHeapCheck
 	int		   *lens;
 	struct VexecInSet *set;		/* INT_SET's and BYTES_SET's values, the set of
 								 * them (expr/inset.h), else NULL */
-	const struct VexecIntegerPrefix *int_prefix;
+	const struct VexecIntegerLike *int_like;
 	int32		mod_divisor;
 	int32		mod_remainder;
 	/* Modulo's scalar check is worth doing only when it discards enough

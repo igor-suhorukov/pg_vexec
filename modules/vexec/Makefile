@@ -71,7 +71,7 @@ OBJS = \
 	expr/k_datetime.o \
 	expr/k_numeric.o \
 	expr/k_text.o \
-	expr/k_intprefix.o \
+	expr/k_intlike.o \
 	expr/k_regex.o \
 	expr/k_nested.o \
 	expr/inset.o \

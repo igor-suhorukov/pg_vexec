@@ -260,21 +260,21 @@ check_opexpr(OpExpr *op, Index scanrelid, Relation rel, VexecHeapCheck *k)
 	Oid			opno = op->opno;
 	Form_pg_attribute att;
 	Expr *integer;
-	void *prefix;
+	void *pattern;
 
 	if (check_modulo(op, scanrelid, rel, k))
 		return true;
 
 	/* Use the compiler's exact matcher, including C collation, built-in
 	 * type IO functions, permissions and decimal range overflow rules. */
-	if (vexec_integer_prefix((Expr *) op, &integer, &prefix) &&
+	if (vexec_integer_like((Expr *) op, &integer, &pattern) &&
 		(var = column_of((Node *) integer, scanrelid, rel)) != NULL)
 	{
 		att = TupleDescAttr(RelationGetDescr(rel), var->varattno-1);
-		k->kind = VEXEC_CHECK_INT_PREFIX;
+		k->kind = VEXEC_CHECK_INT_LIKE;
 		k->attnum = var->varattno;
 		k->attlen = att->attlen;
-		k->int_prefix = prefix;
+		k->int_like = pattern;
 		return true;
 	}
 

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Built-in integer -> text -> LIKE of a constant decimal prefix, fused
- * into integer interval tests. No strings or per-row fmgr calls. */
+/* Built-in integer -> text -> LIKE of a constant decimal pattern, fused
+ * into integer tests. No strings or per-row fmgr calls. */
 #include "postgres.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_type_d.h"
@@ -11,12 +11,12 @@
 #include "varatt.h"
 #include "expr/kernel.h"
 
-#include "expr/intprefix.h"
+#include "expr/intlike.h"
 
 static void
-prefix_kernel(VexecKernelCall *kc)
+integer_like_kernel(VexecKernelCall *kc)
 {
-	const VexecIntegerPrefix *p = kc->call->extra;
+	const VexecIntegerLike *p = kc->call->extra;
 	const VexecVec *v = kc->args[0];
 
 	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
@@ -24,24 +24,24 @@ prefix_kernel(VexecKernelCall *kc)
 		int r = vexec_arg_row(v, i);
 		int64 value = v->shape.width == 2 ? ((const int16 *) v->values)[r] :
 			v->shape.width == 4 ? ((const int32 *) v->values)[r] : ((const int64 *) v->values)[r];
-		vexec_result_bit(kc->result, i, vexec_integer_prefix_matches(p, value));
+		vexec_result_bit(kc->result, i, vexec_integer_like_matches(p, value));
 	}
 }
 
 static bool
-prefix_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *variant)
+integer_like_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *variant)
 {
 	if (args[0]->shape.layout != VEXEC_FIXED ||
 		(args[0]->shape.width != 2 && args[0]->shape.width != 4 && args[0]->shape.width != 8))
 		return false;
-	variant->fn = prefix_kernel;
+	variant->fn = integer_like_kernel;
 	variant->result = vexec_bool_bits;
 	return true;
 }
 
 /* A missing variant must redo the original expression, whose SQL arity is
  * different from this fused program's single integer argument. */
-static const VexecKernelDef prefix_def = {"integer text prefix", true, NULL, prefix_variant};
+static const VexecKernelDef integer_like_def = {"integer text LIKE", true, NULL, integer_like_variant};
 
 static Node *
 strip_collation(Node *node)
@@ -53,7 +53,7 @@ strip_collation(Node *node)
 }
 
 const VexecKernelDef *
-vexec_integer_prefix(Expr *expr, Expr **arg, void **extra)
+vexec_integer_like(Expr *expr, Expr **arg, void **extra)
 {
 	OpExpr *op;
 	Node *left, *right;
@@ -65,7 +65,7 @@ vexec_integer_prefix(Expr *expr, Expr **arg, void **extra)
 	const char *bytes;
 	int len, start;
 	uint64 prefix = 0, limit, low, high;
-	VexecIntegerPrefix *p;
+	VexecIntegerLike *p;
 
 	if (!IsA(expr, OpExpr))
 		return NULL;
@@ -94,7 +94,36 @@ vexec_integer_prefix(Expr *expr, Expr **arg, void **extra)
 	pattern = DatumGetTextPP(literal->constvalue);
 	bytes = VARDATA_ANY(pattern);
 	len = VARSIZE_ANY_EXHDR(pattern);
-	if (len < 2 || bytes[len-1] != '%')
+	if (len < 2)
+		return NULL;
+	if (bytes[0] == '%')
+	{
+		uint64 digits = 0;
+		uint64 modulus = 1;
+
+		/* Even the magnitude of INT64_MIN has only 19 decimal digits.
+		 * 10^19 fits in uint64. Leave longer and nonliteral patterns to LIKE. */
+		if (len - 1 > 19)
+			return NULL;
+		for (int i = 1; i < len; i++)
+		{
+			unsigned digit = (unsigned char) bytes[i] - '0';
+
+			if (digit > 9)
+				return NULL;
+			digits = digits * 10 + digit;
+			modulus *= 10;
+		}
+		p = palloc0(sizeof(*p));
+		p->negate = op->opfuncid == F_TEXTNLIKE;
+		p->digits = digits;
+		p->modulus = modulus;
+		p->minimum = modulus == 10 ? 0 : modulus / 10;
+		*arg = cast->arg;
+		*extra = p;
+		return &integer_like_def;
+	}
+	if (bytes[len-1] != '%')
 		return NULL;
 	start = bytes[0] == '-' ? 1 : 0;
 	if (len-1 == start)
@@ -139,5 +168,5 @@ vexec_integer_prefix(Expr *expr, Expr **arg, void **extra)
 	}
 	*arg = cast->arg;
 	*extra = p;
-	return &prefix_def;
+	return &integer_like_def;
 }
