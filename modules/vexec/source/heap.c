@@ -1395,7 +1395,7 @@ read_dense_run(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 	char	   *dst[3];
 	int			i;
 
-	Assert(ncols == 2 || ncols == 3);
+	Assert(ncols >= 1 && ncols <= 3);
 	for (int c = 0; c < ncols; c++)
 	{
 		VexecVec   *v = &in->cols[c];
@@ -1431,11 +1431,13 @@ read_dense_run(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 	return i;
 }
 
-/* Keep the two unrolled loops separate from the general tuple walk. */
+/* Keep the specialized loops separate from the general tuple walk. */
 static pg_noinline int
 read_dense_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 				   Page page, const int *off, const OffsetNumber *visible)
 {
+	if (hr->ncols == 1)
+		return read_dense_run(hr, in, row, take, 1, page, off, visible);
 	if (hr->ncols == 2)
 		return read_dense_run(hr, in, row, take, 2, page, off, visible);
 	return read_dense_run(hr, in, row, take, 3, page, off, visible);
@@ -1467,7 +1469,7 @@ read_cached_width(VexecHeapReader *hr, VexecBatch *in, int row, int take, int nc
 			len[c] = in->cols[c].type->typlen;
 	}
 
-	if (ncols == 2 || ncols == 3)
+	if (ncols >= 1 && ncols <= 3)
 	{
 		int			first = read_dense_columns(hr, in, row, take, page, off, visible);
 

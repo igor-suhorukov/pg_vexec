@@ -158,6 +158,9 @@ BEGIN
     PERFORM set_config('vexec.batch_format',fmt,true);
     FOREACH q IN ARRAY ARRAY[
       'SELECT a FROM hp_fixed',
+      'SELECT g FROM hp_fixed LIMIT 1025',
+      'SELECT b FROM hp_fixed',
+      'SELECT c FROM hp_fixed',
       'SELECT a FROM hp_fixed WHERE 5 < a',
       'SELECT c FROM hp_fixed WHERE c = 4',
       'SELECT b FROM hp_fixed WHERE b >= -4300',
