@@ -756,13 +756,15 @@ kept_scans_of(VexecPlanState *ps, RelOptInfo *rel)
 	return NULL;
 }
 
-/* A base relation's serial VecScan kept aside, or NULL: for a grouping in its order (VC4, agg.c) */
+/* Return the retained serial or partial scan for aggregate costing. */
 Path *
-vexec_sort_kept_scan(VexecPlanState *ps, RelOptInfo *rel)
+vexec_sort_kept_scan(VexecPlanState *ps, RelOptInfo *rel, bool partial)
 {
 	VexecKeptScan *kept = kept_scans_of(ps, rel);
 
-	return kept != NULL ? kept->path : NULL;
+	if (!kept)
+		return NULL;
+	return partial ? kept->partial : kept->path;
 }
 
 /*

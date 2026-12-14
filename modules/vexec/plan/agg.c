@@ -3323,7 +3323,7 @@ sorted_input_path(PlannerInfo *root, RelOptInfo *input_rel, Path *input, List *g
 	}
 	if (scan == NULL)
 	{
-		Path	   *kept = vexec_sort_kept_scan(ps, input_rel);
+		Path	   *kept = vexec_sort_kept_scan(ps, input_rel, false);
 		CustomPath *copy;
 
 		if (kept == NULL)
@@ -3570,15 +3570,15 @@ plain_sum_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,
 	RangeTblEntry *rte;
 	ListCell   *lc;
 
-	if (input->pathtype != T_SeqScan || input->parallel_aware ||
-		ps->mode != VEXEC_MODE_AUTO || row->aggstrategy != AGG_PLAIN ||
+	if (input->pathtype != T_SeqScan || ps->mode != VEXEC_MODE_AUTO || row->aggstrategy != AGG_PLAIN ||
 		root->hasHavingQual || nvec == 0 || nvec != list_length(refs) ||
 		input->param_info || rel->reloptkind != RELOPT_BASEREL ||
 		rel->rtekind != RTE_RELATION || rel->baserestrictinfo ||
 		root->parse->hasRowSecurity || root->parse->rowMarks)
 		return NULL;
-	kept = vexec_sort_kept_scan(ps, rel);
-	if (!kept || kept->parallel_aware || kept->param_info ||
+	kept = vexec_sort_kept_scan(ps, rel, input->parallel_aware);
+	if (!kept || kept->param_info ||
+		kept->parallel_workers != input->parallel_workers ||
 		kept->parallel_safe != input->parallel_safe ||
 		kept->rows != input->rows || vexec_scan_path_row_output(kept) ||
 		!equal(kept->pathtarget->exprs, input->pathtarget->exprs))
@@ -3942,6 +3942,7 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 			double		pgroups;
 			double		total_groups;
 			int			ncombine = 0;
+			int			npartial;
 			List	   *gexprs = get_sortgrouplist_exprs(groupclause, root->processed_tlist);
 			AggClauseCosts pcosts;
 			AggClauseCosts fcosts;
@@ -3959,10 +3960,27 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 
 			prow = create_agg_path(root, prel, pinput, prel->reltarget, strategy,
 								   AGGSPLIT_INITIAL_SERIAL, groupclause, NIL, &pcosts, pgroups);
+			npartial = count_vector_aggs(pas.aggrefs, AGGSPLIT_INITIAL_SERIAL, NULL);
 			vexec_cost_agg(root, &prow->path, pinput, vexec_is_vector_path(pinput),
-						   list_length(vgroupclause), nkeys_kernel,
-						   count_vector_aggs(pas.aggrefs, AGGSPLIT_INITIAL_SERIAL, NULL),
-						   pgroups, &pcost);
+						   list_length(vgroupclause), nkeys_kernel, npartial, pgroups, &pcost);
+
+			/*
+			 * Identical targets, rows and workers give both partial sums the
+			 * same Gather and final costs. Keep the cheaper complete input
+			 * to Gather without replacing any of the relation's scan paths.
+			 */
+			if (!few && !info.device && pinput->parallel_aware && pinput->pathtype == T_SeqScan)
+			{
+				VexecCost	vcost;
+				Path	   *scan = plain_sum_input(root, ps, input_rel, prow, &pcosts,
+												   pas.aggrefs, npartial, &vcost);
+
+				if (scan && vcost.total < pcost.total && vcost.startup <= pcost.startup)
+				{
+					pinput = scan;
+					pcost = vcost;
+				}
+			}
 			pinfo.split = AGGSPLIT_INITIAL_SERIAL;
 			pinfo.numgroups = pgroups;
 			pinfo.having = NIL;

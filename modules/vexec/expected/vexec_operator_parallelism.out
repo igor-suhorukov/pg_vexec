@@ -64,6 +64,27 @@ BEGIN
       RAISE EXCEPTION 'explicit worker count ignored'; END IF;
   END LOOP;
 END $$;
+-- The partial sums receive batches from the retained parallel scan.
+-- Preserve the requested worker count and handle a missing attribute.
+ALTER TABLE operator_input ADD COLUMN extra int DEFAULT 2;
+DO $$
+DECLARE q text := 'SELECT sum(id),sum(a),sum(b),sum(extra) FROM operator_input';
+        p jsonb; native record; actual record;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather=2;
+  SET LOCAL parallel_setup_cost=0;
+  SET LOCAL parallel_tuple_cost=0;
+  SET LOCAL vexec.mode=off;
+  EXECUTE q INTO native;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO p;
+  IF pg_temp.planned_workers(q) <> 2 OR NOT jsonb_path_exists(p,
+      '$.** ? (@."Custom Plan Provider" == "VecScan" && @."Parallel Aware" == true)') THEN
+    RAISE EXCEPTION 'missing parallel batch input: %',p;
+  END IF;
+  EXECUTE q INTO actual;
+  IF actual IS DISTINCT FROM native THEN RAISE EXCEPTION 'wrong partial sums'; END IF;
+END $$;
 ALTER TABLE operator_input SET (parallel_workers=0);
 DO $$
 BEGIN

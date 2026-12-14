@@ -290,7 +290,7 @@ extern void vexec_consider_sort(PlannerInfo *root, RelOptInfo *input_rel,
 								RelOptInfo *output_rel, VexecPlanState *ps,
 								const char *target_name);
 extern void vexec_sort_keep_scan(VexecPlanState *ps, Path *path);
-extern Path *vexec_sort_kept_scan(VexecPlanState *ps, RelOptInfo *rel);
+extern Path *vexec_sort_kept_scan(VexecPlanState *ps, RelOptInfo *rel, bool partial);
 extern const char *vexec_orca_sort_refusal(Sort *sort);
 extern Plan *vexec_build_sort_from_sort(Sort *sort);
 extern Plan *vexec_unbuild_sort(CustomScan *cscan);
