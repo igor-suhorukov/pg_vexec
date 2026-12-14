@@ -124,9 +124,24 @@ BEGIN
   IF EXISTS ((TABLE pair_ref EXCEPT ALL TABLE pair_got)
              UNION ALL (TABLE pair_got EXCEPT ALL TABLE pair_ref))
   THEN RAISE EXCEPTION 'grouped counts differ'; END IF;
+  -- Rank every group, including the NULL key and the all-NULL argument group.
+  q := q || ' ORDER BY n DESC LIMIT 9000';
+  SET LOCAL work_mem = '32MB';
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) ' || q INTO p;
+  IF NOT jsonb_path_exists(p, '$.**."Packed Pairs Ranked" ? (@ > 0)')
+  THEN RAISE EXCEPTION 'expected direct ranking of retained pairs'; END IF;
+  EXECUTE 'CREATE TEMP TABLE pair_rank AS ' || q;
+  IF EXISTS ((TABLE pair_ref EXCEPT ALL TABLE pair_rank)
+             UNION ALL (TABLE pair_rank EXCEPT ALL TABLE pair_ref))
+  THEN RAISE EXCEPTION 'ranked counts differ'; END IF;
+  SET LOCAL vexec.enable_final_references = off;
+  EXECUTE 'CREATE TEMP TABLE pair_copy AS ' || q;
+  IF EXISTS ((TABLE pair_ref EXCEPT ALL TABLE pair_copy)
+             UNION ALL (TABLE pair_copy EXCEPT ALL TABLE pair_ref))
+  THEN RAISE EXCEPTION 'copied counts differ'; END IF;
 END $$;
 RESET vexec.mode;
-DROP TABLE pairs_plain, pairs_stats, pair_ref, pair_got;
+DROP TABLE pairs_plain, pairs_stats, pair_ref, pair_got, pair_rank, pair_copy;
 -- Preserve the Arrow dictionary across the batch source boundary.
 SET vexec.mode = force;
 SET vexec.batch_dictionary = on;

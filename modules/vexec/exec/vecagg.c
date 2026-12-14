@@ -503,6 +503,8 @@ struct VexecAggState
 	int64		sub_runs;
 	int64		sub_windows;
 	int64		sub_records;
+	VexecAggState *pair_count;	/* parent ranking complete groups */
+	int64		ranked_pairs;
 
 	/* F29 (§3.38): the records referenced where the exchange keeps them, and what they did */
 	bool		sub_refs;		/* this fill's sub-buffers hold references */
@@ -7640,6 +7642,153 @@ sub_free(VexecAggState *s, int begin, int end)
 	}
 }
 
+/*
+ * Count the distinct pairs directly from retained records when the whole
+ * input fits. A group keeps its first record. Only additional non-NULL
+ * arguments need a slot in the second table. Hashes only select buckets:
+ * compare the bytes of the key and the complete argument, including for
+ * duplicate pairs received from different participants.
+ */
+typedef struct PairCount
+{
+	char	   *first;
+	uint32		hash;
+	uint32		count;
+} PairCount;
+
+typedef struct PairValue
+{
+	Datum		value;
+	uint32		group;
+} PairValue;
+
+static void top_consider(VexecAggState *s, char *g);
+
+static inline const varlena *
+pair_text(VexecAggState *producer, char *record)
+{
+	if (group_keynulls(producer, record)[0])
+		return NULL;
+	return (const varlena *) DatumGetPointer(packed_ref(record, group_keys(producer, record)[0]));
+}
+
+static inline bool
+pair_key_equal(const varlena *a, const varlena *b)
+{
+	if (a == NULL || b == NULL)
+		return a == b;
+	return VARSIZE_ANY_EXHDR(a) == VARSIZE_ANY_EXHDR(b) &&
+		memcmp(VARDATA_ANY(a), VARDATA_ANY(b), VARSIZE_ANY_EXHDR(a)) == 0;
+}
+
+static bool
+rank_pairs(VexecAggState *s)
+{
+	VexecAggState *parent = s->pair_count;
+	VexecAggState *p = s->producer;
+	int64		n = 0;
+	uint32		mask;
+	Size		bytes;
+	uint32	   *slots;
+	PairCount  *counts;
+	PairValue  *values;
+	uint32		ngroups = 0;
+	char	   *g;
+
+	if (!parent || !s->sub_refs)
+		return false;
+	for (int b = 0; b < VEXEC_AGG_SUBS; b++)
+		n += s->subs[b].rows;
+	/* Cap each allocation at 256 MB, even at a large work_mem. */
+	if (n == 0 || n > (1 << 23))
+		return false;
+	mask = pg_nextpower2_32(2 * n) - 1;
+	bytes = (mask + 1) * (sizeof(uint32) + sizeof(PairValue)) + n * sizeof(PairCount);
+	if (bytes + s->sub_bytes > s->memlimit)
+		return false;
+	s->peak_memory = Max(s->peak_memory, bytes + s->sub_bytes);
+	slots = MemoryContextAllocZero(s->subcxt, (mask + 1) * sizeof(uint32));
+	counts = MemoryContextAlloc(s->subcxt, n * sizeof(PairCount));
+	values = MemoryContextAllocZero(s->subcxt, (mask + 1) * sizeof(PairValue));
+	for (int b = 0; b < VEXEC_AGG_SUBS; b++)
+	{
+		for (VexecAggSubChunk *c = s->subs[b].first; c; c = c->next)
+		{
+			VexecAggSubRef *refs = (VexecAggSubRef *) c->data;
+			int			nrefs = c->used / sizeof(VexecAggSubRef);
+
+			CHECK_FOR_INTERRUPTS();
+			for (int i = 0; i < nrefs; i++)
+			{
+				char	   *rec = (char *) refs[i].rec;
+				bool		isnull = group_keynulls(p, rec)[1];
+				Datum		value = group_keys(p, rec)[1];
+				const varlena *key = pair_text(p, rec);
+				uint32		hash = key ? vexec_hash_bytes(VARDATA_ANY(key), VARSIZE_ANY_EXHDR(key)) : 0;
+				uint32		j = hash & mask;
+				PairCount  *entry = NULL;
+
+				if (i + 8 < nrefs)
+					__builtin_prefetch(refs[i + 8].rec);
+				while (slots[j])
+				{
+					entry = &counts[slots[j] - 1];
+					if (entry->hash == hash && pair_key_equal(key, pair_text(p, entry->first)))
+						break;
+					j = (j + 1) & mask;
+				}
+				if (!slots[j])
+				{
+					entry = &counts[ngroups];
+					slots[j] = ++ngroups;
+					entry->first = rec;
+					entry->hash = hash;
+					entry->count = isnull ? 0 : 1;
+				}
+				else if (!isnull)
+				{
+					char	   *first = entry->first;
+					uint32		k = refs[i].hash & mask;
+
+					if (!group_keynulls(p, first)[1] && group_keys(p, first)[1] == value)
+						continue;
+					while (values[k].group && (values[k].group != slots[j] || values[k].value != value))
+						k = (k + 1) & mask;
+					if (!values[k].group)
+					{
+						values[k].group = slots[j];
+						values[k].value = value;
+						entry->count++;
+					}
+				}
+			}
+		}
+	}
+
+	/* top_consider copies the winners before we release the records. */
+	g = MemoryContextAllocZero(s->subcxt, parent->groupsize);
+	for (uint32 i = 0; i < ngroups; i++)
+	{
+		char	   *first = counts[i].first;
+		bool		isnull = group_keynulls(p, first)[0];
+
+		if ((i & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
+		group_keynulls(parent, g)[0] = isnull;
+		if (!isnull)
+			group_keys(parent, g)[0] = packed_ref(first, group_keys(p, first)[0]);
+		*(int64 *) (g + parent->topdirect) = counts[i].count;
+		top_consider(parent, g);
+	}
+	parent->total_groups += ngroups;
+	s->unpacked_groups += n;
+	s->ranked_pairs += n;
+	MemoryContextReset(s->subcxt);
+	s->subs = NULL;
+	sub_let_go(s);
+	return true;
+}
+
 static void
 agg_fill_packed(VexecAggState *s)
 {
@@ -7757,7 +7906,7 @@ agg_fill_packed(VexecAggState *s)
 				MemoryContextReset(s->subcxt);
 				s->subs = NULL;
 			}
-			else
+			else if (!rank_pairs(s))
 				sub_runs(s);
 			s->sub_on = false;
 		}
@@ -8396,6 +8545,26 @@ vexec_agg_set_topn(VexecNode *node, int64 bound, List *keycols, List *sortops,
 	s->topslot = ExecInitExtraTupleSlot(node->css.ss.ps.state,
 										node->css.ss.ps.ps_ResultTupleDesc,
 										&TTSOpsMinimalTuple);
+	/*
+	 * The final count over the deduplicated pair. Only accept the
+	 * unprojected key and argument, in that order, with no FILTER or
+	 * HAVING. topdirect also proves that the int64 count is the result.
+	 */
+	if (s->topdirect && s->nkeys == 1 && s->keys[0].col == 0 && s->keys[0].kind == KEY_BYTES &&
+		s->ntrans == 1 && s->nextra == 0 && s->trans[0].kind == VEXEC_AGG_COUNT &&
+		s->trans[0].filter < 0 && node->vec_child && node->vec_child->kind == VEXEC_NODE_AGG)
+	{
+		VexecAggState *pairs = (VexecAggState *) node->vec_child;
+		Expr	   *arg = linitial_node(TargetEntry, s->trans[0].aggref->args)->expr;
+
+		if (pairs->producer && pairs->producer->pack_prefix &&
+			pairs->keys[0].eqop == s->keys[0].eqop && pairs->keys[0].collation == s->keys[0].collation &&
+			pairs->keys[1].typbyval && pairs->keys[1].typlen == 8 &&
+			pairs->noutcols == 2 && pairs->outkind[0] == VEXEC_AGGCOL_KEY && pairs->outsrc[0] == 0 &&
+			pairs->outkind[1] == VEXEC_AGGCOL_KEY && pairs->outsrc[1] == 1 &&
+			IsA(arg, Var) && ((Var *) arg)->varno == OUTER_VAR && ((Var *) arg)->varattno == 2)
+			pairs->pair_count = s;
+	}
 	device_rank_setup(s, sortops, collations, nullsfirst);
 	return true;
 }
@@ -10404,6 +10573,8 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	 * or merged in windows past the memory -- VERBOSE's: a final stage of
 	 * packed groups is not one the node's counts above run for
 	 */
+	if (s->ranked_pairs)
+		ExplainPropertyInteger("Packed Pairs Ranked", NULL, s->ranked_pairs, es);
 	if (es->analyze && es->verbose && (s->sub_runs > 0 || s->sub_windows > 0))
 	{
 		ExplainPropertyInteger("Sub-buffer Runs", NULL, s->sub_runs, es);

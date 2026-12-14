@@ -264,7 +264,8 @@ pq.write_table(covered.replace_schema_metadata({b"geo": json.dumps(meta).encode(
 pairs = os.path.join(out, "pairs.parquet")
 keys = [None] + [f"g{i:04d}" for i in range(8192)]
 labels = keys * 16
-values = [None if i % 19 == 0 else (i % len(keys)) * 2**32 + i // len(keys) % 3
+values = [None if i % 19 == 0 or labels[i] == "g0000" else
+          (i % len(keys) - 4000) * 2**32 + i // len(keys) % (i % len(keys) % 9 + 1)
           for i in range(len(labels))]
 pq.write_table(pa.table({"k": labels, "v": values}), pairs, row_group_size=len(keys) * 2)
 with open(pairs, "rb") as f:
