@@ -1157,6 +1157,36 @@ batch_keys(VexecAggState *s, const int *rows, int nlist)
 	int			i,
 				j;
 
+	/* One flat text or bytea key has no preceding or subsequent hash to
+	 * combine. Read its Datum directly and finish each row in one pass. */
+	if (nk == 1 && s->keys[0].kind == KEY_BYTES && !s->sorted && hashes == NULL)
+	{
+		const VexecVec *v = &in->cols[s->keys[0].col];
+
+		if (v->encoding == VEXEC_FLAT && v->shape.layout == VEXEC_DATUM)
+		{
+			const Datum *values = v->values;
+
+			for (j = 0; j < nlist; j++)
+			{
+				int			row = rows[j];
+				VexecAggProbe *p = &s->rowkeys[row];
+				uint32		h = 0;
+
+				p->scaled = false;
+				p->isnull = vexec_vec_isnull(v, row);
+				p->value = p->isnull ? (Datum) 0 : values[row];
+				if (!p->isnull)
+				{
+					varlena_bytes(p->value, &p->bytes, &p->len);
+					h = vexec_hash_bytes(p->bytes, p->len);
+				}
+				s->rowhash[row] = murmurhash32(h);
+			}
+			return;
+		}
+	}
+
 	for (j = 0; j < nlist; j++)
 		s->rowhash[rows[j]] = 0;
 	for (i = 0; i < nk; i++)

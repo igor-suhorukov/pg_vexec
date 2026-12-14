@@ -128,6 +128,33 @@ SELECT agg_check('SELECT s, d, bo, count(*), sum(id) FROM at GROUP BY s, d, bo')
  same, VecAgg
 (1 row)
 
+-- One bytewise grouping key, with both inline and external values.
+CREATE TEMP TABLE ag_bytes(i int, t text, b bytea);
+ALTER TABLE ag_bytes ALTER COLUMN t SET STORAGE EXTERNAL;
+INSERT INTO ag_bytes
+  SELECT i, v, convert_to(v,'UTF8')
+  FROM (SELECT i, CASE i%31 WHEN 0 THEN NULL WHEN 1 THEN ''
+               WHEN 2 THEN repeat('long',900) ELSE 'key'||(i%97) END AS v
+        FROM generate_series(1,4099) i) a;
+ANALYZE ag_bytes;
+DO $$
+DECLARE q text; fmt text; result text;
+BEGIN
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    FOREACH q IN ARRAY ARRAY[
+      'SELECT t,count(*),sum(i) FROM ag_bytes GROUP BY t',
+      'SELECT b,count(*),sum(i) FROM ag_bytes GROUP BY b',
+      'SELECT t,count(*) FROM ag_bytes WHERE i%3=0 GROUP BY t'
+    ] LOOP
+      result := agg_check(q);
+      IF result IS DISTINCT FROM 'same, VecAgg' THEN
+        RAISE EXCEPTION 'byte grouping mismatch in % for %: %',fmt,q,result;
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+DROP TABLE ag_bytes;
 SELECT agg_check('SELECT t, count(*), max(id) FROM at GROUP BY t');
   agg_check   
 --------------
