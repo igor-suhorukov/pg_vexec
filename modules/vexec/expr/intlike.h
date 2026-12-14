@@ -8,6 +8,7 @@ typedef struct VexecIntegerLike
 	bool		negative;
 	bool		negate;
 	bool		contains;
+	bool		exact;
 	int			nranges;
 	uint64		low[20],
 				high[20];

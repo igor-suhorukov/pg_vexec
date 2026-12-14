@@ -110,5 +110,30 @@ EXECUTE prefix_param(NULL);
 DEALLOCATE prefix_param;
 RESET plan_cache_mode;
 RESET vexec.mode;
+-- A canonical exact spelling can probe a unique key in auto mode.
+CREATE UNIQUE INDEX ON prefix_input(i2);
+CREATE UNIQUE INDEX ON prefix_input(i4);
+CREATE UNIQUE INDEX ON prefix_input(i8);
+DO $$
+DECLARE col text; pattern text; p jsonb;
+BEGIN
+  SET LOCAL vexec.mode=auto;
+  SET LOCAL vexec.min_rows=1;
+  FOR col,pattern IN VALUES ('i2','-32768'),('i4','-2147483648'),
+       ('i8','-9223372036854775808'),('i8','9223372036854775807'),('i4','0') LOOP
+    EXECUTE format('EXPLAIN (ANALYZE,TIMING OFF,FORMAT JSON) SELECT * FROM prefix_input WHERE %I::text COLLATE "C" LIKE %L',col,pattern) INTO p;
+    p := p->0->'Plan';
+    IF p->>'Node Type' IS DISTINCT FROM 'Index Scan' OR NOT (p ? 'Index Cond' AND p ? 'Filter')
+       OR (p->>'Actual Rows')::numeric IS DISTINCT FROM 1 THEN
+      RAISE EXCEPTION 'missing exact integer probe or recheck: %',p;
+    END IF;
+  END LOOP;
+  FOREACH pattern IN ARRAY ARRAY['-0','007','%7','7%','0%','9223372036854775808'] LOOP
+    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT * FROM prefix_input WHERE i8::text COLLATE "C" LIKE %L',pattern) INTO p;
+    IF p::text LIKE '%Index Cond%' THEN
+      RAISE EXCEPTION 'unexpected integer probe for %: %',pattern,p;
+    END IF;
+  END LOOP;
+END $$;
 DROP FUNCTION prefix_answer(text,text,text);
 DROP TABLE prefix_input;

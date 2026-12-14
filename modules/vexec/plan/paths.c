@@ -46,12 +46,16 @@
 
 #include <math.h>
 
+#include "access/stratnum.h"
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace_d.h"
+#include "catalog/pg_operator_d.h"
+#include "catalog/pg_opfamily_d.h"
+#include "catalog/pg_proc_d.h"
 #include "utils/fmgroids.h"
 #include "commands/explain_state.h"
 #include "miscadmin.h"
@@ -68,6 +72,7 @@
 #include "optimizer/restrictinfo.h"
 #include "optimizer/tlist.h"
 #include "parser/parsetree.h"
+#include "utils/acl.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
@@ -76,6 +81,8 @@
 #include "batch/batch.h"
 #include "exec/exec.h"
 #include "exec/device.h"
+#include "expr/intlike.h"
+#include "expr/kernel.h"
 #include "plan/plan.h"
 #include "source/source.h"
 
@@ -1094,6 +1101,73 @@ aggregate_workers(PlannerInfo *root, RelOptInfo *rel, int workers)
 								(double) max_parallel_workers_per_gather));
 }
 
+/* An exact decimal spelling identifies at most one tuple on a unique
+ * integer key. Offer the corresponding B-tree probe at core's cost.
+ * Keep the LIKE as a recheck, including its cast and permission checks. */
+static void
+integer_like_probe(PlannerInfo *root, RelOptInfo *rel)
+{
+	RestrictInfo *ri = linitial_node(RestrictInfo, rel->baserestrictinfo);
+	Expr	   *arg;
+	void	   *extra;
+	VexecIntegerLike *p;
+	Var		   *var;
+	ListCell   *lc;
+
+	if (ri->pseudoconstant || ri->security_level || !IsA(ri->clause, OpExpr) ||
+		((OpExpr *) ri->clause)->opno != OID_TEXT_LIKE_OP ||
+		!vexec_integer_like(ri->clause, &arg, &extra) || !IsA(arg, Var))
+		return;
+	p = extra;
+	var = (Var *) arg;
+	if (!p->exact || p->negate || p->nranges != 1 ||
+		var->varno != rel->relid || var->varattno <= 0 ||
+		var->varlevelsup || var->varnullingrels)
+		return;
+
+	foreach(lc, rel->indexlist)
+	{
+		IndexOptInfo *idx = lfirst_node(IndexOptInfo, lc);
+		Oid			type = var->vartype;
+		Oid			eq, fn;
+		int64		value;
+		Datum		datum;
+		int16		len;
+		bool		byval;
+		Const	   *bound;
+		Expr	   *clause;
+		IndexClause *ic;
+		IndexPath  *ip;
+
+		if (idx->relam != BTREE_AM_OID || !idx->amhasgettuple || idx->indpred ||
+			!idx->unique || !idx->immediate || idx->nkeycolumns != 1 ||
+			idx->indexkeys[0] != var->varattno || idx->opcintype[0] != type ||
+			idx->opfamily[0] != INTEGER_BTREE_FAM_OID)
+			continue;
+		eq = get_opfamily_member(INTEGER_BTREE_FAM_OID, type, type, BTEqualStrategyNumber);
+		fn = get_opcode(eq);
+		if (!OidIsValid(fn) || !vexec_kernel_permitted(fn) ||
+			object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+			return;
+		/* The parser rejects -0. Subtract before casting for INT64_MIN. */
+		value = p->negative ? -(int64) (p->low[0] - 1) - 1 : (int64) p->low[0];
+		datum = type == INT2OID ? Int16GetDatum((int16) value) :
+			type == INT4OID ? Int32GetDatum((int32) value) : Int64GetDatum(value);
+		get_typlenbyval(type, &len, &byval);
+		bound = makeConst(type, -1, InvalidOid, len, datum, false, byval);
+		clause = make_opclause(eq, BOOLOID, false, arg, (Expr *) bound, InvalidOid, InvalidOid);
+		ic = makeNode(IndexClause);
+		ic->rinfo = ri;
+		ic->indexquals = list_make1(make_simple_restrictinfo(root, clause));
+		ic->lossy = true;
+		ic->indexcol = 0;
+		ip = create_index_path(root, idx, list_make1(ic), NIL, NIL, NIL,
+							   ForwardScanDirection, false, NULL, 1.0, false);
+		if (!ip->path.disabled_nodes)
+			add_path(rel, &ip->path);
+	}
+}
+
 /*
  * A table's sequential scan, and its vector alternative (§3.3.3, Scans):
  * for a base relation or an appendrel child that is a table, whose access
@@ -1437,6 +1511,11 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 				add_partial_path(rel, ppath);
 			}
 		}
+		if (ps->mode == VEXEC_MODE_AUTO && !src && !required_outer &&
+			rel->reloptkind == RELOPT_BASEREL && rel->indexlist &&
+			list_length(rel->baserestrictinfo) == 1 &&
+			root->parse->commandType == CMD_SELECT && !root->parse->hasRowSecurity)
+			integer_like_probe(root, rel);
 	}
 }
 

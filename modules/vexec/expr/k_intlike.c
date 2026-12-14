@@ -157,6 +157,7 @@ vexec_integer_like(Expr *expr, Expr **arg, void **extra)
 		return &integer_like_def;
 	}
 	p->negative = start != 0;
+	p->exact = !trailing;
 	limit = type == INT2OID ? PG_INT16_MAX : type == INT4OID ? PG_INT32_MAX : (uint64) PG_INT64_MAX;
 	limit += p->negative ? 1 : 0;
 	if (!overflow && bytes[start] == '0')
