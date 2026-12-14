@@ -17,12 +17,20 @@ CREATE INDEX ON areas USING gist(shape);
 -- SPDX-License-Identifier: Apache-2.0
 -- psql input: extent_relation (regclass), extent_column (geometry column).
 -- Use "indexed_geom && :batch_extent" alongside the exact inner join.
+-- For dispersed WGS84 batches use "indexed_geom && ANY (:batch_extents)".
 -- Generate a scalar subquery so both scans see the same statement snapshot.
 -- Only identifiers and the declared SRID are resolved here. No data is read.
 \unset batch_extent
+\unset batch_extents
 SELECT format('(SELECT ST_SetSRID(ST_Extent(%I)::geometry, %s) FROM %I.%I)',
               a.attname, postgis_typmod_srid(a.atttypmod), n.nspname, c.relname)
-       AS batch_extent
+       AS batch_extent,
+       CASE WHEN postgis_typmod_srid(a.atttypmod) = 4326 THEN
+         format('ARRAY(SELECT ST_SetSRID(ST_Extent(%1$I)::geometry, 4326)
+                       FROM %2$I.%3$I GROUP BY ST_GeoHash(%1$I, 2)
+                       HAVING ST_Extent(%1$I) IS NOT NULL)',
+                a.attname, n.nspname, c.relname)
+       END AS batch_extents
 FROM pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -63,4 +71,116 @@ id|area
 5|3
 (3 rows)
 DEALLOCATE pairs;
+ROLLBACK;
+-- A single polygon can overlap multiple extents. Emit each real pair once.
+BEGIN;
+SET LOCAL client_min_messages = warning;
+CREATE EXTENSION IF NOT EXISTS postgis;
+SET LOCAL vexec.mode = auto;
+CREATE TEMP TABLE "Geo Batch" (id int, "Way" geometry(LineString,4326));
+CREATE TEMP TABLE regions (id int, bounds geometry(Polygon,4326));
+INSERT INTO regions VALUES
+  (1,ST_MakeEnvelope(-1,-1,1,1,4326)),
+  (2,ST_MakeEnvelope(150,40,151,41,4326)),
+  (3,ST_MakeEnvelope(70,17,80,27,4326));
+CREATE INDEX ON regions USING gist(bounds);
+\set extent_relation '"Geo Batch"'
+\set extent_column Way
+\i batch_extent.sql
+-- SPDX-License-Identifier: Apache-2.0
+-- psql input: extent_relation (regclass), extent_column (geometry column).
+-- Use "indexed_geom && :batch_extent" alongside the exact inner join.
+-- For dispersed WGS84 batches use "indexed_geom && ANY (:batch_extents)".
+-- Generate a scalar subquery so both scans see the same statement snapshot.
+-- Only identifiers and the declared SRID are resolved here. No data is read.
+\unset batch_extent
+\unset batch_extents
+SELECT format('(SELECT ST_SetSRID(ST_Extent(%I)::geometry, %s) FROM %I.%I)',
+              a.attname, postgis_typmod_srid(a.atttypmod), n.nspname, c.relname)
+       AS batch_extent,
+       CASE WHEN postgis_typmod_srid(a.atttypmod) = 4326 THEN
+         format('ARRAY(SELECT ST_SetSRID(ST_Extent(%1$I)::geometry, 4326)
+                       FROM %2$I.%3$I GROUP BY ST_GeoHash(%1$I, 2)
+                       HAVING ST_Extent(%1$I) IS NOT NULL)',
+                a.attname, n.nspname, c.relname)
+       END AS batch_extents
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE a.attrelid = :'extent_relation'::regclass
+  AND a.attname = :'extent_column' AND a.attnum > 0 AND NOT a.attisdropped
+  AND a.atttypid = 'geometry'::regtype AND a.atttypmod >= 0
+  AND postgis_typmod_srid(a.atttypmod) > 0
+\gset
+SELECT cardinality(:batch_extents) AS empty_batch;
+empty_batch
+0
+(1 row)
+INSERT INTO "Geo Batch" VALUES (1,NULL),(2,'SRID=4326;LINESTRING EMPTY');
+SELECT cardinality(:batch_extents) AS no_boxes;
+no_boxes
+0
+(1 row)
+INSERT INTO "Geo Batch" VALUES
+  (3,'SRID=4326;LINESTRING(-2 -2,-1 -1)'),
+  (4,'SRID=4326;LINESTRING(0 0,1 1)'),
+  (5,'SRID=4326;LINESTRING(150 40,152 42)');
+SELECT count(*) FROM regions WHERE bounds && ANY (:batch_extents);
+count
+2
+(1 row)
+PREPARE nearby AS
+SELECT w.id, r.id AS region FROM "Geo Batch" w JOIN regions r
+  ON r.bounds && ANY (:batch_extents) AND ST_Intersects(w."Way",r.bounds)
+ORDER BY 1,2;
+EXECUTE nearby;
+id|region
+3|1
+4|1
+5|2
+(3 rows)
+-- A crossing way needs the extent of its full geometry.
+INSERT INTO "Geo Batch" VALUES (6,'SRID=4326;LINESTRING(0 0,150 40)');
+EXECUTE nearby;
+id|region
+3|1
+4|1
+5|2
+6|1
+6|2
+6|3
+(6 rows)
+DEALLOCATE nearby;
+-- Resolving a projected column clears the optional WGS84 expression.
+CREATE TEMP TABLE projected (p geometry(Point,3857));
+\set extent_relation projected
+\set extent_column p
+\i batch_extent.sql
+-- SPDX-License-Identifier: Apache-2.0
+-- psql input: extent_relation (regclass), extent_column (geometry column).
+-- Use "indexed_geom && :batch_extent" alongside the exact inner join.
+-- For dispersed WGS84 batches use "indexed_geom && ANY (:batch_extents)".
+-- Generate a scalar subquery so both scans see the same statement snapshot.
+-- Only identifiers and the declared SRID are resolved here. No data is read.
+\unset batch_extent
+\unset batch_extents
+SELECT format('(SELECT ST_SetSRID(ST_Extent(%I)::geometry, %s) FROM %I.%I)',
+              a.attname, postgis_typmod_srid(a.atttypmod), n.nspname, c.relname)
+       AS batch_extent,
+       CASE WHEN postgis_typmod_srid(a.atttypmod) = 4326 THEN
+         format('ARRAY(SELECT ST_SetSRID(ST_Extent(%1$I)::geometry, 4326)
+                       FROM %2$I.%3$I GROUP BY ST_GeoHash(%1$I, 2)
+                       HAVING ST_Extent(%1$I) IS NOT NULL)',
+                a.attname, n.nspname, c.relname)
+       END AS batch_extents
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE a.attrelid = :'extent_relation'::regclass
+  AND a.attname = :'extent_column' AND a.attnum > 0 AND NOT a.attisdropped
+  AND a.atttypid = 'geometry'::regtype AND a.atttypmod >= 0
+  AND postgis_typmod_srid(a.atttypmod) > 0
+\gset
+\echo :{?batch_extents}
+FALSE
 ROLLBACK;

@@ -228,6 +228,27 @@ data. This is opt-in because a small input, a wide extent or a native
 nested loop can leave too little work to prune. Ordinary SQL and planner
 settings are unchanged when the helper is unused.
 
+For WGS84 batches with distant outliers, a single rectangle can cover
+most of the indexed table. For a geometry column declared with SRID
+4326 and valid longitude and latitude coordinates, the same helper
+also sets `:batch_extents`. Use it in place of the single rectangle
+in the join above.
+
+```sql
+SELECT t.id, a.id
+FROM staging.tracks t JOIN areas a
+  ON a.shape && ANY (:batch_extents)
+ AND ST_Intersects(t.path, a.shape);
+```
+
+The subquery groups by two-character geohash and takes the extent of
+the full geometries in each group. A track crossing a cell boundary
+remains covered. `ANY` tests a row once even if it overlaps several
+rectangles. Keep the single extent for compact imports and ordinary
+index probes for small batches. In the [outlier experiment](../../doc/benchmarks/2026-12-14-extents/README.md)
+the grouped filter reduced the polygons entering the join from 34,065
+to 653. Computing the groups cost extra time on compact input.
+
 To compare every pair and the loader’s grouped, ordered cell arrays on an existing OSM import, run
 this command from the module directory. Both tables must be on the search path. The benchmark keeps the session’s parallel and JIT settings and alternates native and automatic plans. Inputs without `h3_3_multi_regions` run the pair comparison alone.
 
