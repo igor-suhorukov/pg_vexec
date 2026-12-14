@@ -25,7 +25,8 @@
  * collation's characters byte for byte (like_match.c), and in UTF8 a run
  * of whole characters matches only at a character's start.  A substring is
  * searched a batch at a time (X4, strsearch.c).  Several literals joined
- * by % can be searched in order under the same conditions. Other patterns
+ * by % can be searched in order under the same conditions. With only _
+ * wildcards, each _ consumes a single character. Other patterns
  * are matched by textlike() itself, a value at a time.  A pattern
  * that ends in its escape character binds no kernel: PostgreSQL raises on
  * it only when matching reaches the end, which depends on the value.
@@ -341,6 +342,8 @@ typedef struct LikeSegments
 typedef struct LikePattern
 {
 	bool		negate;
+	bool		underscores;	/* literals and _ only, no escape */
+	bool		utf8;
 	int			kind;
 	char	   *lit;			/* the literal, escapes removed */
 	int			litlen;
@@ -562,7 +565,20 @@ like_bind(VexecExpr *call, const void *info)
 	if (GetDatabaseEncoding() == PG_UTF8 || pg_database_encoding_max_length() == 1)
 	{
 		if (lp->kind == VEXEC_LIKE_GENERAL)
-			lp->segments = like_segments(VARDATA_ANY(t), VARSIZE_ANY_EXHDR(t));
+		{
+			char	   *p = VARDATA_ANY(t);
+			int			len = VARSIZE_ANY_EXHDR(t);
+
+			if (!memchr(p, '%', len) && !memchr(p, '\\', len))
+			{
+				lp->underscores = true;
+				lp->utf8 = GetDatabaseEncoding() == PG_UTF8;
+				lp->lit = p;
+				lp->litlen = len;
+			}
+			else
+				lp->segments = like_segments(p, len);
+		}
 	}
 	else if (lp->kind != VEXEC_LIKE_ANY)
 		lp->kind = VEXEC_LIKE_GENERAL;
@@ -656,6 +672,44 @@ like_segments_kernel(VexecKernelCall *kc)
 	}
 }
 
+static inline int utf8_char_len(unsigned char c);
+
+/* Literal bytes match in order. A UTF-8 continuation byte cannot be
+ * an underscore, so each wildcard starts at a character boundary. */
+static inline bool
+match_underscores(const LikePattern *lp, const char *p, int len)
+{
+	int			at = 0;
+
+	if (len < lp->litlen)
+		return false;
+	for (int i = 0; i < lp->litlen; i++)
+	{
+		if (at >= len)
+			return false;
+		if (lp->lit[i] == '_')
+			at += lp->utf8 ? utf8_char_len((unsigned char) p[at]) : 1;
+		else if (lp->lit[i] != p[at++])
+			return false;
+	}
+	return at == len;
+}
+
+static void
+like_underscore_kernel(VexecKernelCall *kc)
+{
+	const LikePattern *lp = kc->call->extra;
+
+	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
+	{
+		const char *p;
+		int			len;
+
+		bytes_at(kc->args[0], i, &p, &len);
+		vexec_result_bit(kc->result, i, match_underscores(lp, p, len) != lp->negate);
+	}
+}
+
 static bool
 like_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 {
@@ -666,6 +720,8 @@ like_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 		args[0] = vexec_text_plain(kc, args[0]);
 	if (lp->kind == VEXEC_LIKE_CONTAINS)
 		v->fn = like_contains_kernel;
+	else if (lp->underscores)
+		v->fn = like_underscore_kernel;
 	else
 		v->fn = lp->segments ? like_segments_kernel : like_kernel;
 	return true;

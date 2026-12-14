@@ -439,6 +439,24 @@ SELECT vexec_check('SELECT c, v FROM vbp WHERE v IN (''ab'', ''x1'', ''x2'', ''x
 SELECT vexec_check('SELECT c, v FROM vbp WHERE c NOT IN (''ab'', ''x1'', ''x2'', ''x3'', ''x4'', ''x5'', ''x6'', ''x7'', ''x8'')');
 
 -- LIKE: literal, prefix, suffix, substring, the general pattern, escapes
+-- Each underscore consumes one character, including across UTF-8 widths.
+CREATE TEMP TABLE vwild AS
+  SELECT g, (ARRAY['','a','é','_','中','😀','a😀x','aéx','é中😀','a_x','a%x',NULL])[g%12+1] AS s
+  FROM generate_series(1,2051) g;
+DO $$
+DECLARE pat text; q text; ref text; fmt text;
+BEGIN
+  FOREACH pat IN ARRAY ARRAY['_','__','___','a_x','_x','é__','_中_','__😀','a__x','_%x','a\_x'] LOOP
+    q := format('SELECT g,s LIKE %L,s NOT LIKE %L,s::char(4) LIKE %L FROM vwild',pat,pat,pat);
+    ref := vexec_run(q,'off','postgres');
+    FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+      IF ref LIKE 'ERROR %' OR vexec_run(q,'force',fmt) IS DISTINCT FROM ref THEN
+        RAISE EXCEPTION 'wildcard mismatch for % in %',pat,fmt;
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+DROP TABLE vwild;
 -- One-byte anchors may touch, but cannot use the same input byte.
 COPY (SELECT vexec_check($$SELECT count(*) FILTER (WHERE s LIKE 'a%b'),
     count(*) FILTER (WHERE s LIKE 'a%a'), count(*) FILTER (WHERE s NOT LIKE 'A%b') FROM vco$$)) TO STDOUT;
