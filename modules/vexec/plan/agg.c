@@ -3594,6 +3594,21 @@ batch_aggregate_filter(Expr *filter)
 		!vexec_expr_may_raise((Node *) filter);
 }
 
+/* The checked int4 kernels consume both operands from the same batch.
+ * Keep the operator in the aggregate argument, including overflow checks. */
+static bool
+batch_sum_operation(OpExpr *op)
+{
+	Oid			fn;
+
+	if (op->opno >= FirstNormalObjectId || list_length(op->args) != 2 ||
+		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
+		return false;
+	fn = get_opcode(op->opno);
+	return (fn == F_INT4PL || fn == F_INT4MI || fn == F_INT4MUL) &&
+		vexec_kernel_bound(fn, INT4OID, op->inputcollid);
+}
+
 /* count_vector_aggs has already checked transition support for this
  * split. Limit the additional scan choice to built-in reductions over
  * fixed-width columns, including count(*) alongside other aggregates. */
@@ -3610,6 +3625,8 @@ direct_batch_aggregate(Aggref *agg)
 	if (list_length(agg->args) != 1)
 		return false;
 	arg = linitial_node(TargetEntry, agg->args)->expr;
+	if (agg->aggfnoid == F_SUM_INT4 && !agg->aggfilter && IsA(arg, OpExpr))
+		return batch_sum_operation((OpExpr *) arg);
 	if (!IsA(arg, Var))
 		return false;
 	switch (agg->aggfnoid)
@@ -3641,7 +3658,7 @@ direct_batch_aggregate(Aggref *agg)
  * A heap VecScan can lose to a Seq Scan because it prices returning rows.
  * A VecAgg can consume the batches directly. Reuse the retained
  * scan's cost only when the scan/join target still has the same columns.
- * Leave lazy scans and computed arguments to the ordinary path search.
+ * Leave lazy scans and unsupported expressions to the ordinary path search.
  */
 static Path *
 retained_agg_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,

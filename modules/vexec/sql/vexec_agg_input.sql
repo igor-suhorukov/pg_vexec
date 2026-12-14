@@ -47,6 +47,8 @@ BEGIN
     PERFORM pg_temp.assert_input('SELECT count(*) FILTER(WHERE a<0),sum(b) FILTER(WHERE c=4),max(d) FROM agg_input',true);
     PERFORM pg_temp.assert_input('SELECT count(*) FILTER(WHERE n IS NULL),avg(b) FILTER(WHERE c IS NOT NULL),min(d) FROM agg_input',true);
     PERFORM pg_temp.assert_input('SELECT k,sum(b) FILTER(WHERE 6>c),count(*) FILTER(WHERE a>0),max(d) FROM agg_input GROUP BY k',true);
+    PERFORM pg_temp.assert_input('SELECT sum(a+b) sa,sum(c-d) sc FROM agg_input',true);
+    PERFORM pg_temp.assert_input('SELECT k,sum(b*c) sb,sum(a*d) sa FROM agg_input GROUP BY k',true);
     PERFORM pg_temp.assert_input('SELECT min(a),max(a) FROM agg_input',false);
     PERFORM pg_temp.assert_input('SELECT avg(a),sum(b),min(c),max(d) FROM agg_input WHERE a=7',false);
   END LOOP;
@@ -62,7 +64,25 @@ BEGIN
   SET LOCAL parallel_tuple_cost=0;
   PERFORM pg_temp.assert_input('SELECT count(*),avg(b),sum(c),min(n),max(f),count(d) AS present FROM agg_input',true,2);
   PERFORM pg_temp.assert_input('SELECT sum(a) FILTER (WHERE b<15),count(*) FILTER (WHERE c>0),min(d) FROM agg_input',true,2);
+  PERFORM pg_temp.assert_input('SELECT sum(b*c) sb,sum(a*d) sa FROM agg_input',true,2);
   PERFORM pg_temp.assert_input('SELECT b,count(*),min(a),max(k),sum(c) FROM agg_input GROUP BY b',true,2);
+END $$;
+-- Preserve intermediate overflow and skip arithmetic on filtered-out inputs.
+UPDATE agg_input SET b=2147483647 WHERE a=1;
+DO $$
+DECLARE mode text;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather=0;
+  FOREACH mode IN ARRAY ARRAY['off','auto'] LOOP
+    PERFORM set_config('vexec.mode',mode,true);
+    BEGIN
+      EXECUTE 'SELECT sum(a+b),sum(c*d) FROM agg_input';
+      RAISE EXCEPTION 'missed integer overflow in %',mode;
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+      IF SQLERRM <> 'integer out of range' THEN RAISE; END IF;
+    END;
+  END LOOP;
+  PERFORM pg_temp.assert_input('SELECT sum(a+b) FILTER (WHERE a>1) sa,sum(c*d) sc FROM agg_input',false);
 END $$;
 DROP TABLE agg_input;
 RESET vexec.mode;
