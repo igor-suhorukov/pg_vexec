@@ -260,6 +260,7 @@ typedef struct VpqStat
 	bool		bytewise;		/* min and max as bytes: a string's, a binary's */
 	bool		may_nan;		/* a float column whose NaNs the range leaves out */
 	bool		exact;			/* min and max are values of the unit */
+	uint8		distinct_bits;	/* bit width of footer distinct count, 0 unknown */
 	bool		integer_conversion; /* file integers need conversion to the column's type */
 	Datum		min;			/* of the column's base type; bytewise: its bytes as bytea */
 	Datum		max;

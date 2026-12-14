@@ -46,7 +46,7 @@
 
 #define VEXEC_SOURCE_RENDEZVOUS	"vexec/source_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_SOURCE_MINOR		21	/* 1: aggregate; 2: set_keys; 3:
+#define VEXEC_SOURCE_MINOR		22	/* 1: aggregate; 2: set_keys; 3:
 									 * dictionary_id, estimate_ex; 4:
 									 * fetch_columns, ordering, a fetch's
 									 * price; 5: columns in steps; 6:
@@ -66,7 +66,8 @@
 									 * estimate's raw bytes and parallel
 									 * units; 19: count(*) under a scan's
 									 * qual by aggregate(); 20: TID fetch
-									 * locality; 21: flat fields of a named composite */
+									 * locality; 21: flat fields of a named composite;
+									 * 22: per-unit distinct estimate */
 
 /*
  * How a column holds its values (§3.4).  A format -- PostgreSQL's or
@@ -384,6 +385,10 @@ typedef struct VexecSourceEstimate
 								 * parallel scan of what the pruning keeps
 								 * is cut into, which no more participants
 								 * than share; 0 unknown */
+	double		max_unit_distinct; /* from minor version 22: for one column,
+								 * largest reported distinct count in a
+								 * surviving unit, before row filters.
+								 * Approximate, 0 unknown. Costing only. */
 } VexecSourceEstimate;
 
 /*

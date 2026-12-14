@@ -323,6 +323,7 @@ extern Plan *vexec_build_ingest_from_functionscan(FunctionScan *fs, List *rtable
 extern Plan *vexec_build_window(VexecPlanState *ps, WindowAgg *window, List *rtable);
 
 /* build.c */
+extern double vexec_scan_unit_distinct(PlannerInfo *root, RelOptInfo *rel, AttrNumber attno);
 extern bool vexec_is_scan_path(Path *path);
 extern Path *vexec_scan_device_path(Path *scan, const VexecCost *cost, double rows);
 extern bool vexec_is_device_scan_path(Path *path);

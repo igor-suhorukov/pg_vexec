@@ -625,6 +625,26 @@ source_estimate(RelOptInfo *rel, Relation relation, const VexecSourceRoutine *sr
 					  &est->rows, &est->bytes);
 }
 
+/* Estimate group diversity without summing repeated keys across units. */
+double
+vexec_scan_unit_distinct(PlannerInfo *root, RelOptInfo *rel, AttrNumber attno)
+{
+	Relation	relation = table_open(planner_rt_fetch(rel->relid, root)->relid, NoLock);
+	const char *how;
+	const VexecSourceRoutine *src = vexec_source_for(relation, &how);
+	VexecSourceEstimate est = {0};
+
+	if (src && src->minor >= 22 && VEXEC_SOURCE_HAS(src, estimate_ex))
+	{
+		Bitmapset  *attrs = bms_make_singleton(attno - FirstLowInvalidHeapAttributeNumber);
+
+		source_estimate(rel, relation, src, attrs, &est);
+		bms_free(attrs);
+	}
+	table_close(relation, NoLock);
+	return est.max_unit_distinct;
+}
+
 /* Cost one index candidate fetched through a registered table source. */
 Cost
 vexec_index_fetch_cost(PlannerInfo *root, RelOptInfo *rel, Bitmapset *attrs)

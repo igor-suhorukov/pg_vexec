@@ -1036,7 +1036,8 @@ footer_keep(const std::string &key, const std::shared_ptr<Footer> &f)
 //		compressed bytes
 //	VPQ_FACTS_STATS: those statistics -- uint8 1 (a NULL count alone) or 2
 //		(and the least and greatest), uint8 least exact, uint8 greatest exact,
-//		uint8 pad, int64 NULLs (-1 unknown), and for 2 the two values, each a
+//		uint8 bit width of distinct count (0 unknown, formerly padding),
+//		int64 NULLs (-1 unknown), and for 2 the two values, each a
 //		uint8 tag: 0 and int64 i; 3 and double d; 1 and int64 i, uint64
 //		i128_lo, int64 i128_hi, double d; 2 and int32 length and the bytes
 //
@@ -1849,7 +1850,7 @@ scalar_value(std::deque<std::shared_ptr<arrow::Scalar>> &keep, const std::shared
 bool
 chunk_stats(const parquet::FileMetaData &md, int rg, int leaf, std::deque<std::shared_ptr<arrow::Scalar>> &keep,
 			int64_t *null_count, bool *has_minmax, vpq_value *min, vpq_value *max, bool *min_exact,
-			bool *max_exact)
+			bool *max_exact, uint8_t *distinct_bits)
 {
 	*null_count = -1;
 	*has_minmax = false;
@@ -1864,6 +1865,9 @@ chunk_stats(const parquet::FileMetaData &md, int rg, int leaf, std::deque<std::s
 
 	if (!st)
 		return false;
+	if (distinct_bits && st->HasDistinctCount() && st->distinct_count() > 0 &&
+		st->distinct_count() <= cc->num_values())
+		*distinct_bits = std::bit_width(static_cast<uint64_t>(st->distinct_count()));
 	if (st->HasNullCount())
 		*null_count = st->null_count();
 	if (st->HasMinMax())
@@ -2067,11 +2071,12 @@ build_facts(const Footer &f, int flags, const std::vector<int8_t> *versions)
 					vpq_value	hi;
 					bool		lo_exact;
 					bool		hi_exact;
+					uint8_t		distinct_bits = 0;
 					bool		ok;
 
 					try
 					{
-						ok = chunk_stats(md, g, leaf, keep, &nulls, &has_minmax, &lo, &hi, &lo_exact, &hi_exact);
+						ok = chunk_stats(md, g, leaf, keep, &nulls, &has_minmax, &lo, &hi, &lo_exact, &hi_exact, &distinct_bits);
 					}
 					catch (...)
 					{
@@ -2083,7 +2088,7 @@ build_facts(const Footer &f, int flags, const std::vector<int8_t> *versions)
 						put<uint8_t>(&stats, has_minmax ? 2 : 1);
 						put<uint8_t>(&stats, lo_exact ? 1 : 0);
 						put<uint8_t>(&stats, hi_exact ? 1 : 0);
-						put<uint8_t>(&stats, 0);
+						put<uint8_t>(&stats, distinct_bits);
 						put<int64_t>(&stats, nulls);
 						if (has_minmax)
 						{
@@ -3026,7 +3031,7 @@ vpq_file_footer_bytes(vpq_file *file)
 
 extern "C" bool
 vpq_file_column_stats(vpq_file *file, int rg, int col, int64_t *null_count, bool *has_minmax,
-					  vpq_value *min, vpq_value *max, bool *min_exact, bool *max_exact)
+					  vpq_value *min, vpq_value *max, bool *min_exact, bool *max_exact, uint8_t *distinct_bits)
 {
 	SignalBlock signal_block;
 
@@ -3042,16 +3047,18 @@ vpq_file_column_stats(vpq_file *file, int rg, int col, int64_t *null_count, bool
 			uint8_t		kind;
 			uint8_t		lo_exact;
 			uint8_t		hi_exact;
-			uint8_t		pad;
+			uint8_t		bits;
 
 			if (!(f.flags & VPQ_FACTS_STATS) || !facts_chunk(f, rg, f.cols[col].leaf, &c) || c.stats == 0)
 				return false;
 
 			FactsReader r{f.blob.data() + f.stats_at + c.stats - 1, f.blob.data() + f.blob.size()};
 
-			if (!r.take(&kind) || !r.take(&lo_exact) || !r.take(&hi_exact) || !r.take(&pad) ||
+			if (!r.take(&kind) || !r.take(&lo_exact) || !r.take(&hi_exact) || !r.take(&bits) ||
 				!r.take(null_count))
 				return false;
+			if (distinct_bits && bits <= 63)
+				*distinct_bits = bits;
 			if (kind == 2)
 			{
 				if (!take_value(r, min) || !take_value(r, max))
@@ -3071,7 +3078,7 @@ vpq_file_column_stats(vpq_file *file, int rg, int col, int64_t *null_count, bool
 		if (leaf < 0)
 			return false;
 		return chunk_stats(*file->footer->md, rg, leaf, file->scalars, null_count, has_minmax, min, max,
-						   min_exact, max_exact);
+						   min_exact, max_exact, distinct_bits);
 	}
 	catch (...)
 	{

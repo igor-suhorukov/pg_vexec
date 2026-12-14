@@ -649,6 +649,7 @@ struct VexecAggState
 	 * where each of this one's keys, extras and states lie in its groups
 	 */
 	bool		pack_ok;
+	bool		pack_prefix;	/* route by key one, store the full pair hash */
 	bool		pack_values;	/* F5: a text's minimum or maximum, or a
 								 * numeric sum, among the states: each group
 								 * packed by a copy */
@@ -1459,7 +1460,8 @@ group_create_packed(VexecAggState *s, uint32 hash, TupleTableSlot *slot, int row
 			len += MAXALIGN(n);
 		}
 	}
-	g = vexec_pack_alloc(s->sink, s->deal(s->deal_arg, hash), len);
+	g = vexec_pack_alloc(s->sink, s->deal(s->deal_arg,
+						s->pack_prefix ? probes_hash(s->keys, s->probe, 1) : hash), len);
 	memset(g, 0, s->groupsize);
 	*(uint32 *) g = hash;
 	*(uint32 *) (g + sizeof(uint32)) = (uint32) len;
@@ -1566,7 +1568,15 @@ pack_group(VexecAggState *s, char *g)
 			if (vl != NULL)
 				len += MAXALIGN(VARSIZE_ANY(vl));
 		}
-	r = vexec_pack_alloc(s->sink, s->deal(s->deal_arg, *(uint32 *) g), len);
+	if (s->pack_prefix)
+	{
+		VexecAggProbe first;
+
+		probe_set(s->keys, &first, group_keys(s, g)[0], group_keynulls(s, g)[0]);
+		r = vexec_pack_alloc(s->sink, s->deal(s->deal_arg, probes_hash(s->keys, &first, 1)), len);
+	}
+	else
+		r = vexec_pack_alloc(s->sink, s->deal(s->deal_arg, *(uint32 *) g), len);
 	memcpy(r, g, s->groupsize);
 	*(uint32 *) (r + sizeof(uint32)) = (uint32) len;
 	off = s->groupsize;
@@ -7888,11 +7898,11 @@ unpack_setup(VexecAggState *s)
 	VexecAggState *p;
 	int			i;
 
-	if (rep == NULL || rep->kind != VEXEC_NODE_REPART || !s->hashes_from_child ||
+	if (rep == NULL || rep->kind != VEXEC_NODE_REPART || !s->child_batches ||
 		s->strategy != AGG_HASHED || s->sorted_planned || s->nstats >= 0 ||
 		!DO_AGGSPLIT_COMBINE(s->split))
 		return;
-	p = (VexecAggState *) vexec_repart_child_agg(rep);
+	p = (VexecAggState *) vexec_repart_child_agg(rep, !s->hashes_from_child);
 	if (p == NULL || !vexec_agg_pack_ok(&p->node))
 		return;
 
@@ -7949,6 +7959,13 @@ unpack_setup(VexecAggState *s)
 			return;
 		s->pk_trans[i] = pt;
 		s->pk_stateoff[i] = p->stateoff + st->stateoff;
+	}
+	if (!s->hashes_from_child)
+	{
+		if (s->nkeys != 2 || s->pk_key[0] != 0 || s->pk_key[1] != 1 ||
+			s->ntrans != 0 || s->nextra != 0)
+			return;
+		p->pack_prefix = true;
 	}
 	s->producer = p;
 	s->pk_probe = palloc0_array(VexecAggProbe, Max(s->nkeys, 1));
@@ -9135,17 +9152,24 @@ vexec_key_hash_slot(VexecKeyHash *kh, TupleTableSlot *slot)
  * collations: its own keys, in their order, each a column of its scan tuple
  * as it is.  vexec_agg_last_hash() then gives the hash of the row it last
  * returned, which is vexec_key_hash_slot()'s for that row.
+ * A matching first key alone permits packing after unpack_setup checks
+ * the consumer's pair layout. Never expose the pair hash as a key hash.
  */
 bool
-vexec_agg_hashes_keys(VexecNode *node, List *keycols, List *eqops, List *collations)
+vexec_agg_hashes_keys(VexecNode *node, List *keycols, List *eqops, List *collations, bool *prefix)
 {
 	VexecAggState *s = (VexecAggState *) node;
 	List	   *tlist = node->css.ss.ps.plan->targetlist;
+	int			n = list_length(keycols);
 
-	if (node->kind != VEXEC_NODE_AGG || s->strategy != AGG_HASHED ||
-		list_length(keycols) != s->nkeys)
+	*prefix = false;
+
+	if (node->kind != VEXEC_NODE_AGG || s->strategy != AGG_HASHED)
 		return false;
-	for (int i = 0; i < s->nkeys; i++)
+	if (n != s->nkeys && !(n == 1 && s->nkeys == 2 && s->keys[0].kind == KEY_BYTES &&
+						   s->keys[1].kind == KEY_BITS && s->ntrans == 0 && s->nextra == 0))
+		return false;
+	for (int i = 0; i < n; i++)
 	{
 		int			col = list_nth_int(keycols, i);
 		TargetEntry *tle;
@@ -9162,6 +9186,11 @@ vexec_agg_hashes_keys(VexecNode *node, List *keycols, List *eqops, List *collati
 			s->keys[i].eqop != list_nth_oid(eqops, i) ||
 			s->keys[i].collation != list_nth_oid(collations, i))
 			return false;
+	}
+	if (n != s->nkeys)
+	{
+		*prefix = true;
+		return false;
 	}
 	s->packed_int4 = false;	/* the parent consumes the canonical component hash */
 	s->hashes_read = true;		/* W1: a streamed group's hash computed for it */

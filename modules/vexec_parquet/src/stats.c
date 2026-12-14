@@ -523,7 +523,7 @@ vpq_stat_from_footer(VpqTable *t, VpqColumn *col, vpq_file *file, int fcol, int 
 
 	memset(out, 0, sizeof(*out));
 	out->nulls = -1;
-	if (!vpq_file_column_stats(file, rg, fcol, &nulls, &has_minmax, &lo, &hi, &lo_exact, &hi_exact))
+	if (!vpq_file_column_stats(file, rg, fcol, &nulls, &has_minmax, &lo, &hi, &lo_exact, &hi_exact, &out->distinct_bits))
 		return false;
 	out->nulls = nulls;
 	(void) vpq_file_column(file, fcol, &name, &field_id, &type, &nullable);

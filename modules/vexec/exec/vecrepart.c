@@ -282,6 +282,7 @@ typedef struct VexecRepartState
 	 * the shared chunk read last and the next, and figures
 	 */
 	bool		pack_ok;
+	bool		pack_prefix;	/* packing may route pairs by the first key */
 	VexecPackSink *sink;
 	int			me;				/* this participant: the leader 0 */
 	bool		pk_reads;		/* it came before the barrier passed */
@@ -441,7 +442,7 @@ repart_begin(CustomScanState *css, EState *estate, int eflags)
 									   s->plan.collations);
 	s->hashes_from_child = vexec_is_vector_state(s->child) &&
 		vexec_agg_hashes_keys((VexecNode *) s->child, s->plan.keycols, s->plan.eqops,
-							  s->plan.collations);
+							  s->plan.collations, &s->pack_prefix);
 
 	/*
 	 * C2: the partial aggregation below may freeze its table, the stage
@@ -1413,11 +1414,11 @@ vexec_repart_batch_hashes(VexecNode *node)
  * own keys' hash: the one that may pack them; else NULL.
  */
 VexecNode *
-vexec_repart_child_agg(VexecNode *node)
+vexec_repart_child_agg(VexecNode *node, bool prefix)
 {
 	VexecRepartState *s = (VexecRepartState *) node;
 
-	if (node->kind != VEXEC_NODE_REPART || !s->hashes_from_child)
+	if (node->kind != VEXEC_NODE_REPART || !(prefix ? s->pack_prefix : s->hashes_from_child))
 		return NULL;
 	return (VexecNode *) s->child;
 }
@@ -1432,7 +1433,7 @@ vexec_repart_offer_unpack(VexecNode *node)
 {
 	VexecRepartState *s = (VexecRepartState *) node;
 
-	s->pack_ok = vexec_enable_packed_groups && s->hashes_from_child &&
+	s->pack_ok = vexec_enable_packed_groups && (s->hashes_from_child || s->pack_prefix) &&
 		vexec_agg_pack_ok((VexecNode *) s->child);
 	return s->pack_ok;
 }
@@ -1882,7 +1883,8 @@ repart_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	if (es->verbose)
 	{
 		ExplainPropertyText("Key Hashes", s->hashes_from_child ? "the child's" : "computed", es);
-		ExplainPropertyText("Input", s->child_batches ? "batches" : "rows", es);
+		ExplainPropertyText("Input", s->pack_prefix && s->pack_ok ? "packed pairs" :
+							(s->child_batches ? "batches" : "rows"), es);
 		ExplainPropertyText("Partition Format", s->pack_ok ? "packed groups" :
 							s->frames ? "frames" : "tuples", es);
 	}

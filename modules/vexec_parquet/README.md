@@ -5,7 +5,7 @@ and written by [Apache Arrow C++](https://arrow.apache.org/docs/cpp/) alone
 (26.0, its Parquet and S3 libraries), on the local filesystem or S3, with
 [vexec](../../README.md)'s batch source and batch sink.  It serves vexec the
 same internal contracts as ch_table_engines' `parquet` access method does
-(`include/vexec_source.h` at minor 20, `include/vexec_sink.h` at minor 0),
+(`include/vexec_source.h` at minor 22, `include/vexec_sink.h` at minor 0),
 without ClickHouse: no engine library, no ClickHouse code, no ClickHouse
 setting.
 
@@ -52,7 +52,7 @@ Arrow's:
 |---|---|---|
 | begin/next/retain/release/rescan/end | ClickHouse's columns cut into batches | Arrow's arrays cut into batches of `max_rows`, each column pointing into Arrow's buffers where vexec's layout is Arrow's (FIXED, SCALED, OFFSETS, VIEW), the rest converted |
 | units | ClickHouse's parts and granules | row groups, from the listing a scan takes as it begins; a parallel scan's shared by an atomic counter |
-| `estimate`, `estimate_ex` | parts' rows and bytes | row groups' rows and the spec's columns' compressed bytes, in the units its quals keep |
+| `estimate`, `estimate_ex` | parts' rows and bytes | row groups' rows and the spec's columns' compressed bytes, in the units its quals keep, plus the largest reported single-column distinct count per unit rounded down to a power of two for planning |
 | `aggregate` | part statistics | count(*) from the row-group count less snapshot-visible deletions. Column counts and extrema use exact statistics from intact row groups |
 | `set_keys`, `set_join_keys` | granule pruning | row groups whose min/max no key meets passed over |
 | steps (`next_rest`) | columns in steps | a later step's columns read for a batch only where a row is left |

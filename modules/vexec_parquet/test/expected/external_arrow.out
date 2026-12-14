@@ -278,6 +278,37 @@ BEGIN
 END $$;
 RESET enable_seqscan;
 DROP TABLE wide_fetch, wide_ref, wide_got;
+-- Keep a complete group in one participant only when the footer
+-- supplies evidence of many different keys.
+SELECT :'data' || '/pairs.parquet' AS plain, :'data' || '/pairs_stats.parquet' AS reported \gset
+CREATE TABLE pairs_plain (k text, v bigint) USING vexec_parquet WITH (location = :'plain');
+CREATE TABLE pairs_stats (k text, v bigint) USING vexec_parquet WITH (location = :'reported');
+SET vexec.mode = off;
+CREATE TEMP TABLE pair_ref AS SELECT k, count(DISTINCT v) AS n FROM pairs_plain GROUP BY k;
+DO $$
+DECLARE p jsonb; q text := 'SELECT k, count(DISTINCT v) AS n FROM pairs_stats GROUP BY k';
+BEGIN
+  SET LOCAL vexec.mode = force;
+  SET LOCAL vexec.batch_format = arrow;
+  SET LOCAL max_parallel_workers_per_gather = 2;
+  SET LOCAL parallel_setup_cost = 0;
+  SET LOCAL parallel_tuple_cost = 0;
+  SET LOCAL min_parallel_table_scan_size = 0;
+  EXECUTE 'EXPLAIN (VERBOSE, FORMAT JSON) ' || replace(q, 'pairs_stats', 'pairs_plain') INTO p;
+  IF NOT jsonb_path_exists(p, '$.**."Partition Key"[*] ? (@ == "pairs_plain.v")')
+  THEN RAISE EXCEPTION 'expected pair partitioning without distinct counts'; END IF;
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) ' || q INTO p;
+  IF NOT jsonb_path_exists(p, '$.**."Partition Key"[*] ? (@ == "pairs_stats.k")')
+     OR jsonb_path_exists(p, '$.**."Partition Key"[*] ? (@ == "pairs_stats.v")')
+     OR NOT jsonb_path_exists(p, '$.**."Partition Format" ? (@ == "packed groups")')
+  THEN RAISE EXCEPTION 'expected one packed exchange'; END IF;
+  EXECUTE 'CREATE TEMP TABLE pair_got AS ' || q;
+  IF EXISTS ((TABLE pair_ref EXCEPT ALL TABLE pair_got)
+             UNION ALL (TABLE pair_got EXCEPT ALL TABLE pair_ref))
+  THEN RAISE EXCEPTION 'grouped counts differ'; END IF;
+END $$;
+RESET vexec.mode;
+DROP TABLE pairs_plain, pairs_stats, pair_ref, pair_got;
 -- Preserve the Arrow dictionary across the batch source boundary.
 SET vexec.mode = force;
 SET vexec.batch_dictionary = on;

@@ -258,6 +258,28 @@ covered = pa.table({"id": range(len(points)), "g": points, "bounds": cover})
 pq.write_table(covered.replace_schema_metadata({b"geo": json.dumps(meta).encode()}),
                os.path.join(geo_dir, "cover.parquet"), write_page_index=True, data_page_size=1024)
 
+# One text group can span all row groups, with duplicate pairs and
+# NULLs on both keys. Add the optional distinct_count to the footer
+# only, as the Arrow writer currently omits it. Leave a control copy.
+pairs = os.path.join(out, "pairs.parquet")
+keys = [None] + [f"g{i:04d}" for i in range(8192)]
+labels = keys * 16
+values = [None if i % 19 == 0 else (i % len(keys)) * 2**32 + i // len(keys) % 3
+          for i in range(len(labels))]
+pq.write_table(pa.table({"k": labels, "v": values}), pairs, row_group_size=len(keys) * 2)
+with open(pairs, "rb") as f:
+    data = f.read()
+start = len(data) - 8 - struct.unpack("<I", data[-8:-4])[0]
+footer = data[start:-8]
+# Field 3 (null_count = 2) precedes fields 5 and 6. Insert field 4
+# (i64, 8192 in zigzag encoding) and reduce field 5's delta to one.
+bounds = b"\x05g8191\x18\x05g0000"
+marker = b"\x36\x04\x28" + bounds
+assert footer.count(marker) == 8
+footer = footer.replace(marker, b"\x36\x04\x16\x80\x80\x01\x18" + bounds)
+with open(os.path.join(out, "pairs_stats.parquet"), "wb") as f:
+    f.write(data[:start] + footer + struct.pack("<I", len(footer)) + b"PAR1")
+
 # The pinned Arrow writer omits Statistics.nan_count. Add that optional
 # compact-Thrift field to selected DOUBLE statistics in this fixture. Each
 # leaf has a unique pair of bounds, and we touch only the original footer.

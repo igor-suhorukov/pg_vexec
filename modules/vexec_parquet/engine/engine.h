@@ -336,7 +336,7 @@ typedef struct vpq_value
  */
 extern bool vpq_file_column_stats(vpq_file *file, int rg, int col, int64_t *null_count,
 								  bool *has_minmax, vpq_value *min, vpq_value *max,
-								  bool *min_exact, bool *max_exact);
+								  bool *min_exact, bool *max_exact, uint8_t *distinct_bits);
 
 /* Whether a physical integer Bloom filter admits any of the candidate values. */
 extern int vpq_bloom_may_match(vpq_file *file, int rg, int col, const int64_t *values, int n, bool *may_match, bool *cached);

@@ -770,7 +770,7 @@ extern VexecKeyHash *vexec_key_hash_create(TupleDesc desc, List *keycols, List *
 										   List *collations);
 extern uint32 vexec_key_hash_slot(VexecKeyHash *kh, TupleTableSlot *slot);
 extern bool vexec_agg_hashes_keys(VexecNode *node, List *keycols, List *eqops,
-								  List *collations);
+								  List *collations, bool *prefix);
 extern uint32 vexec_agg_last_hash(VexecNode *node);
 /* A resident private join build can reject rows before a two-key grouping. */
 typedef int (*VexecGroupFilter) (void *owner, VexecBatch *in, const int cols[2],
@@ -892,7 +892,7 @@ extern void vexec_repart_plan_decode(CustomScan *cscan, VexecRepartPlan *plan);
 extern bool vexec_repart_hashes_keys(VexecNode *node, List *keycols, List *eqops,
 									 List *collations);
 extern const uint32 *vexec_repart_batch_hashes(VexecNode *node);
-extern VexecNode *vexec_repart_child_agg(VexecNode *node);
+extern VexecNode *vexec_repart_child_agg(VexecNode *node, bool prefix);
 extern bool vexec_repart_offer_unpack(VexecNode *node);
 extern bool vexec_repart_packed(VexecNode *node);
 /*

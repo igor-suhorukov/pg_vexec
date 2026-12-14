@@ -1866,6 +1866,28 @@ price_states(Path *path, bool repartition)
 }
 
 /*
+ * A single exchange can keep all pairs of one group together. Avoid
+ * concentrating work on a few participants when the group key repeats
+ * heavily. Use the source's largest per-unit distinct estimate, never
+ * the sum across units (the same keys can recur in every unit).
+ */
+static bool
+distribute_by_group(PlannerInfo *root, RelOptInfo *rel, Path *scan, List *keys)
+{
+	Var		   *key = linitial(keys);
+
+	if (!vexec_enable_packed_groups || !vexec_is_scan_path(scan) ||
+		rel->reloptkind != RELOPT_BASEREL || rel->rtekind != RTE_RELATION ||
+		!IsA(key, Var) || key->varno != rel->relid || key->varattno <= 0 ||
+		key->vartype != TEXTOID || !IsA(lsecond(keys), Var) ||
+		exprType(lsecond(keys)) != INT8OID)
+		return false;
+
+	return vexec_scan_unit_distinct(root, rel, key->varattno) >=
+		Max(4096, 256 * scan->parallel_workers);
+}
+
+/*
  * X1 (§3.18): H3's stages in every participant of a parallel plan, over the
  * input's cheapest partial path:
  *
@@ -1908,6 +1930,7 @@ distinct_parallel_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *ou
 	double		lgroups_each;	/* a participant's pairs, before the
 								 * repartition */
 	double		pairs_each;		/* and after it */
+	bool		by_group;
 	double		ugroups_each;	/* a participant's keys */
 	double		gathered;
 	AggClauseCosts pcosts;
@@ -1961,8 +1984,15 @@ distinct_parallel_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *ou
 	info.groupclause = lgroupclause;
 	lpart = agg_path(root, output_rel, pinput, lt, &info, &cost);
 
-	/* 2 and 3: dealt out by the keys and the argument, and combined */
-	lmid = repart_path(root, output_rel, lpart, lgroupclause);
+	/*
+	 * 2 and 3: deduplicate full pairs, even if only the grouping key
+	 * determines the destination. In that case each participant owns
+	 * complete groups and can finish the count locally.
+	 */
+	by_group = add && list_length(groupclause) == 1 && others == NIL &&
+		as->extras == NIL && lkeys_kernel == 2 &&
+		distribute_by_group(root, input_rel, pinput, gexprs);
+	lmid = repart_path(root, output_rel, lpart, by_group ? groupclause : lgroupclause);
 	if (shape == 0)
 		price_states(lmid, true);
 	row = create_agg_path(root, output_rel, lmid, lt, AGG_HASHED, isplit, lgroupclause, NIL,
@@ -1976,6 +2006,34 @@ distinct_parallel_paths(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *ou
 
 		lmid = agg_path(root, output_rel, lmid, lt, &info, &cost);
 		split_shape_price(lmid, lrep, shape);	/* W3 */
+	}
+
+	if (by_group)
+	{
+		double		each = clamp_row_est(numgroups / divisor);
+		Path	   *pfinal;
+
+		row = create_agg_path(root, output_rel, lmid, ftarget, strategy,
+							  AGGSPLIT_FINAL_DESERIAL, groupclause, having, &fcosts, each);
+		vexec_cost_agg(root, &row->path, lmid, true, 1, nkeys_kernel, 1, each, &cost);
+		memset(&info, 0, sizeof(info));
+		info.strategy = strategy;
+		info.split = AGGSPLIT_FINAL_DESERIAL;
+		info.numgroups = each;
+		info.groupclause = groupclause;
+		info.having = having;
+		info.distinct_ref = xref;
+		pfinal = agg_path(root, output_rel, lmid, ftarget, &info, &cost);
+		pfinal->parallel_safe = true;
+		pfinal->parallel_workers = pinput->parallel_workers;
+		add_partial_path(output_rel, pfinal);
+		gather = (Path *) create_gather_path(root, output_rel, pfinal, ftarget,
+											 NULL, &numgroups);
+		cost.startup = gather->startup_cost;
+		cost.total = gather->total_cost;
+		vexec_alt_costed(ps, alt, &cost, "count(DISTINCT) with pairs partitioned by group");
+		ps->sorts_built = true;
+		return list_make1(gather);
 	}
 
 	/*

@@ -2061,7 +2061,7 @@ src_set_join_keys(void *arg, int nkeys, const ScanKeyData *keys)
  */
 static void
 estimate_units(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, double *rows, double *bytes,
-			   double *units, uint32 *flags)
+			   double *units, uint32 *flags, double *distinct)
 {
 	VpqTable   *t = vpq_table(rel);
 	VpqListing *l = vpq_listing(rel, t, snapshot);
@@ -2095,10 +2095,12 @@ estimate_units(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, dou
 				if (attnum < 1 || attnum > t->natts)
 					continue;
 				*bytes += vpq_unit_bytes(t, f, ref->rg, attnum);
-				if (all_exact)
+				if (all_exact || (distinct && spec->ncolumns == 1))
 				{
 					const VpqStat *s = vpq_unit_stat(t, f, ref->rg, attnum);
 
+					if (distinct && spec->ncolumns == 1 && s && s->distinct_bits)
+						*distinct = Max(*distinct, (double) (UINT64CONST(1) << (s->distinct_bits - 1)));
 					if (s == NULL || s->nulls < 0 || (s->nulls < f->unit_rows[ref->rg] &&
 													   (!s->has_minmax || !s->exact || s->may_nan)))
 						all_exact = false;
@@ -2120,7 +2122,7 @@ src_estimate(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, doubl
 	double		units;
 	uint32		flags;
 
-	estimate_units(rel, snapshot, spec, rows, bytes, &units, &flags);
+	estimate_units(rel, snapshot, spec, rows, bytes, &units, &flags, NULL);
 }
 
 /* W55: a fetch's part of its own, in columns' parts (src_estimate_ex()) */
@@ -2153,10 +2155,13 @@ src_estimate_ex(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, Ve
 	double		rows;
 	double		bytes;
 	double		units;
+	double		distinct = 0;
 	uint32		flags;
 	int			threads = fetch_threads(spec->ncolumns);
 
-	estimate_units(rel, snapshot, spec, &rows, &bytes, &units, &flags);
+	estimate_units(rel, snapshot, spec, &rows, &bytes, &units, &flags, &distinct);
+	if (est->size >= offsetof(VexecSourceEstimate, max_unit_distinct) + sizeof(est->max_unit_distinct))
+		est->max_unit_distinct = distinct;
 	est->rows = rows;
 	est->bytes = bytes;
 	if (est->size >= offsetof(VexecSourceEstimate, units) + sizeof(est->units))
@@ -2501,7 +2506,7 @@ device_values(SrcState *st, int i, int file, int rg, int64 rows)
 	if (rc->mode == VPQ_RM_INT_DAYS || rc->mode == VPQ_RM_INT_SECONDS)
 	{
 		/* PQ6: the file's integers of days or seconds within PostgreSQL's range, as their statistics show */
-		if (!vpq_file_column_stats(st->handle, rg, rc->fcol, &nulls, &has_minmax, &lo, &hi, &lo_exact, &hi_exact))
+		if (!vpq_file_column_stats(st->handle, rg, rc->fcol, &nulls, &has_minmax, &lo, &hi, &lo_exact, &hi_exact, NULL))
 			return false;
 		if (!has_minmax)
 			return nulls >= rows;	/* every value NULL */
@@ -2528,7 +2533,7 @@ device_values(SrcState *st, int i, int file, int rg, int64 rows)
 			return !DATE_NOT_FINITE(DatumGetDateADT(s->min)) && !DATE_NOT_FINITE(DatumGetDateADT(s->max));
 		return !TIMESTAMP_NOT_FINITE(DatumGetTimestamp(s->min)) && !TIMESTAMP_NOT_FINITE(DatumGetTimestamp(s->max));
 	}
-	if (!vpq_file_column_stats(st->handle, rg, rc->fcol, &nulls, &has_minmax, &lo, &hi, &lo_exact, &hi_exact))
+	if (!vpq_file_column_stats(st->handle, rg, rc->fcol, &nulls, &has_minmax, &lo, &hi, &lo_exact, &hi_exact, NULL))
 		return false;
 	if (!has_minmax)
 		return nulls >= rows;	/* every value NULL */
