@@ -1425,11 +1425,11 @@ read_dense_run(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 			   int ncols, Page page, const int *off, const OffsetNumber *visible)
 {
 	int			attno = hr->maxattr;
-	int			width[3];
-	char	   *dst[3];
+	int			width[MAX_CACHED_COLUMNS];
+	char	   *dst[MAX_CACHED_COLUMNS];
 	int			i;
 
-	Assert(ncols >= 1 && ncols <= 3);
+	Assert(ncols >= 1 && ncols <= MAX_CACHED_COLUMNS);
 	for (int c = 0; c < ncols; c++)
 	{
 		VexecVec   *v = &in->cols[c];
@@ -1472,6 +1472,14 @@ read_dense_run(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 	return i;
 }
 
+/* Wide projections can use the same dense loop with a runtime count. */
+static pg_noinline int
+read_dense_wide(VexecHeapReader *hr, VexecBatch *in, int row, int take,
+				Page page, const int *off, const OffsetNumber *visible)
+{
+	return read_dense_run(hr, in, row, take, hr->ncols, page, off, visible);
+}
+
 /* Keep the specialized loops separate from the general tuple walk. */
 static pg_noinline int
 read_dense_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take,
@@ -1510,9 +1518,11 @@ read_cached_width(VexecHeapReader *hr, VexecBatch *in, int row, int take, int nc
 			len[c] = in->cols[c].type->typlen;
 	}
 
-	if (ncols >= 1 && ncols <= 3)
+	if (ncols >= 1)
 	{
-		int			first = read_dense_columns(hr, in, row, take, page, off, visible);
+		int			first = ncols <= 3 ?
+			read_dense_columns(hr, in, row, take, page, off, visible) :
+			read_dense_wide(hr, in, row, take, page, off, visible);
 
 		visible += first;
 		row += first;
