@@ -1525,20 +1525,39 @@ read_cached_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 		read_cached_width(hr, in, row, take, hr->ncols);
 }
 
+/* For a second adjacent varlena, only the first length is needed.
+ * Either the last value or both may be projected. */
+static inline bool
+page_columns_possible(const VexecHeapReader *hr)
+{
+	int			start = hr->walk_start;
+
+	if (hr->ncols < 1 || hr->ncols > 2 || hr->kinds[hr->ncols - 1] != HC_VARLENA_PAGE ||
+		hr->need_tid || hr->checks_now || hr->jf_now || hr->bound != NULL)
+		return false;
+	if (hr->maxattr == start + 1)
+		return hr->ncols == 1;
+	return hr->maxattr == start + 2 && TupleDescCompactAttr(hr->desc, start)->attlen == -1 &&
+		(hr->ncols == 1 || (hr->attrs[0] == start + 1 && hr->kinds[0] == HC_VARLENA_PAGE));
+}
+
 /* The first varlena after the cached prefix can start at a different
  * alignment in each row (short and external values need no padding).
  * Bind the end of the prefix once and keep the original Datum pointer.
  * Only called on pages the batch will pin. */
 static pg_noinline void
-read_page_column(VexecHeapReader *hr, VexecBatch *in, int row, int take)
+read_page_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 {
 	HeapScanDesc scan = hr->scan;
 	Page		page = BufferGetPage(scan->rs_cbuf);
 	const OffsetNumber *visible = scan->rs_vistuples + hr->index;
 	int			start = hr->walk_start;
 	int			align = TupleDescCompactAttr(hr->desc, start)->attalignby;
+	int			last = hr->maxattr - 1;
+	int			lastalign = TupleDescCompactAttr(hr->desc, last)->attalignby;
 	uint32		off = 0;
-	VexecVec   *v = &in->cols[0];
+	VexecVec   *first = hr->ncols == 2 ? &in->cols[0] : NULL;
+	VexecVec   *v = &in->cols[hr->ncols - 1];
 	Datum	   *values = v->values;
 
 	if (start > 0)
@@ -1563,6 +1582,17 @@ read_page_column(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 		}
 		base = (const char *) tup + tup->t_hoff;
 		at = att_pointer_alignby(off, align, -1, base + off);
+		if (start != last)
+		{
+			if (first)
+			{
+				((Datum *) first->values)[row] = PointerGetDatum(base + at);
+				if (first->validity)
+					vexec_bit_set(first->validity, row);
+			}
+			at += VARSIZE_ANY(base + at);
+			at = att_pointer_alignby(at, lastalign, -1, base + at);
+		}
 		values[row] = PointerGetDatum(base + at);
 		if (v->validity)
 			vexec_bit_set(v->validity, row);
@@ -1660,11 +1690,9 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 			bool		copies = hr->any_page_values && !page_values;
 			int			out = row;
 
-			if (page_values && hr->ncols == 1 && hr->kinds[0] == HC_VARLENA_PAGE &&
-				hr->maxattr == hr->walk_start + 1 && !hr->need_tid &&
-				!hr->checks_now && !hr->jf_now && hr->bound == NULL)
+			if (page_values && page_columns_possible(hr))
 			{
-				read_page_column(hr, in, row, take);
+				read_page_columns(hr, in, row, take);
 				hr->page_values = true;
 				row += take;
 				hr->index += take;

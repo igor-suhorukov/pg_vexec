@@ -149,6 +149,10 @@ INSERT INTO hp_var
   FROM generate_series(1,4099) i;
 ALTER TABLE hp_var ALTER COLUMN name SET STORAGE EXTERNAL;
 INSERT INTO hp_var SELECT 1,repeat(md5(i::text),150) FROM generate_series(1,4) i;
+ALTER TABLE hp_var ADD COLUMN body text DEFAULT 'missing';
+INSERT INTO hp_var SELECT i, repeat('a',i%140),
+  CASE WHEN i%41<>0 THEN repeat('b',i%243) END FROM generate_series(1,2087) i;
+INSERT INTO hp_var SELECT 2,repeat(md5('external'),200),'after external';
 ANALYZE hp_var;
 DO $$
 DECLARE fmt text; q text; result text;
@@ -157,6 +161,8 @@ BEGIN
     PERFORM set_config('vexec.batch_format',fmt,true);
     FOREACH q IN ARRAY ARRAY[
       'SELECT name FROM hp_var',
+      'SELECT body FROM hp_var',
+      'SELECT name,body FROM hp_var',
       'SELECT length(name) FROM hp_var LIMIT 1025',
       'SELECT w FROM hw'
     ] LOOP
