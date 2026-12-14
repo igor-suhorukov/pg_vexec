@@ -41,9 +41,14 @@ BEGIN
     PERFORM set_config('vexec.batch_format',layout,true);
     PERFORM pg_temp.assert_input('SELECT count(*),avg(b),sum(c),min(n),max(f),count(d) AS present FROM agg_input',true);
     PERFORM pg_temp.assert_input('SELECT count(a) ca,count(k) ck,count(n) cn,count(f) cf FROM agg_input',true);
+    PERFORM pg_temp.assert_input('SELECT k,count(*),avg(b),min(n),sum(c),max(d) FROM agg_input GROUP BY k',true);
+    PERFORM pg_temp.assert_input('SELECT n,sum(a) sa,sum(b) sb,sum(c) sc FROM agg_input GROUP BY n',true);
+    PERFORM pg_temp.assert_input('SELECT a,sum(b) sb,sum(c) sc,max(n) FROM agg_input GROUP BY a',false);
     PERFORM pg_temp.assert_input('SELECT min(a),max(a) FROM agg_input',false);
     PERFORM pg_temp.assert_input('SELECT avg(a),sum(b),min(c),max(d) FROM agg_input WHERE a=7',false);
   END LOOP;
+  SET LOCAL work_mem='64kB';
+  PERFORM pg_temp.assert_input('SELECT k,sum(a) sa,sum(b) sb,sum(c) sc FROM agg_input GROUP BY k',true);
   SET LOCAL vexec.min_rows=100000;
   PERFORM pg_temp.assert_input('SELECT avg(a),min(b),max(c),count(n) FROM agg_input',false);
 END $$;
@@ -53,6 +58,7 @@ BEGIN
   SET LOCAL parallel_setup_cost=0;
   SET LOCAL parallel_tuple_cost=0;
   PERFORM pg_temp.assert_input('SELECT count(*),avg(b),sum(c),min(n),max(f),count(d) AS present FROM agg_input',true,2);
+  PERFORM pg_temp.assert_input('SELECT b,count(*),min(a),max(k),sum(c) FROM agg_input GROUP BY b',true,2);
 END $$;
 DROP TABLE agg_input;
 RESET vexec.mode;

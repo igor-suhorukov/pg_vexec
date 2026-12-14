@@ -3598,7 +3598,7 @@ direct_batch_aggregate(Aggref *agg)
 
 /*
  * A heap VecScan can lose to a Seq Scan because it prices returning rows.
- * A plain VecAgg can consume the batches directly. Reuse the retained
+ * A VecAgg can consume the batches directly. Reuse the retained
  * scan's cost only when the scan/join target still has the same columns.
  * Leave lazy scans and computed arguments to the ordinary path search.
  */
@@ -3612,8 +3612,9 @@ retained_agg_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,
 	CustomPath *copy;
 	RangeTblEntry *rte;
 	ListCell   *lc;
+	int			nkeys = list_length(row->groupClause);
 
-	if (input->pathtype != T_SeqScan || ps->mode != VEXEC_MODE_AUTO || row->aggstrategy != AGG_PLAIN ||
+	if (input->pathtype != T_SeqScan || ps->mode != VEXEC_MODE_AUTO ||
 		root->hasHavingQual || nvec == 0 || nvec != list_length(refs) ||
 		input->param_info || rel->reloptkind != RELOPT_BASEREL ||
 		rel->rtekind != RTE_RELATION || rel->baserestrictinfo ||
@@ -3626,6 +3627,24 @@ retained_agg_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,
 		kept->rows != input->rows || vexec_scan_path_row_output(kept) ||
 		!equal(kept->pathtarget->exprs, input->pathtarget->exprs))
 		return NULL;
+	if (row->aggstrategy != AGG_PLAIN)
+	{
+		SortGroupClause *key;
+		Node	   *expr;
+		Oid			eq;
+
+		/* One integer key with repeated values. Keep high-cardinality
+		 * and likely spilling groups on the ordinary path search. */
+		if (row->aggstrategy != AGG_HASHED || nkeys != 1 ||
+			row->numGroups * 2 > input->rows ||
+			estimate_hashagg_tablesize(root, input, costs, row->numGroups) > get_hash_memory_limit())
+			return NULL;
+		key = linitial_node(SortGroupClause, row->groupClause);
+		expr = get_sortgroupclause_expr(key, root->processed_tlist);
+		eq = get_opcode(key->eqop);
+		if (!IsA(expr, Var) || (eq != F_INT2EQ && eq != F_INT4EQ && eq != F_INT8EQ))
+			return NULL;
+	}
 	rte = planner_rt_fetch(rel->relid, root);
 	if (rte->relkind != RELKIND_RELATION || rte->tablesample ||
 		get_rel_relam(rte->relid) != HEAP_TABLE_AM_OID)
@@ -3644,8 +3663,8 @@ retained_agg_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,
 	memcpy(copy, kept, sizeof(CustomPath));
 	copy->path.pathtarget = input->pathtarget;
 	vrow = create_agg_path(root, row->path.parent, &copy->path, row->path.pathtarget,
-						  AGG_PLAIN, row->aggsplit, NIL, NIL, costs, 1);
-	vexec_cost_agg(root, &vrow->path, &copy->path, true, 0, 0, nvec, 1, cost);
+						  row->aggstrategy, row->aggsplit, row->groupClause, NIL, costs, row->numGroups);
+	vexec_cost_agg(root, &vrow->path, &copy->path, true, nkeys, nkeys, nvec, row->numGroups, cost);
 	return &copy->path;
 }
 
@@ -3855,7 +3874,7 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 		{
 			AggPathInfo vinfo = info;
 
-			vexec_alt_costed(ps, alt, &vcost, "plain aggregates over retained serial VecScan");
+			vexec_alt_costed(ps, alt, &vcost, "aggregates over retained serial VecScan");
 			newpaths = lappend(newpaths, agg_path(root, output_rel, scan,
 												  output_rel->reltarget, &vinfo, &vcost));
 		}
