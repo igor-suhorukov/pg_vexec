@@ -44,6 +44,9 @@ BEGIN
     PERFORM pg_temp.assert_input('SELECT k,count(*),avg(b),min(n),sum(c),max(d) FROM agg_input GROUP BY k',true);
     PERFORM pg_temp.assert_input('SELECT n,sum(a) sa,sum(b) sb,sum(c) sc FROM agg_input GROUP BY n',true);
     PERFORM pg_temp.assert_input('SELECT a,sum(b) sb,sum(c) sc,max(n) FROM agg_input GROUP BY a',false);
+    PERFORM pg_temp.assert_input('SELECT count(*) FILTER(WHERE a<0),sum(b) FILTER(WHERE c=4),max(d) FROM agg_input',true);
+    PERFORM pg_temp.assert_input('SELECT count(*) FILTER(WHERE n IS NULL),avg(b) FILTER(WHERE c IS NOT NULL),min(d) FROM agg_input',true);
+    PERFORM pg_temp.assert_input('SELECT k,sum(b) FILTER(WHERE 6>c),count(*) FILTER(WHERE a>0),max(d) FROM agg_input GROUP BY k',true);
     PERFORM pg_temp.assert_input('SELECT min(a),max(a) FROM agg_input',false);
     PERFORM pg_temp.assert_input('SELECT avg(a),sum(b),min(c),max(d) FROM agg_input WHERE a=7',false);
   END LOOP;
@@ -58,6 +61,7 @@ BEGIN
   SET LOCAL parallel_setup_cost=0;
   SET LOCAL parallel_tuple_cost=0;
   PERFORM pg_temp.assert_input('SELECT count(*),avg(b),sum(c),min(n),max(f),count(d) AS present FROM agg_input',true,2);
+  PERFORM pg_temp.assert_input('SELECT sum(a) FILTER (WHERE b<15),count(*) FILTER (WHERE c>0),min(d) FROM agg_input',true,2);
   PERFORM pg_temp.assert_input('SELECT b,count(*),min(a),max(k),sum(c) FROM agg_input GROUP BY b',true,2);
 END $$;
 DROP TABLE agg_input;

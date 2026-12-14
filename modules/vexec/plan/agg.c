@@ -3553,6 +3553,47 @@ ordered_udf_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 	return true;
 }
 
+static bool
+batch_numeric_column(Node *node)
+{
+	if (!IsA(node, Var))
+		return false;
+	switch (((Var *) node)->vartype)
+	{
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case FLOAT8OID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/* A per-aggregate FILTER leaves the scan unfiltered. Price direct
+ * batches for simple masks without changing when the filter runs. */
+static bool
+batch_aggregate_filter(Expr *filter)
+{
+	OpExpr	   *op;
+	Node	   *left;
+	Node	   *right;
+
+	if (IsA(filter, NullTest))
+		return batch_numeric_column((Node *) ((NullTest *) filter)->arg);
+	if (!IsA(filter, OpExpr))
+		return false;
+	op = (OpExpr *) filter;
+	if (list_length(op->args) != 2)
+		return false;
+	left = linitial(op->args);
+	right = lsecond(op->args);
+	return ((batch_numeric_column(left) && IsA(right, Const)) ||
+			(batch_numeric_column(right) && IsA(left, Const))) &&
+		vexec_kernel_bound(get_opcode(op->opno), exprType(left), op->inputcollid) &&
+		!vexec_expr_may_raise((Node *) filter);
+}
+
 /* count_vector_aggs has already checked transition support for this
  * split. Limit the additional scan choice to built-in reductions over
  * fixed-width columns, including count(*) alongside other aggregates. */
@@ -3561,7 +3602,8 @@ direct_batch_aggregate(Aggref *agg)
 {
 	Expr	   *arg;
 
-	if (agg->aggfilter || agg->aggorder || agg->aggdistinct)
+	if (agg->aggorder || agg->aggdistinct ||
+		(agg->aggfilter && !batch_aggregate_filter(agg->aggfilter)))
 		return false;
 	if (agg->aggfnoid == F_COUNT_)
 		return agg->aggstar && agg->args == NIL;
@@ -3573,8 +3615,7 @@ direct_batch_aggregate(Aggref *agg)
 	switch (agg->aggfnoid)
 	{
 		case F_COUNT_ANY:
-			return ((Var *) arg)->vartype == INT2OID || ((Var *) arg)->vartype == INT4OID ||
-				((Var *) arg)->vartype == INT8OID || ((Var *) arg)->vartype == FLOAT8OID;
+			return batch_numeric_column((Node *) arg);
 		case F_SUM_INT2:
 		case F_SUM_INT4:
 		case F_SUM_INT8:
