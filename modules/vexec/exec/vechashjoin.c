@@ -2160,7 +2160,7 @@ dense_row_ranges(HjState *s, int64 lo, uint64 width)
 /* Private, in-memory inner joins only. Inspect the complete build before
  * exposing the table. Each slot heads the rows of exactly one integer key. */
 static bool
-table_link_dense(HjState *s)
+table_link_dense(HjState *s, uint64 fingerprint_slots)
 {
 	int64 lo = PG_INT64_MAX, hi = PG_INT64_MIN;
 	uint64 span, width;
@@ -2182,7 +2182,11 @@ table_link_dense(HjState *s)
 		}
 	}
 	span = (uint64) hi - (uint64) lo;
-	if (span >= (uint64) s->nrows * 2)
+	/* Keep the existing two heads per row allowance. A wider directory
+	 * can replace a fitting fingerprint table for the same bytes or less.
+	 * Compare the span before adding one, even for the full int64 range. */
+	if (span >= (uint64) s->nrows * 2 &&
+		span >= fingerprint_slots * sizeof(HjFingerprint) / sizeof(uint32))
 		return false;
 	width = span + 1;
 	if (width > MaxAllocSize / sizeof(uint32) ||
@@ -2229,20 +2233,27 @@ prefetch_join_probes(HjState *s)
 	return bytes > vexec_l2_cache_bytes;
 }
 
-/* Leave an empty slot even when every hash is distinct. Insertion in
- * build order preserves the old newest-first order of all equal keys. */
-static bool
-link_fingerprints(HjState *s)
+/* Leave an empty slot even when every hash is distinct. Return zero if
+ * this build cannot use the fingerprint directory. */
+static uint64
+fingerprint_capacity(HjState *s)
 {
 	uint64 slots;
 
 	if (s->nrows < HJ_CHUNK_ROWS || !s->simple || s->key_only || s->shared ||
 		s->dev || s->spilled)
-		return false;
+		return 0;
 	slots = table_buckets(s->nrows + (s->nrows + 1) / 2);
 	if (slots <= (uint64) s->nrows || slots > MaxAllocSize / sizeof(HjFingerprint) ||
 		table_memory(s) + slots * sizeof(HjFingerprint) > s->memlimit)
-		return false;
+		return 0;
+	return slots;
+}
+
+/* Build order preserves the newest-first order of all equal keys. */
+static void
+link_fingerprints(HjState *s, uint64 slots)
+{
 	s->fingerprints = MemoryContextAllocZero(s->tablecxt, slots * sizeof(HjFingerprint));
 	s->mask = slots - 1;
 	for (int c = 0; c < s->nchunks; c++)
@@ -2260,15 +2271,24 @@ link_fingerprints(HjState *s)
 			entry->head = (((uint32) c << HJ_CHUNK_SHIFT) | (uint32) r) + 1;
 		}
 	}
-	return true;
 }
 
 /* The general build links once. The key set links as keys arrive. */
 static void
 table_link(HjState *s)
 {
-	if (s->member_bits == NULL && s->heads == NULL && !table_link_dense(s) && !link_fingerprints(s))
-		table_rebucket(s, table_buckets(s->nrows));
+	if (s->member_bits == NULL && s->heads == NULL)
+	{
+		uint64		slots = fingerprint_capacity(s);
+
+		if (!table_link_dense(s, slots))
+		{
+			if (slots)
+				link_fingerprints(s, slots);
+			else
+				table_rebucket(s, table_buckets(s->nrows));
+		}
+	}
 	s->prefetch_probes = !s->member_bits && !s->dense_width && !s->fingerprints && prefetch_join_probes(s);
 	(void) table_memory(s);
 }

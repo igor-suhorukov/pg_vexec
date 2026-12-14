@@ -718,6 +718,42 @@ BEGIN
   END LOOP;
 END $$;
 ROLLBACK;
+-- 4,096 build rows need 8,192 fingerprints. The same bytes hold 16,384
+-- direct heads. Moving the last key by one must switch back to fingerprints.
+BEGIN;
+SET LOCAL vexec.mode=off;
+SET LOCAL max_parallel_workers_per_gather=0;
+SET LOCAL enable_mergejoin=off;
+SET LOCAL enable_nestloop=off;
+SET LOCAL work_mem='16MB';
+CREATE TEMP TABLE budget_build AS
+  SELECT (i%2048-1024)::bigint k,i FROM generate_series(0,4094) i;
+INSERT INTO budget_build VALUES (15359,4095);
+CREATE TEMP TABLE budget_probe AS
+  SELECT i,CASE WHEN i%13=0 THEN NULL WHEN i%17=0 THEN 15359 ELSE i%4096-1024 END k
+  FROM generate_series(1,32000) i;
+ANALYZE budget_build,budget_probe;
+CREATE TEMP VIEW budget_pairs AS SELECT p.i probe,b.i payload
+  FROM budget_probe p JOIN budget_build b USING(k);
+DO $$
+DECLARE plan jsonb;
+BEGIN
+  FOR trial IN 1..2 LOOP
+    SET LOCAL vexec.mode=off;
+    CREATE TEMP TABLE budget_ref AS TABLE budget_pairs;
+    SET LOCAL vexec.mode=force;
+    EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) TABLE budget_pairs' INTO plan;
+    IF (trial=1 AND NOT jsonb_path_exists(plan,'$.**."Direct Integer Slots" ? (@ == 16384)'))
+       OR (trial=2 AND NOT jsonb_path_exists(plan,'$.**."Hash Fingerprint Slots" ? (@ == 8192)'))
+    THEN RAISE EXCEPTION 'wrong hash directory in trial %',trial; END IF;
+    IF EXISTS ((TABLE budget_pairs EXCEPT ALL TABLE budget_ref)
+      UNION ALL (TABLE budget_ref EXCEPT ALL TABLE budget_pairs))
+    THEN RAISE EXCEPTION 'hash directory changed matches in trial %',trial; END IF;
+    DROP TABLE budget_ref;
+    UPDATE budget_build SET k=k+1 WHERE i=4095;
+  END LOOP;
+END $$;
+ROLLBACK;
 -- Membership bits span zero, ignore duplicates and preserve a NULL anti probe.
 BEGIN;
 SET LOCAL max_parallel_workers_per_gather=0;
