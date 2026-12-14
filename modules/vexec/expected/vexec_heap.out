@@ -163,6 +163,9 @@ BEGIN
       'SELECT name FROM hp_var',
       'SELECT body FROM hp_var',
       'SELECT name,body FROM hp_var',
+      'SELECT k,name FROM hp_var',
+      'SELECT k,body FROM hp_var',
+      'SELECT k,w FROM hw',
       'SELECT length(name) FROM hp_var LIMIT 1025',
       'SELECT w FROM hw'
     ] LOOP

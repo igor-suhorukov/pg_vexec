@@ -1525,8 +1525,8 @@ read_cached_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 		read_cached_width(hr, in, row, take, hr->ncols);
 }
 
-/* For a second adjacent varlena, only the first length is needed.
- * Either the last value or both may be projected. */
+/* A varlena alone, with an earlier cached field, or with the adjacent
+ * varlena preceding it. Only the first variable length is needed. */
 static inline bool
 page_columns_possible(const VexecHeapReader *hr)
 {
@@ -1535,18 +1535,21 @@ page_columns_possible(const VexecHeapReader *hr)
 	if (hr->ncols < 1 || hr->ncols > 2 || hr->kinds[hr->ncols - 1] != HC_VARLENA_PAGE ||
 		hr->need_tid || hr->checks_now || hr->jf_now || hr->bound != NULL)
 		return false;
-	if (hr->maxattr == start + 1)
-		return hr->ncols == 1;
-	return hr->maxattr == start + 2 && TupleDescCompactAttr(hr->desc, start)->attlen == -1 &&
-		(hr->ncols == 1 || (hr->attrs[0] == start + 1 && hr->kinds[0] == HC_VARLENA_PAGE));
+	if (hr->maxattr != start + 1 &&
+		!(hr->maxattr == start + 2 && TupleDescCompactAttr(hr->desc, start)->attlen == -1))
+		return false;
+	if (hr->ncols == 1)
+		return true;
+	return (hr->attrs[0] <= start && hr->kinds[0] == HC_FIXED) ||
+		(hr->attrs[0] == start + 1 && hr->kinds[0] == HC_VARLENA_PAGE);
 }
 
 /* The first varlena after the cached prefix can start at a different
  * alignment in each row (short and external values need no padding).
  * Bind the end of the prefix once and keep the original Datum pointer.
  * Only called on pages the batch will pin. */
-static pg_noinline void
-read_page_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
+static pg_always_inline void
+read_page_values(VexecHeapReader *hr, VexecBatch *in, int row, int take, bool fixed)
 {
 	HeapScanDesc scan = hr->scan;
 	Page		page = BufferGetPage(scan->rs_cbuf);
@@ -1559,6 +1562,7 @@ read_page_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 	VexecVec   *first = hr->ncols == 2 ? &in->cols[0] : NULL;
 	VexecVec   *v = &in->cols[hr->ncols - 1];
 	Datum	   *values = v->values;
+	int			fixedoff = fixed ? TupleDescCompactAttr(hr->desc, hr->attrs[0] - 1)->attcacheoff : 0;
 
 	if (start > 0)
 	{
@@ -1581,10 +1585,18 @@ read_page_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 			continue;
 		}
 		base = (const char *) tup + tup->t_hoff;
+		if (fixed)
+		{
+			char *dst = (char *) first->values + (Size) row * first->shape.stride;
+
+			copy_fixed(dst, base + fixedoff, first->type->typlen);
+			if (first->validity)
+				vexec_bit_set(first->validity, row);
+		}
 		at = att_pointer_alignby(off, align, -1, base + off);
 		if (start != last)
 		{
-			if (first)
+			if (!fixed && first)
 			{
 				((Datum *) first->values)[row] = PointerGetDatum(base + at);
 				if (first->validity)
@@ -1597,6 +1609,15 @@ read_page_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 		if (v->validity)
 			vexec_bit_set(v->validity, row);
 	}
+}
+
+static pg_noinline void
+read_page_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
+{
+	if (hr->ncols == 2 && hr->kinds[0] == HC_FIXED)
+		read_page_values(hr, in, row, take, true);
+	else
+		read_page_values(hr, in, row, take, false);
 }
 
 /*
