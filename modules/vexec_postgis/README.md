@@ -163,6 +163,11 @@ on the larger side. The search diameter must be less than half its longer
 axis. Statistics affect the plan choice only. The exact test and the boxes
 use the current rows.
 
+For these selective point joins and `ST_DWithin` on the same point types,
+auto mode can consider a tree with as few as 4,096 estimated rows on the
+larger side. Raising `vexec.min_rows` above its default of 10,000 disables
+this exception. Scan thresholds and the rules for other joins stay the same.
+
 For a spatial `EXISTS`, the executor indexes a block of outer rows and
 returns each one at its first match. A match bit follows each physical row
 through its block, preserving duplicates when multiple shapes or partitions

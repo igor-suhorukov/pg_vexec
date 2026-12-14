@@ -53,7 +53,7 @@ double		vexec_cpu_tuple_factor = 0.35;
 double		vexec_cpu_operator_factor = 0.35;
 double		vexec_convert_cost = 0.001;
 double		vexec_batch_setup_cost = 1.0;
-int			vexec_min_rows = 10000;
+int			vexec_min_rows = VEXEC_DEFAULT_MIN_ROWS;
 int			vexec_repartition_min_rows = 500000;
 int			vexec_scan_rows_per_worker = 163840;
 int			vexec_scan_row_bytes = 32;
@@ -361,10 +361,10 @@ define_settings(void)
 							 PGC_USERSET, GUC_EXPLAIN,
 							 NULL, NULL, NULL);
 	DefineCustomIntVariable("vexec.min_rows",
-							"Below this estimate of a relation's rows no vector alternative is built.",
-							"It saves planning time; force mode ignores it.",
+							"Sets the minimum estimated rows for ordinary vector paths.",
+							"Selective point radius joins can use a full batch below the default. Force mode ignores this setting.",
 							&vexec_min_rows,
-							10000, 0, INT_MAX,
+							VEXEC_DEFAULT_MIN_ROWS, 0, INT_MAX,
 							PGC_USERSET, GUC_EXPLAIN,
 							NULL, NULL, NULL);
 	DefineCustomIntVariable("vexec.scan_rows_per_worker",

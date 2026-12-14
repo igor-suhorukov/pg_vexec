@@ -57,4 +57,34 @@ SET LOCAL plan_cache_mode = force_generic_plan;
 PREPARE param(float8) AS SELECT FROM sites a JOIN anchors b ON ST_Distance(a.g,b.g)<=$1;
 SELECT pg_temp.radius_tree('EXECUTE param(5)') AS runtime_radius;
 DEALLOCATE param;
+-- A selective point join can justify a tree below the ordinary scan cutoff.
+SET LOCAL vexec.mode = off;
+TRUNCATE sites;
+INSERT INTO sites SELECT i,ST_Point(i%128,i/128,3857) FROM generate_series(0,4095) i;
+ANALYZE sites;
+CREATE TEMP VIEW within_five AS
+  SELECT a.id AS site,b.id AS anchor FROM sites a JOIN anchors b ON ST_DWithin(a.g,b.g,5);
+CREATE TEMP TABLE small_expected AS TABLE within_five;
+SET LOCAL vexec.mode = auto;
+SELECT pg_temp.radius_tree('TABLE nearby') AS distance,
+       pg_temp.radius_tree('TABLE within_five') AS dwithin,
+       pg_temp.radius_tree('SELECT FROM sites a JOIN anchors b ON ST_DWithin(a.g,b.g,200)') AS broad,
+       pg_temp.radius_tree('SELECT * FROM within_five LIMIT 1') AS limited;
+CREATE TEMP TABLE small_actual AS TABLE within_five;
+SET LOCAL vexec.mode = off;
+SELECT NOT EXISTS ((TABLE small_expected EXCEPT ALL TABLE small_actual) UNION ALL
+                   (TABLE small_actual EXCEPT ALL TABLE small_expected)) AS same_small;
+SET LOCAL vexec.mode = auto;
+SET LOCAL vexec.min_rows = 20000;
+SELECT pg_temp.radius_tree('TABLE within_five') AS raised_cutoff;
+SET LOCAL vexec.min_rows = 10000;
+DELETE FROM sites WHERE id=0;
+ANALYZE sites;
+SELECT pg_temp.radius_tree('TABLE within_five') AS short_batch;
+INSERT INTO sites VALUES (0,ST_Point(0,0,3857));
+ANALYZE sites;
+DELETE FROM anchors WHERE id<>0;
+ANALYZE anchors;
+CREATE INDEX ON sites USING gist(g);
+SELECT pg_temp.radius_tree('TABLE within_five') AS single_lookup;
 ROLLBACK;

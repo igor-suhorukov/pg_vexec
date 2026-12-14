@@ -99,6 +99,7 @@ typedef enum VexecPrecision
  */
 #define VEXEC_BATCH_ROWS_SETTING_MIN	1024
 #define VEXEC_BATCH_ROWS_SETTING_MAX	4096
+#define VEXEC_DEFAULT_MIN_ROWS			10000
 
 extern Size vexec_l2_cache_bytes;
 

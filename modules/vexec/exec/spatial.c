@@ -804,6 +804,7 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	Path	   *probe,
 			   *build;
 	double candidates;
+	bool below_min;
 
 	if ((ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE) ||
 		(type != JOIN_INNER && type != JOIN_ANTI && type != JOIN_SEMI) || IS_GROUPED_REL(join) || join->lateral_relids ||
@@ -871,10 +872,16 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	}
 	probe = outer->cheapest_total_path;
 	build = inner->cheapest_total_path;
+	below_min = ps->mode == VEXEC_MODE_AUTO && Max(probe->rows, build->rows) < vexec_min_rows;
+	/* One full batch against many anchors can still require hundreds
+	 * of thousands of exact tests. Respect a raised row cutoff. */
+	if (below_min && (vexec_min_rows > VEXEC_DEFAULT_MIN_ROWS ||
+					  probe->rows < VEXEC_BATCH_ROWS_SETTING_MAX || type != JOIN_INNER ||
+					  (!limit && list_length(predicate->args) != 3)))
+		return;
 	if (a->varno != outer->relid || b->varno != inner->relid ||
 		a->varattno <= 0 || b->varattno <= 0 ||
-		!list_member(probe->pathtarget->exprs, a) || !list_member(build->pathtarget->exprs, b) ||
-		(ps->mode == VEXEC_MODE_AUTO && Max(probe->rows, build->rows) < vexec_min_rows))
+		!list_member(probe->pathtarget->exprs, a) || !list_member(build->pathtarget->exprs, b))
 		return;
 
 	if (limit || list_length(predicate->args) == 3)
@@ -889,11 +896,26 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 			return;
 		/* Build on the smaller side. The scalar comparison's generic
 		 * selectivity can otherwise make sorting the larger side look cheap. */
-		if (limit && ps->mode == VEXEC_MODE_AUTO &&
-			(root->tuple_fraction > 0 || outer->baserestrictinfo || inner->baserestrictinfo ||
-			 build->rows > probe->rows || build->rows < HIT_BATCH ||
-			 !selective_radius(root, pack, reader, a, DatumGetFloat8(limit->constvalue))))
-			return;
+		if ((limit || below_min) && ps->mode == VEXEC_MODE_AUTO)
+		{
+			Const *bound = limit ? limit : lthird_node(Const, predicate->args);
+			double radius = DatumGetFloat8(bound->constvalue);
+
+			if (root->tuple_fraction > 0 || outer->baserestrictinfo || inner->baserestrictinfo ||
+				build->rows > probe->rows || build->rows < HIT_BATCH)
+				return;
+			/* Restrict the exception to the same typed point pairs as
+			 * the distance comparison, even for a broader predicate. */
+			if (!limit)
+			{
+				const VexecRadiusJoin *distance = vexec_pack_radius(pack, true);
+
+				if (!distance || !distance->boxes(a->vartypmod, b->vartypmod, radius))
+					return;
+			}
+			if (!selective_radius(root, pack, reader, a, radius))
+				return;
+		}
 	}
 	else
 	{
