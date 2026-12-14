@@ -169,6 +169,10 @@ BEGIN
       'SELECT u FROM hp_fixed',
       'SELECT u,added FROM hp_fixed',
       'SELECT a,b FROM hp_fixed',
+      -- The first three rows are dense. The fourth has a NULL in a.
+      'SELECT g,a,b FROM hp_fixed',
+      'SELECT g,a,b FROM hp_fixed LIMIT 1025',
+      'SELECT b,added FROM hp_fixed',
       'SELECT g,c,u FROM hp_fixed',
       'SELECT a,c,added FROM hp_fixed',
       'SELECT a,b,c,u,added FROM hp_fixed',

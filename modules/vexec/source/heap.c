@@ -1383,6 +1383,64 @@ past_bound(VexecHeapReader *hr, HeapTupleHeader tup, uint32 len)
 /* Bound the per-page offset array for narrow projections. */
 #define MAX_CACHED_COLUMNS 8
 
+/* Copy a run of dense fixed-width values without testing each destination
+ * for a validity map. Stop before the first tuple that needs deformation:
+ * it can create a map for the rest of the batch. */
+static pg_always_inline int
+read_dense_run(VexecHeapReader *hr, VexecBatch *in, int row, int take,
+			   int ncols, Page page, const int *off, const OffsetNumber *visible)
+{
+	int			attno = hr->maxattr;
+	int			width[3];
+	char	   *dst[3];
+	int			i;
+
+	Assert(ncols == 2 || ncols == 3);
+	for (int c = 0; c < ncols; c++)
+	{
+		VexecVec   *v = &in->cols[c];
+
+		width[c] = v->type->typlen;
+		if (v->validity || v->shape.stride != width[c] ||
+			(width[c] != 2 && width[c] != 4 && width[c] != 8))
+			return 0;
+		dst[c] = (char *) v->values + (Size) row * width[c];
+	}
+	for (i = 0; i < take; i++)
+	{
+		ItemId		lpp = PageGetItemId(page, visible[i]);
+		HeapTupleHeader tup = (HeapTupleHeader) PageGetItem(page, lpp);
+		const char *base;
+
+		Assert(ItemIdIsNormal(lpp));
+		if (unlikely(HeapTupleHeaderGetNatts(tup) < attno ||
+					 (tup->t_infomask & HEAP_HASNULL)))
+			break;
+		base = (const char *) tup + tup->t_hoff;
+		for (int c = 0; c < ncols; c++)
+		{
+			if (width[c] == 2)
+				memcpy(dst[c], base + off[c], 2);
+			else if (width[c] == 4)
+				memcpy(dst[c], base + off[c], 4);
+			else
+				memcpy(dst[c], base + off[c], 8);
+			dst[c] += width[c];
+		}
+	}
+	return i;
+}
+
+/* Keep the two unrolled loops separate from the general tuple walk. */
+static pg_noinline int
+read_dense_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take,
+				   Page page, const int *off, const OffsetNumber *visible)
+{
+	if (hr->ncols == 2)
+		return read_dense_run(hr, in, row, take, 2, page, off, visible);
+	return read_dense_run(hr, in, row, take, 3, page, off, visible);
+}
+
 /*
  * For a few fixed-width columns in the cached prefix, bind the offsets
  * once per page. A missing attribute or a NULL in the prefix invalidates
@@ -1399,6 +1457,7 @@ read_cached_width(VexecHeapReader *hr, VexecBatch *in, int row, int take, int nc
 	int			attno = hr->maxattr;
 	int			off[MAX_CACHED_COLUMNS];
 	int			len[2];
+	const OffsetNumber *visible = scan->rs_vistuples + hr->index;
 
 	Assert(ncols > 0 && ncols <= MAX_CACHED_COLUMNS);
 	for (int c = 0; c < ncols; c++)
@@ -1408,9 +1467,17 @@ read_cached_width(VexecHeapReader *hr, VexecBatch *in, int row, int take, int nc
 			len[c] = in->cols[c].type->typlen;
 	}
 
+	if (ncols == 2 || ncols == 3)
+	{
+		int			first = read_dense_columns(hr, in, row, take, page, off, visible);
+
+		visible += first;
+		row += first;
+		take -= first;
+	}
 	for (int i = 0; i < take; i++, row++)
 	{
-		ItemId		lpp = PageGetItemId(page, scan->rs_vistuples[hr->index + i]);
+		ItemId		lpp = PageGetItemId(page, visible[i]);
 		HeapTupleHeader tup = (HeapTupleHeader) PageGetItem(page, lpp);
 
 		Assert(ItemIdIsNormal(lpp));
