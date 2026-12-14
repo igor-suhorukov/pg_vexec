@@ -3553,6 +3553,49 @@ ordered_udf_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 	return true;
 }
 
+/* count_vector_aggs has already checked transition support for this
+ * split. Limit the additional scan choice to built-in reductions over
+ * fixed-width columns, including count(*) alongside other aggregates. */
+static bool
+direct_batch_aggregate(Aggref *agg)
+{
+	Expr	   *arg;
+
+	if (agg->aggfilter || agg->aggorder || agg->aggdistinct)
+		return false;
+	if (agg->aggfnoid == F_COUNT_)
+		return agg->aggstar && agg->args == NIL;
+	if (list_length(agg->args) != 1)
+		return false;
+	arg = linitial_node(TargetEntry, agg->args)->expr;
+	if (!IsA(arg, Var))
+		return false;
+	switch (agg->aggfnoid)
+	{
+		case F_COUNT_ANY:
+			return ((Var *) arg)->vartype == INT2OID || ((Var *) arg)->vartype == INT4OID ||
+				((Var *) arg)->vartype == INT8OID || ((Var *) arg)->vartype == FLOAT8OID;
+		case F_SUM_INT2:
+		case F_SUM_INT4:
+		case F_SUM_INT8:
+		case F_SUM_FLOAT8:
+		case F_AVG_INT2:
+		case F_AVG_INT4:
+		case F_AVG_INT8:
+		case F_MIN_INT2:
+		case F_MIN_INT4:
+		case F_MIN_INT8:
+		case F_MIN_FLOAT8:
+		case F_MAX_INT2:
+		case F_MAX_INT4:
+		case F_MAX_INT8:
+		case F_MAX_FLOAT8:
+			return true;
+		default:
+			return false;
+	}
+}
+
 /*
  * A heap VecScan can lose to a Seq Scan because it prices returning rows.
  * A plain VecAgg can consume the batches directly. Reuse the retained
@@ -3560,7 +3603,7 @@ ordered_udf_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
  * Leave lazy scans and computed arguments to the ordinary path search.
  */
 static Path *
-plain_sum_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,
+retained_agg_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,
 				AggPath *row, AggClauseCosts *costs, List *refs, int nvec, VexecCost *cost)
 {
 	Path	   *input = row->subpath;
@@ -3588,16 +3631,8 @@ plain_sum_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,
 		get_rel_relam(rte->relid) != HEAP_TABLE_AM_OID)
 		return NULL;
 	foreach(lc, refs)
-	{
-		Aggref	   *agg = lfirst_node(Aggref, lc);
-
-		if ((agg->aggfnoid != F_SUM_INT2 && agg->aggfnoid != F_SUM_INT4 &&
-			 agg->aggfnoid != F_SUM_INT8 && agg->aggfnoid != F_SUM_FLOAT8) ||
-			agg->aggfilter || agg->aggorder || agg->aggdistinct ||
-			list_length(agg->args) != 1 ||
-			!IsA(linitial_node(TargetEntry, agg->args)->expr, Var))
+		if (!direct_batch_aggregate(lfirst_node(Aggref, lc)))
 			return NULL;
-	}
 	foreach(lc, input->pathtarget->exprs)
 	{
 		Var		   *v = lfirst(lc);
@@ -3813,14 +3848,14 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 	if (!few && !answered && !info.device && input->pathtype == T_SeqScan)
 	{
 		VexecCost	vcost;
-		Path	   *scan = plain_sum_input(root, ps, input_rel, rowpath, &agg_costs,
+		Path	   *scan = retained_agg_input(root, ps, input_rel, rowpath, &agg_costs,
 										   as.aggrefs, nvec, &vcost);
 
 		if (scan)
 		{
 			AggPathInfo vinfo = info;
 
-			vexec_alt_costed(ps, alt, &vcost, "plain sums over retained serial VecScan");
+			vexec_alt_costed(ps, alt, &vcost, "plain aggregates over retained serial VecScan");
 			newpaths = lappend(newpaths, agg_path(root, output_rel, scan,
 												  output_rel->reltarget, &vinfo, &vcost));
 		}
@@ -3965,14 +4000,14 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 						   list_length(vgroupclause), nkeys_kernel, npartial, pgroups, &pcost);
 
 			/*
-			 * Identical targets, rows and workers give both partial sums the
+			 * Identical targets, rows and workers give both partial aggregates the
 			 * same Gather and final costs. Keep the cheaper complete input
 			 * to Gather without replacing any of the relation's scan paths.
 			 */
 			if (!few && !info.device && pinput->parallel_aware && pinput->pathtype == T_SeqScan)
 			{
 				VexecCost	vcost;
-				Path	   *scan = plain_sum_input(root, ps, input_rel, prow, &pcosts,
+				Path	   *scan = retained_agg_input(root, ps, input_rel, prow, &pcosts,
 												   pas.aggrefs, npartial, &vcost);
 
 				if (scan && vcost.total < pcost.total && vcost.startup <= pcost.startup)

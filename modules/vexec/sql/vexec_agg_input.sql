@@ -1,0 +1,58 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Test the complete aggregate path when the cheaper standalone scan emits rows.
+SET vexec.mode=off;
+CREATE TABLE agg_input AS
+SELECT i a, i%23 b, (i%128)::smallint k, nullif(i%31,0)::bigint n,
+       CASE WHEN i%7<>0 THEN i%11 END c, (i%37)::float8 f
+FROM generate_series(1,80000) i;
+ALTER TABLE agg_input ADD COLUMN d int DEFAULT 42;
+CREATE UNIQUE INDEX ON agg_input(a);
+ANALYZE agg_input;
+CREATE FUNCTION pg_temp.assert_input(q text, use_batches boolean, workers int DEFAULT 0)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE p jsonb; scan boolean;
+BEGIN
+  PERFORM set_config('max_parallel_workers_per_gather',workers::text,true);
+  SET LOCAL vexec.mode=off;
+  EXECUTE 'CREATE TEMP TABLE native_groups AS '||q;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  scan := jsonb_path_exists(p,'$.** ? (@."Custom Plan Provider" == "VecScan")');
+  IF scan <> use_batches OR (use_batches AND NOT
+      jsonb_path_exists(p,'$.** ? (@."Custom Plan Provider" == "VecAgg")')) THEN
+    RAISE EXCEPTION 'unexpected aggregate input for %: %', q,p;
+  END IF;
+  IF workers>0 AND NOT jsonb_path_exists(p,
+      '$.** ? (@."Custom Plan Provider" == "VecScan" && @."Parallel Aware" == true)') THEN
+    RAISE EXCEPTION 'expected parallel batch input for %: %',q,p;
+  END IF;
+  EXECUTE 'CREATE TEMP TABLE actual_groups AS '||q;
+  SET LOCAL vexec.mode=off;
+  IF EXISTS ((TABLE native_groups EXCEPT ALL TABLE actual_groups)
+             UNION ALL (TABLE actual_groups EXCEPT ALL TABLE native_groups)) THEN
+    RAISE EXCEPTION 'wrong answer for %',q;
+  END IF;
+  DROP TABLE native_groups, actual_groups;
+END $$;
+DO $$
+DECLARE layout text;
+BEGIN
+  FOREACH layout IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',layout,true);
+    PERFORM pg_temp.assert_input('SELECT count(*),avg(b),sum(c),min(n),max(f),count(d) AS present FROM agg_input',true);
+    PERFORM pg_temp.assert_input('SELECT count(a) ca,count(k) ck,count(n) cn,count(f) cf FROM agg_input',true);
+    PERFORM pg_temp.assert_input('SELECT min(a),max(a) FROM agg_input',false);
+    PERFORM pg_temp.assert_input('SELECT avg(a),sum(b),min(c),max(d) FROM agg_input WHERE a=7',false);
+  END LOOP;
+  SET LOCAL vexec.min_rows=100000;
+  PERFORM pg_temp.assert_input('SELECT avg(a),min(b),max(c),count(n) FROM agg_input',false);
+END $$;
+ALTER TABLE agg_input SET (parallel_workers=2);
+DO $$
+BEGIN
+  SET LOCAL parallel_setup_cost=0;
+  SET LOCAL parallel_tuple_cost=0;
+  PERFORM pg_temp.assert_input('SELECT count(*),avg(b),sum(c),min(n),max(f),count(d) AS present FROM agg_input',true,2);
+END $$;
+DROP TABLE agg_input;
+RESET vexec.mode;
