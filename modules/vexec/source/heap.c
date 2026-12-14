@@ -1388,6 +1388,8 @@ past_bound(VexecHeapReader *hr, HeapTupleHeader tup, uint32 len)
  * once per page. A missing attribute or a NULL in the prefix invalidates
  * the offsets for that tuple. The general walk can create a validity
  * bitmap midway through a page, so subsequent rows still set their bits.
+ * The one- and two-column loops can also keep the copy lengths local.
+ * Caching more lengths slowed mixed-width projections in the scan tests.
  */
 static pg_always_inline void
 read_cached_width(VexecHeapReader *hr, VexecBatch *in, int row, int take, int ncols)
@@ -1396,10 +1398,15 @@ read_cached_width(VexecHeapReader *hr, VexecBatch *in, int row, int take, int nc
 	Page		page = BufferGetPage(scan->rs_cbuf);
 	int			attno = hr->maxattr;
 	int			off[MAX_CACHED_COLUMNS];
+	int			len[2];
 
 	Assert(ncols > 0 && ncols <= MAX_CACHED_COLUMNS);
 	for (int c = 0; c < ncols; c++)
+	{
 		off[c] = TupleDescCompactAttr(hr->desc, hr->attrs[c] - 1)->attcacheoff;
+		if (ncols <= 2)
+			len[c] = in->cols[c].type->typlen;
+	}
 
 	for (int i = 0; i < take; i++, row++)
 	{
@@ -1419,7 +1426,8 @@ read_cached_width(VexecHeapReader *hr, VexecBatch *in, int row, int take, int nc
 			VexecVec   *v = &in->cols[c];
 			char	   *dst = (char *) v->values + (Size) row * v->shape.stride;
 
-			copy_fixed(dst, (const char *) tup + tup->t_hoff + off[c], v->type->typlen);
+			copy_fixed(dst, (const char *) tup + tup->t_hoff + off[c],
+					   ncols <= 2 ? len[c] : v->type->typlen);
 			if (v->validity)
 				vexec_bit_set(v->validity, row);
 		}
