@@ -44,6 +44,39 @@ BEGIN
   END LOOP;
 END $$;
 DROP TABLE cost_input;
+-- Four columns make VecScan lose on row output alone. VecAgg can take
+-- batches directly, including a nullable column following variable data.
+CREATE TEMP TABLE cost_sums AS
+SELECT i, (i%97)::int2 b, i::bigint c, i::float8 d, i::text t, nullif(i%7,3) n
+FROM generate_series(1,20000) i;
+ANALYZE cost_sums;
+DO $$
+DECLARE cols text; q text; p jsonb; native record; actual record;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather=0;
+  SET LOCAL vexec.min_rows=10000;
+  FOREACH cols IN ARRAY ARRAY['sum(i),sum(b),sum(c),sum(d)','sum(i),sum(b),sum(c),sum(n)'] LOOP
+    q := 'SELECT ' || cols || ' FROM cost_sums';
+    SET LOCAL vexec.mode=off;
+    EXECUTE q INTO native;
+    SET LOCAL vexec.mode=auto;
+    EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO p;
+    IF p#>>'{0,Plan,Custom Plan Provider}' IS DISTINCT FROM 'VecAgg' OR
+       p#>>'{0,Plan,Plans,0,Custom Plan Provider}' IS DISTINCT FROM 'VecScan' THEN
+      RAISE EXCEPTION 'missing batch path for %: %',q,p;
+    END IF;
+    EXECUTE q INTO actual;
+    IF actual IS DISTINCT FROM native THEN RAISE EXCEPTION 'wrong sums for %',q; END IF;
+  END LOOP;
+  SET LOCAL vexec.min_rows=20001;
+  EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO p;
+  IF p::text LIKE '%VecScan%' THEN RAISE EXCEPTION 'ignored minimum rows'; END IF;
+  SET LOCAL vexec.min_rows=10000;
+  SET LOCAL vexec.enable_scan=off;
+  EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO p;
+  IF p::text LIKE '%VecScan%' THEN RAISE EXCEPTION 'ignored disabled scans'; END IF;
+END $$;
+DROP TABLE cost_sums;
 -- The cheap planning gate must keep single-row writes, RETURNING,
 -- defaults and their errors; low min_rows/force still exercise VecInsert.
 CREATE TEMP TABLE short_insert(i int PRIMARY KEY, v int DEFAULT 7 CHECK(v>0));

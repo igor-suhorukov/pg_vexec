@@ -56,6 +56,7 @@
 #include "access/table.h"
 #include "access/transam.h"
 #include "catalog/pg_aggregate.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_type.h"
@@ -3553,6 +3554,67 @@ ordered_udf_path(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *rel,
 }
 
 /*
+ * A heap VecScan can lose to a Seq Scan because it prices returning rows.
+ * A plain VecAgg can consume the batches directly. Reuse the retained
+ * scan's cost only when the scan/join target still has the same columns.
+ * Leave lazy scans and computed arguments to the ordinary path search.
+ */
+static Path *
+plain_sum_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,
+				AggPath *row, AggClauseCosts *costs, List *refs, int nvec, VexecCost *cost)
+{
+	Path	   *input = row->subpath;
+	AggPath    *vrow;
+	Path	   *kept;
+	CustomPath *copy;
+	RangeTblEntry *rte;
+	ListCell   *lc;
+
+	if (input->pathtype != T_SeqScan || input->parallel_aware ||
+		ps->mode != VEXEC_MODE_AUTO || row->aggstrategy != AGG_PLAIN ||
+		root->hasHavingQual || nvec == 0 || nvec != list_length(refs) ||
+		input->param_info || rel->reloptkind != RELOPT_BASEREL ||
+		rel->rtekind != RTE_RELATION || rel->baserestrictinfo ||
+		root->parse->hasRowSecurity || root->parse->rowMarks)
+		return NULL;
+	kept = vexec_sort_kept_scan(ps, rel);
+	if (!kept || kept->parallel_aware || kept->param_info ||
+		kept->parallel_safe != input->parallel_safe ||
+		kept->rows != input->rows || vexec_scan_path_row_output(kept) ||
+		!equal(kept->pathtarget->exprs, input->pathtarget->exprs))
+		return NULL;
+	rte = planner_rt_fetch(rel->relid, root);
+	if (rte->relkind != RELKIND_RELATION || rte->tablesample ||
+		get_rel_relam(rte->relid) != HEAP_TABLE_AM_OID)
+		return NULL;
+	foreach(lc, refs)
+	{
+		Aggref	   *agg = lfirst_node(Aggref, lc);
+
+		if ((agg->aggfnoid != F_SUM_INT2 && agg->aggfnoid != F_SUM_INT4 &&
+			 agg->aggfnoid != F_SUM_INT8 && agg->aggfnoid != F_SUM_FLOAT8) ||
+			agg->aggfilter || agg->aggorder || agg->aggdistinct ||
+			list_length(agg->args) != 1 ||
+			!IsA(linitial_node(TargetEntry, agg->args)->expr, Var))
+			return NULL;
+	}
+	foreach(lc, input->pathtarget->exprs)
+	{
+		Var		   *v = lfirst(lc);
+
+		if (!IsA(v, Var) || v->varno != rel->relid || v->varlevelsup || v->varattno <= 0)
+			return NULL;
+	}
+	copy = palloc(sizeof(CustomPath));
+	memcpy(copy, kept, sizeof(CustomPath));
+	copy->path.pathtarget = input->pathtarget;
+	vrow = create_agg_path(root, row->path.parent, &copy->path, row->path.pathtarget,
+						  AGG_PLAIN, row->aggsplit, NIL, NIL, costs, 1);
+	vexec_cost_agg(root, &vrow->path, &copy->path, true, 0, 0, nvec, 1, cost);
+	return &copy->path;
+}
+
+/*
  * VecAgg's alternatives for an aggregation (§3.3.3): recorded for EXPLAIN,
  * and in auto and force mode added.
  */
@@ -3747,6 +3809,22 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 		newpaths = lappend(newpaths, agg_path(root, output_rel,
 											  scan_without_implied(root, input, implied),
 											  output_rel->reltarget, &info, &cost));
+
+	if (!few && !answered && !info.device && input->pathtype == T_SeqScan)
+	{
+		VexecCost	vcost;
+		Path	   *scan = plain_sum_input(root, ps, input_rel, rowpath, &agg_costs,
+										   as.aggrefs, nvec, &vcost);
+
+		if (scan)
+		{
+			AggPathInfo vinfo = info;
+
+			vexec_alt_costed(ps, alt, &vcost, "plain sums over retained serial VecScan");
+			newpaths = lappend(newpaths, agg_path(root, output_rel, scan,
+												  output_rel->reltarget, &vinfo, &vcost));
+		}
+	}
 
 	/*
 	 * W7: where a bounded sort above may lend the grouping its rank, the
