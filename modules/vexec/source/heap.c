@@ -1158,7 +1158,7 @@ join_key_passes(VexecHeapReader *hr, int64 key, bool isnull, HeapTupleHeader tup
  */
 static int
 deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup,
-			   bool page_values)
+			   bool page_values, bool check_join)
 {
 	TupleDesc	desc = hr->desc;
 	bool		hasnulls = (tup->t_infomask & HEAP_HASNULL) != 0;
@@ -1200,7 +1200,7 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 		Assert(cached == hr->cwalk_start);
 
 		/* X6: the join's inner keys first */
-		if (hr->jf_now)
+		if (check_join)
 		{
 			int			a = hr->jf_att;
 			const char *p;
@@ -1279,7 +1279,7 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 	/* A nullable or pre-ALTER tuple can still use the dimension's complete
 	 * key range before materializing its payload. The date surrogate is
 	 * often in the fixed prefix even when several later columns are NULL. */
-	if (hr->jf_now)
+	if (check_join)
 	{
 		int a = hr->jf_att;
 		int64 key = 0;
@@ -1760,6 +1760,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 	HeapJoinFilter extra_checks[MAX_HEAP_JOIN_FILTERS];
 	int			nextra = 0;
 	int			check_offset = -1;
+	int			join_offset = -1;
 	int			row = 0;
 	int			dropped = 0;	/* rows the checks dropped */
 	int			limit;
@@ -1792,6 +1793,9 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 	}
 	hr->jf_checked = 0;
 	hr->jf_passed = 0;
+	if (hr->jf_now && hr->jf_typlen == 4 && hr->jf->bits != NULL &&
+		hr->jf->pair_words == NULL && hr->jf_att < hr->desc->firstNonCachedOffsetAttr)
+		join_offset = TupleDescCompactAttr(hr->desc, hr->jf_att)->attcacheoff;
 	if (hr->extra_join_filters != NULL)
 		nextra = heap_join_filters_for_batch(hr, extra_checks);
 
@@ -1855,6 +1859,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 				OffsetNumber lineoff = scan->rs_vistuples[hr->index + i];
 				ItemId		lpp = PageGetItemId(page, lineoff);
 				HeapTupleHeader tup = (HeapTupleHeader) PageGetItem(page, lpp);
+				bool		check_join = hr->jf_now;
 
 				Assert(ItemIdIsNormal(lpp));
 				if (bounded && past_bound(hr, tup, ItemIdGetLength(lpp)))
@@ -1864,10 +1869,32 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 					dropped++;
 					continue;
 				}
+				/*
+				 * Reject bitmap misses before entering the attribute walk.
+				 * NULLs and missing attributes still need the ordinary check.
+				 */
+				if (join_offset >= 0 && !(tup->t_infomask & HEAP_HASNULL) &&
+					hr->jf_att < HeapTupleHeaderGetNatts(tup))
+				{
+					VexecJoinFilter *f = hr->jf;
+					int32		key = *(const int32 *) ((const char *) tup + tup->t_hoff + join_offset);
+					uint64		idx = (uint64) key - (uint64) f->min;
+
+					hr->jf_checked++;
+					if (idx > (uint64) f->max - (uint64) f->min ||
+						!vexec_bit(f->bits, idx))
+					{
+						f->removed++;
+						dropped++;
+						continue;
+					}
+					hr->jf_passed++;
+					check_join = false;
+				}
 				/* A single cached check can reject the tuple before entering
 				 * the general attribute walk. Older tuples can lack the
 				 * attribute even at a known offset. */
-				if ((!hr->checks_now && !hr->jf_now) ||
+				if ((!hr->checks_now && !check_join) ||
 					(check_offset >= 0 && !(tup->t_infomask & HEAP_HASNULL) &&
 					 hr->checks[0].attnum <= HeapTupleHeaderGetNatts(tup)))
 				{
@@ -1882,7 +1909,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 				}
 				else
 				{
-					int			kept = deform_checked(hr, in, out, tup, page_values);
+					int			kept = deform_checked(hr, in, out, tup, page_values, check_join);
 
 					if (kept != HEAP_KEPT)
 					{
