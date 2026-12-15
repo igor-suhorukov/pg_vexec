@@ -10,6 +10,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "parser/analyze.h"
 #include "parser/parser.h"
@@ -284,8 +285,10 @@ cascade_rollup(Query *q)
 			largest * (2 * sizeof(int64)) * additional_levels <= work_mem * 1024.0)
 			return;
 		core = vexec_gp_core();
+		/* Ordered grouping can reuse the order from a Gather Merge. */
 		if ((core == NULL || !core->motion_can_dispatch()) &&
-			(additional_levels < 3 || largest < 1000000))
+			(max_parallel_workers_per_gather > 0 ||
+			 additional_levels < 3 || largest < 1000000))
 			return;
 	}
 
