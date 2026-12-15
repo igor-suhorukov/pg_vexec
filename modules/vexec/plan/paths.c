@@ -11,6 +11,7 @@
  *	set_rel_pathlist_hook	VecScan, for a table's sequential scan; VecIngest,
  *							for vexec.ingest_stream()'s function scan
  *							(ingest.c)
+ *	join_path_setup_hook	Prefer hashable joins over repeated CTE scans
  *	set_join_pathlist_hook	VecHashJoin, for a hash-joinable join (join.c)
  *	create_upper_paths_hook	VecAgg (GROUP_AGG, agg.c), VecSort (ORDERED,
  *							sort.c), VecInsert (FINAL, insert.c)
@@ -77,6 +78,8 @@
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 
+#include "gp_core_api.h"
+#include "motion/motion.h"
 #include "vexec.h"
 #include "batch/batch.h"
 #include "exec/exec.h"
@@ -106,6 +109,7 @@ static planner_setup_hook_type prev_planner_setup = NULL;
 static planner_shutdown_hook_type prev_planner_shutdown = NULL;
 static set_rel_pathlist_hook_type prev_set_rel_pathlist = NULL;
 static set_join_pathlist_hook_type prev_set_join_pathlist = NULL;
+static join_path_setup_hook_type prev_join_path_setup = NULL;
 static create_upper_paths_hook_type prev_create_upper_paths = NULL;
 
 static void vexec_planner_setup(PlannerGlobal *glob, Query *parse,
@@ -115,6 +119,9 @@ static void vexec_planner_shutdown(PlannerGlobal *glob, Query *parse,
 								   const char *query_string, PlannedStmt *pstmt);
 static void vexec_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 								   Index rti, RangeTblEntry *rte);
+static void vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel,
+								  RelOptInfo *outerrel, RelOptInfo *innerrel,
+								  JoinType jointype, JoinPathExtraData *extra);
 static void vexec_set_join_pathlist(PlannerInfo *root, RelOptInfo *joinrel,
 									RelOptInfo *outerrel, RelOptInfo *innerrel,
 									JoinType jointype, JoinPathExtraData *extra);
@@ -133,6 +140,8 @@ vexec_planner_install(void)
 	planner_shutdown_hook = vexec_planner_shutdown;
 	prev_set_rel_pathlist = set_rel_pathlist_hook;
 	set_rel_pathlist_hook = vexec_set_rel_pathlist;
+	prev_join_path_setup = join_path_setup_hook;
+	join_path_setup_hook = vexec_join_path_setup;
 	prev_set_join_pathlist = set_join_pathlist_hook;
 	set_join_pathlist_hook = vexec_set_join_pathlist;
 	prev_create_upper_paths = create_upper_paths_hook;
@@ -1622,6 +1631,83 @@ vexec_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEn
 
 	if (prev_set_rel_pathlist)
 		prev_set_rel_pathlist(root, rel, rti, rte);
+}
+
+/* The same filtered materialized producer can be rewound many times
+ * even when each reference's row estimate is small. */
+static bool
+same_cte_hash_key(PlannerInfo *root, RestrictInfo *rinfo)
+{
+	RangeTblEntry *left;
+	RangeTblEntry *right;
+	RelOptInfo *leftrel;
+	RelOptInfo *rightrel;
+	OpExpr *op = castNode(OpExpr, rinfo->clause);
+	Node *first = strip_implicit_coercions(linitial(op->args));
+	Node *second = strip_implicit_coercions(lsecond(op->args));
+	Var *a;
+	Var *b;
+
+	if (!IsA(first, Var) || !IsA(second, Var))
+		return false;
+	a = castNode(Var, first);
+	b = castNode(Var, second);
+	if (a->varattno != b->varattno || a->varattno <= 0 || a->varlevelsup || b->varlevelsup)
+		return false;
+	left = planner_rt_fetch(a->varno, root);
+	right = planner_rt_fetch(b->varno, root);
+	if (left->rtekind != RTE_CTE || right->rtekind != RTE_CTE ||
+		left->self_reference || right->self_reference || left->ctelevelsup != 0 ||
+		right->ctelevelsup != 0 || strcmp(left->ctename, right->ctename) != 0)
+		return false;
+	leftrel = root->simple_rel_array[a->varno];
+	rightrel = root->simple_rel_array[b->varno];
+	return leftrel->baserestrictinfo != NIL && rightrel->baserestrictinfo != NIL &&
+		leftrel->tuples >= 4096 &&
+		leftrel->tuples * (Min(leftrel->reltarget->width, rightrel->reltarget->width) + 64.0) <=
+		get_hash_memory_limit();
+}
+
+/*
+ * Apply the preference to either join orientation and to joins of CTE
+ * references that are already part of larger join inputs. The core
+ * planner can still choose a merge join or fall back to a nested loop.
+ */
+static void
+vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerrel,
+					  RelOptInfo *innerrel, JoinType jointype, JoinPathExtraData *extra)
+{
+	VexecPlanState *ps;
+	const GpCoreApi *core;
+	ListCell *lc;
+
+	if (prev_join_path_setup)
+		prev_join_path_setup(root, joinrel, outerrel, innerrel, jointype, extra);
+	if (jointype != JOIN_INNER || root->parse->hasRowSecurity ||
+		(!root->parse->hasAggs && root->parse->sortClause == NIL) ||
+		(extra->pgs_mask & (PGS_NESTLOOP_ANY | PGS_HASHJOIN)) !=
+		(PGS_NESTLOOP_ANY | PGS_HASHJOIN) ||
+		!root->parse->cteList || IS_GROUPED_REL(joinrel))
+		return;
+	ps = vexec_plan_state(root);
+	if (!ps || (ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE))
+		return;
+	core = vexec_gp_core();
+	if (core && !core->is_single_node())
+		return;
+	foreach(lc, extra->restrictlist)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+
+		if (rinfo->can_join && OidIsValid(rinfo->hashjoinoperator) &&
+			rinfo->hashjoinoperator < FirstNormalObjectId &&
+			clause_sides_match_join(rinfo, outerrel->relids, innerrel->relids) &&
+			same_cte_hash_key(root, rinfo))
+		{
+			extra->pgs_mask &= ~PGS_NESTLOOP_ANY;
+			return;
+		}
+	}
 }
 
 static void
