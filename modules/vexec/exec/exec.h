@@ -240,6 +240,7 @@ typedef struct VexecSortBound
 typedef struct VexecJoinFilter
 {
 	AttrNumber	attno;			/* the scan's relation's column */
+	struct VexecJoinFilter *heap_next; /* other filters lent through inner joins */
 	AttrNumber	pair_attno;		/* optional second integer key for the heap reader */
 	uint64	   *pair_words;
 	uint32		pair_mask;		/* number of words minus one */
@@ -887,6 +888,8 @@ typedef struct VexecLateEntry
 extern void vexec_scan_reserve_late(PlanState *ps, int n);
 extern VexecLateShare *vexec_scan_late_share(PlanState *ps);
 extern bool vexec_scan_can_filter_heap_pairs(PlanState *ps);
+extern bool vexec_scan_can_filter_heap_key(PlanState *ps, AttrNumber attno);
+extern void vexec_scan_add_heap_join_filter(PlanState *ps, VexecJoinFilter *filter);
 extern bool vexec_scan_set_join_filter(PlanState *ps, VexecJoinFilter *filter);
 extern bool vexec_scan_takes_join_keys(PlanState *ps, AttrNumber attno);
 

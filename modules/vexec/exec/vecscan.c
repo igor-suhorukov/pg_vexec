@@ -182,6 +182,7 @@ typedef struct VexecScanState
 	void	   *srcstate;
 	bool		heap_pages;		/* heap's page reader, where it can */
 	VexecHeapReader *heap;		/* the page reader, once begun */
+	VexecJoinFilter *heap_join_filters; /* additional filters on fixed offsets */
 	TupleTableSlot *amslot;		/* the slot path's */
 	ParallelTableScanDesc pscan;	/* a parallel-aware scan's, in the DSM */
 	Size		pscan_len;
@@ -1019,6 +1020,8 @@ join_filter_to_reader(VexecScanState *s)
 {
 	VexecJoinFilter *f = s->node.jfilter;
 
+	if (s->heap_join_filters != NULL && s->heap != NULL)
+		vexec_heap_reader_set_join_filters(s->heap, s->heap_join_filters);
 	if (f != NULL && f->before_quals && s->heap != NULL && !s->bitmap)
 	{
 		vexec_heap_reader_set_join_filter(s->heap, f, f->attno);
@@ -1035,6 +1038,38 @@ vexec_scan_can_filter_heap_pairs(PlanState *ps)
 		!vexec_expr_may_raise((Node *) ps->plan->qual) &&
 		!vexec_expr_may_raise((Node *) ps->plan->targetlist) &&
 		!vexec_expr_may_raise((Node *) ((CustomScan *) ps->plan)->custom_exprs);
+}
+
+/*
+ * An ancestor's filter can be checked alongside the immediate join's keys
+ * on the local heap reader, using the cached offset of an integer column.
+ */
+bool
+vexec_scan_can_filter_heap_key(PlanState *ps, AttrNumber attno)
+{
+	VexecScanState *s = (VexecScanState *) ps;
+	TupleDesc	desc;
+	CompactAttribute *attr;
+
+	if (ps->plan->parallel_aware || !vexec_scan_can_filter_heap_pairs(ps))
+		return false;
+	desc = RelationGetDescr(s->rel);
+	if (attno < 1 || attno > desc->firstNonCachedOffsetAttr)
+		return false;
+	attr = TupleDescCompactAttr(desc, attno - 1);
+	return attr->attlen == 2 || attr->attlen == 4 || attr->attlen == 8;
+}
+
+void
+vexec_scan_add_heap_join_filter(PlanState *ps, VexecJoinFilter *filter)
+{
+	VexecScanState *s = (VexecScanState *) ps;
+
+	Assert(vexec_scan_can_filter_heap_key(ps, filter->attno));
+	filter->heap_next = s->heap_join_filters;
+	s->heap_join_filters = filter;
+	if (s->heap != NULL)
+		vexec_heap_reader_set_join_filters(s->heap, s->heap_join_filters);
 }
 
 /*
@@ -3961,6 +3996,15 @@ scan_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyInteger("Heap Pins per Batch", NULL, maxpins, es);
 		if (copied > 0 || es->format != EXPLAIN_FORMAT_TEXT)
 			ExplainPropertyInteger("Heap Pages Copied", NULL, copied, es);
+	}
+	if (es->analyze && s->node.ran && s->heap_join_filters != NULL)
+	{
+		int64		removed = 0;
+
+		for (VexecJoinFilter *f = s->heap_join_filters; f != NULL; f = f->heap_next)
+			removed += f->removed;
+		if (removed > 0)
+			ExplainPropertyInteger("Rows Removed by Ancestor Join Keys", NULL, removed, es);
 	}
 	/* a VecHashJoin's inner keys (X6): text gives no zero, as for a filter */
 	if (es->analyze && s->node.ran && s->node.jfilter != NULL)

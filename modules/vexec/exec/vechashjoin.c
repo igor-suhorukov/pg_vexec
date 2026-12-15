@@ -135,6 +135,7 @@
 #include "varatt.h"
 
 #include "cb_explain.h"
+#include "gp_core_api.h"
 
 #include "vexec.h"
 #include "batch/batch.h"
@@ -144,6 +145,7 @@
 #include "expr/expr.h"
 #include "motion/motion.h"
 #include "plan/plan.h"
+#include "source/source.h"
 
 /* the grace join's partitions: five bits of the hash a level */
 #define HJ_PARTITION_BITS	5
@@ -443,6 +445,7 @@ typedef struct HjState
 	VexecJoinFilter *jfilter;
 	PlanState  *jf_scan;		/* direct probe scan, or a lower join's build scan */
 	bool		jf_chain;
+	bool		jf_through_probe;
 	bool		group_filter;
 	bool		filtered_build;	/* a parent may change the keys between rescans */
 	bool		jf_lent;
@@ -3578,7 +3581,8 @@ chain_exprs_safe(Plan *plan)
 	return plan->initPlan == NIL &&
 		!vexec_expr_may_raise((Node *) plan->targetlist) &&
 		!vexec_expr_may_raise((Node *) plan->qual) &&
-		!vexec_expr_may_raise((Node *) ((CustomScan *) plan)->custom_exprs);
+		(!IsA(plan, CustomScan) ||
+		 !vexec_expr_may_raise((Node *) ((CustomScan *) plan)->custom_exprs));
 }
 
 static bool
@@ -3643,6 +3647,79 @@ filter_group_rows(void *owner, VexecBatch *in, const int cols[2], int *rows, int
 }
 
 /*
+ * Follow a probe key through the outer inputs of a chain of private inner
+ * joins. Every bypassed expression and every build brought forward must
+ * be safe to evaluate even when the chain's probe turns out to be empty.
+ */
+static PlanState *
+probe_filter_scan(HjState *s, List *okeys, AttrNumber *attno)
+{
+	Plan	   *plan = s->node.css.ss.ps.plan;
+	PlanState  *probe = s->side[0].ps;
+	Var		   *key = (Var *) linitial(okeys);
+	AttrNumber	pos;
+	TargetEntry *tle;
+	const GpCoreApi *core;
+
+	if (vexec_gpu != VEXEC_GPU_OFF || s->jointype != JOIN_INNER ||
+		s->nkeys != 1 || s->keys[0].kind != HJ_KEY_INT ||
+		plan->parallel_aware || plan->allParam || !chain_exprs_safe(plan) ||
+		plan->plan_rows > probe->plan->plan_rows / 4 ||
+		!IsA(key, Var) || key->varno != INDEX_VAR ||
+		key->varattno < 1 || key->varattno > s->plan.nouter)
+		return NULL;
+	core = vexec_gp_core();
+	if (core != NULL && !core->is_single_node())
+		return NULL;
+
+	pos = key->varattno;
+	for (HjState *join = s;;)
+	{
+		PlanState  *inner = join->side[1].ps;
+		Plan	   *p = inner->plan;
+		Relation	rel;
+
+		if (p->parallel_aware || p->allParam ||
+			!(IsA(inner, SeqScanState) ||
+			  (IsA(inner, CustomScanState) &&
+			   ((CustomScan *) p)->methods == vexec_scan_methods())) ||
+			!chain_exprs_safe(p))
+			return NULL;
+		rel = ((ScanState *) inner)->ss_currentRelation;
+		if (rel == NULL || !vexec_heap_reader_possible(rel))
+			return NULL;
+		if (!IsA(probe, CustomScanState))
+			return NULL;
+		if (((CustomScanState *) probe)->methods != &hj_exec_methods)
+			break;
+		join = (HjState *) probe;
+		if (join->jointype != JOIN_INNER || !join->simple ||
+			probe->plan->parallel_aware || probe->plan->allParam ||
+			!chain_exprs_safe(probe->plan))
+			return NULL;
+		tle = get_tle_by_resno(probe->plan->targetlist, pos);
+		if (tle == NULL || !IsA(tle->expr, Var))
+			return NULL;
+		key = (Var *) tle->expr;
+		if (key->varno != INDEX_VAR || key->varattno < 1 || key->varattno > join->plan.nouter)
+			return NULL;
+		pos = key->varattno;
+		probe = join->side[0].ps;
+	}
+	if (!chain_input_safe(probe) || probe->plan->allParam || probe->plan->plan_rows < 1000000)
+		return NULL;
+	tle = get_tle_by_resno(probe->plan->targetlist, pos);
+	if (tle == NULL || !IsA(tle->expr, Var))
+		return NULL;
+	key = (Var *) tle->expr;
+	if (key->varno != ((Scan *) probe->plan)->scanrelid || key->varlevelsup != 0 ||
+		!vexec_scan_can_filter_heap_key(probe, key->varattno))
+		return NULL;
+	*attno = key->varattno;
+	return probe;
+}
+
+/*
  * X6: whether the join can lend the vector scan on its outer side its inner
  * keys (exec.h): an inner, semi or right join, which meets an outer row of
  * no inner row's key with none and keeps none such; an integer key, each
@@ -3677,6 +3754,18 @@ join_filter_setup(HjState *s, List *okeys, List *ikeys)
 	}
 	if (((CustomScanState *) probe)->methods == &hj_exec_methods)
 	{
+		PlanState  *fact = probe_filter_scan(s, okeys, &s->jf_attno);
+
+		if (fact != NULL)
+		{
+			s->jfilter = palloc0(sizeof(VexecJoinFilter));
+			s->jfilter->attno = s->jf_attno;
+			s->jf_key = 0;
+			s->jf_scan = fact;
+			s->jf_chain = true;
+			s->jf_through_probe = true;
+			return;
+		}
 		/* For (A JOIN B) JOIN C, C's keys restrict B's scan. The lower
 		 * join then builds its ordinary filter for A from the surviving B
 		 * rows. Only cross pure inner joins, with private build tables.
@@ -3839,7 +3928,13 @@ join_filter_publish(HjState *s, VexecJoinFilter *f)
 	f->active = true;
 	if (!s->jf_lent)
 	{
-		s->jf_lent = vexec_scan_set_join_filter(s->jf_scan, f);
+		if (s->jf_through_probe)
+		{
+			vexec_scan_add_heap_join_filter(s->jf_scan, f);
+			s->jf_lent = true;
+		}
+		else
+			s->jf_lent = vexec_scan_set_join_filter(s->jf_scan, f);
 		if (!s->jf_lent)
 		{
 			/* the scan cannot take it: none from now on */
@@ -3922,6 +4017,8 @@ join_filter_lend(HjState *s)
 	if ((uint64) hi - (uint64) lo < VEXEC_JOIN_FILTER_BITS)
 		f->bits = MemoryContextAllocZero(s->node.mcxt,
 										 sizeof(uint64) * VEXEC_WORDS((int) ((uint64) hi - (uint64) lo + 1)));
+	else if (s->jf_through_probe)
+		return;
 	else
 	{
 		f->bloom = MemoryContextAllocZero(s->node.mcxt, VEXEC_JOIN_BLOOM_BITS / 8);
@@ -6294,7 +6391,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyText("Inner Input", side_input(&s->side[1]), es);
 		/* X6: the inner keys lent to the outer scan */
 		if (s->jf_lent && s->jfilter != NULL)
-			ExplainPropertyText(s->jf_chain ? "Keys Lent to Nested Build Scan" : "Keys Lent to Outer Scan",
+			ExplainPropertyText(s->jf_through_probe ? "Keys Lent Through Probe Joins" :
+								s->jf_chain ? "Keys Lent to Nested Build Scan" : "Keys Lent to Outer Scan",
 								s->jfilter->pair_words ? "integer range and composite Bloom filter" :
 								s->jfilter->bits != NULL ? "range and bitmap" :
 								s->jfilter->bloom != NULL ? "range and Bloom filter" : "range",

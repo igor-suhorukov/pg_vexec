@@ -98,6 +98,7 @@ extern int64 vexec_heap_reader_prefiltered(VexecHeapReader *hr);
 extern void vexec_heap_reader_modulo_stats(VexecHeapReader *hr, uint64 *checked, uint64 *skipped);
 extern void vexec_heap_reader_set_bound(VexecHeapReader *hr, struct VexecSortBound *bound);
 struct VexecJoinFilter;
+extern void vexec_heap_reader_set_join_filters(VexecHeapReader *hr, struct VexecJoinFilter *filters);
 extern void vexec_heap_reader_set_join_filter(VexecHeapReader *hr, struct VexecJoinFilter *jf,
 											  AttrNumber attno);
 

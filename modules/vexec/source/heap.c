@@ -227,6 +227,7 @@ struct VexecHeapReader
 	 * goes by steps; the batch's counts for its switch
 	 */
 	struct VexecJoinFilter *jf;
+	VexecJoinFilter *extra_join_filters;
 	int			jf_att;			/* from 0 */
 	int16		jf_typlen;
 	bool		jf_now;			/* checked in the batch being read */
@@ -884,6 +885,78 @@ vexec_heap_reader_set_join_filter(VexecHeapReader *hr, struct VexecJoinFilter *j
 	hr->jf_typlen = TupleDescCompactAttr(hr->desc, attno - 1)->attlen;
 	hr->check_maxattr = Max(hr->check_maxattr, (int) attno);
 	checked_walk(hr);
+}
+
+void
+vexec_heap_reader_set_join_filters(VexecHeapReader *hr, VexecJoinFilter *filters)
+{
+	hr->extra_join_filters = filters;
+}
+
+/* Cap the simultaneous checks on a tuple. The joins keep every predicate. */
+#define MAX_HEAP_JOIN_FILTERS	4
+
+typedef struct HeapJoinFilter
+{
+	VexecJoinFilter *filter;
+	int			offset;
+	int16		typlen;
+	int			checked;
+	int			removed;
+} HeapJoinFilter;
+
+static int
+heap_join_filters_for_batch(VexecHeapReader *hr, HeapJoinFilter *checks)
+{
+	int			n = 0;
+
+	for (VexecJoinFilter *f = hr->extra_join_filters;
+		 f != NULL && n < MAX_HEAP_JOIN_FILTERS; f = f->heap_next)
+	{
+		CompactAttribute *attr;
+
+		if (!f->active || f->bits == NULL)
+			continue;
+		if (f->off > 0)
+		{
+			f->off--;
+			f->off_batches++;
+			continue;
+		}
+		attr = TupleDescCompactAttr(hr->desc, f->attno - 1);
+		checks[n++] = (HeapJoinFilter) {.filter = f, .offset = attr->attcacheoff, .typlen = attr->attlen};
+	}
+	return n;
+}
+
+/* With NULLs or a short pre-ALTER tuple, let the join decide. */
+static inline bool
+heap_join_filters_pass(HeapJoinFilter *checks, int n, HeapTupleHeader tup)
+{
+	const char *data = (const char *) tup + tup->t_hoff;
+	int			natts = HeapTupleHeaderGetNatts(tup);
+
+	if (tup->t_infomask & HEAP_HASNULL)
+		return true;
+	for (int i = 0; i < n; i++)
+	{
+		HeapJoinFilter *check = &checks[i];
+		VexecJoinFilter *f = check->filter;
+		const char *p = data + check->offset;
+		int64		key;
+
+		if (f->attno > natts)
+			continue;
+		key = check->typlen == 4 ? *(const int32 *) p :
+			check->typlen == 8 ? *(const int64 *) p : *(const int16 *) p;
+		check->checked++;
+		if (!vexec_join_filter_has(f, key))
+		{
+			check->removed++;
+			return false;
+		}
+	}
+	return true;
 }
 
 int64
@@ -1684,6 +1757,8 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 	HeapScanDesc scan = hr->scan;
 	bool		deforms = hr->ncols > 0 || hr->need_tid;
 	bool		cached_columns;
+	HeapJoinFilter extra_checks[MAX_HEAP_JOIN_FILTERS];
+	int			nextra = 0;
 	int			check_offset = -1;
 	int			row = 0;
 	int			dropped = 0;	/* rows the checks dropped */
@@ -1717,6 +1792,8 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 	}
 	hr->jf_checked = 0;
 	hr->jf_passed = 0;
+	if (hr->extra_join_filters != NULL)
+		nextra = heap_join_filters_for_batch(hr, extra_checks);
 
 	/* Which filters are active can change between batches. Bind a single
 	 * fixed offset here, before visiting the pages in this batch. */
@@ -1726,7 +1803,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 
 	cached_columns = hr->ncols > 0 && hr->ncols <= MAX_CACHED_COLUMNS &&
 		hr->walk_start == hr->maxattr && !hr->need_tid &&
-		!hr->checks_now && !hr->jf_now && hr->bound == NULL;
+		!hr->checks_now && !hr->jf_now && hr->bound == NULL && nextra == 0;
 	for (i = 0; cached_columns && i < hr->ncols; i++)
 		cached_columns = hr->kinds[i] == HC_FIXED;
 
@@ -1764,7 +1841,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 			bool		copies = hr->any_page_values && !page_values;
 			int			out = row;
 
-			if (page_values && page_columns_possible(hr))
+			if (nextra == 0 && page_values && page_columns_possible(hr))
 			{
 				read_page_columns(hr, in, row, take);
 				hr->page_values = true;
@@ -1782,6 +1859,11 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 				Assert(ItemIdIsNormal(lpp));
 				if (bounded && past_bound(hr, tup, ItemIdGetLength(lpp)))
 					continue;
+				if (nextra > 0 && !heap_join_filters_pass(extra_checks, nextra, tup))
+				{
+					dropped++;
+					continue;
+				}
 				/* A single cached check can reject the tuple before entering
 				 * the general attribute walk. Older tuples can lack the
 				 * attribute even at a known offset. */
@@ -1837,6 +1919,14 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 	if (hr->jf_now && hr->jf_checked > 0 &&
 		(int64) hr->jf_passed * 10 > (int64) hr->jf_checked * 7)
 		hr->jf->off = VEXEC_JOIN_FILTER_OFF;
+	for (i = 0; i < nextra; i++)
+	{
+		HeapJoinFilter *check = &extra_checks[i];
+
+		check->filter->removed += check->removed;
+		if ((int64) check->removed * 10 < (int64) check->checked * 3)
+			check->filter->off = VEXEC_JOIN_FILTER_OFF;
+	}
 
 	/*
 	 * the rows the access method returned, in the table's statistics: as
