@@ -71,7 +71,7 @@ typedef struct GeographyDistanceCall
 
 /* Match the exact operator overload used by MobilityDB's GiST and SP-GiST
  * classes. The trip belongs to the scan and the geography is supplied by
- * the outer query. This cache is for rescanned sequential input. */
+ * the outer query. */
 static int
 distance_args(Node *node)
 {
@@ -112,7 +112,7 @@ distance_args(Node *node)
 static bool
 distance_leaf(Plan *plan)
 {
-	return IsA(plan, SeqScan) || (IsA(plan, CustomScan) &&
+	return IsA(plan, SeqScan) || IsA(plan, IndexScan) || (IsA(plan, CustomScan) &&
 		((CustomScan *) plan)->methods == vexec_scan_methods());
 }
 
@@ -131,7 +131,19 @@ vexec_geography_distance_plan(Plan *plan)
 		return false;
 	while (plan && distance_input(plan))
 		plan = outerPlan(plan);
-	if (plan && distance_leaf(plan) && !plan->parallel_aware)
+	if (!plan || !distance_leaf(plan) || plan->parallel_aware)
+		return false;
+	if (IsA(plan, IndexScan))
+	{
+		ListCell   *lc;
+
+		/* The access method still owns lower bounds and reordering. Only
+		 * share the projection in PostgreSQL's exact ordering recheck. */
+		foreach(lc, ((IndexScan *) plan)->indexorderbyorig)
+			if (distance_args(lfirst(lc)) >= 0)
+				return true;
+	}
+	else
 		foreach_node(TargetEntry, target, plan->targetlist)
 			if (distance_args((Node *) target->expr) >= 0)
 				return true;
@@ -429,6 +441,11 @@ vexec_geography_distance_begin(PlanState *state)
 		return NULL;
 	if (state->ps_ProjInfo)
 		patch_distance_expr(&memo, &state->ps_ProjInfo->pi_state);
+	if (IsA(state, IndexScanState))
+	{
+		foreach_node(ExprState, orderby, ((IndexScanState *) state)->indexorderbyorig)
+			patch_distance_expr(&memo, orderby);
+	}
 	if (IsA(state, CustomScanState))
 	{
 		VexecNode  *scan = (VexecNode *) state;
