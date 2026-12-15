@@ -1593,6 +1593,84 @@ cost_gist_fetches(PlannerInfo *root, RelOptInfo *rel)
 		list_sort(rel->pathlist, path_total_cmp);
 }
 
+/*
+ * Core costs an AlternativeSubPlan using its first (correlated) choice.
+ * At plan finalization a large scan can select the prebuilt hashed EXISTS
+ * alternative instead. Account for that when the build pays off within
+ * the estimated output rows, even before counting rows the scan rejects.
+ */
+static void
+cost_hashed_exists(PlannerInfo *root, RelOptInfo *rel)
+{
+	const GpCoreApi *core;
+	ListCell   *lc;
+	double		probes = rel->rows;
+	bool		changed = false;
+
+	if (!root->hasAlternativeSubPlans || root->parse->hasRowSecurity ||
+		rel->rows < 4096 || rel->indexlist || list_length(rel->pathlist) != 1 ||
+		((Path *) linitial(rel->pathlist))->pathtype != T_SeqScan)
+		return;
+	core = vexec_gp_core();
+	if (core && !core->is_single_node())
+		return;
+	foreach(lc, rel->partial_pathlist)
+	{
+		Path	   *partial = lfirst(lc);
+
+		if (partial->pathtype != T_SeqScan || partial->param_info)
+			return;
+		probes = Min(probes, partial->rows);
+	}
+
+	foreach(lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+		QualCost	cost;
+		ListCell   *arg;
+		bool		hashed = false;
+
+		if (!is_orclause(rinfo->clause) || rinfo->security_level != 0)
+			continue;
+		cost_qual_eval_node(&cost, (Node *) rinfo, root);
+		foreach(arg, castNode(BoolExpr, rinfo->clause)->args)
+		{
+			Node *node = lfirst(arg);
+			AlternativeSubPlan *alts;
+			SubPlan    *probe;
+			SubPlan    *build;
+
+			if (!IsA(node, AlternativeSubPlan))
+				continue;
+			alts = castNode(AlternativeSubPlan, node);
+			if (list_length(alts->subplans) != 2)
+				continue;
+			probe = linitial_node(SubPlan, alts->subplans);
+			build = lsecond_node(SubPlan, alts->subplans);
+			if (probe->subLinkType != EXISTS_SUBLINK || !build->useHashTable ||
+				build->disabled_nodes > probe->disabled_nodes ||
+				build->startup_cost + probes * build->per_call_cost >=
+				probe->startup_cost + probes * probe->per_call_cost)
+				continue;
+			cost.startup += build->startup_cost - probe->startup_cost;
+			cost.per_tuple += build->per_call_cost - probe->per_call_cost;
+			hashed = true;
+		}
+		if (hashed)
+		{
+			rinfo->eval_cost = cost;
+			changed = true;
+		}
+	}
+	if (changed)
+	{
+		cost_qual_eval(&rel->baserestrictcost, rel->baserestrictinfo, root);
+		cost_seqscan(linitial(rel->pathlist), root, rel, NULL);
+		foreach(lc, rel->partial_pathlist)
+			cost_seqscan(lfirst(lc), root, rel, NULL);
+	}
+}
+
 static void
 vexec_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
 {
@@ -1612,6 +1690,7 @@ vexec_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEn
 		if ((ps->mode == VEXEC_MODE_AUTO || ps->mode == VEXEC_MODE_FORCE) &&
 			rte->rtekind == RTE_RELATION && !rte->inh && rel->reloptkind == RELOPT_BASEREL)
 		{
+			cost_hashed_exists(root, rel);
 			cost_gist_fetches(root, rel);
 			/* Runtime keys already exist even below the batch-size gate.
 			 * Save alternatives before force prunes ordinary access paths. */
