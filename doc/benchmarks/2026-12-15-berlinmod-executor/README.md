@@ -1,5 +1,7 @@
 # BerlinMOD in the pg_vexec planner and executor
 
+The local follow-up measures [trajectory reuse through VecScan and VecSort](vector-trajectory.md) and [cached time bounds for unindexed timestamp lookups](temporal-cache.md) against the newer `cbb7bba` baseline.
+
 The comparison runs the same query and indexes against two pg_vexec builds. The reproduction baseline is `6ede859` and the database contains MobilityDB `1fa34b3f24a0d6d52810a436426196e7b9b49dfb` on PostgreSQL `REL_19_STABLE` at `29552d60514c85a069245110f3754f21ea8be32e` with PostGIS 3.7.0. The test uses 154 trips and their unmodified temporal values from MobilityDB's BerlinMOD fixture. [Fixture loader](load-berlin.sql) · [BerlinMOD/r workload](https://mobilitydb.github.io/MobilityDB-BerlinMOD/html/ch03s03.html) · [BerlinMOD nearest-neighbor workload](https://mobilitydb.github.io/MobilityDB-BerlinMOD/html/ch01s05.html)
 
 ## Reuse trajectory projections inside a nested loop

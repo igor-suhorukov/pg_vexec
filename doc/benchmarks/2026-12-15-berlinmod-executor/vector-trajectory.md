@@ -1,6 +1,6 @@
 # BerlinMOD Q15 with vector scans and sorts
 
-BerlinMOD Q15 repeats `trajectory(trip, false)` for every probe point. In force mode the inner plan uses `VecSort` over `VecScan`. Extending the existing trajectory cache to the scan's PostgreSQL expression states lets the plan retain both vector nodes and reuse trajectory results across probes. The original distance calculation and tie ordering by trip ID still run for every probe.
+BerlinMOD Q15 repeats `trajectory(trip, false)` for every probe point. In force mode the inner plan uses `VecSort` over `VecScan`. Extending the existing trajectory cache to the scan's PostgreSQL expression states lets the plan retain both vector nodes and reuse trajectory results across probes. Each probe computes exact distances and orders ties by trip ID.
 
 The [BerlinMOD fixture](load-berlin.sql) contains 154 trips and 154 probe points. Both builds used the [original Q15 SQL](berlin-q15-baseline.sql), PostgreSQL `REL_19_STABLE` at `29552d60514c85a069245110f3754f21ea8be32e`, PostGIS 3.7.0, and MobilityDB 1.4.0 at `1fa34b3f24a0d6d52810a436426196e7b9b49dfb`. The baseline was `cbb7bba`. Each test alternated order over nine timed pairs after two warmups on the same CPU. JIT and parallel gather were disabled for the BerlinMOD queries.
 

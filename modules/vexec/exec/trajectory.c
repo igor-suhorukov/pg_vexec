@@ -1,26 +1,30 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Retain MobilityDB trajectory projections already evaluated by a nested
- * loop. The native plan still owns qualification, projection and call order. */
+/* Reuse MobilityDB trajectory projections and timestamp lookup bounds
+ * during nested loops. The native plan still owns evaluation order. */
 #include "postgres.h"
 
 #include "access/detoast.h"
 #include "catalog/dependency.h"
 #include "catalog/pg_language_d.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_type_d.h"
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
 #include "commands/extension.h"
 #include "executor/executor.h"
 #include "executor/execExpr.h"
+#include "miscadmin.h"
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/syscache.h"
+#include "utils/timestamp.h"
 #include "varatt.h"
 
 #include "gp_core_api.h"
@@ -29,11 +33,35 @@
 #include "motion/motion.h"
 #include "plan/plan.h"
 
+typedef enum MobilityCacheKind
+{
+	MOBILITY_CACHE_NONE,
+	MOBILITY_CACHE_TRAJECTORY,
+	MOBILITY_CACHE_TIME_BOUNDS
+} MobilityCacheKind;
+
+typedef struct MobilityCacheKey
+{
+	varatt_external toast;
+	uint32		kind;
+} MobilityCacheKey;
+
 typedef struct TrajectoryEntry
 {
-	varatt_external key;
-	Datum		value;
-	bool		isnull;
+	MobilityCacheKey key;
+	union
+	{
+		struct
+		{
+			Datum		value;
+			bool		isnull;
+		} trajectory;
+		struct
+		{
+			TimestampTz start;
+			TimestampTz end;
+		} period;
+	} data;
 } TrajectoryEntry;
 
 typedef struct TrajectoryState
@@ -45,12 +73,17 @@ typedef struct TrajectoryState
 	Size		used;
 	uint64		hits;
 	uint64		misses;
+	uint64		periods;
+	uint64		outside_period;
 } TrajectoryState;
 
 typedef struct TrajectoryCall
 {
 	TrajectoryState *owner;
 	FmgrInfo   *native;
+	MobilityCacheKind kind;
+	FmgrInfo   *start;
+	FmgrInfo   *end;
 } TrajectoryCall;
 
 static Oid mobilitydb;
@@ -117,40 +150,49 @@ vexec_mobility_function(Oid fn, const char *name, const char *symbol)
 	return match;
 }
 
-/* Recognize the standard planar trajectory projection with its default
- * FALSE argument. Only the varlena input then varies between calls. */
-static bool
-trajectory_call(Node *node)
+/* Cache trajectory with its default FALSE argument, or the time bounds of
+ * the temporal input to a timestamp lookup in a join filter. */
+static MobilityCacheKind
+mobility_cache_kind(Node *node, bool cache_temporal_input)
 {
 	FuncExpr   *func;
 	Const	   *merge;
 
 	if (!IsA(node, FuncExpr))
-		return false;
+		return MOBILITY_CACHE_NONE;
 	func = (FuncExpr *) node;
 	if (func->funcid < FirstNormalObjectId || func->funcretset ||
-		list_length(func->args) != 2 || !IsA(linitial(func->args), Var) ||
-		!IsA(lsecond(func->args), Const))
-		return false;
+		list_length(func->args) != 2 || !IsA(linitial(func->args), Var))
+		return MOBILITY_CACHE_NONE;
+	if (cache_temporal_input && IsA(lsecond(func->args), Var) &&
+		lsecond_node(Var, func->args)->vartype == TIMESTAMPTZOID &&
+		vexec_mobility_function(func->funcid, "valueattimestamp", "Temporal_value_at_timestamptz"))
+		return MOBILITY_CACHE_TIME_BOUNDS;
+	if (!IsA(lsecond(func->args), Const))
+		return MOBILITY_CACHE_NONE;
 	merge = lsecond_node(Const, func->args);
-	return merge->consttype == BOOLOID && !merge->constisnull &&
+	if (merge->consttype == BOOLOID && !merge->constisnull &&
 		!DatumGetBool(merge->constvalue) &&
-		vexec_mobility_function(func->funcid, "trajectory", "Tpoint_trajectory");
+		vexec_mobility_function(func->funcid, "trajectory", "Tpoint_trajectory"))
+		return MOBILITY_CACHE_TRAJECTORY;
+	return MOBILITY_CACHE_NONE;
 }
 
 static bool
-has_trajectory(Node *node, void *context)
+has_cacheable_mobility_call(Node *node, bool *cache_temporal_input)
 {
 	if (!node)
 		return false;
-	if (trajectory_call(node))
+	if (mobility_cache_kind(node, *cache_temporal_input) != MOBILITY_CACHE_NONE)
 		return true;
-	return expression_tree_walker(node, has_trajectory, context);
+	return expression_tree_walker(node, has_cacheable_mobility_call, cache_temporal_input);
 }
 
 static bool
 rescan_has_trajectory(Plan *plan)
 {
+	bool cache_temporal_input = false;
+
 	if (!plan)
 		return false;
 	switch (nodeTag(plan))
@@ -164,8 +206,8 @@ rescan_has_trajectory(Plan *plan)
 			return rescan_has_trajectory(outerPlan(plan));
 		case T_SeqScan:
 		case T_IndexScan:
-			return has_trajectory((Node *) plan->qual, NULL) ||
-				has_trajectory((Node *) plan->targetlist, NULL);
+			return has_cacheable_mobility_call((Node *) plan->qual, &cache_temporal_input) ||
+				has_cacheable_mobility_call((Node *) plan->targetlist, &cache_temporal_input);
 		case T_CustomScan:
 		{
 			const CustomScanMethods *methods = ((CustomScan *) plan)->methods;
@@ -173,8 +215,8 @@ rescan_has_trajectory(Plan *plan)
 			if (methods == vexec_sort_methods())
 				return rescan_has_trajectory(outerPlan(plan));
 			if (methods == vexec_scan_methods())
-				return has_trajectory((Node *) plan->qual, NULL) ||
-					has_trajectory((Node *) plan->targetlist, NULL);
+				return has_cacheable_mobility_call((Node *) plan->qual, &cache_temporal_input) ||
+					has_cacheable_mobility_call((Node *) plan->targetlist, &cache_temporal_input);
 			return false;
 		}
 		default:
@@ -187,6 +229,7 @@ add_trajectory_cache(PlannerGlobal *glob, Plan *plan)
 {
 	ListCell   *lc;
 	CustomScan *cache;
+	bool		cache_temporal_input = true;
 
 	if (!plan)
 		return NULL;
@@ -207,7 +250,8 @@ add_trajectory_cache(PlannerGlobal *glob, Plan *plan)
 			lfirst(lc) = add_trajectory_cache(glob, lfirst(lc));
 
 	if (!IsA(plan, NestLoop) || outerPlan(plan)->plan_rows < 8 ||
-		!(has_trajectory((Node *) ((NestLoop *) plan)->join.joinqual, NULL) ||
+		!(has_cacheable_mobility_call((Node *) ((NestLoop *) plan)->join.joinqual,
+										 &cache_temporal_input) ||
 		  rescan_has_trajectory(innerPlan(plan))))
 		return plan;
 
@@ -249,52 +293,120 @@ vexec_trajectory_finish_plan(PlannerGlobal *glob, Query *parse, PlannedStmt *stm
 		lfirst(lc) = add_trajectory_cache(glob, lfirst(lc));
 }
 
+/* Use MobilityDB's public accessors so the cache does not depend on its
+ * serialized temporal types. Check EXECUTE at executor startup, including
+ * when a prepared plan is reused under another role. */
+static FmgrInfo *
+time_accessor(Oid type, const char *name, const char *symbol)
+{
+	Oid			schema = get_extension_schema(vexec_mobility_extension());
+	oidvector  *args = buildoidvector(&type, 1);
+	Oid			fn = GetSysCacheOid3(PROCNAMEARGSNSP, Anum_pg_proc_oid,
+									 CStringGetDatum(name), PointerGetDatum(args),
+									 ObjectIdGetDatum(schema));
+	FmgrInfo   *info;
+
+	pfree(args);
+	if (!vexec_mobility_function(fn, name, symbol) || get_func_rettype(fn) != TIMESTAMPTZOID ||
+		object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+		return NULL;
+	info = palloc(sizeof(*info));
+	fmgr_info(fn, info);
+	return info;
+}
+
+static void
+cache_mobility_datum(TrajectoryCall *call, MobilityCacheKey *key,
+					 Datum input, Datum value, bool isnull)
+{
+	TrajectoryState *s = call->owner;
+	TrajectoryEntry *entry;
+	Size		result_size = 0;
+
+	if (call->kind == MOBILITY_CACHE_TRAJECTORY && !isnull)
+		result_size = toast_raw_datum_size(value);
+	if (s->used + 128 + result_size > s->budget)
+		return;
+	entry = hash_search(s->values, key, HASH_ENTER, NULL);
+	s->used += 128;
+	if (call->kind == MOBILITY_CACHE_TIME_BOUNDS)
+	{
+		struct varlena *trip = PG_DETOAST_DATUM(input);
+		Datum		datum = PointerGetDatum(trip);
+
+		entry->data.period.start = DatumGetTimestampTz(FunctionCall1(call->start, datum));
+		entry->data.period.end = DatumGetTimestampTz(FunctionCall1(call->end, datum));
+		pfree(trip);
+		s->periods++;
+	}
+	else
+	{
+		entry->data.trajectory.isnull = isnull;
+		entry->data.trajectory.value = (Datum) 0;
+		if (!isnull)
+		{
+			MemoryContext old = MemoryContextSwitchTo(s->storage);
+			struct varlena *copy = PG_DETOAST_DATUM_COPY(value);
+
+			entry->data.trajectory.value = PointerGetDatum(copy);
+			s->used += GetMemoryChunkSpace(copy);
+			MemoryContextSwitchTo(old);
+		}
+	}
+}
+
 static Datum
-cached_trajectory(PG_FUNCTION_ARGS)
+cached_mobility_call(PG_FUNCTION_ARGS)
 {
 	TrajectoryCall *call = fcinfo->flinfo->fn_extra;
 	TrajectoryState *s = call->owner;
 	struct varlena *input = DatumGetPointer(fcinfo->args[0].value);
-	varatt_external key;
+	MobilityCacheKey key = {0};
 	TrajectoryEntry *entry = NULL;
 	LOCAL_FCINFO(native, 2);
 	Datum		value;
+	bool		external = VARATT_IS_EXTERNAL_ONDISK(input);
 
-	if (VARATT_IS_EXTERNAL_ONDISK(input))
+	if (external)
 	{
-		VARATT_EXTERNAL_GET_POINTER(key, input);
+		VARATT_EXTERNAL_GET_POINTER(key.toast, input);
+		key.kind = call->kind;
 		entry = hash_search(s->values, &key, HASH_FIND, NULL);
+	}
+	if (entry && call->kind == MOBILITY_CACHE_TRAJECTORY)
+	{
+		s->hits++;
+		fcinfo->isnull = entry->data.trajectory.isnull;
+		return entry->data.trajectory.value;
 	}
 	if (entry)
 	{
-		s->hits++;
-		fcinfo->isnull = entry->isnull;
-		return entry->value;
+		TimestampTz instant = DatumGetTimestampTz(fcinfo->args[1].value);
+
+		/* The bounds are inclusive here. Keep the native call for all
+		 * boundary timestamps and gaps between sequences. */
+		if (instant < entry->data.period.start || instant > entry->data.period.end)
+		{
+			s->outside_period++;
+			PG_RETURN_NULL();
+		}
 	}
 
-	s->misses++;
+	if (call->kind == MOBILITY_CACHE_TRAJECTORY)
+		s->misses++;
 	InitFunctionCallInfoData(*native, call->native, 2, fcinfo->fncollation,
 							 fcinfo->context, fcinfo->resultinfo);
 	native->args[0] = fcinfo->args[0];
 	native->args[1] = fcinfo->args[1];
 	value = FunctionCallInvoke(native);
 	fcinfo->isnull = native->isnull;
-	if (VARATT_IS_EXTERNAL_ONDISK(input) &&
-		s->used + 128 + (native->isnull ? 0 : toast_raw_datum_size(value)) <= s->budget)
-	{
-		MemoryContext old = MemoryContextSwitchTo(s->storage);
-
-		entry = hash_search(s->values, &key, HASH_ENTER, NULL);
-		entry->value = native->isnull ? (Datum) 0 : PointerGetDatum(PG_DETOAST_DATUM_COPY(value));
-		entry->isnull = native->isnull;
-		s->used += 128 + (entry->isnull ? 0 : GetMemoryChunkSpace(DatumGetPointer(entry->value)));
-		MemoryContextSwitchTo(old);
-	}
+	if (!entry && external)
+		cache_mobility_datum(call, &key, native->args[0].value, value, native->isnull);
 	return value;
 }
 
 static void
-patch_trajectory(TrajectoryState *s, ExprState *state)
+patch_mobility_expr(TrajectoryState *s, ExprState *state, bool cache_temporal_input)
 {
 	if (!state || !(state->flags & EEO_FLAG_INTERPRETER_INITIALIZED))
 		return;
@@ -304,22 +416,40 @@ patch_trajectory(TrajectoryState *s, ExprState *state)
 		ExprEvalOp	 op = ExecEvalStepOp(state, step);
 		TrajectoryCall *call;
 		FmgrInfo   *info;
+		MobilityCacheKind kind;
+		FmgrInfo   *start = NULL;
+		FmgrInfo   *end = NULL;
 
 		if (op != EEOP_FUNCEXPR_STRICT_2 && op != EEOP_FUNCEXPR_STRICT)
 			continue;
-		if (step->d.func.fn_addr == cached_trajectory ||
-			!trajectory_call(step->d.func.finfo->fn_expr))
+		if (step->d.func.fn_addr == cached_mobility_call)
 			continue;
+		kind = mobility_cache_kind(step->d.func.finfo->fn_expr, cache_temporal_input);
+		if (kind == MOBILITY_CACHE_NONE)
+			continue;
+		if (kind == MOBILITY_CACHE_TIME_BOUNDS)
+		{
+			FuncExpr   *func = castNode(FuncExpr, step->d.func.finfo->fn_expr);
+			Oid			type = exprType(linitial(func->args));
+
+			start = time_accessor(type, "starttimestamp", "Temporal_start_timestamptz");
+			end = time_accessor(type, "endtimestamp", "Temporal_end_timestamptz");
+			if (!start || !end)
+				continue;
+		}
 		call = palloc(sizeof(*call));
 		call->owner = s;
 		call->native = step->d.func.finfo;
+		call->kind = kind;
+		call->start = start;
+		call->end = end;
 		info = palloc(sizeof(*info));
 		*info = *call->native;
 		info->fn_extra = call;
-		info->fn_addr = cached_trajectory;
+		info->fn_addr = cached_mobility_call;
 		step->d.func.finfo = info;
 		step->d.func.fcinfo_data->flinfo = info;
-		step->d.func.fn_addr = cached_trajectory;
+		step->d.func.fn_addr = cached_mobility_call;
 	}
 }
 
@@ -329,7 +459,7 @@ patch_vector_expr(TrajectoryState *s, VexecExpr *expr)
 	if (!expr)
 		return;
 	if (expr->kind == VE_FALLBACK)
-		patch_trajectory(s, expr->state);
+		patch_mobility_expr(s, expr->state, false);
 	for (int i = 0; i < expr->nargs; i++)
 		patch_vector_expr(s, expr->args[i]);
 }
@@ -337,7 +467,7 @@ patch_vector_expr(TrajectoryState *s, VexecExpr *expr)
 static void
 patch_vector_top(TrajectoryState *s, VexecTop *top)
 {
-	patch_trajectory(s, top->state);
+	patch_mobility_expr(s, top->state, false);
 	patch_vector_expr(s, top->eager);
 }
 
@@ -359,9 +489,9 @@ patch_rescan(TrajectoryState *s, PlanState *state)
 			break;
 		case T_SeqScanState:
 		case T_IndexScanState:
-			patch_trajectory(s, state->qual);
+			patch_mobility_expr(s, state->qual, false);
 			if (state->ps_ProjInfo)
-				patch_trajectory(s, &state->ps_ProjInfo->pi_state);
+				patch_mobility_expr(s, &state->ps_ProjInfo->pi_state, false);
 			break;
 		case T_CustomScanState:
 		{
@@ -374,7 +504,7 @@ patch_rescan(TrajectoryState *s, PlanState *state)
 				VexecNode *scan = (VexecNode *) state;
 
 				if (state->ps_ProjInfo)
-					patch_trajectory(s, &state->ps_ProjInfo->pi_state);
+					patch_mobility_expr(s, &state->ps_ProjInfo->pi_state, false);
 				for (int i = 0; i < scan->nquals; i++)
 					patch_vector_top(s, &scan->quals[i]);
 				for (int i = 0; i < scan->ntargets; i++)
@@ -399,11 +529,11 @@ trajectory_begin(CustomScanState *css, EState *estate, int flags)
 		return;
 	s->storage = AllocSetContextCreate(estate->es_query_cxt, "trajectory cache", ALLOCSET_SMALL_SIZES);
 	s->budget = Min((Size) work_mem * 512, 32 * 1024 * 1024);
-	ctl.keysize = sizeof(varatt_external);
+	ctl.keysize = sizeof(MobilityCacheKey);
 	ctl.entrysize = sizeof(TrajectoryEntry);
 	ctl.hcxt = s->storage;
 	s->values = hash_create("trajectory cache", 32, &ctl, HASH_BLOBS | HASH_ELEM | HASH_CONTEXT);
-	patch_trajectory(s, ((NestLoopState *) child)->js.joinqual);
+	patch_mobility_expr(s, ((NestLoopState *) child)->js.joinqual, true);
 	patch_rescan(s, innerPlanState(child));
 }
 
@@ -435,6 +565,11 @@ trajectory_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	{
 		ExplainPropertyInteger("Trajectory Cache Hits", NULL, s->hits, es);
 		ExplainPropertyInteger("Trajectory Cache Misses", NULL, s->misses, es);
+		if (s->periods)
+		{
+			ExplainPropertyInteger("Temporal Bounds Cached", NULL, s->periods, es);
+			ExplainPropertyInteger("Lookups Outside Temporal Bounds", NULL, s->outside_period, es);
+		}
 		ExplainPropertyInteger("Trajectory Cache Bytes", NULL, s->used, es);
 	}
 }
