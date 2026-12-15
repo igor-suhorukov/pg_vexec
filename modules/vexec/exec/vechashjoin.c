@@ -253,7 +253,8 @@ typedef struct HjSide
 	TupleTableSlot *spillslot;	/* virtual */
 	TupleTableSlot *readslot;	/* virtual for fixed spills, otherwise minimal */
 	uint32		fixed_spill_size;	/* pointer-free spill record, or zero */
-	char	   *spill_record;	/* last record read; reusable for fixed spills */
+	char	   *spill_record;	/* raw record for repartition */
+	char	   *spill_buffer;	/* reusable space for small variable records */
 	TupleTableSlot *rowslot;	/* the child's row type, virtual */
 	TupleTableSlot *nullslot;	/* the child's row type, minimal */
 	Tuplestorestate *nullrows;	/* rows of a NULL key a join keeps */
@@ -2843,12 +2844,13 @@ spill_write(HjState *s, HjSide *side, TupleTableSlot *row, const HjKeyVal *kv, u
 }
 
 /*
- * The next record into the side's read slot. Variable records live in cxt,
- * which the caller resets. Return its byte length, or zero at EOF. The raw
- * record remains available for repartitioning without serialization.
+ * The next record into the side's read slot. The caller copies its values
+ * before another read. Keep one page of reusable space for ordinary variable
+ * records and let oversized tuples live in the caller's read context.
+ * Return the record's byte length, or zero at EOF.
  */
 static uint32
-spill_read(HjSide *side, BufFile *file, MemoryContext cxt)
+spill_read(HjState *s, HjSide *side, BufFile *file)
 {
 	uint32		len;
 	MinimalTuple tup;
@@ -2879,7 +2881,14 @@ spill_read(HjSide *side, BufFile *file, MemoryContext cxt)
 	}
 	if (BufFileReadMaybeEOF(file, &len, sizeof(uint32), true) == 0)
 		return 0;
-	tup = (MinimalTuple) MemoryContextAlloc(cxt, len);
+	if (len <= BLCKSZ)
+	{
+		if (side->spill_buffer == NULL)
+			side->spill_buffer = MemoryContextAlloc(s->node.mcxt, BLCKSZ);
+		tup = (MinimalTuple) side->spill_buffer;
+	}
+	else
+		tup = (MinimalTuple) MemoryContextAlloc(s->readcxt, len);
 	tup->t_len = len;
 	BufFileReadExact(file, (char *) tup + sizeof(uint32), len - sizeof(uint32));
 	ExecStoreMinimalTuple(tup, side->readslot, false);
@@ -2942,7 +2951,7 @@ file_batch(HjState *s, HjSide *side, BufFile *file, HjBatch *hb, VexecBatch *b)
 	MemoryContextReset(s->readcxt);
 	while (b->nrows < b->room && bytes < budget)
 	{
-		uint32		len = spill_read(side, file, s->readcxt);
+		uint32		len = spill_read(s, side, file);
 		int			r = b->nrows;
 
 		if (!len)
@@ -3125,7 +3134,7 @@ split_partition(HjState *s, HjPart *part)
 			continue;
 		spill_rewind(files[i]);
 		MemoryContextReset(s->readcxt);
-		while ((len = spill_read(side, files[i], s->readcxt)) != 0)
+		while ((len = spill_read(s, side, files[i])) != 0)
 		{
 			uint32		hash = DatumGetUInt32(side->readslot->tts_values[side->ncols + s->nkeys]);
 
