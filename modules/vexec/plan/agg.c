@@ -3855,6 +3855,28 @@ retained_agg_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,
 	return &copy->path;
 }
 
+/* A projection of columns can be installed in the vector child's plan.
+ * Core represents it as a ProjectionPath until plan creation. */
+static bool
+aggregate_batch_input(Path *input)
+{
+	ProjectionPath *projection;
+	Path *child;
+
+	if (!IsA(input, ProjectionPath))
+		return vexec_is_vector_path(input);
+	projection = castNode(ProjectionPath, input);
+	child = projection->subpath;
+	if (!projection->dummypp || !vexec_is_vector_path(child) ||
+		!(((CustomPath *) child)->flags & CUSTOMPATH_SUPPORT_PROJECTION) ||
+		vexec_scan_path_row_output(child))
+		return false;
+	foreach_ptr(Node, expr, input->pathtarget->exprs)
+		if (!IsA(expr, Var) && !IsA(expr, Const))
+			return false;
+	return true;
+}
+
 /*
  * VecAgg's alternatives for an aggregation (§3.3.3): recorded for EXPLAIN,
  * and in auto and force mode added.
@@ -3999,7 +4021,7 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 							  strategy == AGG_PLAIN ? 1 : numgroups);
 	nvec = count_vector_aggs(as.aggrefs, AGGSPLIT_SIMPLE, &names);
 	nkeys_kernel = count_kernel_keys(vgroupclause, vgroupexprs);
-	vexec_cost_agg(root, &rowpath->path, input, vexec_is_vector_path(input),
+	vexec_cost_agg(root, &rowpath->path, input, aggregate_batch_input(input),
 				   list_length(vgroupclause), nkeys_kernel, nvec,
 				   strategy == AGG_PLAIN ? 1 : numgroups, &cost);
 
