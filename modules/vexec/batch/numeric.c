@@ -129,6 +129,7 @@ vexec_numeric_to_scaled(Datum num, int scale, int digits, int width, int128 *res
 	int			dscale;
 	int			weight;
 	int			ndigits;
+	int			exponent;
 	const char *dp;
 	int128		v = 0;
 	int			i;
@@ -173,6 +174,42 @@ vexec_numeric_to_scaled(Datum num, int scale, int digits, int width, int128 *res
 	if (ndigits == 0)
 	{
 		*result = 0;			/* zero has no digits */
+		return true;
+	}
+
+	/*
+	 * Accumulate small values in base 10000 before applying the decimal
+	 * exponent. At most 18 decimal digits fit in an int64, with room
+	 * for all intermediate prefixes. Use the general path for larger values.
+	 */
+	exponent = DEC_DIGITS * (weight - ndigits + 1) + scale;
+
+	if (exponent > -DEC_DIGITS &&
+		DEC_DIGITS * ndigits + Max(exponent, 0) <= 18)
+	{
+		int64		value = 0;
+
+		for (i = 0; i < ndigits; i++)
+		{
+			uint16		digit = read_u16(dp + i * sizeof(uint16));
+
+			if (digit >= NBASE)
+				return false;
+			value = value * NBASE + digit;
+		}
+		if (exponent < 0)
+		{
+			int64		factor = (int64) pow10_128[-exponent];
+
+			if (value % factor != 0)
+				return false;
+			value /= factor;
+		}
+		else
+			value *= (int64) pow10_128[exponent];
+		if (digits > 0 && digits < 18 && value >= (int64) pow10_128[digits])
+			return false;
+		*result = sign == N_NEG ? -value : value;
 		return true;
 	}
 
