@@ -11,9 +11,9 @@ CREATE EXTENSION IF NOT EXISTS vexec;
 CREATE EXTENSION IF NOT EXISTS vector;
 RESET client_min_messages;
 SELECT pack, extension, versions, declarations FROM vexec.kernel_packs();
-      pack      | extension |   versions    | declarations 
-----------------+-----------+---------------+--------------
- vexec_pgvector | vector    | {0.8.6,0.8.7} |           14
+      pack      | extension |      versions       | declarations 
+----------------+-----------+---------------------+--------------
+ vexec_pgvector | vector    | {0.8.6,0.8.7,1.0.0} |           14
 (1 row)
 
 SELECT function, declaration FROM vexec.declared_calls() ORDER BY function COLLATE "C";

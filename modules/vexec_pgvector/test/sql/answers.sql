@@ -43,8 +43,10 @@ BEGIN
 END
 $$;
 
--- PostgreSQL's answer, where force mode in both formats gives it
-CREATE FUNCTION vexec_check(q text) RETURNS text
+-- Compare the full result (or its digest) before reporting success. The
+-- exact floating-point values can vary with pgvector versions and CPU
+-- dispatch, so compare those results only against this server's row mode.
+CREATE FUNCTION vexec_check(q text, compare_only boolean DEFAULT false) RETURNS text
 LANGUAGE plpgsql AS $$
 DECLARE
 	ref text := vexec_run(q, 'off', 'postgres');
@@ -57,6 +59,9 @@ BEGIN
 			RETURN format('DIFFERS in the %s format: off gives [%s], force gives [%s]', f, ref, got);
 		END IF;
 	END LOOP;
+	IF compare_only AND ref NOT LIKE 'ERROR %' THEN
+		RETURN 'same answer';
+	END IF;
 	RETURN ref;
 END
 $$;
@@ -97,32 +102,32 @@ SELECT (SELECT array_agg(cos(i)::real) FROM generate_series(1, 16) i)::vector AS
 
 -- a nearest-neighbour search without an index, with a filter and without
 SELECT vexec_check(format('SELECT id FROM items WHERE category = 3 ORDER BY embedding <-> %L, id LIMIT 10', v16)) FROM q;
-SELECT vexec_check(format('SELECT id, embedding <-> %L AS d FROM items ORDER BY d, id LIMIT 10', v16)) FROM q;
+SELECT vexec_check(format('SELECT id, embedding <-> %L AS d FROM items ORDER BY d, id LIMIT 10', v16), true) FROM q;
 SELECT vexec_check(format('SELECT id FROM items WHERE category IN (1, 2) ORDER BY embedding <=> %L, id LIMIT 7', v16)) FROM q;
 SELECT vexec_check(format('SELECT id FROM items ORDER BY embedding <#> %L, id LIMIT 5', v16)) FROM q;
 SELECT vexec_check(format('SELECT id FROM items ORDER BY embedding <+> %L, id LIMIT 5', v16)) FROM q;
 
 -- every distance of vector, in quals and targets
 SELECT vexec_check(format('SELECT count(*) FROM items WHERE l2_distance(embedding, %L) < 3', v16)) FROM q;
-SELECT vexec_check(format('SELECT id, inner_product(embedding, %L), vector_negative_inner_product(embedding, %L) FROM items WHERE id %% 13 = 0', v16, v16)) FROM q;
-SELECT vexec_check(format('SELECT id, cosine_distance(embedding, %L), l1_distance(embedding, %L) FROM items WHERE id %% 11 = 0', v16, v16)) FROM q;
-SELECT vexec_check(format('SELECT id, vector_l2_squared_distance(embedding, %L), vector_spherical_distance(embedding, %L) FROM items WHERE id %% 17 = 0', v16, v16)) FROM q;
-SELECT vexec_check(format('SELECT category, count(*), sum(embedding <-> %L), min(embedding <=> %L) FROM items GROUP BY category', v16, v16)) FROM q;
+SELECT vexec_check(format('SELECT id, inner_product(embedding, %L), vector_negative_inner_product(embedding, %L) FROM items WHERE id %% 13 = 0', v16, v16), true) FROM q;
+SELECT vexec_check(format('SELECT id, cosine_distance(embedding, %L), l1_distance(embedding, %L) FROM items WHERE id %% 11 = 0', v16, v16), true) FROM q;
+SELECT vexec_check(format('SELECT id, vector_l2_squared_distance(embedding, %L), vector_spherical_distance(embedding, %L) FROM items WHERE id %% 17 = 0', v16, v16), true) FROM q;
+SELECT vexec_check(format('SELECT category, count(*), sum(embedding <-> %L), min(embedding <=> %L) FROM items GROUP BY category', v16, v16), true) FROM q;
 -- zero vectors under cosine distance: NaN
 SELECT vexec_check(format('SELECT id, embedding <=> %L FROM items WHERE id %% 500 = 0', v16)) FROM q;
 
 -- every distance of halfvec
 SELECT vexec_check(format('SELECT id FROM items WHERE category = 5 ORDER BY half <-> %L, id LIMIT 10', h16)) FROM q;
-SELECT vexec_check(format('SELECT id, l2_distance(half, %L), inner_product(half, %L), cosine_distance(half, %L), l1_distance(half, %L) FROM items WHERE id %% 19 = 0', h16, h16, h16, h16)) FROM q;
-SELECT vexec_check(format('SELECT id, halfvec_l2_squared_distance(half, %L), halfvec_negative_inner_product(half, %L), halfvec_spherical_distance(half, %L) FROM items WHERE id %% 23 = 0', h16, h16, h16)) FROM q;
+SELECT vexec_check(format('SELECT id, l2_distance(half, %L), inner_product(half, %L), cosine_distance(half, %L), l1_distance(half, %L) FROM items WHERE id %% 19 = 0', h16, h16, h16, h16), true) FROM q;
+SELECT vexec_check(format('SELECT id, halfvec_l2_squared_distance(half, %L), halfvec_negative_inner_product(half, %L), halfvec_spherical_distance(half, %L) FROM items WHERE id %% 23 = 0', h16, h16, h16), true) FROM q;
 
 -- two columns of the table, neither a constant
-SELECT vexec_check('SELECT a.id, a.embedding <-> b.embedding FROM items a JOIN items b ON b.id = a.id + 1 WHERE a.id % 97 = 0');
+SELECT vexec_check('SELECT a.id, a.embedding <-> b.embedding FROM items a JOIN items b ON b.id = a.id + 1 WHERE a.id % 97 = 0', true);
 SELECT vexec_check('SELECT count(*) FROM items WHERE embedding <-> half::vector > 0.0005');
 
 -- vectors stored out of line, 1536 dimensions
 SELECT vexec_check(format('SELECT id FROM wide ORDER BY e <-> %L, id LIMIT 10', v1536)) FROM q;
-SELECT vexec_check(format('SELECT id, e <=> %L FROM wide WHERE id %% 101 = 0', v1536)) FROM q;
+SELECT vexec_check(format('SELECT id, e <=> %L FROM wide WHERE id %% 101 = 0', v1536), true) FROM q;
 SELECT vexec_check(format('SELECT count(*) FROM wide WHERE e <#> %L < 0', v1536)) FROM q;
 
 -- other dimensions: pgvector's error, at the first row PostgreSQL reaches
@@ -140,15 +145,15 @@ SELECT vexec_check('SELECT count(*) FROM mixed WHERE vector_dims(e) = 3 AND e <-
 SELECT vexec_check('SELECT count(*) FROM mixed WHERE vector_dims(e) > 2 AND e <-> ''[1,2,3]'' < 5');
 SELECT vexec_check('SELECT count(*) FROM mixed WHERE id % 1000 <> 0 AND e <-> ''[1,2,3]'' < 5');
 SELECT vexec_check('SELECT count(*) FROM mixed WHERE id % 1000 <> 0 AND e <=> ''[1,2,3]'' < 0.1');
-SELECT vexec_check('SELECT id, e <-> ''[1,2,3]'' FROM mixed WHERE id < 1990 LIMIT 900');
+SELECT vexec_check('SELECT id, e <-> ''[1,2,3]'' FROM mixed WHERE id < 1990 LIMIT 900', true);
 
 -- batch edges: 1023, 1024 and 1025 rows
-SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide WHERE id <= 1023', v1536)) FROM q;
-SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide WHERE id <= 1024', v1536)) FROM q;
-SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide', v1536)) FROM q;
+SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide WHERE id <= 1023', v1536), true) FROM q;
+SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide WHERE id <= 1024', v1536), true) FROM q;
+SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide', v1536), true) FROM q;
 
 DROP TABLE items, wide, mixed, q;
-DROP FUNCTION vexec_check(text);
+DROP FUNCTION vexec_check(text, boolean);
 DROP FUNCTION vexec_run(text, text, text);
 -- Exact bounded sort after a predicate, including ties and NULL vectors.
 BEGIN;

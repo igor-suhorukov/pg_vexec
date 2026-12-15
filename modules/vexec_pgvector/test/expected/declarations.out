@@ -16,22 +16,22 @@ RESET client_min_messages;
 -- the declarations, and the functions of this database they name
 SELECT name, argtypes, symbol, declaration, versions FROM vexec_pgvector.declarations()
 ORDER BY argtypes[1], name;
-              name              |     argtypes      |             symbol             |       declaration       |   versions    
---------------------------------+-------------------+--------------------------------+-------------------------+---------------
- cosine_distance                | {halfvec,halfvec} | halfvec_cosine_distance        | check: equal dimensions | {0.8.6,0.8.7}
- halfvec_l2_squared_distance    | {halfvec,halfvec} | halfvec_l2_squared_distance    | check: equal dimensions | {0.8.6,0.8.7}
- halfvec_negative_inner_product | {halfvec,halfvec} | halfvec_negative_inner_product | check: equal dimensions | {0.8.6,0.8.7}
- halfvec_spherical_distance     | {halfvec,halfvec} | halfvec_spherical_distance     | check: equal dimensions | {0.8.6,0.8.7}
- inner_product                  | {halfvec,halfvec} | halfvec_inner_product          | check: equal dimensions | {0.8.6,0.8.7}
- l1_distance                    | {halfvec,halfvec} | halfvec_l1_distance            | check: equal dimensions | {0.8.6,0.8.7}
- l2_distance                    | {halfvec,halfvec} | halfvec_l2_distance            | check: equal dimensions | {0.8.6,0.8.7}
- cosine_distance                | {vector,vector}   | cosine_distance                | check: equal dimensions | {0.8.6,0.8.7}
- inner_product                  | {vector,vector}   | inner_product                  | check: equal dimensions | {0.8.6,0.8.7}
- l1_distance                    | {vector,vector}   | l1_distance                    | check: equal dimensions | {0.8.6,0.8.7}
- l2_distance                    | {vector,vector}   | l2_distance                    | check: equal dimensions | {0.8.6,0.8.7}
- vector_l2_squared_distance     | {vector,vector}   | vector_l2_squared_distance     | check: equal dimensions | {0.8.6,0.8.7}
- vector_negative_inner_product  | {vector,vector}   | vector_negative_inner_product  | check: equal dimensions | {0.8.6,0.8.7}
- vector_spherical_distance      | {vector,vector}   | vector_spherical_distance      | check: equal dimensions | {0.8.6,0.8.7}
+              name              |     argtypes      |             symbol             |       declaration       |      versions       
+--------------------------------+-------------------+--------------------------------+-------------------------+---------------------
+ cosine_distance                | {halfvec,halfvec} | halfvec_cosine_distance        | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ halfvec_l2_squared_distance    | {halfvec,halfvec} | halfvec_l2_squared_distance    | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ halfvec_negative_inner_product | {halfvec,halfvec} | halfvec_negative_inner_product | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ halfvec_spherical_distance     | {halfvec,halfvec} | halfvec_spherical_distance     | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ inner_product                  | {halfvec,halfvec} | halfvec_inner_product          | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ l1_distance                    | {halfvec,halfvec} | halfvec_l1_distance            | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ l2_distance                    | {halfvec,halfvec} | halfvec_l2_distance            | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ cosine_distance                | {vector,vector}   | cosine_distance                | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ inner_product                  | {vector,vector}   | inner_product                  | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ l1_distance                    | {vector,vector}   | l1_distance                    | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ l2_distance                    | {vector,vector}   | l2_distance                    | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ vector_l2_squared_distance     | {vector,vector}   | vector_l2_squared_distance     | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ vector_negative_inner_product  | {vector,vector}   | vector_negative_inner_product  | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
+ vector_spherical_distance      | {vector,vector}   | vector_spherical_distance      | check: equal dimensions | {0.8.6,0.8.7,1.0.0}
 (14 rows)
 
 SELECT d.name, p.oid::regprocedure AS function

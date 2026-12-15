@@ -8,12 +8,11 @@
  * an error in one place alone: CheckDims(), when the two arguments'
  * dimensions differ, ERRCODE_DATA_EXCEPTION "different vector dimensions %d
  * and %d" -- "different halfvec dimensions" for halfvec -- and in nothing
- * else of their bodies or of the loops they call, which sum in float and
- * never test their values (read in pgvector 0.8.6, src/vector.c:71-76,
- * 579-753; src/halfvec.c:75-80, 560-689; src/halfutils.c, and unchanged in
- * 0.8.7).  So each is declared with a check, that the two dimensions are
- * equal: vexec calls pgvector's own function on the rows it passes, a batch
- * at a time, with one prepared call frame, and sends the others to
+ * else in the distance functions or their loops.  This holds for pgvector
+ * 0.8.6, 0.8.7 and 1.0.0 (src/vector.c, src/halfvec.c, src/halfutils.c).
+ * Each declaration checks that the two dimensions are equal.  vexec calls
+ * pgvector's own function on the rows that pass, a batch at a time, with
+ * one prepared call frame, and sends the others to
  * PostgreSQL's evaluator, where pgvector raises its own error in row order.
  * A zero vector under cosine distance gives NaN there as here, since every
  * result is pgvector's.
@@ -33,7 +32,7 @@
  * <->, <=> and <+> are l2_distance, cosine_distance and l1_distance.
  *
  * The check reads the dimensions from the layout pgvector documents in its
- * headers (src/vector.h:18-24, src/halfvec.h:67-73): a 4-byte varlena
+ * headers (src/vector.h and src/halfvec.h): a 4-byte varlena
  * header, then int16 dim, the same for both types.  vexec hands a check
  * its arguments detoasted (vexec_kernels.h); a value that comes otherwise
  * -- a call from SQL -- is read through a slice of its first bytes.  A
@@ -153,7 +152,7 @@ static const VexecKernelDecl decls[] = {
 };
 
 /* The pgvector releases whose code the declarations were checked against. */
-static const char *const versions[] = {"0.8.6", "0.8.7", NULL};
+static const char *const versions[] = {"0.8.6", "0.8.7", "1.0.0", NULL};
 
 static const VexecKernelPack pack = {
 	.size = sizeof(VexecKernelPack),

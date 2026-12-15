@@ -7,12 +7,12 @@
 #   to build      nghttp2, protobuf-c and its compiler, protobuf's own .proto
 #                 files for the well-known types (google/protobuf/*.proto),
 #                 OpenSSL's headers
-#   to test       openssl, for the tests' certificates; the clients the plan
-#                 names (pg_vector_executor.md §5, V10): adbc_driver_flightsql
-#                 and adbc_driver_postgresql in pyarrow's environment, and the
-#                 Flight SQL JDBC driver with a JDK to run it
+#   to test       OpenSSL for test certificates and NumPy for embedding
+#                 assertions. The clients are adbc_driver_flightsql and
+#                 adbc_driver_postgresql in pyarrow's environment, and the
+#                 Flight SQL JDBC driver with a JDK to run it.
 #
-# Everything is pinned, so that a run names what it ran against.
+# The pgvector and driver versions are pinned.
 #
 #   BASE_IMAGE    pg_accel/vexec-dev:vanilla-arrow, or the port's
 #                 pg_accel/vexec-dev:port-arrow-<commit>
@@ -33,14 +33,16 @@ USER root
 COPY --from=duckdb /opt/duckdb /opt/duckdb
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         libnghttp2-dev libprotobuf-c-dev protobuf-c-compiler libprotobuf-dev libssl-dev \
-        openssl curl openjdk-21-jdk-headless \
+        openssl curl openjdk-21-jdk-headless python3-numpy \
     && rm -rf /var/lib/apt/lists/*
 # The port already carries pgvector. The vanilla leg needs it for the
 # embedding schema and value tests against a real extension installation.
-ARG PGVECTOR_TAG=v0.8.7
+ARG PGVECTOR_TAG=v1.0.0
+ARG PGVECTOR_COMMIT=5ffa949c3f286ec8fe3b37ec4c17dd24d2522afc
 RUN if [ ! -f "$(pg_config --sharedir)/extension/vector.control" ]; then \
         git clone --depth 1 --branch "$PGVECTOR_TAG" https://github.com/pgvector/pgvector.git /tmp/pgvector \
-        && make -C /tmp/pgvector OPTFLAGS="" -j4 && make -C /tmp/pgvector install \
+        && test "$(git -C /tmp/pgvector rev-parse HEAD)" = "$PGVECTOR_COMMIT" \
+        && make -C /tmp/pgvector OPTFLAGS="" -j4 && make -C /tmp/pgvector OPTFLAGS="" install \
         && rm -rf /tmp/pgvector; \
     fi
 ARG ADBC_VERSION=1.12.0

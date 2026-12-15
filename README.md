@@ -116,7 +116,7 @@ integrations. All tags support Linux on AMD64 and ARM64.
 | --- | --- |
 | `19` | Run analytical queries on ordinary PostgreSQL tables. |
 | `19-parquet` | Also read or write Parquet data on local storage or Amazon S3. |
-| `19-full` | Parquet and CLI profiles with pgvector, PostGIS, pg_trgm, hstore and pgcrypto. |
+| `19-full` | Parquet and CLI profiles with pgvector 1.0.0, PostGIS, pg_trgm, hstore and pgcrypto. |
 | `19-ml` | Parquet, PL/Python, NumPy, SciPy, scikit-learn and joblib for batch inference. |
 
 These tags follow the project's `main` branch. To keep a deployment on a
@@ -243,9 +243,10 @@ SELECT avg(temperature_c) FROM readings;
 | Use batch execution for pgvector distance calculations | [Supported pgvector versions and functions](modules/vexec_pgvector/README.md) |
 | Use batch execution for PostGIS spatial queries | [Supported PostGIS versions and functions](modules/vexec_postgis/README.md) |
 
-The images include the pg_vexec integrations for pgvector and PostGIS.
-Install the corresponding pgvector or PostGIS extension separately to use its
-types and functions.
+The `19-full` image includes pgvector 1.0.0 and PostGIS. With the other
+image tags, install the extension files separately. To enable pgvector
+in a database, run `CREATE EXTENSION vector;`.
+[Upgrade instructions for existing databases](modules/vexec_pgvector/README.md#upgrading-to-pgvector-100)
 
 ## Run SQL from the shell
 

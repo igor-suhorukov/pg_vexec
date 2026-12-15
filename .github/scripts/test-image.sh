@@ -38,7 +38,7 @@ if [[ "$profile" == full ]]; then
       -c "SELECT embedding <-> '[1,2,4]'::vector FROM records")
   test "$vector_distance" = 1
   integrations=$(docker exec --user postgres "$container" pgvexec -no-init --profile full -csv --list-extensions)
-  grep -q '^vector,0.8.7,0.8.7,t,compatible pack loaded$' <<< "$integrations"
+  grep -Fxq 'vector,1.0.0,1.0.0,t,compatible pack loaded' <<< "$integrations"
   grep -q '^postgis,3.7.0,3.7.0,t,compatible pack loaded$' <<< "$integrations"
 fi
 "${psql[@]}" -c 'CREATE EXTENSION vexec' -c 'SELECT count(*) FROM vexec.kernels()'

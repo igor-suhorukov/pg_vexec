@@ -153,7 +153,7 @@ restores the target workspace's configuration and adds the explicit flags of
 the current invocation. Selections saved only in the previous workspace do
 not carry over to a new workspace.
 
-The full Docker image adds pinned pgvector 0.8.7 and PostGIS 3.7.0 to the
+The full Docker image adds pinned pgvector 1.0.0 and PostGIS 3.7.0 to the
 Parquet image. PostGIS is built without raster or protobuf/MVT support.
 Build the base and Parquet images first, then:
 
@@ -177,6 +177,16 @@ pgvexec_full -csv -c "SELECT '[1,2]'::vector"
 This function reads files from the current directory and writes results to
 stdout. For persistent workspaces or file exports, provide a writable mount
 with permissions for the image's `postgres` user.
+
+After installing the pgvector 1.0.0 extension files, upgrade an existing
+workspace with this command.
+
+```sh
+pgvexec ./analysis --profile vector -c "ALTER EXTENSION vector UPDATE TO '1.0.0'"
+```
+
+Review the changed index defaults before upgrading.
+[pgvector upgrade notes](../../modules/vexec_pgvector/README.md#upgrading-to-pgvector-100)
 
 ## Parameters for UDFs
 

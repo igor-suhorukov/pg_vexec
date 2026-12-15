@@ -40,8 +40,10 @@ BEGIN
 	RETURN r;
 END
 $$;
--- PostgreSQL's answer, where force mode in both formats gives it
-CREATE FUNCTION vexec_check(q text) RETURNS text
+-- Compare the full result (or its digest) before reporting success. The
+-- exact floating-point values can vary with pgvector versions and CPU
+-- dispatch, so compare those results only against this server's row mode.
+CREATE FUNCTION vexec_check(q text, compare_only boolean DEFAULT false) RETURNS text
 LANGUAGE plpgsql AS $$
 DECLARE
 	ref text := vexec_run(q, 'off', 'postgres');
@@ -54,6 +56,9 @@ BEGIN
 			RETURN format('DIFFERS in the %s format: off gives [%s], force gives [%s]', f, ref, got);
 		END IF;
 	END LOOP;
+	IF compare_only AND ref NOT LIKE 'ERROR %' THEN
+		RETURN 'same answer';
+	END IF;
 	RETURN ref;
 END
 $$;
@@ -104,10 +109,10 @@ SELECT vexec_check(format('SELECT id FROM items WHERE category = 3 ORDER BY embe
  (1613) | (2273) | (3) | (3133) | (3643) | (4893) | (4953) | (5123) | (5293) | (5393)
 (1 row)
 
-SELECT vexec_check(format('SELECT id, embedding <-> %L AS d FROM items ORDER BY d, id LIMIT 10', v16)) FROM q;
-                  vexec_check                  
------------------------------------------------
- 10 rows, md5 41522f08410c397056076fc2622d58aa
+SELECT vexec_check(format('SELECT id, embedding <-> %L AS d FROM items ORDER BY d, id LIMIT 10', v16), true) FROM q;
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
 SELECT vexec_check(format('SELECT id FROM items WHERE category IN (1, 2) ORDER BY embedding <=> %L, id LIMIT 7', v16)) FROM q;
@@ -135,28 +140,28 @@ SELECT vexec_check(format('SELECT count(*) FROM items WHERE l2_distance(embeddin
  (613)
 (1 row)
 
-SELECT vexec_check(format('SELECT id, inner_product(embedding, %L), vector_negative_inner_product(embedding, %L) FROM items WHERE id %% 13 = 0', v16, v16)) FROM q;
-                  vexec_check                   
-------------------------------------------------
- 461 rows, md5 31b9bc2bdeef631b124ff2715b57fd28
+SELECT vexec_check(format('SELECT id, inner_product(embedding, %L), vector_negative_inner_product(embedding, %L) FROM items WHERE id %% 13 = 0', v16, v16), true) FROM q;
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
-SELECT vexec_check(format('SELECT id, cosine_distance(embedding, %L), l1_distance(embedding, %L) FROM items WHERE id %% 11 = 0', v16, v16)) FROM q;
-                  vexec_check                   
-------------------------------------------------
- 545 rows, md5 626a7a321a5c85ab44f69c14ece67194
+SELECT vexec_check(format('SELECT id, cosine_distance(embedding, %L), l1_distance(embedding, %L) FROM items WHERE id %% 11 = 0', v16, v16), true) FROM q;
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
-SELECT vexec_check(format('SELECT id, vector_l2_squared_distance(embedding, %L), vector_spherical_distance(embedding, %L) FROM items WHERE id %% 17 = 0', v16, v16)) FROM q;
-                  vexec_check                   
-------------------------------------------------
- 352 rows, md5 cb0908208fe94c224c760b50148c78c9
+SELECT vexec_check(format('SELECT id, vector_l2_squared_distance(embedding, %L), vector_spherical_distance(embedding, %L) FROM items WHERE id %% 17 = 0', v16, v16), true) FROM q;
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
-SELECT vexec_check(format('SELECT category, count(*), sum(embedding <-> %L), min(embedding <=> %L) FROM items GROUP BY category', v16, v16)) FROM q;
-                  vexec_check                  
------------------------------------------------
- 10 rows, md5 9fe122af754a821a52d10fb22839c489
+SELECT vexec_check(format('SELECT category, count(*), sum(embedding <-> %L), min(embedding <=> %L) FROM items GROUP BY category', v16, v16), true) FROM q;
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
 -- zero vectors under cosine distance: NaN
@@ -173,23 +178,23 @@ SELECT vexec_check(format('SELECT id FROM items WHERE category = 5 ORDER BY half
  (1495) | (2555) | (2655) | (3085) | (3935) | (415) | (4365) | (5065) | (545) | (5615)
 (1 row)
 
-SELECT vexec_check(format('SELECT id, l2_distance(half, %L), inner_product(half, %L), cosine_distance(half, %L), l1_distance(half, %L) FROM items WHERE id %% 19 = 0', h16, h16, h16, h16)) FROM q;
-                  vexec_check                   
-------------------------------------------------
- 315 rows, md5 090244e96a132f7bc45ecadb7a83efc7
+SELECT vexec_check(format('SELECT id, l2_distance(half, %L), inner_product(half, %L), cosine_distance(half, %L), l1_distance(half, %L) FROM items WHERE id %% 19 = 0', h16, h16, h16, h16), true) FROM q;
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
-SELECT vexec_check(format('SELECT id, halfvec_l2_squared_distance(half, %L), halfvec_negative_inner_product(half, %L), halfvec_spherical_distance(half, %L) FROM items WHERE id %% 23 = 0', h16, h16, h16)) FROM q;
-                  vexec_check                   
-------------------------------------------------
- 260 rows, md5 09bcbe2502a6d8716d6cd86216cae2e7
+SELECT vexec_check(format('SELECT id, halfvec_l2_squared_distance(half, %L), halfvec_negative_inner_product(half, %L), halfvec_spherical_distance(half, %L) FROM items WHERE id %% 23 = 0', h16, h16, h16), true) FROM q;
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
 -- two columns of the table, neither a constant
-SELECT vexec_check('SELECT a.id, a.embedding <-> b.embedding FROM items a JOIN items b ON b.id = a.id + 1 WHERE a.id % 97 = 0');
-                  vexec_check                  
------------------------------------------------
- 61 rows, md5 2767f3eba41e0f3280cf1a578aff5a83
+SELECT vexec_check('SELECT a.id, a.embedding <-> b.embedding FROM items a JOIN items b ON b.id = a.id + 1 WHERE a.id % 97 = 0', true);
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
 SELECT vexec_check('SELECT count(*) FROM items WHERE embedding <-> half::vector > 0.0005');
@@ -205,10 +210,10 @@ SELECT vexec_check(format('SELECT id FROM wide ORDER BY e <-> %L, id LIMIT 10', 
  (510) | (527) | (544) | (561) | (578) | (595) | (612) | (629) | (646) | (663)
 (1 row)
 
-SELECT vexec_check(format('SELECT id, e <=> %L FROM wide WHERE id %% 101 = 0', v1536)) FROM q;
-                  vexec_check                  
------------------------------------------------
- 10 rows, md5 128a34a44ec383c5a3f462a48bc0e5c1
+SELECT vexec_check(format('SELECT id, e <=> %L FROM wide WHERE id %% 101 = 0', v1536), true) FROM q;
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
 SELECT vexec_check(format('SELECT count(*) FROM wide WHERE e <#> %L < 0', v1536)) FROM q;
@@ -272,33 +277,33 @@ SELECT vexec_check('SELECT count(*) FROM mixed WHERE id % 1000 <> 0 AND e <=> ''
  (1582)
 (1 row)
 
-SELECT vexec_check('SELECT id, e <-> ''[1,2,3]'' FROM mixed WHERE id < 1990 LIMIT 900');
-                  vexec_check                   
-------------------------------------------------
- 900 rows, md5 cc257ba7eb3b0967b509cc3a695a0770
+SELECT vexec_check('SELECT id, e <-> ''[1,2,3]'' FROM mixed WHERE id < 1990 LIMIT 900', true);
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
 -- batch edges: 1023, 1024 and 1025 rows
-SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide WHERE id <= 1023', v1536)) FROM q;
-       vexec_check        
---------------------------
- (1023,40088.13456377741)
+SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide WHERE id <= 1023', v1536), true) FROM q;
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
-SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide WHERE id <= 1024', v1536)) FROM q;
-       vexec_check        
---------------------------
- (1024,40127.32712226272)
+SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide WHERE id <= 1024', v1536), true) FROM q;
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
-SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide', v1536)) FROM q;
-       vexec_check        
---------------------------
- (1025,40166.53187574125)
+SELECT vexec_check(format('SELECT count(*), sum(e <-> %L) FROM wide', v1536), true) FROM q;
+ vexec_check 
+-------------
+ same answer
 (1 row)
 
 DROP TABLE items, wide, mixed, q;
-DROP FUNCTION vexec_check(text);
+DROP FUNCTION vexec_check(text, boolean);
 DROP FUNCTION vexec_run(text, text, text);
 -- Exact bounded sort after a predicate, including ties and NULL vectors.
 BEGIN;

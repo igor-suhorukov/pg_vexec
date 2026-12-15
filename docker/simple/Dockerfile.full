@@ -10,8 +10,8 @@
 # and topology; raster and protobuf/MVT support are omitted.
 ARG BASE_IMAGE=pg_vexec:19-parquet
 FROM ${BASE_IMAGE} AS build
-ARG PGVECTOR_TAG=v0.8.7
-ARG PGVECTOR_COMMIT=f37c13f68b57d2c3472b2214fbcff699d6d34876
+ARG PGVECTOR_TAG=v1.0.0
+ARG PGVECTOR_COMMIT=5ffa949c3f286ec8fe3b37ec4c17dd24d2522afc
 ARG POSTGIS_TAG=3.7.0
 ARG POSTGIS_COMMIT=1fdbb1cbb0e076816be06c401c5a5a2cf2c487f9
 RUN apt-get update \

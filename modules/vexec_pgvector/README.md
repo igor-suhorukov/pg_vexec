@@ -17,9 +17,8 @@ with one prepared call frame, so every result is pgvector's.
   check passes; any other row goes to PostgreSQL's evaluator in row order,
   where pgvector raises its own error, where PostgreSQL would.  `<->`,
   `<=>`, `<#>` and `<+>` are these functions.
-- **For which pgvector.**  0.8.6 and 0.8.7, whose code was read.  Another
-  version binds nothing, and the calls run as without the pack: the same
-  answers, row by row.  So does a server without the pack.
+- **Supported pgvector versions.** 1.0.0, 0.8.7 and 0.8.6. Functions run
+  row by row on other versions or when the pack is absent.
 - **No kernel ABI.**  The pack's check is a C function of fmgr's version-1
   convention; it includes only PostgreSQL's headers and vexec's
   `vexec_kernels.h`, and needs nothing of pgvector's to build: it reads a
@@ -32,6 +31,25 @@ with one prepared call frame, so every result is pgvector's.
   what binds in a database, and `EXPLAIN VERBOSE` names each declared call:
   `Declared Calls: l2_distance(vector,vector) [vexec_pgvector: check]`.
 
+## Upgrading to pgvector 1.0.0
+
+The `19-full` Docker image ships with pgvector 1.0.0. For a source
+installation, build and install v1.0.0 with the target server's `pg_config`.
+pgvector 1.0.0 requires PostgreSQL 15 or later.
+[pgvector installation instructions](https://github.com/pgvector/pgvector/blob/v1.0.0/README.md#installation)
+
+HNSW now enables iterative index scans by default, and IVFFlat defaults
+to probing `sqrt(lists)` lists.
+[pgvector 1.0 upgrade notes](https://github.com/pgvector/pgvector/blob/v1.0.0/README.md#10)
+
+After installing the extension files, run this in each existing database
+that uses pgvector.
+
+```sql
+ALTER EXTENSION vector UPDATE TO '1.0.0';
+SELECT extversion FROM pg_extension WHERE extname = 'vector';
+```
+
 ## Building and testing
 
 ```sh
@@ -42,9 +60,10 @@ test/run.sh corpus     # pgvector's own regression tests through vexec's differe
 test/run.sh cluster    # a coordinator and its segments of the Cloudberry port
 ```
 
-The legs run in containers of pg_accel's port image, which carries pgvector
-0.8.6 as the port pins it; vexec is built from the tree this pack is in,
-`../..` (`VEXEC_SRC`), and `VEXEC_PORT_STAGE` names the port's modules.  The suites:
+The legs run in the Cloudberry port image with its bundled pgvector version.
+The port's current pin is 0.8.6. vexec is built from the tree this pack is
+in, `../..` (`VEXEC_SRC`), and `VEXEC_PORT_STAGE` names the port's modules.
+The suites cover the following behavior.
 
 - `declarations` -- pgvector's own functions against the check, called
   directly, without vexec, over random vectors of 1 to 16,000 dimensions and

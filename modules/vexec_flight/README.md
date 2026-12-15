@@ -107,10 +107,11 @@ test/run.sh serve [vanilla|port]                       # the tests' server, left
 ```
 
 It needs nghttp2, protobuf-c and its compiler, protobuf's well-known
-`.proto` files, and OpenSSL; the tests need pgvector, pyarrow, the ADBC drivers for
-Flight SQL and PostgreSQL, and the Flight SQL JDBC driver
-(`docker/Dockerfile`, which pins each).  The legs build vexec from the tree
-this module is in, `../..`, or from `VEXEC_SRC`.
+`.proto` files, and OpenSSL. The test image also provides NumPy, pyarrow,
+the ADBC drivers for Flight SQL and PostgreSQL, and the Flight SQL JDBC
+driver. The vanilla test image installs pgvector 1.0.0. The Cloudberry leg
+uses the pgvector version from its base image. The legs build vexec from
+the tree this module is in, `../..`, or from `VEXEC_SRC`.
 
 ## Licences
 
