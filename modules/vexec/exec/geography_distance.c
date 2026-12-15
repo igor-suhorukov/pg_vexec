@@ -38,12 +38,15 @@ typedef struct TrajectoryDistanceEntry
 	TrajectoryKey key;
 	Datum		path;
 	GeographySignature signature;
+	Size		charge;
+	struct TrajectoryDistanceEntry *previous_inline;
 } TrajectoryDistanceEntry;
 
 struct VexecGeographyDistance
 {
 	MemoryContext storage;
 	HTAB	   *paths;
+	TrajectoryDistanceEntry *inline_paths;
 	TrajectoryKey probe;
 	GeographySignature signature;
 	bool		probe_valid;
@@ -235,10 +238,14 @@ remember_trajectory(VexecGeographyDistance *s, TrajectoryKey *key, Datum trip)
 	GeographySignature signature;
 	Datum		box;
 	Datum		path;
+	Datum		copy;
+	TrajectoryKey saved;
 	Size		path_size;
+	Size		charge;
+	bool		external = VARATT_IS_EXTERNAL_ONDISK(key->raw);
 	MemoryContext old;
 
-	if (s->used + 128 + key->size >= s->budget)
+	if (s->used + 128 + key->size >= s->budget && (!external || !s->inline_paths))
 		return;
 	box = FunctionCall1(&s->box, trip);
 	signature.srid = DatumGetInt32(FunctionCall1(&s->srid, box));
@@ -252,16 +259,48 @@ remember_trajectory(VexecGeographyDistance *s, TrajectoryKey *key, Datum trip)
 	pfree(DatumGetPointer(box));
 	path = FunctionCall2(&s->trajectory, trip, BoolGetDatum(false));
 	path_size = toast_raw_datum_size(path);
-	if (s->used + 128 + key->size + path_size > s->budget)
+	if (128 + key->size + path_size > s->budget ||
+		(s->used + 128 + key->size + path_size > s->budget && (!external || !s->inline_paths)))
 		return;
 	old = MemoryContextSwitchTo(s->storage);
-	entry = hash_search(s->paths, key, HASH_ENTER, NULL);
-	entry->key.raw = palloc(key->size);
-	memcpy(entry->key.raw, key->raw, key->size);
-	entry->path = PointerGetDatum(PG_DETOAST_DATUM_COPY(path));
-	entry->signature = signature;
-	s->used += 128 + GetMemoryChunkSpace(entry->key.raw) + GetMemoryChunkSpace(DatumGetPointer(entry->path));
+	saved.size = key->size;
+	saved.raw = palloc(saved.size);
+	memcpy(saved.raw, key->raw, saved.size);
+	copy = PointerGetDatum(PG_DETOAST_DATUM_COPY(path));
+	charge = 128 + GetMemoryChunkSpace(saved.raw) + GetMemoryChunkSpace(DatumGetPointer(copy));
 	MemoryContextSwitchTo(old);
+
+	/* An on-disk trip pays for both detoasting and building the path.
+	 * Keep those projections ahead of inline trips when they compete for
+	 * memory, including when the on-disk inputs appear late in the scan. */
+	while (external && s->used + charge > s->budget && s->inline_paths)
+	{
+		TrajectoryDistanceEntry *victim = s->inline_paths;
+		TrajectoryKey victim_key = victim->key;
+		Datum		victim_path = victim->path;
+
+		s->inline_paths = victim->previous_inline;
+		s->used -= victim->charge;
+		hash_search(s->paths, &victim_key, HASH_REMOVE, NULL);
+		pfree(victim_key.raw);
+		pfree(DatumGetPointer(victim_path));
+	}
+	if (s->used + charge > s->budget)
+	{
+		pfree(saved.raw);
+		pfree(DatumGetPointer(copy));
+		return;
+	}
+	entry = hash_search(s->paths, &saved, HASH_ENTER, NULL);
+	entry->path = copy;
+	entry->signature = signature;
+	entry->charge = charge;
+	if (!external)
+	{
+		entry->previous_inline = s->inline_paths;
+		s->inline_paths = entry;
+	}
+	s->used += charge;
 }
 
 static Datum
