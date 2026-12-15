@@ -3712,6 +3712,72 @@ direct_batch_aggregate(Aggref *agg)
 	}
 }
 
+static bool
+scaled_batch_argument(Node *arg, int depth)
+{
+	OpExpr *op;
+	Oid fn;
+
+	if (IsA(arg, Var))
+		return ((Var *) arg)->vartype == NUMERICOID && ((Var *) arg)->vartypmod >= VARHDRSZ;
+	if (IsA(arg, Const))
+		return ((Const *) arg)->consttype == NUMERICOID;
+	if (!depth || !IsA(arg, OpExpr))
+		return false;
+	op = castNode(OpExpr, arg);
+	fn = get_opcode(op->opno);
+	return (fn == F_NUMERIC_ADD || fn == F_NUMERIC_SUB || fn == F_NUMERIC_MUL) &&
+		list_length(op->args) == 2 &&
+		scaled_batch_argument(linitial(op->args), depth - 1) &&
+		scaled_batch_argument(lsecond(op->args), depth - 1);
+}
+
+static bool
+retained_numeric_group(PlannerInfo *root, RelOptInfo *rel, AggPath *row, List *refs)
+{
+	Node *qual;
+	OpExpr *op;
+
+	if (row->aggstrategy != AGG_HASHED || row->subpath->parallel_workers ||
+		row->subpath->rows < 1000000 || row->numGroups > 32 ||
+		list_length(row->groupClause) > 2 || list_length(refs) < 4 ||
+		list_length(rel->baserestrictinfo) != 1)
+		return false;
+	qual = (Node *) linitial_node(RestrictInfo, rel->baserestrictinfo)->clause;
+	if (!IsA(qual, OpExpr))
+		return false;
+	op = castNode(OpExpr, qual);
+	if (list_length(op->args) != 2 || !IsA(linitial(op->args), Var) ||
+		!IsA(lsecond(op->args), Const) || exprType(linitial(op->args)) != DATEOID ||
+		exprType(lsecond(op->args)) != DATEOID ||
+		!vexec_kernel_bound(get_opcode(op->opno), DATEOID, InvalidOid) ||
+		vexec_expr_may_raise(qual))
+		return false;
+	foreach_ptr(SortGroupClause, key, row->groupClause)
+	{
+		Node *expr = get_sortgroupclause_expr(key, root->processed_tlist);
+		Oid eq = get_opcode(key->eqop);
+		Oid coll = exprCollation(expr);
+
+		if (!IsA(expr, Var) ||
+			(eq != F_TEXTEQ && eq != F_INT2EQ && eq != F_INT4EQ && eq != F_INT8EQ) ||
+			(OidIsValid(coll) && !get_collation_isdeterministic(coll)))
+			return false;
+	}
+	foreach_ptr(Aggref, agg, refs)
+	{
+		if (agg->aggfilter || agg->aggorder || agg->aggdistinct)
+			return false;
+		if (agg->aggfnoid == F_COUNT_)
+			continue;
+		if ((agg->aggfnoid != F_SUM_NUMERIC && agg->aggfnoid != F_AVG_NUMERIC) ||
+			list_length(agg->args) != 1 ||
+			!scaled_batch_argument((Node *) linitial_node(TargetEntry, agg->args)->expr, 3))
+			return false;
+	}
+	return true;
+}
+
 /*
  * A heap VecScan can lose to a Seq Scan because it prices returning rows.
  * A VecAgg can consume the batches directly. Reuse the retained
@@ -3729,12 +3795,16 @@ retained_agg_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,
 	RangeTblEntry *rte;
 	ListCell   *lc;
 	int			nkeys = list_length(row->groupClause);
+	bool		numeric_group;
 
 	if (input->pathtype != T_SeqScan || ps->mode != VEXEC_MODE_AUTO ||
 		root->hasHavingQual || nvec == 0 || nvec != list_length(refs) ||
 		input->param_info || rel->reloptkind != RELOPT_BASEREL ||
-		rel->rtekind != RTE_RELATION || rel->baserestrictinfo ||
+		rel->rtekind != RTE_RELATION ||
 		root->parse->hasRowSecurity || root->parse->rowMarks)
+		return NULL;
+	numeric_group = rel->baserestrictinfo && retained_numeric_group(root, rel, row, refs);
+	if (rel->baserestrictinfo && !numeric_group)
 		return NULL;
 	kept = vexec_sort_kept_scan(ps, rel, input->parallel_aware);
 	if (!kept || kept->param_info ||
@@ -3743,7 +3813,7 @@ retained_agg_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,
 		kept->rows != input->rows || vexec_scan_path_row_output(kept) ||
 		!equal(kept->pathtarget->exprs, input->pathtarget->exprs))
 		return NULL;
-	if (row->aggstrategy != AGG_PLAIN)
+	if (row->aggstrategy != AGG_PLAIN && !numeric_group)
 	{
 		SortGroupClause *key;
 		Node	   *expr;
@@ -3765,9 +3835,10 @@ retained_agg_input(PlannerInfo *root, VexecPlanState *ps, RelOptInfo *rel,
 	if (rte->relkind != RELKIND_RELATION || rte->tablesample ||
 		get_rel_relam(rte->relid) != HEAP_TABLE_AM_OID)
 		return NULL;
-	foreach(lc, refs)
-		if (!direct_batch_aggregate(lfirst_node(Aggref, lc)))
-			return NULL;
+	if (!numeric_group)
+		foreach(lc, refs)
+			if (!direct_batch_aggregate(lfirst_node(Aggref, lc)))
+				return NULL;
 	foreach(lc, input->pathtarget->exprs)
 	{
 		Var		   *v = lfirst(lc);
