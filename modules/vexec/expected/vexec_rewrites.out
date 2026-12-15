@@ -133,3 +133,43 @@ BEGIN
     THEN RAISE EXCEPTION 'shared fact measures differ'; END IF;
 END $$;
 ROLLBACK;
+-- The grouped subquery must preserve duplicate outer rows and reject NULL,
+-- all-NULL and missing groups. Leave an indexed scalar probe to PostgreSQL.
+BEGIN;
+CREATE TEMP TABLE sa_fact(k bigint, j bigint, d date, v numeric(8,2));
+CREATE TEMP TABLE sa_probe(k bigint, j bigint, v numeric(8,2));
+INSERT INTO sa_fact SELECT i,1,DATE '2000-01-01',2 FROM generate_series(100,10100) i;
+INSERT INTO sa_fact VALUES (1,1,'2000-01-01',2),(1,1,'2000-01-01',2),
+  (1,1,'1999-01-01',100),(1,2,'2000-01-01',NULL),(NULL,1,'2000-01-01',10);
+INSERT INTO sa_probe VALUES (1,1,7),(1,1,7),(1,1,1),(1,1,2),
+  (1,2,9),(NULL,1,9),(2,1,9),(1,1,NULL);
+ANALYZE sa_fact;
+DO $$
+DECLARE similarity text := 'FROM sa_probe p WHERE p.v > 0.5 *
+    (SELECT sum(f.v) FROM sa_fact f WHERE f.k=p.k AND f.j=p.j AND
+      f.d BETWEEN DATE ''2000-01-01'' AND DATE ''2000-01-31'')';
+  q text := 'SELECT p.* '||similarity;
+  extrema text := 'SELECT p.* FROM sa_probe p WHERE p.v =
+    (SELECT min(f.v) FROM sa_fact f WHERE f.k=p.k AND f.j=p.j)';
+  p jsonb;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE 'CREATE TEMP TABLE sa_ref AS '||q;
+  EXECUTE 'CREATE TEMP TABLE sa_min_ref AS '||extrema;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF p::text LIKE '%SubPlan%' THEN RAISE EXCEPTION 'expected grouped scalar sum'; END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||extrema INTO p;
+  IF p::text LIKE '%SubPlan%' THEN RAISE EXCEPTION 'expected grouped scalar minimum'; END IF;
+  EXECUTE 'CREATE TEMP TABLE sa_got AS '||q;
+  EXECUTE 'CREATE TEMP TABLE sa_min_got AS '||extrema;
+  IF EXISTS (TABLE sa_got EXCEPT ALL TABLE sa_ref)
+    OR EXISTS (TABLE sa_ref EXCEPT ALL TABLE sa_got)
+    OR EXISTS (TABLE sa_min_got EXCEPT ALL TABLE sa_min_ref)
+    OR EXISTS (TABLE sa_min_ref EXCEPT ALL TABLE sa_min_got)
+    THEN RAISE EXCEPTION 'grouped scalar aggregate differs'; END IF;
+  CREATE INDEX ON sa_fact(k,j);
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF p::text NOT LIKE '%SubPlan%' THEN RAISE EXCEPTION 'indexed scalar probe was rewritten'; END IF;
+END $$;
+ROLLBACK;

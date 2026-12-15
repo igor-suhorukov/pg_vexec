@@ -55,6 +55,7 @@ extern void vexec_route_aggregates(Query *q);
 extern void vexec_merge_counts(Query *q, bool use_filter);
 extern void vexec_split_fact_join(Query *root);
 extern void vexec_rewrite_correlated(Query *root);
+extern void vexec_rewrite_scalar_aggregates(Query *root);
 extern void vexec_rewrite_membership(Query *root);
 extern void vexec_transfer_predicates(Query *query);
 extern void vexec_hoist_invariants(Query *query);

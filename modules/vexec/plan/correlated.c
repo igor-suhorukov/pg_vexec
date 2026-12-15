@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Restrict a correlated whole-key average to the dimension keys in demand. */
+/* Reuse correlated aggregates across probes with the same keys. */
 #include "postgres.h"
 
 #include "access/table.h"
@@ -9,9 +9,11 @@
 #include "catalog/pg_proc_d.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "parser/parse_agg.h"
 #include "parser/analyze.h"
 #include "parser/parser.h"
 #include "utils/acl.h"
+#include "utils/builtins.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_oper.h"
@@ -20,9 +22,12 @@
 #include "rewrite/rewriteManip.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/numeric.h"
 #include "utils/rel.h"
 #include "utils/typcache.h"
 
+#include "gp_core_api.h"
+#include "motion/motion.h"
 #include "plan/plan.h"
 
 static bool
@@ -686,4 +691,300 @@ vexec_rewrite_correlated(Query *root)
 		if (link->subLinkType == EXPR_SUBLINK)
 			partition_average(root, quals, op, link);
 	}
+}
+
+/* Binary relabels preserve the type presented to the comparison operator. */
+static Var *
+scalar_key(Node *n, Index level)
+{
+	while (n && IsA(n, RelabelType))
+		n = (Node *) ((RelabelType *) n)->arg;
+	return column(n, level) ? (Var *) n : NULL;
+}
+
+/* These filters can be applied to groups whose keys no outer row requests. */
+static bool
+scalar_filter(Node *n)
+{
+	OpExpr *op;
+	Node *a, *b;
+
+	if (IsA(n, BoolExpr) && ((BoolExpr *) n)->boolop == AND_EXPR)
+	{
+		ListCell *lc;
+
+		check_stack_depth();
+		foreach(lc, ((BoolExpr *) n)->args)
+			if (!scalar_filter(lfirst(lc)))
+				return false;
+		return true;
+	}
+	if (!IsA(n, OpExpr))
+		return false;
+	op = (OpExpr *) n;
+	if (op->opno >= FirstNormalObjectId || list_length(op->args) != 2)
+		return false;
+
+	if (!integer_equality((Node *) op))
+		switch (get_opcode(op->opno))
+		{
+			case F_TEXTEQ:
+			case F_DATE_EQ:
+			case F_DATE_LT:
+			case F_DATE_LE:
+			case F_DATE_GT:
+			case F_DATE_GE:
+				break;
+			default:
+				return false;
+		}
+	a = linitial(op->args);
+	b = lsecond(op->args);
+	return (scalar_key(a, 0) || IsA(a, Const)) &&
+		(scalar_key(b, 0) || IsA(b, Const));
+}
+
+/* Allow a small numeric multiplier on either side of the scalar aggregate. */
+static Node *
+scaled_operand(Node *n, int *argno)
+{
+	OpExpr *op;
+	Const *factor;
+	Datum limit;
+
+	*argno = -1;
+	if (!IsA(n, OpExpr))
+		return n;
+	op = (OpExpr *) n;
+	if (op->opno >= FirstNormalObjectId || get_opcode(op->opno) != F_NUMERIC_MUL ||
+		list_length(op->args) != 2)
+		return NULL;
+	*argno = IsA(linitial(op->args), Const) ? 1 : 0;
+	factor = (Const *) list_nth(op->args, 1 - *argno);
+	if (!IsA(factor, Const) || factor->consttype != NUMERICOID ||
+		factor->constisnull || numeric_is_nan(DatumGetNumeric(factor->constvalue)) ||
+		numeric_is_inf(DatumGetNumeric(factor->constvalue)) ||
+		DatumGetInt32(DirectFunctionCall1(numeric_scale, factor->constvalue)) > 16)
+		return NULL;
+	limit = DirectFunctionCall1(int4_numeric, Int32GetDatum(16));
+	if (DatumGetInt32(DirectFunctionCall2(numeric_cmp, factor->constvalue, limit)) > 0 ||
+		DatumGetInt32(DirectFunctionCall2(numeric_cmp, factor->constvalue,
+										 DirectFunctionCall1(int4_numeric, Int32GetDatum(0)))) < 0)
+		return NULL;
+	return list_nth(op->args, *argno);
+}
+
+static OpExpr *
+scalar_comparison(OpExpr *op, Expr *outer, TargetEntry *output)
+{
+	Param *param = makeNode(Param);
+	OpExpr *result = copyObject(op);
+
+	param->paramkind = PARAM_SUBLINK;
+	param->paramid = output->resno;
+	param->paramtype = exprType((Node *) output->expr);
+	param->paramtypmod = exprTypmod((Node *) output->expr);
+	param->paramcollid = exprCollation((Node *) output->expr);
+	param->location = -1;
+	result->args = list_make2(outer, param);
+	return result;
+}
+
+/* A strict comparison in WHERE rejects the NULL from an empty scalar
+ * aggregate. Joining to one group per key has the same effect, including
+ * NULL keys and ties in the aggregate value. */
+static SubLink *
+group_scalar_aggregate(Query *root, OpExpr *compare)
+{
+	Query *sub;
+	Node *right, *arg;
+	Aggref *agg;
+	Var *value;
+	TargetEntry *result;
+	List *filters = NIL, *keys = NIL, *tests = NIL, *groups = NIL;
+	ListCell *lc;
+	int outer_scale, inner_scale;
+	Index inner_rel = 0;
+	ParseState *state;
+	SubLink *link;
+	Relation rel;
+	bool indexed_or_small;
+	const GpCoreApi *core;
+
+	if (compare->opno >= FirstNormalObjectId || list_length(compare->args) != 2 ||
+		!column(strip_implicit_coercions(linitial(compare->args)), 0))
+		return NULL;
+	switch (get_opcode(compare->opno))
+	{
+		case F_NUMERIC_EQ:
+		case F_NUMERIC_LT:
+		case F_NUMERIC_LE:
+		case F_NUMERIC_GT:
+		case F_NUMERIC_GE:
+			break;
+		default:
+			return NULL;
+	}
+	right = scaled_operand(lsecond(compare->args), &outer_scale);
+	if (!right || !IsA(right, SubLink) || ((SubLink *) right)->subLinkType != EXPR_SUBLINK)
+		return NULL;
+	sub = castNode(Query, ((SubLink *) right)->subselect);
+	if (!sub->hasAggs || sub->hasSubLinks || sub->hasRowSecurity ||
+		sub->hasTargetSRFs || sub->cteList || sub->groupClause || sub->groupingSets ||
+		sub->havingQual || sub->windowClause || sub->sortClause || sub->distinctClause ||
+		sub->limitCount || sub->limitOffset || sub->setOperations || sub->rowMarks ||
+		list_length(sub->targetList) != 1 || !sub->jointree)
+		return NULL;
+	result = linitial_node(TargetEntry, sub->targetList);
+	arg = scaled_operand((Node *) result->expr, &inner_scale);
+	if (!arg || !IsA(arg, Aggref) || (inner_scale >= 0 && outer_scale >= 0))
+		return NULL;
+	agg = (Aggref *) arg;
+	if (agg->agglevelsup || agg->aggdistinct || agg->aggorder || agg->aggfilter ||
+		list_length(agg->args) != 1)
+		return NULL;
+	value = (Var *) linitial_node(TargetEntry, agg->args)->expr;
+	if (!column((Node *) value, 0) || value->vartype != NUMERICOID ||
+		((agg->aggfnoid == F_SUM_NUMERIC || agg->aggfnoid == F_AVG_NUMERIC ||
+		  inner_scale >= 0 || outer_scale >= 0) && value->vartypmod < VARHDRSZ))
+		return NULL;
+	if (agg->aggfnoid != F_SUM_NUMERIC && agg->aggfnoid != F_AVG_NUMERIC &&
+		agg->aggfnoid != F_MIN_NUMERIC && agg->aggfnoid != F_MAX_NUMERIC)
+		return NULL;
+	foreach(lc, sub->rtable)
+		if (!plain_table(lfirst_node(RangeTblEntry, lc)))
+			return NULL;
+	foreach(lc, sub->jointree->fromlist)
+		if (!IsA(lfirst(lc), RangeTblRef))
+			return NULL;
+
+	foreach(lc, make_ands_implicit((Expr *) sub->jointree->quals))
+	{
+		Node *qual = lfirst(lc);
+		OpExpr *op;
+		Expr *a, *b;
+		Var *key;
+		TargetEntry *tle;
+		SortGroupClause *group;
+		int resno;
+
+		if (scalar_filter(qual))
+		{
+			filters = lappend(filters, qual);
+			continue;
+		}
+		if (!IsA(qual, OpExpr))
+			return NULL;
+		op = (OpExpr *) qual;
+		if (op->opno >= FirstNormalObjectId || list_length(op->args) != 2)
+			return NULL;
+		a = linitial(op->args);
+		b = lsecond(op->args);
+		if (scalar_key((Node *) a, 1))
+		{
+			Expr *swap = a;
+
+			a = b;
+			b = swap;
+		}
+		if (!scalar_key((Node *) b, 1))
+			return NULL;
+		key = scalar_key((Node *) a, 0);
+		if (!key || list_length(keys) == 2 ||
+			(inner_rel && key->varno != inner_rel) ||
+			exprType((Node *) a) != exprType((Node *) b) ||
+			exprCollation((Node *) a) != exprCollation((Node *) b) ||
+			op->inputcollid != exprCollation((Node *) a) ||
+			(!integer_equality((Node *) op) && get_opcode(op->opno) != F_TEXTEQ))
+			return NULL;
+		inner_rel = key->varno;
+		resno = list_length(keys) + 2;
+		tle = makeTargetEntry(copyObject(a), resno, psprintf("key%d", resno - 1), false);
+		tle->ressortgroupref = resno;
+		group = makeNode(SortGroupClause);
+		group->tleSortGroupRef = resno;
+		get_sort_group_operators(exprType((Node *) a), true, true, false,
+								 &group->sortop, &group->eqop, NULL, &group->hashable);
+		if (group->eqop != op->opno)
+			return NULL;
+		b = copyObject(b);
+		IncrementVarSublevelsUp((Node *) b, -1, 1);
+		keys = lappend(keys, tle);
+		groups = lappend(groups, group);
+		tests = lappend(tests, scalar_comparison(op, b, tle));
+	}
+	if (!inner_rel || contain_volatile_functions((Node *) root))
+		return NULL;
+	/* Preserve indexed scalar probes and avoid grouping a small build. */
+	rel = table_open(rt_fetch(inner_rel, sub->rtable)->relid, NoLock);
+	indexed_or_small = rel->rd_rel->relhasindex || rel->rd_rel->reltuples < 8192;
+	table_close(rel, NoLock);
+	if (indexed_or_small)
+		return NULL;
+	core = vexec_gp_core();
+	if (core && !core->is_single_node())
+		return NULL;
+
+	sub = copyObject(sub);
+	sub->jointree->quals = (Node *) make_ands_explicit(copyObject(filters));
+	result = linitial_node(TargetEntry, sub->targetList);
+	if (outer_scale >= 0)
+	{
+		OpExpr *mul = copyObject((OpExpr *) lsecond(compare->args));
+
+		lfirst(list_nth_cell(mul->args, outer_scale)) = result->expr;
+		result->expr = (Expr *) mul;
+	}
+	sub->targetList = list_concat(sub->targetList, keys);
+	sub->groupClause = groups;
+	state = make_parsestate(NULL);
+	state->p_rtable = sub->rtable;
+	state->p_hasAggs = true;
+	parseCheckAggregates(state, sub);
+	free_parsestate(state);
+	result = linitial_node(TargetEntry, sub->targetList);
+
+	link = makeNode(SubLink);
+	link->subLinkType = ANY_SUBLINK;
+	link->subselect = (Node *) sub;
+	link->testexpr = (Node *) make_ands_explicit(lappend(tests,
+									  scalar_comparison(compare, linitial(compare->args), result)));
+	link->location = -1;
+	return link;
+}
+
+void
+vexec_rewrite_scalar_aggregates(Query *root)
+{
+	List *quals;
+	ListCell *lc;
+	bool changed = false;
+
+	if (root->commandType != CMD_SELECT || !root->hasSubLinks ||
+		root->hasRowSecurity || root->hasModifyingCTE || root->rowMarks || !root->jointree)
+		return;
+	check_stack_depth();
+	foreach(lc, root->jointree->fromlist)
+		if (!IsA(lfirst(lc), RangeTblRef))
+			return;
+	quals = make_ands_implicit((Expr *) root->jointree->quals);
+	foreach(lc, quals)
+	{
+		Node *n = lfirst(lc);
+
+		if (IsA(n, OpExpr))
+		{
+			SubLink *link = group_scalar_aggregate(root, (OpExpr *) n);
+
+			if (link)
+			{
+				lfirst(lc) = link;
+				changed = true;
+			}
+		}
+		else if (IsA(n, SubLink) && ((SubLink *) n)->subLinkType == ANY_SUBLINK)
+			vexec_rewrite_scalar_aggregates(castNode(Query, ((SubLink *) n)->subselect));
+	}
+	if (changed)
+		root->jointree->quals = (Node *) make_ands_explicit(quals);
 }
