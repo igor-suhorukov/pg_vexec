@@ -1760,8 +1760,14 @@ same_cte_hash_key(PlannerInfo *root, RestrictInfo *rinfo)
 static bool
 repeated_join_scan(RelOptInfo *smallrel, Path *small, Path *large)
 {
+	RelOptInfo *scanned = large->parent;
+	bool costly_scan = large->rows >= 128 && large->total_cost >= 1024 &&
+		scanned->reloptkind == RELOPT_BASEREL && scanned->tuples >= 32768 &&
+		scanned->baserestrictinfo != NIL &&
+		(large->pathtype == T_SeqScan || vexec_is_scan_path(large));
+
 	return (IS_JOIN_REL(smallrel) || IsA(small, SubqueryScanPath)) &&
-		small->rows <= 32 && small->total_cost >= 32768 && large->rows >= 512 &&
+		small->rows <= 32 && small->total_cost >= 32768 && (large->rows >= 512 || costly_scan) &&
 		large->rows * (large->pathtarget->width + 64.0) <= get_hash_memory_limit() / 4.0;
 }
 
