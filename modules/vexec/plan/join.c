@@ -544,6 +544,61 @@ runtime_filter_may_take(JoinType jointype)
 }
 
 /*
+ * Price a runtime filter on a large heap probe only when a filtered,
+ * unique base-table build is estimated to fit in memory. The output
+ * fraction then estimates how many probe rows survive the key check.
+ */
+static bool
+cost_heap_join_filter(PlannerInfo *root, Path *outer, Path *inner,
+					  List *clauses, double rows)
+{
+	RelOptInfo *rel = outer->parent;
+	RelOptInfo *build = inner->parent;
+	const GpCoreApi *core;
+	OpExpr	   *op;
+
+	if (!vexec_enable_join_filter || !vexec_heap_page_reader ||
+		(outer->pathtype != T_SeqScan && !vexec_is_scan_path(outer)) ||
+		outer->parallel_aware || rel->reloptkind != RELOPT_BASEREL ||
+		rel->tuples < Max(vexec_min_rows, 1000000) ||
+		vexec_scan_path_row_output(outer) ||
+		build->reloptkind != RELOPT_BASEREL || !build->baserestrictinfo ||
+		inner->rows > outer->rows / 16 || rows > outer->rows / 4 ||
+		vexec_hash_build_bytes(inner->rows, inner->pathtarget->width,
+							   list_length(inner->pathtarget->exprs), 1) > get_hash_memory_limit())
+		return false;
+	op = castNode(OpExpr, linitial_node(RestrictInfo, clauses)->clause);
+	if ((op->opfuncid != F_INT2EQ && op->opfuncid != F_INT4EQ && op->opfuncid != F_INT8EQ) ||
+		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
+		return false;
+	core = vexec_gp_core();
+	if ((core && !core->is_single_node()) ||
+		get_rel_relam(planner_rt_fetch(rel->relid, root)->relid) != HEAP_TABLE_AM_OID)
+		return false;
+	foreach_node(RestrictInfo, rinfo, rel->baserestrictinfo)
+		if (vexec_expr_may_raise((Node *) rinfo->clause))
+			return false;
+	return !vexec_expr_may_raise((Node *) outer->pathtarget->exprs);
+}
+
+/*
+ * Heap tests the key before it deforms the other columns. Estimate those
+ * savings on the base scan's input, including tuples its own quals would
+ * have rejected. Leave page costs and join output costs in place.
+ */
+static void
+credit_heap_join_filter(Path *outer, VexecCost *cost)
+{
+	double		probe_rows = outer->parent->tuples;
+	double		dropped = probe_rows * (1.0 - cost->rows / outer->rows);
+	Cost		deform = cpu_tuple_cost * vexec_cpu_tuple_factor +
+		vexec_convert_cost * Max(list_length(outer->pathtarget->exprs) - 1, 0);
+	Cost		check = cpu_operator_cost * vexec_cpu_operator_factor;
+
+	cost->total = Max(cost->startup, cost->total - Max(dropped * deform - probe_rows * check, 0));
+}
+
+/*
  * A selective integer join can feed the build keys to a batch scan. Keep
  * that alternative when the scan's standalone row output cost lost to a
  * Seq Scan. Price the full vector pipeline using the existing join model.
@@ -552,7 +607,7 @@ runtime_filter_may_take(JoinType jointype)
  */
 static Path *
 batch_probe_scan(PlannerInfo *root, VexecPlanState *ps, Path *outer,
-				 Path *inner, List *clauses, double rows)
+				 Path *inner, List *clauses, double rows, bool heap_filter)
 {
 	RelOptInfo *rel = outer->parent;
 	OpExpr	   *op;
@@ -560,10 +615,12 @@ batch_probe_scan(PlannerInfo *root, VexecPlanState *ps, Path *outer,
 	const GpCoreApi *core;
 
 	if (!vexec_enable_join_filter || outer->pathtype != T_SeqScan ||
-		rel->reloptkind != RELOPT_BASEREL || rel->baserestrictinfo ||
-		outer->rows < Max(vexec_min_rows, 1000000) || !vexec_is_vector_path(inner) ||
-		inner->parent->reloptkind != RELOPT_BASEREL || !inner->parent->baserestrictinfo ||
-		inner->rows > outer->rows / 16 || rows > outer->rows / 16)
+		rel->reloptkind != RELOPT_BASEREL ||
+		(!heap_filter &&
+		 (rel->baserestrictinfo || outer->rows < Max(vexec_min_rows, 1000000) ||
+		  !vexec_is_vector_path(inner) || inner->parent->reloptkind != RELOPT_BASEREL ||
+		  !inner->parent->baserestrictinfo || inner->rows > outer->rows / 16 ||
+		  rows > outer->rows / 16)))
 		return NULL;
 	op = castNode(OpExpr, linitial_node(RestrictInfo, clauses)->clause);
 	if ((op->opfuncid != F_INT2EQ && op->opfuncid != F_INT4EQ && op->opfuncid != F_INT8EQ) ||
@@ -606,6 +663,7 @@ vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 	const char *refusal = NULL;
 	ListCell   *lc;
 	int			nkernel = 0;
+	bool		heap_filter;
 
 	if (ps->record)
 		alt = vexec_alt_record(ps, "VecHashJoin", vexec_relids_names(root, joinrel->relids),
@@ -692,6 +750,11 @@ vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 	}
 	vexec_cost_hashjoin(root, &rowpath->jpath.path, outer, inner, list_length(clauses),
 						nkernel, vexec_is_vector_path(outer), vexec_is_vector_path(inner), &cost);
+	heap_filter = ps->mode == VEXEC_MODE_AUTO && orig_jointype == JOIN_INNER &&
+		extra->inner_unique && list_length(extra->restrictlist) == 1 && nkernel == 1 &&
+		cost_heap_join_filter(root, outer, inner, clauses, rowpath->jpath.path.rows);
+	if (heap_filter && vexec_is_scan_path(outer))
+		credit_heap_join_filter(outer, &cost);
 	vexec_alt_costed(ps, alt, &cost,
 					 psprintf("%s join, outer %s, inner %s; %s, %d with kernels",
 							  join_type_name(jointype),
@@ -713,7 +776,7 @@ vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 				nkernel == 1)
 			{
 				Path *probe = batch_probe_scan(root, ps, outer, inner, clauses,
-											   rowpath->jpath.path.rows);
+											   rowpath->jpath.path.rows, heap_filter);
 
 				if (probe)
 				{
@@ -722,7 +785,9 @@ vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 					VexecCost batchcost;
 
 					vexec_cost_hashjoin(root, &batchrow->jpath.path, probe, inner,
-										1, 1, true, true, &batchcost);
+										1, 1, true, vexec_is_vector_path(inner), &batchcost);
+					if (heap_filter)
+						credit_heap_join_filter(probe, &batchcost);
 					vexec_alt_costed(ps, alt, &batchcost, "selective integer join over a retained batch scan");
 					add_path(joinrel, hashjoin_path(joinrel, jointype, extra->inner_unique,
 													extra->restrictlist, probe, inner, clauses,
