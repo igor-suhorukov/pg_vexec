@@ -43,8 +43,10 @@
 #include <math.h>
 #include <stdlib.h>
 
+#include "access/detoast.h"
 #include "access/htup_details.h"
 #include "catalog/dependency.h"
+#include "catalog/pg_language_d.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "commands/extension.h"
@@ -143,6 +145,119 @@ vpq_geo_intersects_literal(Oid funcid, VpqColumn *col, Datum literal)
 	get_srid = postgis_function("st_srid", 1, types);
 	return srid > 0 && OidIsValid(get_srid) &&
 		DatumGetInt32(OidFunctionCall1(get_srid, literal)) == srid;
+}
+
+static double
+wkb_ordinate(const char *p)
+{
+	uint64 bits;
+	double value;
+
+	memcpy(&bits, p, sizeof(bits));
+#ifdef WORDS_BIGENDIAN
+	bits = pg_bswap64(bits);
+#endif
+	memcpy(&value, &bits, sizeof(value));
+	return value;
+}
+
+/* Only XY points and closed, axis-aligned rectangles. These fit the
+ * small-geometry path in PostGIS's point distance implementation. */
+static bool
+small_distance_literal(Oid geomtype, Datum geom, double box[4])
+{
+	Oid types[] = {geomtype, TEXTOID};
+	Oid binary = postgis_function("st_asbinary", 2, types);
+	bytea *encoded;
+	const char *wkb;
+	int length;
+	double xy[5][2];
+	bool rectangle;
+	bool vertical = false;
+
+	if (!OidIsValid(binary) || toast_raw_datum_size(geom) > 1024)
+		return false;
+	encoded = DatumGetByteaPP(OidFunctionCall2(binary, geom, CStringGetTextDatum("NDR")));
+	wkb = VARDATA_ANY(encoded);
+	length = VARSIZE_ANY_EXHDR(encoded);
+	/* WKB byte order, type, ring count and point count, in little endian. */
+	rectangle = length == 93 && memcmp(wkb, "\001\003\000\000\000\001\000\000\000\005\000\000\000", 13) == 0;
+	if (!rectangle && (length != 21 || memcmp(wkb, "\001\001\000\000\000", 5) != 0))
+		return false;
+	wkb += rectangle ? 13 : 5;
+	for (int i = 0; i < (rectangle ? 5 : 1); i++)
+	{
+		xy[i][0] = wkb_ordinate(wkb + 16 * i);
+		xy[i][1] = wkb_ordinate(wkb + 16 * i + 8);
+		if (!(fabs(xy[i][0]) < FLT_MAX && fabs(xy[i][1]) < FLT_MAX))
+			return false;
+	}
+	box[0] = box[1] = xy[0][0];
+	box[2] = box[3] = xy[0][1];
+	if (!rectangle)
+		return true;
+	if (xy[4][0] != xy[0][0] || xy[4][1] != xy[0][1])
+		return false;
+	for (int i = 0; i < 4; i++)
+	{
+		bool same_x = xy[i][0] == xy[i + 1][0];
+		bool same_y = xy[i][1] == xy[i + 1][1];
+
+		if (same_x == same_y || (i > 0 && vertical == same_x))
+			return false;
+		vertical = same_x;
+		box[0] = Min(box[0], xy[i][0]);
+		box[1] = Max(box[1], xy[i][0]);
+		box[2] = Min(box[2], xy[i][1]);
+		box[3] = Max(box[3], xy[i][1]);
+	}
+	return box[1] - box[0] >= sqrt(DBL_MIN) && box[3] - box[2] >= sqrt(DBL_MIN);
+}
+
+bool
+vpq_geo_dwithin_box(Oid funcid, VpqColumn *col, Datum literal, double radius, double box[4])
+{
+	Oid types[] = {col->typid, col->typid, FLOAT8OID};
+	Oid get_srid;
+	int32 srid;
+	HeapTuple tuple;
+	Form_pg_proc proc;
+	bool native;
+	double scale;
+	double expand;
+
+	/* PostGIS typmods encode the geometry type above the Z and M flags. */
+	if (col->typmod < 0 || (col->typmod & 255) != (1 << 2) ||
+		!(radius >= 0 && radius < FLT_MAX) ||
+		funcid != postgis_function("st_dwithin", 3, types))
+		return false;
+	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	proc = (Form_pg_proc) GETSTRUCT(tuple);
+	native = proc->prolang == ClanguageId && proc->proisstrict &&
+		strcmp(TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tuple, Anum_pg_proc_prosrc)),
+			   "LWGEOM_dwithin") == 0;
+	ReleaseSysCache(tuple);
+	if (!native)
+		return false;
+	srid = typmod_srid(col->typmod);
+	get_srid = postgis_function("st_srid", 1, types);
+	if (srid <= 0 || !OidIsValid(get_srid) ||
+		DatumGetInt32(OidFunctionCall1(get_srid, literal)) != srid ||
+		!small_distance_literal(col->typid, literal, box))
+		return false;
+
+	/* Leave room for the native distance calculation's rounding, including
+	 * underflow when it squares the differences near zero. */
+	scale = Max(Max(fabs(box[0]), fabs(box[1])), Max(fabs(box[2]), fabs(box[3])));
+	expand = nextafter(radius + Max(Max(scale, radius) * 8 * DBL_EPSILON, sqrt(DBL_MIN)), INFINITY);
+	for (int i = 0; i < 4; i += 2)
+	{
+		box[i] = nextafter(box[i] - expand, -INFINITY);
+		box[i + 1] = nextafter(box[i + 1] + expand, INFINITY);
+	}
+	return true;
 }
 
 /* Whether a function is PostGIS's geometry_overlaps(geometry, geometry): the operator && */

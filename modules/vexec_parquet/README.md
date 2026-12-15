@@ -356,13 +356,19 @@ footer for them.  For `geometry`:
   scans in the same backend can use those extrema while the footer is cached.
 - `ST_Intersects(g, literal)` and `ST_Intersects(literal, g)` can skip
   disjoint row groups when the geometry column and literal have the same
-  positive SRID. A full vectorized read of a group's geometry column checks
+  positive SRID. A full forward read of a group's geometry column checks
   every WKB against its declared type and records that fact in the shared
   footer cache. Subsequent scans can prune that group while the entry is
   cached. Within a validated group, a required intersection filter can also
   use GeoParquet covering columns to skip disjoint row ranges. Missing or
   uncertain covering bounds keep the row. Surviving rows still run the
   original predicate, including holes and boundaries.
+- `ST_DWithin` can use the same validated groups for an XY `Point` column
+  and an XY point or axis-aligned rectangle literal with a matching positive
+  SRID. The reader expands the literal's bounds by the constant radius,
+  then PostGIS evaluates the exact distance on the remaining rows. The first
+  scan of an unvalidated group checks its WKB. Both native and vector scans
+  can record that validation.
 - `vexec_parquet.columns()` and `column_list()` declare such a column
   `geometry`, of GeoParquet's `geometry_types` and the SRID where they are
   known, wherever PostGIS is installed; `bytea` for spherical edges.

@@ -274,5 +274,32 @@ SELECT units_cut > 0 AS warm_cut FROM vexec_parquet.scan_stats();
 SELECT array_agg(id ORDER BY id) AS disjunction FROM typed_points
 WHERE id=0 OR ST_Intersects(g,ST_MakeEnvelope(1024,-1,1026,1,4326));
 DROP TABLE typed_points;
+-- A native full scan validates the point column for later distance pruning.
+SELECT :'data' || '/geo/distance.parquet' AS distance_file \gset
+CREATE TABLE distance_points(id bigint,g geometry(Point,4326)) USING vexec_parquet WITH (location=:'distance_file');
+SET vexec.mode=off;
+SELECT count(g) AS native_points FROM distance_points;
+SET vexec.mode=force;
+SELECT value AS distance_groups_pruned FROM vexec_test.otel_report(
+  'SELECT sum(id) FROM distance_points WHERE ST_DWithin(g,ST_SetSRID(ST_Point(0,0),4326),1)')
+WHERE key = 'vexec_parquet.units_pruned';
+SELECT array_agg(id ORDER BY id) AS point_hits FROM distance_points
+WHERE ST_DWithin(g,ST_SetSRID(ST_Point(0,0),4326),1);
+SELECT array_agg(id ORDER BY id) AS rectangle_hits FROM distance_points
+WHERE ST_DWithin(ST_MakeEnvelope(-0.5,-0.5,0.5,0.5,4326),g,0.5);
+SELECT array_agg(id ORDER BY id) AS union_hits FROM distance_points
+WHERE ST_DWithin(g,ST_SetSRID(ST_Point(0,0),4326),1) OR id = 5;
+ALTER TABLE distance_points ENABLE ROW LEVEL SECURITY;
+SELECT value AS security_groups_pruned FROM vexec_test.otel_report(
+  'SELECT sum(id) FROM distance_points WHERE ST_DWithin(g,ST_SetSRID(ST_Point(0,0),4326),1)')
+WHERE key = 'vexec_parquet.units_pruned';
+ALTER TABLE distance_points DISABLE ROW LEVEL SECURITY;
+CREATE TABLE bad_distance(g geometry(Point,4326)) USING vexec_parquet WITH (location=:'f_truncated');
+SELECT pg_temp.direct_error(q,'off') = pg_temp.direct_error(q,'force') AS same_error
+FROM (VALUES
+ ('SELECT sum(id) FROM distance_points WHERE ST_DWithin(g,ST_SetSRID(ST_Point(-10,-10),3857),1)'),
+ ('SELECT sum(id) FROM distance_points WHERE ST_DWithin(g,ST_SetSRID(ST_Point(-10,-10),4326),-1)'),
+ ('SELECT sum(ST_X(g)) FROM bad_distance WHERE ST_DWithin(g,ST_SetSRID(ST_Point(-10,-10),4326),1)')) AS tests(q);
+DROP TABLE distance_points,bad_distance;
 RESET max_parallel_workers_per_gather;
 RESET vexec.mode;

@@ -94,6 +94,7 @@ typedef struct VpqScanDescData
 	int64		row;			/* a parallel slot path's next row of its unit */
 	int			pos_unit;		/* a serial slot path's: its unit, -1 before the first, nunits past the last */
 	int64		pos_row;		/* and its row there, the last returned; POS_FROM_END to come back from the end */
+	bool		scanned_backward;
 	/* ANALYZE */
 	int64	   *unit_start;		/* each unit's first row among all */
 	int64		an_rpb;
@@ -276,6 +277,7 @@ vpq_scan_rescan(TableScanDesc scan, ScanKeyData *key, bool set_params, bool allo
 	s->row = 0;
 	s->pos_unit = -1;
 	s->pos_row = -1;
+	s->scanned_backward = false;
 	if (key && scan->rs_nkeys > 0)
 		memcpy(scan->rs_key, key, sizeof(ScanKeyData) * scan->rs_nkeys);
 	if (scan->rs_flags & SO_TYPE_SEQSCAN)
@@ -513,6 +515,31 @@ store_row(VpqScanDesc s, TupleTableSlot *slot, int64 r)
 		vpq_slot_set_xmin(slot, s->listing->files[u->file].xmin);
 }
 
+/* A forward slot scan has called the receive function for the full group
+ * when it reaches the end. Share that fact with later vector scans. */
+static void
+mark_geometry_group(VpqScanDesc s)
+{
+	UnitData *u = &s->u;
+	VpqUnitRef *ref;
+	VpqFileEntry *file;
+
+	if (!s->t->external || s->slot_t || u->unit < 0 || !vpq_footers_enabled())
+		return;
+	ref = &s->listing->units[u->unit];
+	file = &s->listing->files[ref->file];
+	if (file->mtime < 0)
+		return;
+	for (int i = 0; i < s->t->natts; i++)
+	{
+		VpqReadCol *col = &u->rcols[i];
+
+		if (u->chunk_index[i] >= 0 && col->mode == VPQ_RM_RECV &&
+			col->col->geo == VPQ_GEO_GEOMETRY && col->col->typmod >= 0)
+			vpq_geo_mark(file, ref->rg, col);
+	}
+}
+
 bool
 vpq_scan_getnextslot(TableScanDesc scan, ScanDirection direction, TupleTableSlot *slot)
 {
@@ -543,6 +570,7 @@ vpq_scan_getnextslot(TableScanDesc scan, ScanDirection direction, TupleTableSlot
 				int			unit;
 
 				CHECK_FOR_INTERRUPTS();
+				mark_geometry_group(s);
 				unit_release(u);
 				if (!vpq_scan_claim_unit(scan, &unit))
 				{
@@ -569,6 +597,7 @@ vpq_scan_getnextslot(TableScanDesc scan, ScanDirection direction, TupleTableSlot
 
 		if (ScanDirectionIsBackward(direction))
 		{
+			s->scanned_backward = true;
 			if (s->pos_unit >= nunits)
 			{
 				s->pos_unit = nunits - 1;
@@ -607,6 +636,8 @@ vpq_scan_getnextslot(TableScanDesc scan, ScanDirection direction, TupleTableSlot
 				s->pos_row = -1;
 			if (++s->pos_row >= u->rows)
 			{
+				if (!s->scanned_backward)
+					mark_geometry_group(s);
 				s->pos_unit++;
 				s->pos_row = -1;
 				CHECK_FOR_INTERRUPTS();

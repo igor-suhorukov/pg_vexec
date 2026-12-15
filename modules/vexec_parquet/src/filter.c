@@ -10,10 +10,11 @@
  * What prunes: a column against a constant by an operator of its type's
  * default btree family (<, <=, =, >=, >, cross-type ones of the family
  * among them), = ANY of an array constant, IS NULL, IS NOT NULL, a boolean
- * column itself, a PostGIS geometry column && a constant geometry (PQ18,
- * pg_vector_executor.md §3.39: by a unit's bounds, geo.c), and AND and OR
- * of them; vexec's keys (the spec's, set_keys()'s, set_join_keys()'s), each
- * a btree scan key.  Anything else prunes nothing.
+ * column itself, and selected constant PostGIS predicates (PQ18, by a
+ * unit's bounds, geo.c). Direct distance and intersection predicates
+ * require validated geometry groups. AND and OR combine these tests.
+ * Vexec's keys (the spec's, set_keys()'s, set_join_keys()'s) are btree scan
+ * keys. Anything else prunes nothing.
  *
  * Kept least and greatest values are compared by the btree family's own
  * comparison, under the operator's collation; a string's and a binary's
@@ -43,6 +44,7 @@
 #include "utils/memutils.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
+#include "utils/rls.h"
 #include "utils/syscache.h"
 #include "varatt.h"
 
@@ -51,7 +53,7 @@
 #define ATOM_ISNULL		100
 #define ATOM_NOTNULL	101
 #define ATOM_GEO_OVERLAPS	102	/* PQ18: a geometry column && a constant: box its bounds */
-#define ATOM_GEO_INTERSECTS	103
+#define ATOM_GEO_CHECKED	103	/* Only on a fully validated geometry group */
 
 typedef struct Atom
 {
@@ -223,13 +225,17 @@ geo_box_atom(VpqPruner *p, AttrNumber attnum, int strategy, Const *c)
 }
 
 static PNode *
-compile_intersects(VpqPruner *p, FuncExpr *fn)
+compile_spatial(VpqPruner *p, FuncExpr *fn)
 {
 	AttrNumber att;
 	Const *c;
 	VpqColumn *col;
+	int nargs = list_length(fn->args);
+	Const *radius;
+	double box[4];
+	Atom *a;
 
-	if (list_length(fn->args) != 2)
+	if (nargs != 2 && nargs != 3)
 		return NULL;
 	att = var_attnum(linitial(fn->args));
 	c = as_const(lsecond(fn->args));
@@ -241,10 +247,21 @@ compile_intersects(VpqPruner *p, FuncExpr *fn)
 	if (!att || att > p->t->natts || !c || c->constisnull)
 		return NULL;
 	col = &p->t->cols[att - 1];
-	if (col->geo != VPQ_GEO_GEOMETRY || col->typid != c->consttype ||
-		!vpq_geo_intersects_literal(fn->funcid, col, c->constvalue))
+	if (col->geo != VPQ_GEO_GEOMETRY || col->typid != c->consttype)
 		return NULL;
-	return geo_box_atom(p, att, ATOM_GEO_INTERSECTS, c);
+	if (nargs == 2)
+		return vpq_geo_intersects_literal(fn->funcid, col, c->constvalue) ?
+			geo_box_atom(p, att, ATOM_GEO_CHECKED, c) : NULL;
+	radius = as_const(lthird(fn->args));
+	if (!radius || radius->constisnull || radius->consttype != FLOAT8OID ||
+		check_enable_rls(p->t->relid, InvalidOid, true) != RLS_NONE ||
+		!vpq_geo_dwithin_box(fn->funcid, col, c->constvalue, DatumGetFloat8(radius->constvalue), box))
+		return NULL;
+	a = MemoryContextAllocZero(p->cxt, sizeof(Atom));
+	a->attnum = att;
+	a->strategy = ATOM_GEO_CHECKED;
+	memcpy(a->box, box, sizeof(box));
+	return atom_node(p, a);
 }
 
 static PNode *
@@ -363,7 +380,7 @@ compile(VpqPruner *p, Node *node)
 	if (IsA(node, OpExpr))
 		return compile_opexpr(p, (OpExpr *) node);
 	if (IsA(node, FuncExpr))
-		return compile_intersects(p, (FuncExpr *) node);
+		return compile_spatial(p, (FuncExpr *) node);
 	if (IsA(node, ScalarArrayOpExpr))
 		return compile_saop(p, (ScalarArrayOpExpr *) node);
 	if (IsA(node, NullTest))
@@ -702,11 +719,11 @@ atom_may_match(Atom *a, VpqStatFn stat, VpqBloomFn bloom, void *arg, int64 rows)
 		return s == NULL || s->nulls != 0;
 	if (a->strategy == ATOM_NOTNULL)
 		return s == NULL || s->nulls < 0 || s->nulls < rows;
-	if (a->strategy == ATOM_GEO_INTERSECTS && (!s || !s->geo_checked))
+	if (a->strategy == ATOM_GEO_CHECKED && (!s || !s->geo_checked))
 		return true;
 	if (a->isnull || (s && s->nulls >= rows))
 		return false;
-	if (a->strategy == ATOM_GEO_OVERLAPS || a->strategy == ATOM_GEO_INTERSECTS)
+	if (a->strategy == ATOM_GEO_OVERLAPS || a->strategy == ATOM_GEO_CHECKED)
 		return s == NULL || !s->has_box || vpq_geo_boxes_overlap(s->box, a->box);
 	for (int i = 0; i < a->nvalues; i++)
 	{
@@ -785,7 +802,7 @@ required_box(PNode *n, AttrNumber att, bool geo_checked)
 	if (n->kind == NODE_ATOM)
 		return n->atom->attnum == att && !n->atom->isnull &&
 			(n->atom->strategy == ATOM_GEO_OVERLAPS ||
-			 (geo_checked && n->atom->strategy == ATOM_GEO_INTERSECTS)) ? n->atom->box : NULL;
+			 (geo_checked && n->atom->strategy == ATOM_GEO_CHECKED)) ? n->atom->box : NULL;
 	foreach(lc, n->args)
 	{
 		const double *box = required_box(lfirst(lc), att, geo_checked);

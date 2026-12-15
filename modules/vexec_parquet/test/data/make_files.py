@@ -165,6 +165,11 @@ write_geo("cases.parquet", cases, meta=geo_meta(geometry_types=["Point", "LineSt
 write_geo("one_point.parquet", [wkb(2, [(1.0, 1.0)])], meta=geo_meta())
 write_geo("ewkb_3857.parquet", [wkb(2, [(1.0, 1.0), (2.0, 2.0)], srid=3857)], meta=geo_meta())
 write_geo("truncated.parquet", [line(1, 1.0, 2.0)[:20]], meta=geo_meta())
+# Nearby exact hits and a corner candidate inside the expanded box. The
+# second group is disjoint and can be skipped after validating the WKB.
+distance_points = [(0., 0.), (1., 0.), (1., 1.), None, (20., 20.), (21., 20.), (20., 21.), None]
+write_geo("distance.parquet", [None if point is None else wkb(1, [point]) for point in distance_points],
+          meta=geo_meta(geometry_types=["Point"], bbox=[0., 0., 21., 21.]), ext=b"{}", row_group_size=4)
 # other types' binary forms (COPY BINARY's): a point's two float8s and an int8, big-endian; an int8 of 10 bytes
 pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64()),
                          "p": pa.array([struct.pack(">dd", 1.5, -2.25), None], pa.binary()),

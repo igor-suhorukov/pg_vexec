@@ -138,8 +138,8 @@ These local measurements compare the same workloads with pg_vexec disabled
 | PostGIS 3.7.0, 137 core tests and 2 uninstall checks | 10.44 s | 9.56 s | **1.09×** |
 | MobilityDB 1.4.0, 190 regression tests | 306.76 s | 122.36 s | **2.51×** |
 | BerlinMOD/R, all 17 range queries on 154 trips | 2.698 s | 1.852 s | **1.46×** |
-| Apache Sedona SpatialBench, SF1, all 12 queries, heap | 37.879 s | 9.706 s | **3.90×** |
-| Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 59.428 s | 12.977 s | **4.58×** |
+| Apache Sedona SpatialBench, SF1, all 12 queries, heap | 37.277 s | 9.639 s | **3.87×** |
+| Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 58.738 s | 12.717 s | **4.62×** |
 | ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 218.00 s | 2.17 s | **100.55×** |
 | Star Schema Benchmark, SF1, all 13 queries, serial | 4.440 s | 1.968 s | **2.26×** |
 | Star Schema Benchmark, SF1, all 13 queries, two local workers available | 1.643 s | 1.239 s | **1.33×** |
@@ -158,9 +158,10 @@ PostGIS 3.7.0. Both modes inherited the same server configuration, with
 up to eight parallel workers total and eight per Gather. Indexed joins
 used shared heap tables. Totals sum per-query median client times. Each
 configuration ran one warmup and three timed executions per query, with
-two timed executions for Q10 and Q11. In `auto`, Q5 distributes point
-collection across workers and Q10 prepares spatial rechecks from the
-detoasted GiST key. Q11 shares the worker budget across its indexed
+two timed executions for Q10 and Q11. In `auto`, Q1 and Q3 prune
+validated GeoParquet groups before the exact distance filter. Q5
+distributes point collection across workers and Q10 prepares spatial
+rechecks from the detoasted GiST key. Q11 shares the worker budget across its indexed
 membership scans and sizes its on-demand probe buffers for one row.
 Q12 uses a cell-bounded nearest-neighbor search. All 48 query and
 configuration results matched the published SF1 answers after normalization.
@@ -170,24 +171,25 @@ configuration results matched the published SF1 answers after normalization.
 
 | Query | Heap off (ms) | Heap auto (ms) | GeoParquet off (ms) | GeoParquet auto (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Q1 | 128.111 | 128.962 | 293.955 | 296.105 |
-| Q2 | 96.717 | 97.546 | 258.400 | 256.718 |
-| Q3 | 161.286 | 158.356 | 341.320 | 336.104 |
-| Q4 | 190.659 | 204.991 | 364.107 | 209.798 |
-| Q5 | 3,585.120 | 1,012.002 | 3,720.701 | 1,137.414 |
-| Q6 | 147.044 | 156.453 | 405.672 | 402.930 |
-| Q7 | 198.897 | 199.436 | 392.579 | 351.406 |
-| Q8 | 51.270 | 37.883 | 95.496 | 69.987 |
-| Q9 | 29.764 | 31.598 | 47.322 | 48.369 |
-| Q10 | 5,764.627 | 2,384.332 | 9,042.149 | 2,389.003 |
-| Q11 | 27,040.174 | 5,093.108 | 43,899.056 | 7,235.416 |
-| Q12 | 484.932 | 201.027 | 566.931 | 243.883 |
-| **Total** | 37,878.600 | 9,705.694 | 59,427.688 | 12,977.132 |
+| Q1 | 131.497 | 129.704 | 300.360 | 34.840 |
+| Q2 | 96.394 | 94.686 | 258.761 | 257.990 |
+| Q3 | 157.973 | 157.448 | 342.229 | 27.087 |
+| Q4 | 195.552 | 190.980 | 352.827 | 205.463 |
+| Q5 | 3,548.779 | 1,033.594 | 3,736.591 | 1,105.234 |
+| Q6 | 143.169 | 145.895 | 387.120 | 408.199 |
+| Q7 | 195.232 | 197.425 | 384.735 | 344.387 |
+| Q8 | 48.122 | 40.910 | 77.190 | 66.872 |
+| Q9 | 30.541 | 31.448 | 47.761 | 45.623 |
+| Q10 | 5,736.067 | 2,386.136 | 8,734.256 | 2,381.976 |
+| Q11 | 26,520.497 | 5,042.589 | 43,576.595 | 7,605.409 |
+| Q12 | 473.605 | 188.356 | 539.211 | 233.954 |
+| **Total** | 37,277.428 | 9,639.171 | 58,737.636 | 12,717.034 |
 
 </details>
 
-The [latest measurement archive](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q11-single-row-batches-measurements.zip)
+The [latest measurement archive](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q1-q3-distance-pruning-measurements.zip)
 contains the plans, raw timings, and answer checks. The
+[Q1 and Q3 distance pruning study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q1-q3-distance-pruning.md),
 [Q5 partial collection study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q5-partial-collect.md),
 [Q10 runtime-key study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q10-detoasted-key.md),
 and [Q11 single-row batch study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q11-single-row-batches.md)
