@@ -462,6 +462,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 		if (ps->gate_open && !single_insert && !plain_select(parse) && !plain_aggregate(parse) &&
 			(vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE))
 		{
+			vexec_infer_temporal_index_qual(parse, glob);
 			vexec_defer_group_casts(parse);
 			vexec_pivot_groups(parse);
 			vexec_adjacent_ranks(parse);

@@ -114,6 +114,7 @@ OBJS = \
 	plan/orca.o \
 	plan/transfer.o \
 	plan/paths.o \
+	plan/temporal.o \
 	plan/reasons.o \
 	plan/sort.o \
 	plan/window.o \
