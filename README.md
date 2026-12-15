@@ -138,8 +138,8 @@ These local measurements compare the same workloads with pg_vexec disabled
 | PostGIS 3.7.0, 137 core tests and 2 uninstall checks | 10.44 s | 9.56 s | **1.09×** |
 | MobilityDB 1.4.0, 190 regression tests | 306.76 s | 122.36 s | **2.51×** |
 | BerlinMOD/R, all 17 range queries on 154 trips | 2.698 s | 1.852 s | **1.46×** |
-| Apache Sedona SpatialBench, SF1, all 12 queries, heap | 37.917 s | 38.375 s | 0.99× |
-| Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 57.645 s | 55.254 s | 1.04× |
+| Apache Sedona SpatialBench, SF1, all 12 queries, heap | 37.337 s | 36.118 s | 1.03× |
+| Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 56.742 s | 54.886 s | 1.03× |
 | ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 218.00 s | 2.17 s | **100.55×** |
 | Star Schema Benchmark, SF1, all 13 queries, serial | 4.440 s | 1.968 s | **2.26×** |
 | Star Schema Benchmark, SF1, all 13 queries, two local workers available | 1.643 s | 1.239 s | **1.33×** |
@@ -154,46 +154,45 @@ port with ORCA. For queries on a single PostgreSQL server with ordinary
 tables, see the [single-node TPC measurements](doc/benchmarks/2026-12-15-local-batches/README.md).
 
 Apache Sedona SpatialBench v0.1.0 SF1 ran on one PostgreSQL 19 server with
-PostGIS 3.7.0, pg_vexec `76d7656`, up to eight parallel workers and shared
-indexed heap inputs for joins. The totals sum per-query median client times
-after one warmup per query and configuration. Each median uses three warm
-observations, with two for Q10 and Q11. The suite uses indexed zone membership
-lookups for Q11 and cell-bounded nearest-neighbor search for Q12. All 12
-answers matched the published SF1 answers after normalization.
+PostGIS 3.7.0 and pg_vexec built from `0ffd67a`. Both modes inherited the
+same server configuration, with up to eight parallel workers total and eight
+per Gather.
+Indexed joins used shared heap tables. Totals sum per-query median client
+times. Each configuration ran one warmup and three timed executions per
+query, with two timed executions for Q10 and Q11. Q11 uses indexed zone
+membership lookups, and Q12 uses a cell-bounded nearest-neighbor search.
+All 48 query and configuration results matched the published SF1 answers
+after normalization.
 
 <details>
 <summary>Apache Sedona SpatialBench SF1 per-query timings</summary>
 
 | Query | Heap off (ms) | Heap auto (ms) | GeoParquet off (ms) | GeoParquet auto (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Q1 | 148.102 | 148.570 | 313.327 | 310.198 |
-| Q2 | 94.532 | 106.732 | 248.127 | 246.967 |
-| Q3 | 177.217 | 176.706 | 350.830 | 353.580 |
-| Q4 | 196.746 | 198.280 | 339.719 | 202.509 |
-| Q5 | 3,732.180 | 5,288.475 | 3,848.833 | 3,224.569 |
-| Q6 | 150.639 | 139.002 | 384.412 | 367.991 |
-| Q7 | 220.704 | 218.938 | 391.052 | 353.324 |
-| Q8 | 48.936 | 37.368 | 79.935 | 65.700 |
-| Q9 | 29.013 | 28.613 | 44.216 | 44.319 |
-| Q10 | 5,536.040 | 5,638.475 | 8,721.484 | 8,645.657 |
-| Q11 | 27,132.671 | 26,204.910 | 42,413.793 | 41,206.156 |
-| Q12 | 449.747 | 189.030 | 508.819 | 233.282 |
-| **Total** | 37,916.527 | 38,375.099 | 57,644.547 | 55,254.251 |
-| Q11 with explicit zone-driven lookups | 38,129.332 | 40,078.682 | 62,964.828 | 64,622.096 |
-| Total using explicit zone-driven Q11 | 48,913.188 | 52,248.871 | 78,195.582 | 78,670.192 |
+| Q1 | 121.685 | 127.676 | 293.601 | 294.606 |
+| Q2 | 95.880 | 93.321 | 253.427 | 252.500 |
+| Q3 | 156.193 | 157.509 | 335.359 | 326.003 |
+| Q4 | 187.911 | 175.540 | 342.424 | 196.699 |
+| Q5 | 3,446.157 | 3,458.913 | 3,606.976 | 3,062.943 |
+| Q6 | 139.509 | 151.433 | 375.700 | 384.843 |
+| Q7 | 191.186 | 190.928 | 368.198 | 339.503 |
+| Q8 | 48.429 | 37.106 | 77.997 | 69.371 |
+| Q9 | 28.350 | 29.240 | 45.172 | 44.699 |
+| Q10 | 5,512.455 | 5,662.880 | 8,868.978 | 8,543.139 |
+| Q11 | 26,961.751 | 25,849.140 | 41,658.436 | 41,143.130 |
+| Q12 | 447.966 | 184.681 | 515.687 | 228.404 |
+| **Total** | 37,337.472 | 36,118.368 | 56,741.955 | 54,885.840 |
 
 </details>
 
-For Q5 in `auto`, GeoParquet used a parallel sorted input to the aggregate,
-and heap used a vector hash aggregate that spilled to disk.
-
-The explicit zone-driven Q11 variant ran in all four configurations and
-returned the published count. Both forms used the trip GiST indexes. In the
-recorded plans the original Q11 ran one membership scan with eight workers,
-while the explicit variant ran both membership scans serially. Its suite
-total substitutes the measured median for Q11.
-[Raw timings, plans, and validation](doc/benchmarks/2026-12-15-spatialbench-off-auto/measurements.zip)
-· [Q5 and Q11 optimization experiments](doc/benchmarks/2026-12-15-spatialbench-planning/README.md)
+The [latest measurement archive](doc/benchmarks/2026-12-15-spatialbench-off-auto/measurements-current.zip)
+includes the actual plans, raw timings, and answer checks. The
+[earlier run on `76d7656`](doc/benchmarks/2026-12-15-spatialbench-off-auto/measurements.zip)
+includes the explicit zone-driven Q11 variant. The
+[earlier planner experiments](doc/benchmarks/2026-12-15-spatialbench-planning/README.md),
+[Q5 planner study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q5-merge-gather.md)
+and [Q11 worker study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q11-workers.md)
+report individual query measurements.
 
 The Star Schema Benchmark totals sum the median execution times per query
 over seven paired runs on one PostgreSQL 19 server with heap tables. All 13
