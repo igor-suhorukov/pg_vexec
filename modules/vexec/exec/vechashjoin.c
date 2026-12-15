@@ -117,6 +117,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
 #include "parser/parsetree.h"
 #include "port/atomics.h"
 #include "port/pg_bitutils.h"
@@ -4104,6 +4105,61 @@ shared_build(HjState *s)
 }
 
 /*
+ * A CTE scan can start a Gather when we look for the first probe row.
+ * Its workers keep their slots while the build reads a different CTE.
+ * Split the configured budget in proportion to their requests so the
+ * build can launch workers without changing either CTE's read order.
+ */
+static void
+reserve_cte_build_workers(HjState *s)
+{
+	PlanState *probe = s->side[0].ps;
+	PlanState *build = s->side[1].ps;
+	GatherState *probe_gather;
+	GatherState *build_gather;
+	Gather *outer;
+	Gather *inner;
+	Gather *limited;
+	int budget = Min(max_parallel_workers, max_worker_processes);
+	int workers;
+	const GpCoreApi *core;
+
+	/* The leader joins both sets of workers. Without it, splitting a
+	 * small budget can leave each scan with only one participant. */
+	if (s->jointype != JOIN_INNER || budget < 2 || !parallel_leader_participation ||
+		!probe->state->es_use_parallel_mode || IsParallelWorker() ||
+		!IsA(probe, CteScanState) || !IsA(build, CteScanState) ||
+		Min(probe->plan->plan_rows, build->plan->plan_rows) < vexec_min_rows)
+		return;
+	probe = ((CteScanState *) probe)->cteplanstate;
+	build = ((CteScanState *) build)->cteplanstate;
+	if (probe == build || !IsA(probe, GatherState) || !IsA(build, GatherState))
+		return;
+	probe_gather = (GatherState *) probe;
+	build_gather = (GatherState *) build;
+	outer = (Gather *) probe->plan;
+	inner = (Gather *) build->plan;
+	if (probe_gather->initialized || build_gather->initialized ||
+		probe_gather->pei || build_gather->pei ||
+		outer->single_copy || inner->single_copy ||
+		outer->num_workers < 2 || inner->num_workers < 1 ||
+		outer->num_workers + inner->num_workers <= budget)
+		return;
+	core = vexec_gp_core();
+	if (core && !core->is_single_node())
+		return;
+
+	workers = Max(1, (int64) budget * outer->num_workers /
+				  (outer->num_workers + inner->num_workers));
+	/* The executor state can be shared by CTE readers. Leave the cached
+	 * plan alone so another execution can use its own worker budget. */
+	limited = MemoryContextAlloc(probe->state->es_query_cxt, sizeof(Gather));
+	*limited = *outer;
+	limited->num_workers = workers;
+	probe->plan = &limited->plan;
+}
+
+/*
  * The table built, and whether the outer side is to be read.  A shared
  * table's participant reads no outer row first: none knows alone that the
  * outer side has none (nodeHashjoin.c's HJ_BUILD_HASHTABLE).
@@ -4126,6 +4182,7 @@ build_phase(HjState *s)
 			(s->fill_outer ||
 			 (outer->startup_cost < inner->total_cost && !s->outer_not_empty)))
 		{
+			reserve_cte_build_workers(s);
 			if (!prefetch_outer(s))
 			{
 				s->outer_not_empty = false;
