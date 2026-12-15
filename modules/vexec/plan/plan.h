@@ -215,7 +215,8 @@ extern void vexec_cost_sort(PlannerInfo *root, Path *rowpath, Path *input, bool 
 							VexecCost *cost);
 extern Cost vexec_cost_rowout(Path *path);
 extern void vexec_cost_plan_sort(Plan *sort, bool input_vector, VexecCost *cost);
-extern void vexec_cost_topn(VexecCost *cost, Path *input, int64 bound);
+extern void vexec_cost_topn(PlannerInfo *root, VexecCost *cost, Path *input,
+						   List *keys, int64 bound);
 extern void vexec_cost_bitmapscan(PlannerInfo *root, RelOptInfo *rel, Path *rowpath,
 								  const VexecSteps *quals, const VexecSteps *target,
 								  VexecCost *cost);

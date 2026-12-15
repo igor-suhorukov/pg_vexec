@@ -1149,7 +1149,8 @@ vexec_consider_sort(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output
 								   bound > 0 ? (double) bound : -1.0);
 		vexec_cost_sort(root, &rowpath->path, input, vexec_is_vector_path(input), &cost);
 		if (bound > 0 && vexec_agg_path_ranks(input))
-			vexec_cost_topn(&cost, input, bound);	/* C3 */
+			vexec_cost_topn(root, &cost, input,
+						   sort_key_exprs(root->sort_pathkeys, input->pathtarget), bound);	/* C3 */
 		take_saving(&cost, saving);
 	}
 	if (pinput != NULL)
@@ -1158,7 +1159,8 @@ vexec_consider_sort(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output
 								bound > 0 ? (double) bound : -1.0);
 		vexec_cost_sort(root, &prow->path, pinput, vexec_is_vector_path(pinput), &pcost);
 		if (bound > 0 && vexec_agg_path_ranks(pinput))
-			vexec_cost_topn(&pcost, pinput, bound);	/* C3 */
+			vexec_cost_topn(root, &pcost, pinput,
+						   sort_key_exprs(root->sort_pathkeys, pinput->pathtarget), bound);	/* C3 */
 		take_saving(&pcost, psaving);
 	}
 	if (linput != NULL)
@@ -1178,7 +1180,8 @@ vexec_consider_sort(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output
 		/* W7: over the device's grouping, its rank given back (C3, W2) */
 		drow = create_sort_path(root, output_rel, dinput, root->sort_pathkeys, (double) bound);
 		vexec_cost_sort(root, &drow->path, dinput, true, &dcost);
-		vexec_cost_topn(&dcost, dinput, bound);
+	vexec_cost_topn(root, &dcost, dinput,
+				   sort_key_exprs(root->sort_pathkeys, dinput->pathtarget), bound);
 	}
 	if (rinput != NULL)
 	{

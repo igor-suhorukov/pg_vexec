@@ -365,22 +365,37 @@ vexec_cost_sort(PlannerInfo *root, Path *rowpath, Path *input, bool input_vector
 
 /*
  * C3 (§3.19): a bounded VecSort over a VecAgg that finalizes, which keeps
- * the bound's best groups inside (vexec_agg_set_topn()): every group is
- * still ranked, and the others are neither handed up nor projected, nor
- * sorted.  So the sort's cost, PostgreSQL's over every group, gives back a
- * tuple's cost and the projection's for each group past the bound.  W2
- * (§3.26): a VecAgg the device takes ranks its answer there, by the sort's
+ * the bound's best groups inside (vexec_agg_set_topn()): every qualifying
+ * group is ranked, and only the winners are fully projected and handed up.
+ * So the sort's cost, PostgreSQL's over every group, gives back a
+ * tuple's cost and the cost of projecting non-key expressions for each
+ * group past the bound. The rank keys are evaluated before that decision.
+ * W2 (§3.26): a VecAgg the device takes ranks its answer there, by the sort's
  * keys where it orders them as PostgreSQL does -- a count, a sum, a key,
  * which ClickBench's groupings sort by: the groups past the bound cross no
  * bus, and none is compared on the CPU -- the bounded sort's comparisons,
  * which C3's heap makes for every group -- (agg.c's price, W3).
  */
 void
-vexec_cost_topn(VexecCost *cost, Path *input, int64 bound)
+vexec_cost_topn(PlannerInfo *root, VexecCost *cost, Path *input, List *keys,
+			   int64 bound)
 {
 	double		skipped = Max(input->rows - (double) bound, 0);
-	Cost		save = skipped * (cpu_tuple_cost + input->pathtarget->cost.per_tuple);
+	Cost		projection = 0;
+	Cost		save;
 
+	foreach_ptr(Node, expr, input->pathtarget->exprs)
+	{
+		QualCost	expr_cost;
+
+		if (keys == NIL)
+			break;
+		if (list_member(keys, expr))
+			continue;
+		cost_qual_eval_node(&expr_cost, expr, root);
+		projection += expr_cost.per_tuple;
+	}
+	save = skipped * (cpu_tuple_cost + projection);
 	if (vexec_agg_path_device(input))
 		save += skipped * (2.0 * cpu_operator_cost * log2(2.0 * Max((double) bound, 1.0)) +
 						   vexec_gpu_transfer_cost * Max(input->pathtarget->width, 8));

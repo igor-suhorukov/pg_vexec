@@ -3907,6 +3907,7 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 	AggScan		as;
 	const char *refusal = NULL;
 	double		numgroups;
+	double		input_groups;
 	int			nvec;
 	int			nkeys_kernel;
 	bool		answered = false;
@@ -3926,11 +3927,29 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 	if (alt == NULL && !add)
 		return;
 
-	/* the groups core estimated: its paths of the grouped relation carry them */
+	/* Preserve the estimated output rows for callers of the grouped path. */
 	if (output_rel->pathlist != NIL)
 		numgroups = ((Path *) linitial(output_rel->pathlist))->rows;
 	else
 		numgroups = Max(output_rel->rows, 1);
+
+	/* Use the pre-HAVING estimate when the cheapest native grouping
+	 * reads a Gather. With a serial alternative, charging this estimate
+	 * can favor a full external sort over a cheaper spilling VecAgg. */
+	input_groups = numgroups;
+	if (having && ps->mode != VEXEC_MODE_FORCE)
+	{
+		Path	   *native = get_cheapest_path_for_pathkeys(output_rel->pathlist,
+														NIL, NULL, TOTAL_COST, false);
+
+		if (native && IsA(native, AggPath))
+		{
+			AggPath    *agg = castNode(AggPath, native);
+
+			if (IsA(agg->subpath, GatherPath) || IsA(agg->subpath, GatherMergePath))
+				input_groups = agg->numGroups;
+		}
+	}
 
 	if (!vexec_enable_agg)
 		refusal = "vexec.enable_agg is off";
@@ -4019,12 +4038,12 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 	get_agg_clause_costs(root, AGGSPLIT_SIMPLE, &agg_costs);
 	rowpath = create_agg_path(root, output_rel, input, output_rel->reltarget, strategy,
 							  AGGSPLIT_SIMPLE, groupclause, having, &agg_costs,
-							  strategy == AGG_PLAIN ? 1 : numgroups);
+							  strategy == AGG_PLAIN ? 1 : input_groups);
 	nvec = count_vector_aggs(as.aggrefs, AGGSPLIT_SIMPLE, &names);
 	nkeys_kernel = count_kernel_keys(vgroupclause, vgroupexprs);
 	vexec_cost_agg(root, &rowpath->path, input, aggregate_batch_input(input),
 				   list_length(vgroupclause), nkeys_kernel, nvec,
-				   strategy == AGG_PLAIN ? 1 : numgroups, &cost);
+				   strategy == AGG_PLAIN ? 1 : input_groups, &cost);
 
 	/*
 	 * VC13: an aggregation the source's statistics answer reads its units'
