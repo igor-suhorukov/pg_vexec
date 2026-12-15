@@ -1726,3 +1726,43 @@ BEGIN
   END LOOP;
 END $$;
 ROLLBACK;
+-- An on-demand integer probe can skip rejected slots before forming
+-- batches. Compare complete results with duplicate keys, NULLs and
+-- qualifying and rejected pairs in the same build chain.
+BEGIN;
+SET LOCAL enable_nestloop=off;
+SET LOCAL enable_mergejoin=off;
+DO $$
+DECLARE q text := $query$
+  WITH p AS MATERIALIZED (
+    SELECT i, (NULLIF(i,50)-100)::int2 AS k,
+           (NULLIF(i%7,0)-3)::bigint AS z
+    FROM generate_series(1,600) i
+  ), b AS MATERIALIZED (
+    SELECT i, (NULLIF(CASE WHEN i>100 THEN i-100 ELSE i END,60)-100)::bigint AS k,
+           (NULLIF(i%7,0)-3)::int4 AS z
+    FROM generate_series(1,120) i
+  )
+  SELECT p.i AS probe, b.i AS build, p.z, b.z AS build_zone
+  FROM p JOIN b ON p.k=b.k AND p.z<>b.z
+$query$;
+  fmt text;
+  plan jsonb;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE 'CREATE TEMP TABLE probe_ref AS '||q;
+  SET LOCAL vexec.mode=force;
+  EXECUTE 'CREATE TEMP TABLE probe_got AS '||q;
+  IF EXISTS ((TABLE probe_ref EXCEPT ALL TABLE probe_got) UNION ALL
+             (TABLE probe_got EXCEPT ALL TABLE probe_ref)) THEN
+    RAISE EXCEPTION 'on-demand integer probe output differs';
+  END IF;
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) '||q INTO plan;
+    IF NOT jsonb_path_exists(plan,'$.**."Probe Rows Rejected Before Batching" ? (@ > 0)') THEN
+      RAISE EXCEPTION 'on-demand integer probe was not exercised in %', fmt;
+    END IF;
+  END LOOP;
+END $$;
+ROLLBACK;

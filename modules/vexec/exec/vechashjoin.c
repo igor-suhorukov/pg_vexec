@@ -413,6 +413,9 @@ typedef struct HjState
 	uint32	   *dense_rids;	/* high fanout: row IDs between consecutive head offsets */
 	uint32		range_at;	/* next row ID position for a partly consumed probe */
 	AttrNumber	unequal_col[2]; /* outer and inner residual columns, from 1 */
+	AttrNumber	direct_probe_key;
+	AttrNumber	direct_probe_qual[2];
+	uint64		direct_probe_rejected;
 	uint64	   *member_bits;	/* exact key-only build, one bit per integer */
 	int64		member_first;	/* signed word number of bit zero */
 	int			member_words;
@@ -1263,6 +1266,55 @@ side_one_from_slot(HjState *s, HjSide *side, TupleTableSlot *slot)
 }
 
 /*
+ * An inner join with plain integer slot columns can discard a row when
+ * its direct-address chain has no witness for the strict inequality.
+ * Surviving rows still pass through the regular join in chain order.
+ */
+static bool
+direct_probe_has_match(HjState *s, TupleTableSlot *slot)
+{
+	AttrNumber	outer_col = s->direct_probe_qual[0];
+	int			inner_col = s->direct_probe_qual[1] - 1;
+	bool		isnull;
+	Datum		key = slot_getattr(slot, s->direct_probe_key, &isnull);
+	uint64		index;
+	uint32		link;
+	Datum		value;
+	int64		outer;
+	int			rejected = 0;
+
+	if (isnull)
+		return false;
+	s->outer_not_empty = true;
+	index = (uint64) key_int(key, s->keys[0].typlen[0]) - (uint64) s->dense_min;
+	if (index >= s->dense_width || (link = s->heads[index]) == 0)
+		return false;
+	value = slot_getattr(slot, outer_col, &isnull);
+	outer = isnull ? 0 : key_int(value, TupleDescAttr(slot->tts_tupleDescriptor, outer_col - 1)->attlen);
+	while (link != 0)
+	{
+		uint32		rid = link - 1;
+		HjChunk    *chunk = s->chunks[rid >> HJ_CHUNK_SHIFT];
+		int			row = rid & (HJ_CHUNK_ROWS - 1);
+		VexecVec   *col = &chunk->batch->cols[inner_col];
+		bool		build_null;
+
+		if (!isnull)
+		{
+			Datum inner = vexec_vec_datum(chunk->batch, col, row, &build_null);
+
+			if (!build_null && outer != key_int(inner, col->type->typlen))
+				return true;
+		}
+		rejected++;
+		link = chunk->next[row];
+		CHECK_FOR_INTERRUPTS();
+	}
+	s->join_filtered += rejected;
+	return false;
+}
+
+/*
  * The side's next batch from its child: a vector child's batch as it is,
  * the rows it still resolves marked; a row child's rows, a batch of them
  * where they may be read ahead, else one.  False at the child's end.
@@ -1309,6 +1361,8 @@ side_next(HjState *s, HjSide *side)
 	{
 		VexecBatch *b = side->rowbatch;
 		int			max = side->read_ahead ? vexec_batch_rows : 1;
+		bool		direct = !side->inner && s->direct_probe_key &&
+			s->dense_width && !s->dense_rids;
 
 		vexec_batch_reset(b);
 		vexec_batch_begin_rows_limit(b, max);
@@ -1320,6 +1374,13 @@ side_next(HjState *s, HjSide *side)
 			{
 				side->done = true;
 				break;
+			}
+			if (direct && !direct_probe_has_match(s, slot))
+			{
+				s->outer_rows_one++;
+				s->direct_probe_rejected++;
+				CHECK_FOR_INTERRUPTS();
+				continue;
 			}
 			slot_getsomeattrs(slot, side->ncols);
 			vexec_batch_add_values(b, slot->tts_values, slot->tts_isnull);
@@ -5897,10 +5958,10 @@ reads_inner_column(Node *expr, int *nouter)
 	return expression_tree_walker(expr, reads_inner_column, nouter);
 }
 
-/* A strict integer inequality is decided by the extremes of the matching
- * build group. NULL residuals have no witness on either side. */
+/* Identify a strict built-in integer inequality between the two inputs.
+ * NULL residuals have no witness on either side. */
 static bool
-summarize_inequality(HjState *s)
+integer_inequality(HjState *s, AttrNumber *cols)
 {
 	OpExpr *op;
 	Var *a, *b;
@@ -5931,9 +5992,33 @@ summarize_inequality(HjState *s)
 		a->varattno > s->plan.nouter || b->varattno <= s->plan.nouter ||
 		b->varattno > s->nscan || !get_typbyval(b->vartype))
 		return false;
-	s->unequal_col[0] = a->varattno;
-	s->unequal_col[1] = b->varattno - s->plan.nouter;
+	cols[0] = a->varattno;
+	cols[1] = b->varattno - s->plan.nouter;
 	return true;
+}
+
+static void
+setup_direct_probe(HjState *s, List *okeys)
+{
+	Var		   *key;
+
+	if (s->jointype != JOIN_INNER || s->single_match ||
+		s->side[0].read_ahead || !s->simple || s->nkeys != 1 ||
+		s->keys[0].kind != HJ_KEY_INT || !IsA(linitial(okeys), Var) ||
+		!integer_inequality(s, s->direct_probe_qual))
+		return;
+	key = linitial_node(Var, okeys);
+	if (key->varno != INDEX_VAR || key->varattno <= 0 || key->varattno > s->plan.nouter)
+		return;
+	/* Discarding before conversion is valid for built-in integer columns. */
+	for (int i = 0; i < s->side[0].ncols; i++)
+	{
+		Oid type = TupleDescAttr(s->side[0].desc, i)->atttypid;
+
+		if (type != INT2OID && type != INT4OID && type != INT8OID)
+			return;
+	}
+	s->direct_probe_key = key->varattno;
 }
 
 static void
@@ -6143,7 +6228,8 @@ hj_begin(CustomScanState *css, EState *estate, int eflags)
 		s->nkeys == 1 && s->keys[0].kind == HJ_KEY_INT &&
 		!reads_inner_column((Node *) cscan->scan.plan.targetlist, &s->plan.nouter) &&
 		!reads_inner_column((Node *) cscan->scan.plan.qual, &s->plan.nouter) &&
-		(s->nl1 == 0 || summarize_inequality(s));
+		(s->nl1 == 0 || integer_inequality(s, s->unequal_col));
+	setup_direct_probe(s, okeys);
 }
 
 static void
@@ -6491,6 +6577,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyUInteger("Dictionary Join Probes", NULL, s->dict_probes, es);
 		if (s->nl1 > 0)
 			ExplainPropertyInteger("Rows Removed by Join Filter", NULL, s->join_filtered, es);
+		if (s->direct_probe_rejected)
+			ExplainPropertyUInteger("Probe Rows Rejected Before Batching", NULL, s->direct_probe_rejected, es);
 		ExplainPropertyInteger("Inner Rows", NULL, s->inner_rows, es);
 		if (s->unequal_col[1])
 			ExplainPropertyBool("Build Key Extrema", true, es);

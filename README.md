@@ -138,8 +138,8 @@ These local measurements compare the same workloads with pg_vexec disabled
 | PostGIS 3.7.0, 137 core tests and 2 uninstall checks | 10.44 s | 9.56 s | **1.09×** |
 | MobilityDB 1.4.0, 190 regression tests | 306.76 s | 122.36 s | **2.51×** |
 | BerlinMOD/R, all 17 range queries on 154 trips | 2.698 s | 1.852 s | **1.46×** |
-| Apache Sedona SpatialBench, SF1, all 12 queries, heap | 37.277 s | 9.639 s | **3.87×** |
-| Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 58.738 s | 12.717 s | **4.62×** |
+| Apache Sedona SpatialBench, SF1, all 12 queries, heap | 37.715 s | 9.573 s | **3.94×** |
+| Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 58.403 s | 11.170 s | **5.23×** |
 | ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 218.00 s | 2.17 s | **100.55×** |
 | Star Schema Benchmark, SF1, all 13 queries, serial | 4.440 s | 1.968 s | **2.26×** |
 | Star Schema Benchmark, SF1, all 13 queries, two local workers available | 1.643 s | 1.239 s | **1.33×** |
@@ -162,7 +162,7 @@ two timed executions for Q10 and Q11. In `auto`, Q1 and Q3 prune
 validated GeoParquet groups before the exact distance filter. Q5
 distributes point collection across workers and Q10 prepares spatial
 rechecks from the detoasted GiST key. Q11 shares the worker budget across its indexed
-membership scans and sizes its on-demand probe buffers for one row.
+membership scans and rejects unmatched integer probe rows before forming batches.
 Q12 uses a cell-bounded nearest-neighbor search. All 48 query and
 configuration results matched the published SF1 answers after normalization.
 
@@ -171,28 +171,29 @@ configuration results matched the published SF1 answers after normalization.
 
 | Query | Heap off (ms) | Heap auto (ms) | GeoParquet off (ms) | GeoParquet auto (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Q1 | 131.497 | 129.704 | 300.360 | 34.840 |
-| Q2 | 96.394 | 94.686 | 258.761 | 257.990 |
-| Q3 | 157.973 | 157.448 | 342.229 | 27.087 |
-| Q4 | 195.552 | 190.980 | 352.827 | 205.463 |
-| Q5 | 3,548.779 | 1,033.594 | 3,736.591 | 1,105.234 |
-| Q6 | 143.169 | 145.895 | 387.120 | 408.199 |
-| Q7 | 195.232 | 197.425 | 384.735 | 344.387 |
-| Q8 | 48.122 | 40.910 | 77.190 | 66.872 |
-| Q9 | 30.541 | 31.448 | 47.761 | 45.623 |
-| Q10 | 5,736.067 | 2,386.136 | 8,734.256 | 2,381.976 |
-| Q11 | 26,520.497 | 5,042.589 | 43,576.595 | 7,605.409 |
-| Q12 | 473.605 | 188.356 | 539.211 | 233.954 |
-| **Total** | 37,277.428 | 9,639.171 | 58,737.636 | 12,717.034 |
+| Q1 | 125.939 | 127.532 | 294.069 | 33.582 |
+| Q2 | 90.877 | 93.225 | 245.819 | 253.242 |
+| Q3 | 149.345 | 149.128 | 330.756 | 25.413 |
+| Q4 | 175.516 | 173.089 | 343.363 | 199.748 |
+| Q5 | 3,504.140 | 928.843 | 3,652.598 | 968.546 |
+| Q6 | 134.616 | 135.767 | 332.869 | 344.709 |
+| Q7 | 193.865 | 194.830 | 379.740 | 339.250 |
+| Q8 | 47.780 | 46.461 | 76.191 | 67.516 |
+| Q9 | 29.208 | 29.121 | 45.192 | 45.899 |
+| Q10 | 5,567.450 | 2,259.836 | 9,154.266 | 2,280.689 |
+| Q11 | 27,241.806 | 5,251.204 | 43,027.354 | 6,379.068 |
+| Q12 | 454.709 | 183.806 | 520.847 | 232.722 |
+| **Total** | 37,715.251 | 9,572.842 | 58,403.065 | 11,170.383 |
 
 </details>
 
-The [latest measurement archive](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q1-q3-distance-pruning-measurements.zip)
+The [latest measurement archive](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q11-direct-probe-measurements.zip)
 contains the plans, raw timings, and answer checks. The
 [Q1 and Q3 distance pruning study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q1-q3-distance-pruning.md),
 [Q5 partial collection study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q5-partial-collect.md),
 [Q10 runtime-key study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q10-detoasted-key.md),
-and [Q11 single-row batch study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q11-single-row-batches.md)
+[Q11 single-row batch study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q11-single-row-batches.md),
+and [Q11 direct probe study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q11-direct-probe.md)
 report the paired query measurements. The
 [earlier run on `0ffd67a`](doc/benchmarks/2026-12-15-spatialbench-off-auto/measurements-current.zip)
 and [planner experiments](doc/benchmarks/2026-12-15-spatialbench-planning/README.md)
