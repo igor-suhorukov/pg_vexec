@@ -8,6 +8,17 @@ The baseline was pg_vexec `f7d3dc1`. The serial result uses `3267216`. The local
 
 Timings are server execution times from `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)`. Builds alternated after a warmup pair for each query. The serial comparison used seven measured pairs per binary assignment on one core. The two-worker comparison and each isolated change used five pairs per assignment. Every comparison swapped the binaries between the cloned clusters. Answer checks compared unordered output rows with multiplicity so that order differences among ties did not affect the comparison.
 
+## pg_vexec off versus auto
+
+The README totals come from a follow-up on the same SF1 heap fixture using the final pg_vexec build at `98ba86b`. The two modes ran on the same server instance for each worker setting. Query runs alternated order after one warmup pair, and each query had seven measured pairs. The totals sum per-query server execution medians. All 13 answers matched in both modes.
+
+| Setup | pg_vexec off | pg_vexec auto | Speedup |
+| --- | ---: | ---: | ---: |
+| Serial | 4.440 s | 1.968 s | 2.26× |
+| Two local workers available | 1.643 s | 1.239 s | 1.33× |
+
+Every query was faster in `auto` in the serial run. With two workers available, Q3.1, Q4.1, and Q4.2 were slower in `auto`. Their `off` plans launched two workers and their `auto` plans ran serially. The archive stores the paired samples and captured plans under `ssb/off-auto/`.
+
 ## Changes
 
 | Commit | Isolated comparison | Example |

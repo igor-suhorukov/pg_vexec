@@ -139,12 +139,18 @@ These local measurements compare the same workloads with pg_vexec disabled
 | MobilityDB 1.4.0, 190 regression tests | 306.76 s | 122.36 s | **2.51×** |
 | BerlinMOD/R, all 17 range queries on 154 trips | 2.698 s | 1.852 s | **1.46×** |
 | ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 218.00 s | 2.17 s | **100.55×** |
+| Star Schema Benchmark, SF1, all 13 queries, serial | 4.440 s | 1.968 s | **2.26×** |
+| Star Schema Benchmark, SF1, all 13 queries, two local workers available | 1.643 s | 1.239 s | **1.33×** |
 
 The ClickBench baseline uses the same `vexec_parquet` table. The timing
 includes changes in parallel worker selection and the use of Parquet
 metadata. The TPC totals use the project's distributed Apache Cloudberry
 port with ORCA. For queries on a single PostgreSQL server with ordinary
 tables, see the [single-node TPC measurements](doc/benchmarks/2026-12-15-local-batches/README.md).
+
+The Star Schema Benchmark totals sum the median execution times per query
+over seven paired runs on one PostgreSQL 19 server with heap tables. All 13
+answers matched in both modes. [Single-node SSB measurements](doc/benchmarks/2026-12-15-single-node-ssb/README.md#pg_vexec-off-versus-auto)
 
 In `auto`, upstream expected-output checks reported differences in 31
 PostgreSQL, 3 PostGIS, and 1 MobilityDB test files. The regression rows

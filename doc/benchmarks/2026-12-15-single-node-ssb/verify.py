@@ -37,6 +37,27 @@ def ssb(archive, comparison, measured_pairs, expected):
     assert times.keys() == expected.keys()
     assert len(pairs) == 2 * measured_pairs * len(expected)
     assert all(len(arms) == 2 for arms in pairs.values())
+    print_ssb_summary(comparison, times)
+
+
+def ssb_modes(archive, workers, expected):
+    samples = defaultdict(dict)
+    rows = records(archive, f"ssb/off-auto/times-{workers}.csv")
+    for row in rows:
+        query = row["query"]
+        assert row["sha256"] == expected[query]
+        assert row["arm"] in ("pg", "pg:auto")
+        samples[query, row["arm"]][int(row["round"])] = float(row["execution_ms"])
+    assert len(rows) == len(samples) * 8 == 16 * len(expected)
+    assert all(set(rounds) == set(range(8)) for rounds in samples.values())
+    times = {
+        query: [[samples[query, arm][i] for i in range(1, 8)] for arm in ("pg", "pg:auto")]
+        for query in expected
+    }
+    print_ssb_summary(f"SSB off versus auto, max parallel workers per gather {workers}", times)
+
+
+def print_ssb_summary(comparison, times):
     total = [0, 0]
     print(comparison)
     for query, schedules in sorted(times.items()):
@@ -150,6 +171,8 @@ def main():
         baseline = records(archive, "ssb/baseline.csv")
         answers = {row["query"]: row["sha256"] for row in baseline if row["arm"] == "pg"}
         assert len(answers) == 13
+        for workers in (0, 2):
+            ssb_modes(archive, workers, answers)
         for name, pairs in (
             ("final-multi", 5),
             ("final-cost", 5),
