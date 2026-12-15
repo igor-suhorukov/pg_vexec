@@ -68,6 +68,7 @@
 #include "optimizer/extendplan.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
+#include "optimizer/planmain.h"
 #include "optimizer/planner.h"
 #include "optimizer/prep.h"
 #include "optimizer/restrictinfo.h"
@@ -396,6 +397,51 @@ plain_aggregate(Query *q)
 }
 
 static void
+partial_group_projections(Query *parse, PlannerGlobal *glob)
+{
+	const VexecKernelRegistry *registry;
+	const GpCoreApi *core;
+	ListCell *lc;
+
+	if (!vexec_enable_agg || !glob->parallelModeOK || max_parallel_workers == 0 ||
+		parse->commandType != CMD_SELECT || !parse->hasAggs || !parse->groupClause ||
+		parse->groupingSets || parse->hasRowSecurity || parse->hasWindowFuncs)
+		return;
+	registry = vexec_find_kernel_registry();
+	if (!registry || registry->npacks == 0)
+		return;
+	core = vexec_gp_core();
+	if (core && !core->is_single_node())
+		return;
+	foreach(lc, parse->targetList)
+	{
+		TargetEntry *target = lfirst_node(TargetEntry, lc);
+
+		if (!IsA(target->expr, FuncExpr))
+			continue;
+		for (int i = 0; i < registry->npacks; i++)
+		{
+			const VexecKernelPack *pack = registry->packs[i];
+			Oid original = InvalidOid;
+			Expr *projection;
+			PlannerInfo dependencies = {.glob = glob};
+
+			if (pack->minor < 20 || !VEXEC_KERNEL_PACK_HAS(pack, partial_group_projection) ||
+				!pack->partial_group_projection)
+				continue;
+			projection = pack->partial_group_projection(target->expr, &original);
+			if (projection)
+			{
+				record_plan_function_dependency(&dependencies, original);
+				glob->dependsOnRole = true;
+				target->expr = projection;
+				break;
+			}
+		}
+	}
+}
+
+static void
 vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 					int cursorOptions, double *tuple_fraction, ExplainState *es)
 {
@@ -462,6 +508,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 		if (ps->gate_open && !single_insert && !plain_select(parse) && !plain_aggregate(parse) &&
 			(vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE))
 		{
+			partial_group_projections(parse, glob);
 			vexec_infer_temporal_index_qual(parse, glob);
 			vexec_defer_group_casts(parse);
 			vexec_pivot_groups(parse);

@@ -70,6 +70,8 @@
 #include <math.h>
 #include "access/detoast.h"
 #include "access/htup_details.h"
+#include "catalog/pg_aggregate.h"
+#include "catalog/pg_language_d.h"
 #include "catalog/pg_type.h"
 #include "catalog/dependency.h"
 #include "catalog/pg_proc.h"
@@ -81,9 +83,11 @@
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "nodes/miscnodes.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/tuplestore.h"
 #include "utils/syscache.h"
@@ -670,6 +674,118 @@ extent_envelope(Oid type)
 	return fn;
 }
 
+static bool
+postgis_c_routine(Oid fn, Oid ext, const char *symbol)
+{
+	HeapTuple tuple;
+	Form_pg_proc proc;
+	bool matches;
+	bool isnull;
+	Datum library;
+
+	if (!OidIsValid(fn) || getExtensionOfObject(ProcedureRelationId, fn) != ext)
+		return false;
+	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	proc = (Form_pg_proc) GETSTRUCT(tuple);
+	library = SysCacheGetAttr(PROCOID, tuple, Anum_pg_proc_probin, &isnull);
+	matches = proc->prolang == ClanguageId && proc->prokind == PROKIND_FUNCTION &&
+		!isnull && strcmp(TextDatumGetCString(library), "$libdir/postgis-3") == 0 &&
+		strcmp(TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tuple, Anum_pg_proc_prosrc)),
+			   symbol) == 0;
+	ReleaseSysCache(tuple);
+	return matches;
+}
+
+/* PostGIS 3.7 builds a geometry array in its ST_Collect final function
+ * and calls the same collector as the geometry[] overload. Only substitute
+ * within a hull area, where the collect order is immaterial. A fixed 2-D
+ * point typmod rules out heterogeneous component types and SRIDs. */
+static Expr *
+partial_hull_projection(Expr *expr, Oid *original)
+{
+	FuncExpr *area = castNode(FuncExpr, expr);
+	FuncExpr *hull;
+	Aggref *collect;
+	Var *point;
+	Oid ext;
+	Oid geometry;
+	Oid array_type;
+	Oid collector;
+	HeapTuple tuple;
+	Form_pg_aggregate aggregate;
+	const char *version;
+	bool matches;
+	bool isnull;
+
+	if (area->funcresulttype != FLOAT8OID || list_length(area->args) != 1 ||
+		!IsA(linitial(area->args), FuncExpr))
+		return NULL;
+	hull = linitial_node(FuncExpr, area->args);
+	if (list_length(hull->args) != 1 || !IsA(linitial(hull->args), Aggref))
+		return NULL;
+	collect = linitial_node(Aggref, hull->args);
+	if (collect->agglevelsup || collect->aggkind != AGGKIND_NORMAL || collect->aggorder ||
+		collect->aggdistinct || collect->aggfilter || list_length(collect->args) != 1 ||
+		!IsA(linitial_node(TargetEntry, collect->args)->expr, Var))
+		return NULL;
+	point = castNode(Var, linitial_node(TargetEntry, collect->args)->expr);
+	geometry = point->vartype;
+	if (point->varlevelsup || point->varattno <= 0 || point->vartypmod < 0 ||
+		((point->vartypmod >> 2) & 0x3f) != GS_POINT || (point->vartypmod & 3) ||
+		(point->vartypmod >> 8) == 0 || hull->funcresulttype != geometry ||
+		collect->aggtype != geometry)
+		return NULL;
+	ext = get_extension_oid("postgis", true);
+	if (!OidIsValid(ext) || getExtensionOfObject(TypeRelationId, geometry) != ext ||
+		getExtensionOfObject(ProcedureRelationId, collect->aggfnoid) != ext ||
+		!postgis_c_routine(area->funcid, ext, "ST_Area") ||
+		!postgis_c_routine(hull->funcid, ext, "convexhull"))
+		return NULL;
+	tuple = SearchSysCache1(EXTENSIONOID, ObjectIdGetDatum(ext));
+	if (!HeapTupleIsValid(tuple))
+		return NULL;
+	version = TextDatumGetCString(SysCacheGetAttrNotNull(EXTENSIONOID, tuple,
+															  Anum_pg_extension_extversion));
+	matches = false;
+	for (const char *const *v = versions; *v; v++)
+		matches |= strcmp(version, *v) == 0;
+	ReleaseSysCache(tuple);
+	if (!matches)
+		return NULL;
+	tuple = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(collect->aggfnoid));
+	if (!HeapTupleIsValid(tuple))
+		return NULL;
+	aggregate = (Form_pg_aggregate) GETSTRUCT(tuple);
+	(void) SysCacheGetAttr(AGGFNOID, tuple, Anum_pg_aggregate_agginitval, &isnull);
+	matches = isnull && !OidIsValid(aggregate->aggcombinefn) &&
+		postgis_c_routine(aggregate->aggtransfn, ext, "pgis_geometry_accum_transfn") &&
+		postgis_c_routine(aggregate->aggfinalfn, ext, "pgis_geometry_collect_finalfn");
+	ReleaseSysCache(tuple);
+	if (!matches)
+		return NULL;
+	array_type = get_array_type(geometry);
+	collector = LookupFuncName(list_make2(makeString(get_namespace_name(get_extension_schema(ext))),
+											 makeString("st_collect")), 1, &array_type, true);
+	if (!postgis_c_routine(collector, ext, "LWGEOM_collect_garray") ||
+		get_func_rettype(collector) != geometry ||
+		object_aclcheck(ProcedureRelationId, collect->aggfnoid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK ||
+		object_aclcheck(ProcedureRelationId, collector, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK ||
+		object_aclcheck(ProcedureRelationId, F_ARRAY_AGG_ANYNONARRAY, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+		return NULL;
+
+	*original = collect->aggfnoid;
+	collect = copyObject(collect);
+	collect->aggfnoid = F_ARRAY_AGG_ANYNONARRAY;
+	collect->aggtype = array_type;
+	area = copyObject(area);
+	hull = linitial_node(FuncExpr, area->args);
+	hull->args = list_make1(makeFuncExpr(collector, geometry, list_make1(collect),
+										InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL));
+	return (Expr *) area;
+}
+
 static const VexecKernelPack pack = {
 	.size = sizeof(VexecKernelPack),
 	.minor = VEXEC_KERNELS_MINOR,
@@ -699,6 +815,7 @@ static const VexecKernelPack pack = {
 	.estimate_indexed_extent = estimate_indexed_extent,
 	.distance_join = &distance_join,
 	.can_prepare_index_recheck = can_prepare_index_recheck,
+	.partial_group_projection = partial_hull_projection,
 };
 
 /*

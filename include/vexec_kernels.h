@@ -125,7 +125,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			19
+#define VEXEC_KERNELS_MINOR			20
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -358,6 +358,10 @@ typedef struct VexecKernelPack
 	 * argument is the index's runtime key. Use prepare_join for that key. */
 	bool (*can_prepare_index_recheck) (const VexecKernelDecl *decl, int32 row_typmod,
 									  int32 key_typmod);
+	/* Minor 20. Replace a grouped projection with an equivalent expression
+	 * that admits partial aggregation. Return the original aggregate OID
+	 * for plan invalidation, or NULL to keep the expression. */
+	Expr *(*partial_group_projection) (Expr *expr, Oid *original);
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */
