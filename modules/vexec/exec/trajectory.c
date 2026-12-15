@@ -166,6 +166,17 @@ rescan_has_trajectory(Plan *plan)
 		case T_IndexScan:
 			return has_trajectory((Node *) plan->qual, NULL) ||
 				has_trajectory((Node *) plan->targetlist, NULL);
+		case T_CustomScan:
+		{
+			const CustomScanMethods *methods = ((CustomScan *) plan)->methods;
+
+			if (methods == vexec_sort_methods())
+				return rescan_has_trajectory(outerPlan(plan));
+			if (methods == vexec_scan_methods())
+				return has_trajectory((Node *) plan->qual, NULL) ||
+					has_trajectory((Node *) plan->targetlist, NULL);
+			return false;
+		}
 		default:
 			return false;
 	}
@@ -296,7 +307,8 @@ patch_trajectory(TrajectoryState *s, ExprState *state)
 
 		if (op != EEOP_FUNCEXPR_STRICT_2 && op != EEOP_FUNCEXPR_STRICT)
 			continue;
-		if (!trajectory_call(step->d.func.finfo->fn_expr))
+		if (step->d.func.fn_addr == cached_trajectory ||
+			!trajectory_call(step->d.func.finfo->fn_expr))
 			continue;
 		call = palloc(sizeof(*call));
 		call->owner = s;
@@ -309,6 +321,24 @@ patch_trajectory(TrajectoryState *s, ExprState *state)
 		step->d.func.fcinfo_data->flinfo = info;
 		step->d.func.fn_addr = cached_trajectory;
 	}
+}
+
+static void
+patch_vector_expr(TrajectoryState *s, VexecExpr *expr)
+{
+	if (!expr)
+		return;
+	if (expr->kind == VE_FALLBACK)
+		patch_trajectory(s, expr->state);
+	for (int i = 0; i < expr->nargs; i++)
+		patch_vector_expr(s, expr->args[i]);
+}
+
+static void
+patch_vector_top(TrajectoryState *s, VexecTop *top)
+{
+	patch_trajectory(s, top->state);
+	patch_vector_expr(s, top->eager);
 }
 
 static void
@@ -333,6 +363,25 @@ patch_rescan(TrajectoryState *s, PlanState *state)
 			if (state->ps_ProjInfo)
 				patch_trajectory(s, &state->ps_ProjInfo->pi_state);
 			break;
+		case T_CustomScanState:
+		{
+			const CustomScanMethods *methods = ((CustomScan *) state->plan)->methods;
+
+			if (methods == vexec_sort_methods())
+				patch_rescan(s, outerPlanState(state));
+			else if (methods == vexec_scan_methods())
+			{
+				VexecNode *scan = (VexecNode *) state;
+
+				if (state->ps_ProjInfo)
+					patch_trajectory(s, &state->ps_ProjInfo->pi_state);
+				for (int i = 0; i < scan->nquals; i++)
+					patch_vector_top(s, &scan->quals[i]);
+				for (int i = 0; i < scan->ntargets; i++)
+					patch_vector_top(s, &scan->targets[i]);
+			}
+			break;
+		}
 		default:
 			break;
 	}
