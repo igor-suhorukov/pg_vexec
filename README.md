@@ -141,6 +141,9 @@ These local measurements compare the same workloads with pg_vexec disabled
 | ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 218.00 s | 2.17 s | **100.55×** |
 | Star Schema Benchmark, SF1, all 13 queries, serial | 4.440 s | 1.968 s | **2.26×** |
 | Star Schema Benchmark, SF1, all 13 queries, two local workers available | 1.643 s | 1.239 s | **1.33×** |
+| H2O.ai Database-like Ops, 10 million input rows, all 24 cases, serial | 36.116 s | 24.212 s | **1.49×** |
+| H2O.ai `GROUP BY`, 14 of the 24 cases | 19.806 s | 7.876 s | **2.51×** |
+| H2O.ai `JOIN`, 10 of the 24 cases | 16.310 s | 16.336 s | 1.00× |
 
 The ClickBench baseline uses the same `vexec_parquet` table. The timing
 includes changes in parallel worker selection and the use of Parquet
@@ -151,6 +154,12 @@ tables, see the [single-node TPC measurements](doc/benchmarks/2026-12-15-local-b
 The Star Schema Benchmark totals sum the median execution times per query
 over seven paired runs on one PostgreSQL 19 server with heap tables. All 13
 answers matched in both modes. [Single-node SSB measurements](doc/benchmarks/2026-12-15-single-node-ssb/README.md#pg_vexec-off-versus-auto)
+
+H2O.ai ran on heap tables with pg_vexec `3261247`. The cases cover shuffled
+and key-sorted inputs at several key cardinalities. Totals sum the median
+server execution times from six paired runs per case. All 48 result checks
+matched, and all `auto` join plans used PostgreSQL's `Hash Join`.
+[H2O.ai per-query results and raw measurements](doc/benchmarks/2026-12-15-h2o-db-benchmark/off-auto.md)
 
 In `auto`, upstream expected-output checks reported differences in 31
 PostgreSQL, 3 PostGIS, and 1 MobilityDB test files. The regression rows
