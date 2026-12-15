@@ -1,5 +1,7 @@
 # Single-node SpatialBench and Jackpine
 
+The follow-up measures [cell-bounded Q12 and GiST street reverse geocoding](follow-up.md) on the same data.
+
 Use a GiST nearest-neighbor scan when the query needs only a few neighbors. On the official SpatialBench scale-factor-1 input, Q12's full distance sort took 4,783 ms for 1,000 sampled pickups. The indexed search took 31.6 ms and returned the same ordered top 100. The indexed full run took 222.5 s across six million pickups. All 100 trip IDs matched Apache's published answer and the largest absolute distance difference was 1.42 × 10⁻¹⁴. The equivalent Jackpine city lookup ran 200 searches in 3.38 ms, down from 100.6 ms. The PostgreSQL queries use the geometry distance operator `<->` to request index ordering and calculate `ST_Distance` for the selected rows. The indexed input must use matching SRIDs and planar distance. [SpatialBench SQL](knn-spatialbench.sql) · [Jackpine SQL](knn-jackpine.sql)
 
 Use a B-tree to select the ordered input before the spatial join. In Q4, PostgreSQL read 1,000 trips in tip order through the B-tree, then performed 1,000 lookups through the existing GiST on zones. Jackpine's longest-line query read one entry from a 2.55 MiB expression index. The measured B-tree builds took 3.17 s for the trip index and 135 ms for the road index. PostgreSQL maintains both indexes on writes. [SpatialBench SQL](top-n-spatialbench.sql) · [Jackpine SQL](top-n-jackpine.sql)
