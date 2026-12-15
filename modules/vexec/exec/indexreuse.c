@@ -35,9 +35,9 @@ typedef struct PreparedRecheck
 	Size		budget;
 	VexecDeclared binding;
 	FmgrInfo   *native;
+	ScanKey		key;
 	VexecPreparedPredicate test;
 	void	   *state;
-	bool		seen;
 	bool		attempted;
 	uint64		tests;
 } PreparedRecheck;
@@ -150,8 +150,8 @@ vexec_index_reuse_path(PlannerInfo *root, RelOptInfo *rel, IndexPath *index)
 	}
 	if (prepare)
 	{
-		/* Charge the first call in full, and retain most of the per-row
-		 * cost for preparing the key, exact evaluation, and fallback. */
+		/* Charge for preparing each key and retain most of the per-row
+		 * cost for exact evaluation and fallback. */
 		cost_qual_eval_node(&cost, (Node *) clause->rinfo->clause, root);
 		saving = cost.per_tuple * (index->path.rows - 1) * 0.25;
 	}
@@ -210,14 +210,14 @@ prepared_recheck(PG_FUNCTION_ARGS)
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		PG_RETURN_NULL();
 
-	if (!s->seen)
-		s->seen = true;
-	else if (!s->attempted)
+	if (!s->attempted)
 	{
 		MemoryContext old = MemoryContextSwitchTo(s->context);
 
+		/* ExecIndexEvalRuntimeKeys already detoasted the same polygon.
+		 * Preparation owns its copy and is cleared on every rescan. */
 		s->test = s->binding.pack->prepare_join(s->binding.decl, 1,
-											  PG_GETARG_DATUM(1), s->budget, &s->state);
+											  s->key->sk_argument, s->budget, &s->state);
 		MemoryContextSwitchTo(old);
 		s->attempted = true;
 		if (!s->test || MemoryContextMemAllocated(s->context, true) > s->budget)
@@ -301,6 +301,7 @@ index_reuse_begin(CustomScanState *css, EState *estate, int flags)
 														 "prepared index recheck", ALLOCSET_SMALL_SIZES);
 				recheck->budget = (Size) work_mem * 1024;
 				recheck->binding = binding;
+				recheck->key = runtime->scan_key;
 				recheck->native = step->d.func.finfo;
 				s->prepared = recheck;
 				replacement = prepared_recheck;
@@ -339,7 +340,7 @@ index_reuse_rescan(CustomScanState *css)
 	{
 		MemoryContextReset(s->context);
 		s->test = NULL;
-		s->seen = s->attempted = false;
+		s->attempted = false;
 	}
 	if (!outerPlanState(css)->chgParam)
 		ExecReScan(outerPlanState(css));

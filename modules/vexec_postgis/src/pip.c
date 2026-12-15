@@ -256,7 +256,8 @@ crossings(const EdgeRange *ranges, int id, const char *points, int stride, doubl
 	const EdgeRange *range = &ranges[id];
 	XY a;
 
-	if (y < range->ymin || y > range->ymax)
+	/* The horizontal ray runs rightwards. xmax is rounded outwards. */
+	if (y < range->ymin || y > range->ymax || x > range->xmax)
 		return true;
 	if (range->right)
 		return crossings(ranges, id + 1, points, stride, x, y, winding) &&
