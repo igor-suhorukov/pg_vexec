@@ -472,6 +472,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			vexec_share_fact_measures(parse);
 			vexec_count_membership(parse);
 			vexec_cascade_rollups(parse);
+			vexec_filter_shared_cte(parse);
 			vexec_route_aggregates(parse);
 			vexec_merge_counts(parse, true);
 			vexec_split_fact_join(parse);

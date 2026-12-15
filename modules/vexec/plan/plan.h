@@ -49,6 +49,7 @@ extern void vexec_share_dimensions(Query *q);
 extern void vexec_share_fact_measures(Query *q);
 extern void vexec_count_membership(Query *q);
 extern void vexec_cascade_rollups(Query *q);
+extern void vexec_filter_shared_cte(Query *q);
 extern bool vexec_missing_execute(Node *n, void *context);
 extern bool vexec_unsafe_merge_predicate(Node *n, void *context);
 extern void vexec_route_aggregates(Query *q);

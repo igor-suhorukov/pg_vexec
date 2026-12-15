@@ -95,6 +95,7 @@ OBJS = \
 	plan/rollup.o \
 	plan/buckets.o \
 	plan/countmerge.o \
+	plan/ctefilter.o \
 	plan/factjoin.o \
 	plan/correlated.o \
 	plan/agg.o \
