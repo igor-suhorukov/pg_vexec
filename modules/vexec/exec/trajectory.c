@@ -172,20 +172,51 @@ vexec_mobility_function(Oid fn, const char *name, const char *symbol)
 /* Each argument is fixed for a single evaluation of a join filter. The
  * temporal result is materialized by the native function in that context. */
 static bool
-join_dwithin_call(Node *node)
+join_temporal_predicate(Node *node)
 {
+	static const struct
+	{
+		const char *name;
+		const char *symbols[3];
+	} temporal_relations[] = {
+		{"tcontains", {"Tcontains_geo_tgeo", "Tcontains_tgeo_geo", "Tcontains_tgeo_tgeo"}},
+		{"tdisjoint", {"Tdisjoint_geo_tgeo", "Tdisjoint_tgeo_geo", "Tdisjoint_tgeo_tgeo"}},
+		{"tintersects", {"Tintersects_geo_tgeo", "Tintersects_tgeo_geo", "Tintersects_tgeo_tgeo"}}
+	};
 	FuncExpr   *func;
 	int			nargs;
 	ListCell   *lc;
+	char	   *name;
+	bool		matches = false;
 
 	if (!IsA(node, FuncExpr))
 		return false;
 	func = (FuncExpr *) node;
 	nargs = list_length(func->args);
 	if (func->funcid < FirstNormalObjectId || func->funcretset ||
-		(nargs != 3 && nargs != 4) || !IsA(linitial(func->args), Var) ||
+		nargs < 2 || nargs > 4 || !IsA(linitial(func->args), Var) ||
 		!IsA(lsecond(func->args), Var))
 		return false;
+	if (nargs == 2)
+	{
+		name = get_func_name(func->funcid);
+		if (!name)
+			return false;
+		for (int i = 0; i < lengthof(temporal_relations); i++)
+		{
+			if (strcmp(name, temporal_relations[i].name) != 0)
+				continue;
+			for (int j = 0; j < lengthof(temporal_relations[i].symbols); j++)
+				if (vexec_mobility_function(func->funcid, name, temporal_relations[i].symbols[j]))
+				{
+					matches = true;
+					break;
+				}
+			break;
+		}
+		pfree(name);
+		return matches;
+	}
 	foreach(lc, func->args)
 	{
 		Node	   *arg = lfirst(lc);
@@ -199,18 +230,18 @@ join_dwithin_call(Node *node)
 }
 
 static bool
-repeated_join_dwithin(Node *node, List **seen)
+repeated_join_temporal_predicate(Node *node, List **seen)
 {
 	if (!node)
 		return false;
-	if (join_dwithin_call(node))
+	if (join_temporal_predicate(node))
 	{
 		if (list_member(*seen, node))
 			return true;
 		*seen = lappend(*seen, node);
 		return false;
 	}
-	return expression_tree_walker(node, repeated_join_dwithin, seen);
+	return expression_tree_walker(node, repeated_join_temporal_predicate, seen);
 }
 
 /* Cache trajectory with its default FALSE argument, or the time bounds of
@@ -320,7 +351,7 @@ add_trajectory_cache(PlannerGlobal *glob, Plan *plan)
 	if (!(outerPlan(plan)->plan_rows >= 8 &&
 		  (has_cacheable_mobility_call(joinqual, &cache_temporal_input) ||
 		   rescan_has_trajectory(innerPlan(plan)))) &&
-		!(vexec_enable_shared_exprs && repeated_join_dwithin(joinqual, &seen)))
+		!(vexec_enable_shared_exprs && repeated_join_temporal_predicate(joinqual, &seen)))
 		return plan;
 
 	cache = makeNode(CustomScan);
@@ -586,7 +617,7 @@ patch_rescan(TrajectoryState *s, PlanState *state)
 }
 
 static Datum
-shared_join_dwithin(PG_FUNCTION_ARGS)
+shared_join_temporal_call(PG_FUNCTION_ARGS)
 {
 	MobilityJoinCall *call = fcinfo->flinfo->fn_extra;
 	MobilityJoinQual *qual = call->qual;
@@ -619,7 +650,7 @@ mobility_join_qual(ExprState *state, ExprContext *econtext, bool *isnull)
 }
 
 static void
-share_join_dwithin(TrajectoryState *s, NestLoopState *loop)
+share_join_temporal_calls(TrajectoryState *s, NestLoopState *loop)
 {
 	ExprState  *state = loop->js.joinqual;
 	MobilityJoinQual *qual = NULL;
@@ -631,9 +662,10 @@ share_join_dwithin(TrajectoryState *s, NestLoopState *loop)
 	for (int i = 0; i < state->steps_len; i++)
 	{
 		ExprEvalStep *step = &state->steps[i];
+		ExprEvalOp	 op = ExecEvalStepOp(state, step);
 
-		if (ExecEvalStepOp(state, step) == EEOP_FUNCEXPR_STRICT &&
-			join_dwithin_call(step->d.func.finfo->fn_expr))
+		if ((op == EEOP_FUNCEXPR_STRICT || op == EEOP_FUNCEXPR_STRICT_2) &&
+			join_temporal_predicate(step->d.func.finfo->fn_expr))
 			calls = lappend(calls, step);
 	}
 	foreach(lc, calls)
@@ -643,7 +675,7 @@ share_join_dwithin(TrajectoryState *s, NestLoopState *loop)
 		Node	   *expr = first->d.func.finfo->fn_expr;
 		ListCell   *other;
 
-		if (first->d.func.fn_addr == shared_join_dwithin)
+		if (first->d.func.fn_addr == shared_join_temporal_call)
 			continue;
 		for_each_cell(other, calls, lnext(calls, lc))
 		{
@@ -672,14 +704,14 @@ share_join_dwithin(TrajectoryState *s, NestLoopState *loop)
 				info = palloc(sizeof(*info));
 				*info = *call->native;
 				info->fn_extra = call;
-				info->fn_addr = shared_join_dwithin;
+				info->fn_addr = shared_join_temporal_call;
 				first->d.func.finfo = info;
 				first->d.func.fcinfo_data->flinfo = info;
-				first->d.func.fn_addr = shared_join_dwithin;
+				first->d.func.fn_addr = shared_join_temporal_call;
 			}
 			step->d.func.finfo = info;
 			step->d.func.fcinfo_data->flinfo = info;
-			step->d.func.fn_addr = shared_join_dwithin;
+			step->d.func.fn_addr = shared_join_temporal_call;
 		}
 	}
 	list_free(calls);
@@ -702,7 +734,7 @@ trajectory_begin(CustomScanState *css, EState *estate, int flags)
 	ctl.hcxt = s->storage;
 	s->values = hash_create("trajectory cache", 32, &ctl, HASH_BLOBS | HASH_ELEM | HASH_CONTEXT);
 	patch_mobility_expr(s, ((NestLoopState *) child)->js.joinqual, true);
-	share_join_dwithin(s, (NestLoopState *) child);
+	share_join_temporal_calls(s, (NestLoopState *) child);
 	patch_rescan(s, innerPlanState(child));
 }
 
