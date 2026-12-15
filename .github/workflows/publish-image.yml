@@ -38,6 +38,8 @@ jobs:
       arm64-parquet: ${{ steps.push.outputs.arm64-parquet }}
       amd64-full: ${{ steps.push.outputs.amd64-full }}
       arm64-full: ${{ steps.push.outputs.arm64-full }}
+      amd64-mobilitydb: ${{ steps.push.outputs.amd64-mobilitydb }}
+      arm64-mobilitydb: ${{ steps.push.outputs.arm64-mobilitydb }}
       amd64-ml: ${{ steps.push.outputs.amd64-ml }}
       arm64-ml: ${{ steps.push.outputs.arm64-ml }}
     steps:
@@ -70,6 +72,12 @@ jobs:
             --build-arg BASE_IMAGE=pg-vexec:ci-parquet \
             --tag pg-vexec:ci-full -
 
+      - name: Build the MobilityDB image on the local full image
+        run: |
+          docker build --platform "linux/$ARCH" \
+            --build-arg BASE_IMAGE=pg-vexec:ci-full \
+            --tag pg-vexec:ci-mobilitydb - < docker/simple/Dockerfile.mobilitydb
+
       - name: Build the ML image with PL/Python and scikit-learn
         run: |
           git archive "$GITHUB_SHA" | docker build --platform "linux/$ARCH" \
@@ -82,6 +90,7 @@ jobs:
           bash .github/scripts/test-image.sh pg-vexec:ci
           bash .github/scripts/test-image.sh pg-vexec:ci-parquet vexec_parquet
           bash .github/scripts/test-image.sh pg-vexec:ci-full vexec_parquet full
+          bash .github/scripts/test-image.sh pg-vexec:ci-mobilitydb vexec_parquet mobilitydb
           bash .github/scripts/test-image.sh pg-vexec:ci-ml vexec_parquet ml
           docker run --rm --network none --user postgres --entrypoint python3 \
             -v "$PWD:/src:ro" pg-vexec:ci-ml -B \
@@ -93,7 +102,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for suffix in '' '-parquet' '-full' '-ml'; do
+          for suffix in '' '-parquet' '-full' '-mobilitydb' '-ml'; do
             ref="ghcr.io/${GITHUB_REPOSITORY,,}:sha-$GITHUB_SHA$suffix-$ARCH"
             docker tag "pg-vexec:ci$suffix" "$ref"
             docker push "$ref"
@@ -106,7 +115,7 @@ jobs:
     needs: build
     strategy:
       matrix:
-        suffix: ['', '-parquet', '-full', '-ml']
+        suffix: ['', '-parquet', '-full', '-mobilitydb', '-ml']
     runs-on: ubuntu-24.04
     permissions:
       packages: write

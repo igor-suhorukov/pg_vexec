@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# PostgreSQL + pg_vexec + the full image integrations + MobilityDB.
+# docker build -t pg_vexec:19-mobilitydb - < docker/simple/Dockerfile.mobilitydb
+ARG BASE_IMAGE=pg_vexec:19-full
+FROM ${BASE_IMAGE} AS build
+ARG MOBILITYDB_TAG=v1.3.3
+ARG MOBILITYDB_COMMIT=8c8e047114e05baccdcfadf00e08d42b45347a7f
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential cmake git ca-certificates \
+        "postgresql-server-dev-$PG_MAJOR=$PG_VERSION" \
+        libgeos-dev libproj-dev libjson-c-dev libgsl-dev \
+ && git clone --quiet --depth 1 --branch "$MOBILITYDB_TAG" https://github.com/MobilityDB/MobilityDB.git /tmp/mobilitydb \
+ && test "$(git -C /tmp/mobilitydb rev-parse HEAD)" = "$MOBILITYDB_COMMIT" \
+ && cmake -S /tmp/mobilitydb -B /tmp/mobilitydb/build -DCMAKE_BUILD_TYPE=Release \
+        -DPOSTGRESQL_PG_CONFIG="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
+ && cmake --build /tmp/mobilitydb/build --parallel "$(nproc)" \
+ && DESTDIR=/out cmake --install /tmp/mobilitydb/build
+
+FROM ${BASE_IMAGE}
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libgsl28 \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/ /
+RUN test -f "$(pg_config --sharedir)/extension/mobilitydb.control" \
+ && linked_libraries="$(ldd "$(pg_config --pkglibdir)"/libMobilityDB-*.so)" \
+ && ! printf '%s\n' "$linked_libraries" | grep -Fq 'not found' \
+ && sed -Ei --follow-symlinks "/^shared_preload_libraries[[:space:]]*=/s/'/'postgis-3,/" \
+        "$(pg_config --sharedir)/postgresql.conf.sample" \
+ && printf '%s\n' 'CREATE EXTENSION IF NOT EXISTS postgis;' 'CREATE EXTENSION IF NOT EXISTS mobilitydb;' \
+        > /docker-entrypoint-initdb.d/20-mobilitydb.sql

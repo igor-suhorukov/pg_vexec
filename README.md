@@ -117,11 +117,12 @@ integrations. All tags support Linux on AMD64 and ARM64.
 | `19` | Run analytical queries on ordinary PostgreSQL tables. |
 | `19-parquet` | Also read or write Parquet data on local storage or Amazon S3. |
 | `19-full` | Parquet and CLI profiles with pgvector 1.0.0, PostGIS, pg_trgm, hstore and pgcrypto. |
+| `19-mobilitydb` | Everything in `19-full`, plus MobilityDB 1.3.3 for moving-object trajectories. |
 | `19-ml` | Parquet, PL/Python, NumPy, SciPy, scikit-learn and joblib for batch inference. |
 
 These tags follow the project's `main` branch. To keep a deployment on a
-specific release, use its Git tag and add `-parquet`, `-full`, or `-ml`
-for the corresponding image.
+specific release, use its Git tag and add `-parquet`, `-full`, `-mobilitydb`,
+or `-ml` for the corresponding image.
 
 ## Benchmark totals
 
@@ -243,10 +244,39 @@ SELECT avg(temperature_c) FROM readings;
 | Use batch execution for pgvector distance calculations | [Supported pgvector versions and functions](modules/vexec_pgvector/README.md) |
 | Use batch execution for PostGIS spatial queries | [Supported PostGIS versions and functions](modules/vexec_postgis/README.md) |
 
-The `19-full` image includes pgvector 1.0.0 and PostGIS. With the other
-image tags, install the extension files separately. To enable pgvector
-in a database, run `CREATE EXTENSION vector;`.
+The `19-full` and `19-mobilitydb` images include pgvector 1.0.0 and PostGIS.
+With the other image tags, install the extension files separately. To enable
+pgvector in a database, run `CREATE EXTENSION vector;`.
 [Upgrade instructions for existing databases](modules/vexec_pgvector/README.md#upgrading-to-pgvector-100)
+
+### Build and run the MobilityDB image
+
+From the repository root, build on the published full image.
+
+```sh
+docker build --build-arg BASE_IMAGE=ghcr.io/igor-suhorukov/pg_vexec:19-full \
+  -t pg_vexec:19-mobilitydb - < docker/simple/Dockerfile.mobilitydb
+
+docker run -d --name vexec-mobilitydb \
+  -e POSTGRES_PASSWORD='replace-with-your-password' \
+  -p 127.0.0.1:5434:5432 \
+  -v vexec-mobilitydb-data:/var/lib/postgresql \
+  pg_vexec:19-mobilitydb
+```
+
+The image preloads PostGIS alongside pg_vexec and enables PostGIS and MobilityDB
+in the database named by `POSTGRES_DB` when it initializes a new cluster. Once
+PostgreSQL accepts connections, verify the installation.
+
+```sh
+docker exec vexec-mobilitydb psql -U postgres -d postgres \
+  -c 'SELECT mobilitydb_full_version();'
+```
+
+For an existing PostgreSQL 19 volume, add `postgis-3` to your existing
+`shared_preload_libraries`, restart PostgreSQL, then run
+`CREATE EXTENSION IF NOT EXISTS postgis;` and
+`CREATE EXTENSION IF NOT EXISTS mobilitydb;` in each database that needs them.
 
 ## Run SQL from the shell
 
@@ -378,7 +408,7 @@ Clients that expect text can select `embedding::text` or set
 - Try the opt-in [ASOF join for indexed time-series lookups](doc/benchmarks/2026-12-14-asof/README.md#using-the-experimental-operator) and review its measurements and limitations.
 - See how the extension works with PostgreSQL and the Apache Cloudberry port in the [architecture overview](doc/vectorized-postgresql-extension.md).
 - Compare query timings across configurations in the [ClickBench and TPC-H measurements](doc/vectorized-postgresql-extension.md#measurements).
-- To build a Docker image yourself, use the [base image Dockerfile](docker/simple/Dockerfile.base), [Parquet image Dockerfile](docker/simple/Dockerfile.execparquet), [full image Dockerfile](docker/simple/Dockerfile.full), or [ML image Dockerfile](docker/simple/Dockerfile.ml).
+- To build a Docker image yourself, use the [base image Dockerfile](docker/simple/Dockerfile.base), [Parquet image Dockerfile](docker/simple/Dockerfile.execparquet), [full image Dockerfile](docker/simple/Dockerfile.full), [MobilityDB image Dockerfile](docker/simple/Dockerfile.mobilitydb), or [ML image Dockerfile](docker/simple/Dockerfile.ml).
 
 ## License
 

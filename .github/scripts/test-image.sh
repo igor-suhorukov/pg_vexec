@@ -6,6 +6,9 @@ image=$1
 extra_extension=${2:-}
 profile=${3:-}
 expected_preload=vexec,vexec_pgvector,vexec_postgis,vexec_flight${extra_extension:+,$extra_extension}
+if [[ "$profile" == mobilitydb ]]; then
+  expected_preload=postgis-3,$expected_preload
+fi
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
 container=$(docker run -d --network none -e POSTGRES_HOST_AUTH_METHOD=trust "$image" -c vexec.mode=auto)
 trap 'docker rm -fv "$container" >/dev/null' EXIT
@@ -40,6 +43,10 @@ if [[ "$profile" == full ]]; then
   integrations=$(docker exec --user postgres "$container" pgvexec -no-init --profile full -csv --list-extensions)
   grep -Fxq 'vector,1.0.0,1.0.0,t,compatible pack loaded' <<< "$integrations"
   grep -q '^postgis,3.7.0,3.7.0,t,compatible pack loaded$' <<< "$integrations"
+fi
+if [[ "$profile" == mobilitydb ]]; then
+  instants=$("${psql[@]}" -Atc "SELECT numInstants(tgeompoint '[Point(0 0)@2026-01-01 00:00:00+00, Point(1 1)@2026-01-01 00:01:00+00]')")
+  test "$instants" = 2
 fi
 "${psql[@]}" -c 'CREATE EXTENSION vexec' -c 'SELECT count(*) FROM vexec.kernels()'
 if [[ "$extra_extension" == vexec_parquet ]]; then
