@@ -3448,17 +3448,34 @@ static bool
 array_batch_groups(VexecAggState *s, int nlist, uint64 *taken)
 {
 	VexecBatch *in = s->node.in;
+	const int32 *int4_values = NULL;
+	int64		hits = 0;
 
 	for (int k = 0; k < s->nkeys; k++)
 		if (run_key_kind(&s->keys[k], &in->cols[s->keys[k].col]) != RUN_KEY_INT)
 			return false;
+	if (s->nkeys == 1 && s->keys[0].typlen == sizeof(int32))
+	{
+		const VexecVec *key = &in->cols[s->keys[0].col];
+
+		if (key->validity == NULL)
+			int4_values = key->values;
+	}
 
 	for (int j = 0; j < nlist; j++)
 	{
 		int			row = s->rows[j];
 		char	   *g = NULL;
 
-		if (s->array_mode && !s->frozen)
+		if (s->array_mode && !s->frozen && int4_values != NULL)
+		{
+			/* The single dimension has one leading slot for NULL. */
+			uint64		offset = (int64) int4_values[row] - s->alo[0];
+
+			if (offset < (uint64) (s->nslots - 1))
+				g = s->slots[offset + 1];
+		}
+		else if (s->array_mode && !s->frozen)
 		{
 			int64		slot = 0;
 
@@ -3479,7 +3496,7 @@ array_batch_groups(VexecAggState *s, int nlist, uint64 *taken)
 				g = s->slots[slot];
 		}
 		if (g)
-			s->array_hits++;
+			hits++;
 		else
 		{
 			batch_keys(s, &row, 1);
@@ -3494,6 +3511,7 @@ array_batch_groups(VexecAggState *s, int nlist, uint64 *taken)
 		s->groups[row] = g;
 		vexec_bit_set(taken, row);
 	}
+	s->array_hits += hits;
 	s->vector_key_batches++;
 	CHECK_FOR_INTERRUPTS();
 	return true;

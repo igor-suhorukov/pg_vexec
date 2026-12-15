@@ -2,6 +2,8 @@
 
 On 10 million rows, automatic batch execution sped up all 14 GROUP BY cases. The highest gain was **3.87×** for three sums over roughly one million integer groups on shuffled data. All ten JOIN cases kept PostgreSQL's hash join in `auto`. Forcing a vector hash join took longer on both input orders at all three right-hand cardinalities.
 
+The [follow-up study](optimizations.md) measures three executor improvements and records the PostgreSQL, PostGIS, and ClickBench regression checks.
+
 ## Workload
 
 The data came from DuckDB Labs' H2O.ai generators at revision `8bcbaa3bd952a14a236b2fe42dc3c3aea486c6fd`, using R 4.4.3 and data.table 1.17.0. The run covered the five basic GROUP BY queries and all five JOIN queries at the smallest published scale. The group input and the left side of every join had 10 million rows. The right sides had 10, 10,000 or 10 million rows. Every fixture used 0% NULL inputs. G1–G5 used the default grouping factor `K=100`. G5 also ran with `K=10` and `K=2` to vary cardinality with the same SQL, key type and row count. [H2O.ai benchmark](https://h2oai.github.io/db-benchmark/), [DuckDB Labs benchmark](https://duckdblabs.github.io/db-benchmark/), [Pinned source](https://github.com/duckdblabs/db-benchmark/tree/8bcbaa3bd952a14a236b2fe42dc3c3aea486c6fd)
