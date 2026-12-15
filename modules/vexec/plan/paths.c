@@ -11,7 +11,7 @@
  *	set_rel_pathlist_hook	VecScan, for a table's sequential scan; VecIngest,
  *							for vexec.ingest_stream()'s function scan
  *							(ingest.c)
- *	join_path_setup_hook	Prefer hashable joins over repeated CTE scans
+ *	join_path_setup_hook	Discourage repeated scans at hashable joins
  *	set_join_pathlist_hook	VecHashJoin, for a hash-joinable join (join.c)
  *	create_upper_paths_hook	VecAgg (GROUP_AGG, agg.c), VecSort (ORDERED,
  *							sort.c), VecInsert (FINAL, insert.c)
@@ -1669,6 +1669,19 @@ same_cte_hash_key(PlannerInfo *root, RestrictInfo *rinfo)
 }
 
 /*
+ * A costly join or subquery estimated to return only a few rows can make
+ * scanning the other side look inexpensive. Prefer an in-memory build on
+ * these joins so repeated scans do not amplify a cardinality error.
+ */
+static bool
+repeated_join_scan(RelOptInfo *smallrel, Path *small, Path *large)
+{
+	return (IS_JOIN_REL(smallrel) || IsA(small, SubqueryScanPath)) &&
+		small->rows <= 32 && small->total_cost >= 32768 && large->rows >= 512 &&
+		large->rows * (large->pathtarget->width + 64.0) <= get_hash_memory_limit() / 4.0;
+}
+
+/*
  * Apply the preference to either join orientation and to joins of CTE
  * references that are already part of larger join inputs. The core
  * planner can still choose a merge join or fall back to a nested loop.
@@ -1679,6 +1692,9 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 {
 	VexecPlanState *ps;
 	const GpCoreApi *core;
+	Path *outer = outerrel->cheapest_total_path;
+	Path *inner = innerrel->cheapest_total_path;
+	bool repeated;
 	ListCell *lc;
 
 	if (prev_join_path_setup)
@@ -1687,7 +1703,8 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 		(!root->parse->hasAggs && root->parse->sortClause == NIL) ||
 		(extra->pgs_mask & (PGS_NESTLOOP_ANY | PGS_HASHJOIN)) !=
 		(PGS_NESTLOOP_ANY | PGS_HASHJOIN) ||
-		!root->parse->cteList || IS_GROUPED_REL(joinrel))
+		!outer || !inner || IS_GROUPED_REL(joinrel) ||
+		PATH_REQ_OUTER(outer) || PATH_REQ_OUTER(inner))
 		return;
 	ps = vexec_plan_state(root);
 	if (!ps || (ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE))
@@ -1695,6 +1712,28 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 	core = vexec_gp_core();
 	if (core && !core->is_single_node())
 		return;
+	repeated = (!root->parse->hasAggs || root->parse->groupClause != NIL) &&
+		(repeated_join_scan(outerrel, outer, inner) ||
+		 repeated_join_scan(innerrel, inner, outer));
+	if (!repeated && !root->parse->cteList)
+		return;
+
+	/* An indexed or otherwise parameterized probe can avoid the rescan. */
+	if (repeated)
+	{
+		foreach(lc, innerrel->pathlist)
+		{
+			Path *path = lfirst(lc);
+
+			if (PATH_REQ_OUTER(path) &&
+				bms_is_subset(PATH_REQ_OUTER(path), outerrel->relids))
+			{
+				repeated = false;
+				break;
+			}
+		}
+	}
+
 	foreach(lc, extra->restrictlist)
 	{
 		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
@@ -1702,7 +1741,7 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 		if (rinfo->can_join && OidIsValid(rinfo->hashjoinoperator) &&
 			rinfo->hashjoinoperator < FirstNormalObjectId &&
 			clause_sides_match_join(rinfo, outerrel->relids, innerrel->relids) &&
-			same_cte_hash_key(root, rinfo))
+			(repeated || (root->parse->cteList && same_cte_hash_key(root, rinfo))))
 		{
 			extra->pgs_mask &= ~PGS_NESTLOOP_ANY;
 			return;
