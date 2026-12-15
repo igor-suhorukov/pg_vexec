@@ -376,93 +376,49 @@ vexec_numeric_parts(Datum num, VexecNumericParts *parts)
 Datum
 vexec_scaled_to_numeric(VexecBatch *batch, int128 value, int scale)
 {
-	char		dec[48];		/* decimal digits, most significant first */
-	int			ndec = 0;
-	int16		digits[32];
-	int			ndigits = 0;
+	/* At most 39 digits in the magnitude, with up to three padding zeros. */
+	int16		digits[11];
+	int			first = lengthof(digits);
+	int			last = lengthof(digits);
+	int			ndigits;
 	int			weight;
 	int			sign = value < 0 ? N_NEG : N_POS;
 	uint128		u = value < 0 ? (uint128) (-(value + 1)) + 1 : (uint128) value;
-	int			intdigits;
-	int			first;
-	int			total;
+	int			fraction_groups;
+	int			pad;
 	int			len;
 	char	   *p;
-	int			i;
 
-	/*
-	 * The digits below are laid out in a fixed buffer sized for 38 digits
-	 * at a scale of 38 at most, the scaled layout's bounds (types.c).
-	 */
 	if (scale < 0 || scale > 38)
 		elog(ERROR, "a scaled numeric's scale must be between 0 and 38, not %d", scale);
 
-	/* the decimal digits of |value| */
-	{
-		char		rev[48];
-		int			n = 0;
-
-		do
-		{
-			rev[n++] = (char) (u % 10);
-			u /= 10;
-		} while (u != 0);
-		for (i = 0; i < n; i++)
-			dec[i] = rev[n - 1 - i];
-		ndec = n;
-	}
-
 	/*
-	 * Group them into base-NBASE digits aligned on the decimal point, which
-	 * is `scale` digits from the right: the integer part's groups to its
-	 * left, the fraction's to its right, the last group padded with zeros.
+	 * Align the least significant group with the decimal point by padding
+	 * that group alone. Scaling the entire magnitude could overflow.
 	 */
-	intdigits = ndec - scale;	/* may be <= 0 */
+	fraction_groups = (scale + DEC_DIGITS - 1) / DEC_DIGITS;
+	pad = fraction_groups * DEC_DIGITS - scale;
+	if (u != 0 && pad != 0)
 	{
-		int			lead = intdigits > 0 ? (DEC_DIGITS - intdigits % DEC_DIGITS) % DEC_DIGITS : 0;
-		int			fracpad;
-		int			start;		/* the position of dec[0] within the
-								 * grouped string */
-		int			pos;
-		char		grouped[96];	/* lead 3 + leading zeros 38 + 39 digits +
-									 * pad 3 */
+		uint32		divisor = (uint32) pow10_128[DEC_DIGITS - pad];
 
-		/*
-		 * Lay the digits out as [lead zeros][integer digits][fraction
-		 * digits][pad zeros], with the fraction's own leading zeros when the
-		 * value is below 1.
-		 */
-		memset(grouped, 0, sizeof(grouped));
-		pos = lead;
-		if (intdigits <= 0)
-			pos += -intdigits;	/* the fraction's leading zeros */
-		start = pos;
-		memcpy(grouped + start, dec, ndec);
-		total = start + ndec;
-		fracpad = (DEC_DIGITS - (Max(scale, 0) % DEC_DIGITS)) % DEC_DIGITS;
-		total += (scale > 0 || intdigits <= 0) ? fracpad : 0;
-		total = TYPEALIGN(DEC_DIGITS, total);
-		if (total > (int) sizeof(grouped))
-			elog(ERROR, "scaled numeric of %d digits is too long", ndec);
-
-		ndigits = total / DEC_DIGITS;
-		for (i = 0; i < ndigits; i++)
-			digits[i] = (int16) (grouped[i * 4] * 1000 + grouped[i * 4 + 1] * 100 +
-								 grouped[i * 4 + 2] * 10 + grouped[i * 4 + 3]);
-		/* the integer part's groups have weights ndigits_int - 1 .. 0 */
-		weight = (intdigits > 0 ? (lead + intdigits) / DEC_DIGITS : 0) - 1;
+		digits[--first] = (int16) ((u % divisor) * (uint32) pow10_128[pad]);
+		u /= divisor;
 	}
-
-	/* strip leading and trailing zero digits; zero has none */
-	first = 0;
-	while (first < ndigits && digits[first] == 0)
+	while (u != 0 && first > 0)
 	{
-		first++;
-		weight--;
+		digits[--first] = (int16) (u % NBASE);
+		u /= NBASE;
 	}
-	while (ndigits > first && digits[ndigits - 1] == 0)
-		ndigits--;
-	ndigits -= first;
+	if (unlikely(u != 0))
+		elog(ERROR, "scaled numeric exceeds the digit buffer");
+
+	weight = last - first - fraction_groups - 1;
+	while (last > first && digits[last - 1] == 0)
+		last--;
+	if (unlikely(first < 0 || last < first))
+		elog(ERROR, "invalid scaled numeric digit bounds");
+	ndigits = last - first;
 	if (ndigits == 0)
 	{
 		weight = 0;
