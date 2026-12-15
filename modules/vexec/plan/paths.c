@@ -1778,7 +1778,8 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 
 	if (prev_join_path_setup)
 		prev_join_path_setup(root, joinrel, outerrel, innerrel, jointype, extra);
-	if (jointype != JOIN_INNER || root->parse->hasRowSecurity ||
+	if ((jointype != JOIN_INNER && jointype != JOIN_LEFT) ||
+		root->parse->hasRowSecurity ||
 		(!root->parse->hasAggs && root->parse->sortClause == NIL) ||
 		(extra->pgs_mask & (PGS_NESTLOOP_ANY | PGS_HASHJOIN)) !=
 		(PGS_NESTLOOP_ANY | PGS_HASHJOIN) ||
@@ -1793,8 +1794,8 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 		return;
 	repeated = (!root->parse->hasAggs || root->parse->groupClause != NIL) &&
 		(repeated_join_scan(outerrel, outer, inner) ||
-		 repeated_join_scan(innerrel, inner, outer));
-	if (!repeated && !root->parse->cteList)
+		 (jointype == JOIN_INNER && repeated_join_scan(innerrel, inner, outer)));
+	if (!repeated && (jointype != JOIN_INNER || !root->parse->cteList))
 		return;
 
 	/* An indexed or otherwise parameterized probe can avoid the rescan. */
@@ -1820,7 +1821,9 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 		if (rinfo->can_join && OidIsValid(rinfo->hashjoinoperator) &&
 			rinfo->hashjoinoperator < FirstNormalObjectId &&
 			clause_sides_match_join(rinfo, outerrel->relids, innerrel->relids) &&
-			(repeated || (root->parse->cteList && same_cte_hash_key(root, rinfo))))
+			(jointype == JOIN_INNER || !RINFO_IS_PUSHED_DOWN(rinfo, joinrel->relids)) &&
+			(repeated || (jointype == JOIN_INNER && root->parse->cteList &&
+						  same_cte_hash_key(root, rinfo))))
 		{
 			extra->pgs_mask &= ~PGS_NESTLOOP_ANY;
 			return;
