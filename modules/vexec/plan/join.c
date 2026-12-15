@@ -559,7 +559,7 @@ cost_heap_join_filter(PlannerInfo *root, Path *outer, Path *inner,
 
 	if (!vexec_enable_join_filter || !vexec_heap_page_reader ||
 		(outer->pathtype != T_SeqScan && !vexec_is_scan_path(outer)) ||
-		outer->parallel_aware || rel->reloptkind != RELOPT_BASEREL ||
+		rel->reloptkind != RELOPT_BASEREL ||
 		rel->tuples < Max(vexec_min_rows, 1000000) ||
 		vexec_scan_path_row_output(outer) ||
 		build->reloptkind != RELOPT_BASEREL || !build->baserestrictinfo ||
@@ -590,11 +590,14 @@ static void
 credit_heap_join_filter(Path *outer, VexecCost *cost)
 {
 	double		probe_rows = outer->parent->tuples;
-	double		dropped = probe_rows * (1.0 - cost->rows / outer->rows);
+	double		dropped;
 	Cost		deform = cpu_tuple_cost * vexec_cpu_tuple_factor +
 		vexec_convert_cost * Max(list_length(outer->pathtarget->exprs) - 1, 0);
 	Cost		check = cpu_operator_cost * vexec_cpu_operator_factor;
 
+	if (outer->parallel_aware)
+		probe_rows *= outer->rows / Max(outer->parent->rows, 1);
+	dropped = probe_rows * (1.0 - cost->rows / outer->rows);
 	cost->total = Max(cost->startup, cost->total - Max(dropped * deform - probe_rows * check, 0));
 }
 
@@ -626,9 +629,11 @@ batch_probe_scan(PlannerInfo *root, VexecPlanState *ps, Path *outer,
 	if ((op->opfuncid != F_INT2EQ && op->opfuncid != F_INT4EQ && op->opfuncid != F_INT8EQ) ||
 		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
 		return NULL;
-	scan = vexec_sort_kept_scan(ps, rel, false);
+	scan = vexec_sort_kept_scan(ps, rel, outer->parallel_aware);
 	if (!scan || scan->param_info || scan->rows != outer->rows ||
-		scan->parallel_safe != outer->parallel_safe || vexec_scan_path_row_output(scan) ||
+		scan->parallel_safe != outer->parallel_safe ||
+		scan->parallel_workers != outer->parallel_workers ||
+		vexec_scan_path_row_output(scan) ||
 		!equal(scan->pathtarget->exprs, outer->pathtarget->exprs))
 		return NULL;
 	core = vexec_gp_core();
@@ -636,6 +641,34 @@ batch_probe_scan(PlannerInfo *root, VexecPlanState *ps, Path *outer,
 		get_rel_relam(planner_rt_fetch(rel->relid, root)->relid) != HEAP_TABLE_AM_OID)
 		return NULL;
 	return scan;
+}
+
+static void
+add_batch_probe_join(PlannerInfo *root, VexecPlanState *ps, VexecAlt *alt,
+					 RelOptInfo *joinrel, JoinType jointype, JoinPathExtraData *extra,
+					 Path *probe, Path *inner, List *clauses, bool heap_filter, bool partial)
+{
+	HashPath   *rowpath = row_hashjoin(root, joinrel, jointype, clauses, probe, inner, extra);
+	VexecCost	cost;
+	Path	   *path;
+
+	vexec_cost_hashjoin(root, &rowpath->jpath.path, probe, inner,
+						1, 1, true, vexec_is_vector_path(inner), &cost);
+	if (heap_filter)
+		credit_heap_join_filter(probe, &cost);
+	path = hashjoin_path(joinrel, jointype, extra->inner_unique, extra->restrictlist,
+						 probe, inner, clauses, rowpath->jpath.path.rows, &cost);
+	if (partial)
+	{
+		path->parallel_safe = true;
+		path->parallel_workers = probe->parallel_workers;
+		add_partial_path(joinrel, path);
+	}
+	else
+	{
+		vexec_alt_costed(ps, alt, &cost, "selective integer join over a retained batch scan");
+		add_path(joinrel, path);
+	}
 }
 
 /*
@@ -779,20 +812,8 @@ vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 											   rowpath->jpath.path.rows, heap_filter);
 
 				if (probe)
-				{
-					HashPath *batchrow = row_hashjoin(root, joinrel, jointype, clauses,
-													probe, inner, extra);
-					VexecCost batchcost;
-
-					vexec_cost_hashjoin(root, &batchrow->jpath.path, probe, inner,
-										1, 1, true, vexec_is_vector_path(inner), &batchcost);
-					if (heap_filter)
-						credit_heap_join_filter(probe, &batchcost);
-					vexec_alt_costed(ps, alt, &batchcost, "selective integer join over a retained batch scan");
-					add_path(joinrel, hashjoin_path(joinrel, jointype, extra->inner_unique,
-													extra->restrictlist, probe, inner, clauses,
-													batchrow->jpath.path.rows, &batchcost));
-				}
+					add_batch_probe_join(root, ps, alt, joinrel, jointype, extra,
+										 probe, inner, clauses, heap_filter, false);
 			}
 		}
 		ps->npossible++;
@@ -833,7 +854,29 @@ vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 					force_keep(joinrel, true, jointype, extra, pouter, pinner, clauses,
 							   prowpath->jpath.path.rows, &pcost);
 				else
+				{
+					double		rows = prowpath->jpath.path.rows;
+
 					add_partial_path(joinrel, ppath);
+					/*
+					 * Each participant can lend its private dimension's keys
+					 * to its own share of the heap probe. Require stronger
+					 * selectivity here, where a serial plan can also apply
+					 * enclosing joins' filters before it deforms the fact rows.
+					 */
+					if (orig_jointype == JOIN_INNER && extra->inner_unique &&
+						list_length(extra->restrictlist) == 1 && nkernel == 1 &&
+						rows <= pouter->rows / 16 &&
+						cost_heap_join_filter(root, pouter, pinner, clauses, rows))
+					{
+						Path	   *probe = vexec_is_scan_path(pouter) ? pouter :
+							batch_probe_scan(root, ps, pouter, pinner, clauses, rows, true);
+
+						if (probe)
+							add_batch_probe_join(root, ps, alt, joinrel, jointype, extra,
+												 probe, pinner, clauses, true, true);
+					}
+				}
 			}
 		}
 	}
