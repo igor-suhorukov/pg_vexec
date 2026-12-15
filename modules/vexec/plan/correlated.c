@@ -29,6 +29,7 @@
 #include "gp_core_api.h"
 #include "motion/motion.h"
 #include "plan/plan.h"
+#include "plan/shape.h"
 
 static bool
 plain_table(RangeTblEntry *rte)
@@ -790,6 +791,39 @@ scalar_comparison(OpExpr *op, Expr *outer, TargetEntry *output)
 	return result;
 }
 
+/* A materialized producer's SUM of a bounded numeric remains bounded.
+ * Keep the original CTE reference so its permissions and sharing survive. */
+static Oid
+materialized_sum_source(Query *root, Query *sub, Var *value)
+{
+	CommonTableExpr *cte;
+	Query *producer;
+	TargetEntry *output;
+	Aggref *sum;
+	Var *input;
+	RangeTblEntry *source;
+
+	cte = shape_cte(root, linitial_node(RangeTblEntry, sub->rtable), 1);
+	if (!cte || cte->cterefcount < 2)
+		return InvalidOid;
+	producer = castNode(Query, cte->ctequery);
+	if (producer->hasRowSecurity || producer->setOperations)
+		return InvalidOid;
+	output = get_tle_by_resno(producer->targetList, value->varattno);
+	if (!output || output->resjunk || !IsA(output->expr, Aggref))
+		return InvalidOid;
+	sum = castNode(Aggref, output->expr);
+	if (sum->aggfnoid != F_SUM_NUMERIC || sum->agglevelsup ||
+		list_length(sum->args) != 1)
+		return InvalidOid;
+	input = (Var *) linitial_node(TargetEntry, sum->args)->expr;
+	if (!column((Node *) input, 0) || input->vartype != NUMERICOID ||
+		input->vartypmod < VARHDRSZ)
+		return InvalidOid;
+	source = rt_fetch(input->varno, producer->rtable);
+	return plain_table(source) ? source->relid : InvalidOid;
+}
+
 /* A strict comparison in WHERE rejects the NULL from an empty scalar
  * aggregate. Joining to one group per key has the same effect, including
  * NULL keys and ties in the aggregate value. */
@@ -810,6 +844,7 @@ group_scalar_aggregate(Query *root, OpExpr *compare)
 	Relation rel;
 	bool indexed_or_small;
 	const GpCoreApi *core;
+	Oid cte_source = InvalidOid;
 
 	if (compare->opno >= FirstNormalObjectId || list_length(compare->args) != 2 ||
 		!column(strip_implicit_coercions(linitial(compare->args)), 0))
@@ -844,15 +879,19 @@ group_scalar_aggregate(Query *root, OpExpr *compare)
 		list_length(agg->args) != 1)
 		return NULL;
 	value = (Var *) linitial_node(TargetEntry, agg->args)->expr;
-	if (!column((Node *) value, 0) || value->vartype != NUMERICOID ||
-		((agg->aggfnoid == F_SUM_NUMERIC || agg->aggfnoid == F_AVG_NUMERIC ||
-		  inner_scale >= 0 || outer_scale >= 0) && value->vartypmod < VARHDRSZ))
+	if (!column((Node *) value, 0) || value->vartype != NUMERICOID)
 		return NULL;
 	if (agg->aggfnoid != F_SUM_NUMERIC && agg->aggfnoid != F_AVG_NUMERIC &&
 		agg->aggfnoid != F_MIN_NUMERIC && agg->aggfnoid != F_MAX_NUMERIC)
 		return NULL;
+	if (list_length(sub->rtable) == 1 && value->varno == 1)
+		cte_source = materialized_sum_source(root, sub, value);
+	if (!OidIsValid(cte_source) && value->vartypmod < VARHDRSZ &&
+		(agg->aggfnoid == F_SUM_NUMERIC || agg->aggfnoid == F_AVG_NUMERIC ||
+		 inner_scale >= 0 || outer_scale >= 0))
+		return NULL;
 	foreach(lc, sub->rtable)
-		if (!plain_table(lfirst_node(RangeTblEntry, lc)))
+		if (!OidIsValid(cte_source) && !plain_table(lfirst_node(RangeTblEntry, lc)))
 			return NULL;
 	foreach(lc, sub->jointree->fromlist)
 		if (!IsA(lfirst(lc), RangeTblRef))
@@ -916,8 +955,9 @@ group_scalar_aggregate(Query *root, OpExpr *compare)
 	if (!inner_rel || contain_volatile_functions((Node *) root))
 		return NULL;
 	/* Preserve indexed scalar probes and avoid grouping a small build. */
-	rel = table_open(rt_fetch(inner_rel, sub->rtable)->relid, NoLock);
-	indexed_or_small = rel->rd_rel->relhasindex || rel->rd_rel->reltuples < 8192;
+	rel = table_open(OidIsValid(cte_source) ? cte_source : rt_fetch(inner_rel, sub->rtable)->relid, NoLock);
+	indexed_or_small = (!OidIsValid(cte_source) && rel->rd_rel->relhasindex) ||
+		rel->rd_rel->reltuples < 8192;
 	table_close(rel, NoLock);
 	if (indexed_or_small)
 		return NULL;

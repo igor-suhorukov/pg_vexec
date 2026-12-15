@@ -173,3 +173,28 @@ BEGIN
   IF p::text NOT LIKE '%SubPlan%' THEN RAISE EXCEPTION 'indexed scalar probe was rewritten'; END IF;
 END $$;
 ROLLBACK;
+-- The original materialized CTE is shared by the probe and grouped average.
+BEGIN;
+CREATE TEMP TABLE sa_totals(k bigint, j bigint, v numeric(8,2));
+INSERT INTO sa_totals SELECT i,1,2 FROM generate_series(100,10100) i;
+INSERT INTO sa_totals VALUES (1,1,3),(1,1,3),(1,2,30),(1,3,NULL),(2,1,NULL);
+ANALYZE sa_totals;
+DO $$
+DECLARE q text := 'WITH totals AS (SELECT k,j,sum(v) n FROM sa_totals GROUP BY k,j)
+  SELECT a.* FROM totals a WHERE a.k<3 AND a.n >
+    (SELECT avg(b.n)*1.2 FROM totals b WHERE b.k=a.k)';
+  p jsonb;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE 'CREATE TEMP TABLE sa_cte_ref AS '||q;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF p::text LIKE '%SubPlan%' THEN RAISE EXCEPTION 'expected average over grouped CTE keys'; END IF;
+  EXECUTE 'CREATE TEMP TABLE sa_cte_got AS '||q;
+  IF EXISTS (TABLE sa_cte_got EXCEPT ALL TABLE sa_cte_ref)
+    OR EXISTS (TABLE sa_cte_ref EXCEPT ALL TABLE sa_cte_got)
+    THEN RAISE EXCEPTION 'grouped CTE average differs'; END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||replace(q,'totals AS (','totals AS NOT MATERIALIZED (') INTO p;
+  IF p::text NOT LIKE '%SubPlan%' THEN RAISE EXCEPTION 'inlined CTE was rewritten'; END IF;
+END $$;
+ROLLBACK;
