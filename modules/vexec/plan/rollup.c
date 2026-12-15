@@ -270,9 +270,9 @@ cascade_rollup(Query *q)
 	/*
 	 * Keys from several dimensions can keep the finest level nearly as
 	 * large as the joined input. Charge two 64-bit state words per fact
-	 * row, as for a single pass. For a distributed ROLLUP, count the
-	 * additional prefix levels above the finest that can reuse grouped
-	 * states instead of repartitioning the detail rows again.
+	 * row for each pass. Each additional prefix above the finest can
+	 * reuse grouped states. That also saves local aggregation work on
+	 * large inputs with several additional levels.
 	 */
 	if (bms_membership(key_relations) == BMS_MULTIPLE &&
 		largest * (2 * sizeof(int64)) <= work_mem * 1024.0)
@@ -284,7 +284,8 @@ cascade_rollup(Query *q)
 			largest * (2 * sizeof(int64)) * additional_levels <= work_mem * 1024.0)
 			return;
 		core = vexec_gp_core();
-		if (core == NULL || !core->motion_can_dispatch())
+		if ((core == NULL || !core->motion_can_dispatch()) &&
+			(additional_levels < 3 || largest < 1000000))
 			return;
 	}
 
