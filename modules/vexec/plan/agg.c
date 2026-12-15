@@ -3945,8 +3945,21 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 		if (native && IsA(native, AggPath))
 		{
 			AggPath    *agg = castNode(AggPath, native);
+			Path	   *source = agg->subpath;
 
-			if (IsA(agg->subpath, GatherPath) || IsA(agg->subpath, GatherMergePath))
+			/* A merge join can stream its parallel outer input in order,
+			 * including through the grouping target's projection. */
+			if (agg->aggstrategy == AGG_SORTED &&
+				!(extra->flags & GROUPING_CAN_PARTIAL_AGG))
+			{
+				if (IsA(source, ProjectionPath))
+					source = castNode(ProjectionPath, source)->subpath;
+				if (IsA(source, MergePath) &&
+					castNode(MergePath, source)->outersortkeys == NIL)
+					source = castNode(MergePath, source)->jpath.outerjoinpath;
+			}
+
+			if (IsA(source, GatherPath) || IsA(source, GatherMergePath))
 				input_groups = agg->numGroups;
 		}
 	}
