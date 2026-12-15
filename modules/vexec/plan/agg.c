@@ -3698,6 +3698,7 @@ direct_batch_aggregate(Aggref *agg)
 		case F_AVG_INT2:
 		case F_AVG_INT4:
 		case F_AVG_INT8:
+		case F_AVG_FLOAT8:
 		case F_MIN_INT2:
 		case F_MIN_INT4:
 		case F_MIN_INT8:

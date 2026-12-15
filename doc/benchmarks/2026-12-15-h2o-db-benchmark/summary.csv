@@ -1,0 +1,73 @@
+query,layout,mode,rows,median_ms,min_ms,max_ms,temp_read_blocks,temp_written_blocks,plan_nodes
+G1,shuffled,off,100.0,897.8385000000001,874.419,953.458,0,0,Aggregate / Seq Scan
+G1,shuffled,auto,100.0,512.2425,465.462,528.486,0,0,VecAgg / VecScan
+G1,shuffled,force,100.0,486.812,473.515,530.765,0,0,VecAgg / VecScan
+G1,sorted,off,100.0,764.688,753.653,770.116,0,0,Aggregate / Seq Scan
+G1,sorted,auto,100.0,334.302,309.533,348.82,0,0,VecAgg / VecScan
+G1,sorted,force,100.0,325.9845,311.98,365.655,0,0,VecAgg / VecScan
+G2,sorted,off,10000.0,1038.7415,983.24,1142.084,0,0,Aggregate / Seq Scan
+G2,sorted,auto,10000.0,535.808,514.211,643.92,0,0,VecAgg / VecScan
+G2,sorted,force,10000.0,535.451,510.554,647.874,0,0,VecAgg / VecScan
+G2,shuffled,off,10000.0,1137.2245,1109.737,1177.664,0,0,Aggregate / Seq Scan
+G2,shuffled,auto,10000.0,1001.6875,988.331,1030.92,0,0,VecAgg / VecScan
+G2,shuffled,force,10000.0,1010.5725,996.864,1021.52,0,0,VecAgg / VecScan
+G3,shuffled,off,100000.0,2889.6549999999997,2755.737,3097.925,0,0,Aggregate / Seq Scan
+G3,shuffled,auto,100000.0,905.391,857.908,989.984,0,0,VecAgg / VecScan
+G3,shuffled,force,100000.0,959.895,879.62,1046.813,0,0,VecAgg / VecScan
+G3,sorted,off,100000.0,1052.5569999999998,991.416,1065.869,0,0,Aggregate / Seq Scan
+G3,sorted,auto,100000.0,564.9114999999999,534.59,599.707,0,0,VecAgg / VecScan
+G3,sorted,force,100000.0,534.9145000000001,510.811,568.316,0,0,VecAgg / VecScan
+G4,sorted,off,100.0,902.425,835.513,983.911,0,0,Aggregate / Seq Scan
+G4,sorted,auto,100.0,593.0675,507.505,663.724,0,0,VecAgg / Seq Scan
+G4,sorted,force,100.0,386.91999999999996,303.694,462.399,0,0,VecAgg / VecScan
+G4,shuffled,off,100.0,999.9214999999999,973.618,1011.299,0,0,Aggregate / Seq Scan
+G4,shuffled,auto,100.0,578.6455000000001,557.144,619.434,0,0,VecAgg / Seq Scan
+G4,shuffled,force,100.0,365.3365,356.278,376.0,0,0,VecAgg / VecScan
+G5-K100,shuffled,off,100000.0,1683.192,1422.161,1957.959,0,0,Aggregate / Seq Scan
+G5-K100,shuffled,auto,100000.0,466.44399999999996,448.785,529.533,0,0,VecAgg / VecScan
+G5-K100,shuffled,force,100000.0,462.2155,441.957,511.0,0,0,VecAgg / VecScan
+G5-K100,sorted,off,100000.0,853.9525,839.387,873.506,0,0,Aggregate / Seq Scan
+G5-K100,sorted,auto,100000.0,365.45500000000004,350.869,415.341,0,0,VecAgg / VecScan
+G5-K100,sorted,force,100000.0,356.38649999999996,341.504,392.77,0,0,VecAgg / VecScan
+G5-K10,sorted,off,999965.0,1179.7675,1151.486,1297.357,0,0,Aggregate / Seq Scan
+G5-K10,sorted,auto,999965.0,432.4285,415.937,448.933,0,0,VecAgg / VecScan
+G5-K10,sorted,force,999965.0,428.68100000000004,418.087,466.143,0,0,VecAgg / VecScan
+G5-K10,shuffled,off,999965.0,3558.7135,3231.497,3635.317,0,0,Aggregate / Seq Scan
+G5-K10,shuffled,auto,999965.0,920.0235,814.44,964.26,0,0,VecAgg / VecScan
+G5-K10,shuffled,force,999965.0,935.6334999999999,875.29,962.731,0,0,VecAgg / VecScan
+G5-K2,shuffled,off,4322014.0,4177.868,3847.377,4249.784,0,0,Aggregate / Seq Scan
+G5-K2,shuffled,auto,4322014.0,1590.625,1547.221,1618.827,0,0,VecAgg / VecScan
+G5-K2,shuffled,force,4322014.0,1591.1525000000001,1538.339,1664.983,0,0,VecAgg / VecScan
+G5-K2,sorted,off,4322014.0,2472.9790000000003,2465.068,2503.698,0,0,Aggregate / Seq Scan
+G5-K2,sorted,auto,4322014.0,878.1855,862.632,893.221,0,0,VecAgg / VecScan
+G5-K2,sorted,force,4322014.0,870.7385,856.429,913.375,0,0,VecAgg / VecScan
+J1,sorted,off,8998860.0,696.7935,672.074,700.157,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J1,sorted,auto,8998860.0,707.3305,695.417,715.529,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J1,sorted,force,8998860.0,993.0515,959.992,1008.938,0,0,VecHashJoin / VecScan / VecScan
+J1,shuffled,off,8998860.0,666.456,665.067,672.559,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J1,shuffled,auto,8998860.0,687.2365,684.462,695.66,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J1,shuffled,force,8998860.0,1015.42,1011.387,1022.373,0,0,VecHashJoin / VecScan / VecScan
+J2,shuffled,off,8998412.0,844.9225,837.58,857.208,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J2,shuffled,auto,8998412.0,852.079,849.41,854.973,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J2,shuffled,force,8998412.0,1116.3629999999998,1111.986,1122.065,0,0,VecHashJoin / VecScan / VecScan
+J2,sorted,off,8998412.0,688.989,683.331,698.726,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J2,sorted,auto,8998412.0,692.535,690.036,700.496,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J2,sorted,force,8998412.0,1078.0715,1075.412,1082.246,0,0,VecHashJoin / VecScan / VecScan
+J3,sorted,off,10000000.0,710.5865,698.122,717.917,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J3,sorted,auto,10000000.0,709.3955,701.845,722.332,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J3,sorted,force,10000000.0,1145.926,1131.763,1155.55,0,0,VecHashJoin / VecScan / VecScan
+J3,shuffled,off,10000000.0,851.8065,849.162,855.671,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J3,shuffled,auto,10000000.0,858.029,854.606,869.353,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J3,shuffled,force,10000000.0,1324.9650000000001,1321.225,1328.539,0,0,VecHashJoin / VecScan / VecScan
+J4,shuffled,off,8998412.0,898.211,895.422,914.589,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J4,shuffled,auto,8998412.0,901.7864999999999,896.723,910.898,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J4,shuffled,force,8998412.0,1319.9995,1312.914,1335.84,0,0,VecHashJoin / VecScan / VecScan
+J4,sorted,off,8998412.0,754.3009999999999,749.944,757.545,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J4,sorted,auto,8998412.0,755.2555,749.368,757.882,0,0,Hash Join / Seq Scan / Hash / Seq Scan
+J4,sorted,force,8998412.0,1200.5455000000002,1196.359,1211.192,0,0,VecHashJoin / VecScan / VecScan
+J5,sorted,off,9000000.0,4817.03,4549.265,5008.123,79919,79919,Hash Join / Seq Scan / Hash / Seq Scan
+J5,sorted,auto,9000000.0,4811.0825,4549.222,5063.244,79919,79919,Hash Join / Seq Scan / Hash / Seq Scan
+J5,sorted,force,9000000.0,6230.113,6054.752,6320.29,184296,184296,VecHashJoin / VecScan / VecScan
+J5,shuffled,off,9000000.0,5679.4085,5609.503,5895.22,79919,79919,Hash Join / Seq Scan / Hash / Seq Scan
+J5,shuffled,auto,9000000.0,5686.7935,5606.191,6127.792,79919,79919,Hash Join / Seq Scan / Hash / Seq Scan
+J5,shuffled,force,9000000.0,6398.8009999999995,6316.488,6578.946,184296,184296,VecHashJoin / VecScan / VecScan
