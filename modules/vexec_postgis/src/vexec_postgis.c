@@ -471,6 +471,16 @@ same_srid(int32 a, int32 b)
 }
 
 static bool
+can_prepare_index_recheck(const VexecKernelDecl *decl, int32 row, int32 key)
+{
+	int key_type = (key & 255) >> 2;
+
+	return decl->fn == pf_within && same_srid(row, key) &&
+		((row >> 2) & 63) == GS_POINT &&
+		(key_type == 0 || key_type == GS_POLYGON || key_type == GS_MULTIPOLYGON);
+}
+
+static bool
 line_intersects(void *state, Datum value, bool *answer)
 {
 	return gs_line_intersects_shell(state, value, answer);
@@ -688,6 +698,7 @@ static const VexecKernelPack pack = {
 	.spatial_key = spatial_key,
 	.estimate_indexed_extent = estimate_indexed_extent,
 	.distance_join = &distance_join,
+	.can_prepare_index_recheck = can_prepare_index_recheck,
 };
 
 /*

@@ -125,7 +125,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			18
+#define VEXEC_KERNELS_MINOR			19
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -354,6 +354,10 @@ typedef struct VexecKernelPack
 	/* Minor 18. Box pruning for distance(a,b) <= radius. The original
 	 * comparison, including its NULL semantics, remains the join qual. */
 	const VexecRadiusJoin *distance_join;
+	/* Minor 19. Certify a repeated strict binary recheck whose second
+	 * argument is the index's runtime key. Use prepare_join for that key. */
+	bool (*can_prepare_index_recheck) (const VexecKernelDecl *decl, int32 row_typmod,
+									  int32 key_typmod);
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */

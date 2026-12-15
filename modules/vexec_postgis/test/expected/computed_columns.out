@@ -122,4 +122,34 @@ SELECT cc_answer(q,'off')=cc_answer(q,'force') AS jit_same FROM query;
 RESET jit;
 RESET jit_above_cost;
 DROP TABLE cc_points,cc_lines;
+CREATE TABLE cc_pickups(id int, g geometry(Point,4326));
+INSERT INTO cc_pickups
+SELECT i, ST_SetSRID(ST_Point((i%250)*0.25,(i/250)*0.25),4326)
+FROM generate_series(1,60000) i;
+INSERT INTO cc_pickups VALUES (60001,NULL),(60002,'SRID=4326;POINT EMPTY');
+CREATE INDEX ON cc_pickups USING gist(g);
+CREATE TABLE cc_zones(id int, g geometry(Geometry,4326));
+INSERT INTO cc_zones VALUES
+  (1,ST_MakeEnvelope(1,1,2,2,4326)),
+  (1,ST_MakeEnvelope(10,10,12,12,4326)),
+  (2,'SRID=4326;POLYGON((3 3,6 3,6 6,3 6,3 3),(4 4,4 5,5 5,5 4,4 4))'),
+  (3,'SRID=4326;LINESTRING(7 7,9 9)'),
+  (4,'SRID=4326;POLYGON EMPTY'),
+  (5,NULL);
+ANALYZE cc_pickups; ANALYZE cc_zones;
+SET enable_bitmapscan=off;
+-- Each rescan owns its prepared key, even when zone IDs repeat. Test
+-- boundary and hole points, a nonpolygon fallback, and unmatched zones.
+\pset format unaligned
+WITH query(q) AS (VALUES
+  ('SELECT z.id AS zone_id, p.id AS pickup_id
+      FROM cc_zones z LEFT JOIN cc_pickups p ON ST_Within(p.g,z.g)'))
+SELECT cc_answer(q,'off') = cc_answer(q,'auto') AS prepared_same,
+       jsonb_path_exists(cc_plan(q,'auto'),'$.**."Prepared Rechecks" ? (@ > 0)') AS reused
+FROM query;
+prepared_same|reused
+t|t
+(1 row)
+RESET enable_bitmapscan;
+DROP TABLE cc_pickups,cc_zones;
 DROP FUNCTION cc_answer(text,text),cc_plan(text,text);
