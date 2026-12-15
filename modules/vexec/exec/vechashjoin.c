@@ -1255,7 +1255,7 @@ side_one_from_slot(HjState *s, HjSide *side, TupleTableSlot *slot)
 
 	slot_getsomeattrs(slot, side->ncols);
 	vexec_batch_reset(b);
-	vexec_batch_begin_rows(b);
+	vexec_batch_begin_rows_limit(b, 1);
 	vexec_batch_add_values(b, slot->tts_values, slot->tts_isnull);
 	if (!side->inner)
 		vexec_batch_apply_config(b, &s->node.layout);
@@ -1308,11 +1308,10 @@ side_next(HjState *s, HjSide *side)
 	else
 	{
 		VexecBatch *b = side->rowbatch;
-		int			max;
+		int			max = side->read_ahead ? vexec_batch_rows : 1;
 
 		vexec_batch_reset(b);
-		vexec_batch_begin_rows(b);
-		max = side->read_ahead ? b->room : 1;
+		vexec_batch_begin_rows_limit(b, max);
 		while (b->nrows < max)
 		{
 			TupleTableSlot *slot = ExecProcNode(side->ps);
