@@ -1766,6 +1766,35 @@ repeated_join_scan(RelOptInfo *smallrel, Path *small, Path *large)
 }
 
 /*
+ * Estimates after a selective join over an Append can understate the rows
+ * that reach the next dimension. A small, filtered heap input can be
+ * hashed once before those rows are read.
+ */
+static bool
+repeated_append_probe(PlannerInfo *root, Path *probe, RelOptInfo *dim, Path *build)
+{
+	int relid = -1;
+
+	if (!IS_JOIN_REL(probe->parent) || dim->reloptkind != RELOPT_BASEREL ||
+		dim->rtekind != RTE_RELATION || dim->indexlist ||
+		list_length(dim->baserestrictinfo) < 2 || dim->tuples < 8192 ||
+		build->rows < 32 || build->rows > 1024 ||
+		probe->rows * build->rows < 16384 ||
+		build->rows * (build->pathtarget->width + 64.0) > get_hash_memory_limit() / 4.0 ||
+		get_rel_relam(planner_rt_fetch(dim->relid, root)->relid) != HEAP_TABLE_AM_OID)
+		return false;
+	while ((relid = bms_next_member(probe->parent->relids, relid)) >= 0)
+	{
+		RelOptInfo *rel = relid < root->simple_rel_array_size ? root->simple_rel_array[relid] : NULL;
+		Path *fact = rel ? rel->cheapest_total_path : NULL;
+
+		if (fact && IsA(fact, AppendPath) && fact->rows >= 1000000 && probe->rows * 256 <= fact->rows)
+			return true;
+	}
+	return false;
+}
+
+/*
  * Apply the preference to either join orientation and to joins of CTE
  * references that are already part of larger join inputs. The core
  * planner can still choose a merge join or fall back to a nested loop.
@@ -1778,6 +1807,7 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 	const GpCoreApi *core;
 	Path *outer = outerrel->cheapest_total_path;
 	Path *inner = innerrel->cheapest_total_path;
+	bool ordinary = root->parse->hasAggs || root->parse->sortClause != NIL;
 	bool repeated;
 	ListCell *lc;
 
@@ -1785,7 +1815,7 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 		prev_join_path_setup(root, joinrel, outerrel, innerrel, jointype, extra);
 	if ((jointype != JOIN_INNER && jointype != JOIN_LEFT) ||
 		root->parse->hasRowSecurity ||
-		(!root->parse->hasAggs && root->parse->sortClause == NIL) ||
+		(!ordinary && root->parse->distinctClause == NIL) ||
 		(extra->pgs_mask & (PGS_NESTLOOP_ANY | PGS_HASHJOIN)) !=
 		(PGS_NESTLOOP_ANY | PGS_HASHJOIN) ||
 		!outer || !inner || IS_GROUPED_REL(joinrel) ||
@@ -1797,10 +1827,15 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 	core = vexec_gp_core();
 	if (core && !core->is_single_node())
 		return;
-	repeated = (!root->parse->hasAggs || root->parse->groupClause != NIL) &&
+	repeated = ordinary && (!root->parse->hasAggs || root->parse->groupClause != NIL) &&
 		(repeated_join_scan(outerrel, outer, inner) ||
 		 (jointype == JOIN_INNER && repeated_join_scan(innerrel, inner, outer)));
-	if (!repeated && (jointype != JOIN_INNER || !root->parse->cteList))
+	if (jointype == JOIN_INNER && root->parse->distinctClause &&
+		!root->parse->hasDistinctOn &&
+		(repeated_append_probe(root, outer, innerrel, inner) ||
+		 repeated_append_probe(root, inner, outerrel, outer)))
+		repeated = true;
+	if (!repeated && (!ordinary || jointype != JOIN_INNER || !root->parse->cteList))
 		return;
 
 	/* An indexed or otherwise parameterized probe can avoid the rescan. */
@@ -1827,7 +1862,7 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 			rinfo->hashjoinoperator < FirstNormalObjectId &&
 			clause_sides_match_join(rinfo, outerrel->relids, innerrel->relids) &&
 			(jointype == JOIN_INNER || !RINFO_IS_PUSHED_DOWN(rinfo, joinrel->relids)) &&
-			(repeated || (jointype == JOIN_INNER && root->parse->cteList &&
+			(repeated || (ordinary && jointype == JOIN_INNER && root->parse->cteList &&
 						  same_cte_hash_key(root, rinfo))))
 		{
 			extra->pgs_mask &= ~PGS_NESTLOOP_ANY;
