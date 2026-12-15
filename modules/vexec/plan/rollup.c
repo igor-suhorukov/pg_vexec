@@ -23,6 +23,8 @@
 #include "utils/ruleutils.h"
 #include "utils/syscache.h"
 
+#include "gp_core_api.h"
+#include "motion/motion.h"
 #include "plan/plan.h"
 
 #define MAX_CASCADE_KEYS 8
@@ -239,13 +241,6 @@ cascade_rollup(Query *q)
 			return;
 		key_relations = bms_add_member(key_relations, v->varno);
 	}
-	/* Keys from several dimensions can keep the finest level nearly as
-	 * large as the joined input. On small facts the extra materialization
-	 * and redistribution outweigh reuse. Use two 64-bit state words per
-	 * fact row as a conservative size estimate before paying those costs. */
-	if (bms_membership(key_relations) == BMS_MULTIPLE &&
-		largest * (2 * sizeof(int64)) <= work_mem * 1024.0)
-		return;
 	foreach(lc, q->targetList)
 	{
 		TargetEntry *t = lfirst_node(TargetEntry, lc);
@@ -271,6 +266,27 @@ cascade_rollup(Query *q)
 	while (levels < count - 1 &&
 		   ((Var *) keys[levels])->varno == ((Var *) keys[0])->varno)
 		levels++;
+
+	/*
+	 * Keys from several dimensions can keep the finest level nearly as
+	 * large as the joined input. Charge two 64-bit state words per fact
+	 * row, as for a single pass. For a distributed ROLLUP, count the
+	 * additional prefix levels above the finest that can reuse grouped
+	 * states instead of repartitioning the detail rows again.
+	 */
+	if (bms_membership(key_relations) == BMS_MULTIPLE &&
+		largest * (2 * sizeof(int64)) <= work_mem * 1024.0)
+	{
+		int additional_levels = count - levels - 1;
+		const GpCoreApi *core;
+
+		if (additional_levels < 2 ||
+			largest * (2 * sizeof(int64)) * additional_levels <= work_mem * 1024.0)
+			return;
+		core = vexec_gp_core();
+		if (core == NULL || !core->motion_can_dispatch())
+			return;
+	}
 
 	initStringInfo(&sql);
 	appendStringInfoString(&sql, "WITH ");
