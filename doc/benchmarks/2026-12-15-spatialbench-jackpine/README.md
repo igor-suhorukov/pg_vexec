@@ -1,6 +1,7 @@
 # Single-node SpatialBench and Jackpine
 
 The follow-up measures [cell-bounded Q12 and GiST street reverse geocoding](follow-up.md) on the same data.
+The [indexed Q7 ranking and Jackpine disjoint count](indexed-queries.md) add two single-node query optimizations.
 
 Use a GiST nearest-neighbor scan when the query needs only a few neighbors. On the official SpatialBench scale-factor-1 input, Q12's full distance sort took 4,783 ms for 1,000 sampled pickups. The indexed search took 31.6 ms and returned the same ordered top 100. The indexed full run took 222.5 s across six million pickups. All 100 trip IDs matched Apache's published answer and the largest absolute distance difference was 1.42 × 10⁻¹⁴. The equivalent Jackpine city lookup ran 200 searches in 3.38 ms, down from 100.6 ms. The PostgreSQL queries use the geometry distance operator `<->` to request index ordering and calculate `ST_Distance` for the selected rows. The indexed input must use matching SRIDs and planar distance. [SpatialBench SQL](knn-spatialbench.sql) · [Jackpine SQL](knn-jackpine.sql)
 
