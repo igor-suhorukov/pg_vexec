@@ -200,6 +200,11 @@ and [planner experiments](doc/benchmarks/2026-12-15-spatialbench-planning/README
 show the earlier plans. The [run on `76d7656`](doc/benchmarks/2026-12-15-spatialbench-off-auto/measurements.zip)
 includes the explicit zone-driven Q11 variant.
 
+SedonaDB 0.5.0 completed the same SF1 query set in 9.862 s on the shared
+GeoParquet files and 14.138 s on the published Parquet input. The
+[local SedonaDB comparison](doc/benchmarks/2026-12-15-spatialbench-sedonadb/README.md)
+includes per-query timings and the saved plans for both inputs.
+
 The Star Schema Benchmark totals sum the median execution times per query
 over seven paired runs on one PostgreSQL 19 server with heap tables. All 13
 answers matched in both modes. [Single-node SSB measurements](doc/benchmarks/2026-12-15-single-node-ssb/README.md#pg_vexec-off-versus-auto)
