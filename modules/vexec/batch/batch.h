@@ -155,6 +155,7 @@ typedef struct VexecArena
 	VexecArenaChunk *chunks;
 	int			nchunks;
 	int			maxchunks;
+	int			chunk_bytes;
 } VexecArena;
 
 /*

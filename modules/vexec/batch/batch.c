@@ -26,6 +26,7 @@
 #include "exec/keyhash.h"
 
 #define ARENA_CHUNK		(64 * 1024)
+#define COMPACT_ARENA_CHUNK	(16 * 1024)
 
 /*
  * A batch for columns of the given types, in their build shapes.  The
@@ -44,6 +45,7 @@ batch_create(MemoryContext parent, int ncols, VexecType *const *types, bool comp
 	batch->ncols = ncols;
 	batch->types = MemoryContextAlloc(parent, sizeof(VexecType *) * Max(ncols, 1));
 	memcpy(batch->types, types, sizeof(VexecType *) * ncols);
+	batch->arena.chunk_bytes = compact ? COMPACT_ARENA_CHUNK : ARENA_CHUNK;
 	vexec_batch_reset(batch);
 	return batch;
 }
@@ -54,8 +56,8 @@ vexec_batch_create(MemoryContext parent, int ncols, VexecType *const *types)
 	return batch_create(parent, ncols, types, false);
 }
 
-/* Hundreds of fixed-size hash chunks live at once. A small AllocSet gives
- * their aligned column buffers dedicated, close-fitting allocations. */
+/* Fixed-size hash chunks retain their column buffers and varlena arenas
+ * for the life of the table. Keep both allocations close to their payload. */
 VexecBatch *
 vexec_batch_create_compact(MemoryContext parent, int ncols, VexecType *const *types)
 {
@@ -163,6 +165,7 @@ vexec_batch_clone(MemoryContext mcxt, const VexecBatch *src, const uint64 *defin
 void
 vexec_batch_reset(VexecBatch *batch)
 {
+	int			chunk_bytes = batch->arena.chunk_bytes;
 	int			i;
 
 	MemoryContextReset(batch->mcxt);
@@ -179,6 +182,7 @@ vexec_batch_reset(VexecBatch *batch)
 	}
 	memset(&batch->arena, 0, sizeof(VexecArena));
 	batch->arena.mcxt = batch->mcxt;
+	batch->arena.chunk_bytes = chunk_bytes;
 }
 
 void
@@ -244,7 +248,8 @@ vexec_arena_alloc(VexecArena *arena, Size len, Size align, int *chunkno, int32 *
 	}
 	if (c == NULL)
 	{
-		int64		size = Max((int64) len + (int64) align, ARENA_CHUNK);
+		int			chunk_bytes = arena->chunk_bytes ? arena->chunk_bytes : ARENA_CHUNK;
+		int64		size = Max((int64) len + (int64) align, chunk_bytes);
 
 		if (size > (int64) MaxAllocHugeSize || size > PG_INT32_MAX)
 			ereport(ERROR,
