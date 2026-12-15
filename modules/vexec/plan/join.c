@@ -36,6 +36,7 @@
  */
 #include "postgres.h"
 
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_type.h"
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
@@ -48,12 +49,16 @@
 #include "optimizer/paths.h"
 #include "optimizer/restrictinfo.h"
 #include "optimizer/tlist.h"
+#include "parser/parsetree.h"
+#include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 
+#include "gp_core_api.h"
 #include "vexec.h"
 #include "exec/device.h"
 #include "exec/exec.h"
+#include "motion/motion.h"
 #include "plan/plan.h"
 
 static Plan *plan_vechashjoin(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
@@ -539,6 +544,44 @@ runtime_filter_may_take(JoinType jointype)
 }
 
 /*
+ * A selective integer join can feed the build keys to a batch scan. Keep
+ * that alternative when the scan's standalone row output cost lost to a
+ * Seq Scan. Price the full vector pipeline using the existing join model.
+ * Limit the extra path to large probe scans, where the setup and filter
+ * paid off in the TPC comparison.
+ */
+static Path *
+batch_probe_scan(PlannerInfo *root, VexecPlanState *ps, Path *outer,
+				 Path *inner, List *clauses, double rows)
+{
+	RelOptInfo *rel = outer->parent;
+	OpExpr	   *op;
+	Path	   *scan;
+	const GpCoreApi *core;
+
+	if (!vexec_enable_join_filter || outer->pathtype != T_SeqScan ||
+		rel->reloptkind != RELOPT_BASEREL || rel->baserestrictinfo ||
+		outer->rows < Max(vexec_min_rows, 1000000) || !vexec_is_vector_path(inner) ||
+		inner->parent->reloptkind != RELOPT_BASEREL || !inner->parent->baserestrictinfo ||
+		inner->rows > outer->rows / 16 || rows > outer->rows / 16)
+		return NULL;
+	op = castNode(OpExpr, linitial_node(RestrictInfo, clauses)->clause);
+	if ((op->opfuncid != F_INT2EQ && op->opfuncid != F_INT4EQ && op->opfuncid != F_INT8EQ) ||
+		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
+		return NULL;
+	scan = vexec_sort_kept_scan(ps, rel, false);
+	if (!scan || scan->param_info || scan->rows != outer->rows ||
+		scan->parallel_safe != outer->parallel_safe || vexec_scan_path_row_output(scan) ||
+		!equal(scan->pathtarget->exprs, outer->pathtarget->exprs))
+		return NULL;
+	core = vexec_gp_core();
+	if ((core && !core->is_single_node()) ||
+		get_rel_relam(planner_rt_fetch(rel->relid, root)->relid) != HEAP_TABLE_AM_OID)
+		return NULL;
+	return scan;
+}
+
+/*
  * A hash join's vector alternative (§3.3.3, Hash joins): an inner, left,
  * semi, anti or right join with hash-joinable clauses, where the join's
  * strategy mask allows a hash join, over the cheapest unparameterized paths
@@ -664,7 +707,29 @@ vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 			force_keep(joinrel, false, jointype, extra, outer, inner, clauses,
 					   rowpath->jpath.path.rows, &cost);
 		else
+		{
 			add_path(joinrel, added);
+			if (orig_jointype == JOIN_INNER && list_length(extra->restrictlist) == 1 &&
+				nkernel == 1)
+			{
+				Path *probe = batch_probe_scan(root, ps, outer, inner, clauses,
+											   rowpath->jpath.path.rows);
+
+				if (probe)
+				{
+					HashPath *batchrow = row_hashjoin(root, joinrel, jointype, clauses,
+													probe, inner, extra);
+					VexecCost batchcost;
+
+					vexec_cost_hashjoin(root, &batchrow->jpath.path, probe, inner,
+										1, 1, true, true, &batchcost);
+					vexec_alt_costed(ps, alt, &batchcost, "selective integer join over a retained batch scan");
+					add_path(joinrel, hashjoin_path(joinrel, jointype, extra->inner_unique,
+													extra->restrictlist, probe, inner, clauses,
+													batchrow->jpath.path.rows, &batchcost));
+				}
+			}
+		}
 		ps->npossible++;
 
 		/*
