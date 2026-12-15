@@ -122,7 +122,8 @@ OBJS = \
 	source/heap.o \
 	source/prefilter.o \
 	source/registry.o \
-	exec/asof.o
+	exec/asof.o \
+	exec/geography_distance.o
 PGFILEDESC = "vexec - a vectorized planner and executor for PostgreSQL 19"
 
 EXTENSION = vexec

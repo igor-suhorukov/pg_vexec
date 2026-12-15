@@ -77,6 +77,7 @@ typedef struct TrajectoryState
 	uint64		periods;
 	uint64		outside_period;
 	uint64		filter_reuses;
+	VexecGeographyDistance *distance;
 } TrajectoryState;
 
 typedef struct TrajectoryCall
@@ -319,10 +320,36 @@ rescan_has_trajectory(Plan *plan)
 }
 
 static Plan *
+wrap_trajectory_cache(PlannerGlobal *glob, Plan *plan)
+{
+	CustomScan *cache = makeNode(CustomScan);
+
+	cache->methods = vexec_trajectory_methods();
+	cache->scan.plan.plan_node_id = glob->lastPlanNodeId++;
+	cache->scan.plan.lefttree = plan;
+	cache->scan.plan.extParam = bms_copy(plan->extParam);
+	cache->scan.plan.allParam = bms_copy(plan->allParam);
+	cache->scan.plan.plan_rows = plan->plan_rows;
+	cache->scan.plan.plan_width = plan->plan_width;
+	cache->scan.plan.startup_cost = plan->startup_cost;
+	cache->scan.plan.total_cost = plan->total_cost;
+	foreach_node(TargetEntry, tle, plan->targetlist)
+	{
+		TargetEntry *out = copyObject(tle);
+
+		cache->custom_scan_tlist = lappend(cache->custom_scan_tlist,
+				makeTargetEntry((Expr *) makeVarFromTargetEntry(OUTER_VAR, tle),
+								tle->resno, NULL, false));
+		out->expr = (Expr *) makeVarFromTargetEntry(INDEX_VAR, tle);
+		cache->scan.plan.targetlist = lappend(cache->scan.plan.targetlist, out);
+	}
+	return &cache->scan.plan;
+}
+
+static Plan *
 add_trajectory_cache(PlannerGlobal *glob, Plan *plan)
 {
 	ListCell   *lc;
-	CustomScan *cache;
 	Node	   *joinqual;
 	List	   *seen = NIL;
 	bool		cache_temporal_input = true;
@@ -350,31 +377,11 @@ add_trajectory_cache(PlannerGlobal *glob, Plan *plan)
 	joinqual = (Node *) ((NestLoop *) plan)->join.joinqual;
 	if (!(outerPlan(plan)->plan_rows >= 8 &&
 		  (has_cacheable_mobility_call(joinqual, &cache_temporal_input) ||
-		   rescan_has_trajectory(innerPlan(plan)))) &&
+		   rescan_has_trajectory(innerPlan(plan)) ||
+		   vexec_geography_distance_plan(innerPlan(plan)))) &&
 		!(vexec_enable_shared_exprs && repeated_join_temporal_predicate(joinqual, &seen)))
 		return plan;
-
-	cache = makeNode(CustomScan);
-	cache->methods = vexec_trajectory_methods();
-	cache->scan.plan.plan_node_id = glob->lastPlanNodeId++;
-	cache->scan.plan.lefttree = plan;
-	cache->scan.plan.extParam = bms_copy(plan->extParam);
-	cache->scan.plan.allParam = bms_copy(plan->allParam);
-	cache->scan.plan.plan_rows = plan->plan_rows;
-	cache->scan.plan.plan_width = plan->plan_width;
-	cache->scan.plan.startup_cost = plan->startup_cost;
-	cache->scan.plan.total_cost = plan->total_cost;
-	foreach_node(TargetEntry, tle, plan->targetlist)
-	{
-		TargetEntry *out = copyObject(tle);
-
-		cache->custom_scan_tlist = lappend(cache->custom_scan_tlist,
-				makeTargetEntry((Expr *) makeVarFromTargetEntry(OUTER_VAR, tle),
-								tle->resno, NULL, false));
-		out->expr = (Expr *) makeVarFromTargetEntry(INDEX_VAR, tle);
-		cache->scan.plan.targetlist = lappend(cache->scan.plan.targetlist, out);
-	}
-	return &cache->scan.plan;
+	return wrap_trajectory_cache(glob, plan);
 }
 
 void
@@ -389,7 +396,12 @@ vexec_trajectory_finish_plan(PlannerGlobal *glob, Query *parse, PlannedStmt *stm
 		return;
 	stmt->planTree = add_trajectory_cache(glob, stmt->planTree);
 	foreach(lc, stmt->subplans)
-		lfirst(lc) = add_trajectory_cache(glob, lfirst(lc));
+	{
+		Plan	   *subplan = add_trajectory_cache(glob, lfirst(lc));
+
+		lfirst(lc) = vexec_geography_distance_plan(subplan) ?
+			wrap_trajectory_cache(glob, subplan) : subplan;
+	}
 }
 
 /* Use MobilityDB's public accessors so the cache does not depend on its
@@ -727,6 +739,12 @@ trajectory_begin(CustomScanState *css, EState *estate, int flags)
 	outerPlanState(css) = child = ExecInitNode(outerPlan(css->ss.ps.plan), estate, flags);
 	if (vexec_mode == VEXEC_MODE_OFF || needs_fmgr_hook || (flags & EXEC_FLAG_EXPLAIN_ONLY))
 		return;
+	if (!IsA(child, NestLoopState))
+	{
+		s->distance = vexec_geography_distance_begin(child);
+		return;
+	}
+	s->distance = vexec_geography_distance_begin(innerPlanState(child));
 	s->storage = AllocSetContextCreate(estate->es_query_cxt, "trajectory cache", ALLOCSET_SMALL_SIZES);
 	s->budget = Min((Size) work_mem * 512, 32 * 1024 * 1024);
 	ctl.keysize = sizeof(MobilityCacheKey);
@@ -774,6 +792,7 @@ trajectory_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		if (s->filter_reuses)
 			ExplainPropertyInteger("Temporal Join Filter Reuses", NULL, s->filter_reuses, es);
 		ExplainPropertyInteger("Trajectory Cache Bytes", NULL, s->used, es);
+		vexec_geography_distance_explain(s->distance, es);
 	}
 }
 
