@@ -62,6 +62,38 @@ BEGIN
     coalesce((p->0->'Plan'->>'Decoded Values Reused')::int,0)<>41 OR
     p::text NOT LIKE '%st_area%' THEN RAISE EXCEPTION 'missing shared metrics: %',p; END IF;
 END $$;
+
+INSERT INTO metric_geoms VALUES
+ (201, 'MULTILINESTRING((0 0,3 4),(1 1,1 1,7 9))'),
+ (202, 'MULTILINESTRING EMPTY'),
+ (203, 'LINESTRING Z(0 0 0,3 4 12)'),
+ (204, 'LINESTRING M(0 0 2,3 4 9)'),
+ (205, 'LINESTRING(1e308 0,-1e308 1)'),
+ (206, 'LINESTRING(NaN 0,1 2)');
+INSERT INTO metric_geoms
+SELECT 207, ST_MakeLine(ST_MakePoint(n, sin(n)) ORDER BY n)
+FROM generate_series(1, 4096) AS gs(n);
+
+DO $$
+DECLARE
+ q text := 'SELECT i, encode(float8send(ST_Length(g)),''hex'') FROM metric_geoms';
+ f text;
+ p jsonb;
+BEGIN
+ FOREACH f IN ARRAY ARRAY['postgres','arrow'] LOOP
+  IF metric_result(q,'off',f) IS DISTINCT FROM metric_result(q,'force',f) THEN
+   RAISE EXCEPTION 'line length mismatch in %', f;
+  END IF;
+  SET LOCAL vexec.mode = force;
+  PERFORM set_config('vexec.batch_format',f,true);
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, TIMING OFF, FORMAT JSON)
+           SELECT sum(ST_Length(g)) FROM metric_geoms' INTO p;
+  IF p::text NOT LIKE '%st_length%' OR p::text NOT LIKE '%Values Decoded%' THEN
+   RAISE EXCEPTION 'missing decoded line length in %: %', f, p;
+  END IF;
+ END LOOP;
+END $$;
+
 DROP FUNCTION metric_result(text,text,text);
 DROP TABLE metric_geoms;
 RESET vexec.mode;

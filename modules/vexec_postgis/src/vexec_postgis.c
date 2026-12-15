@@ -245,6 +245,7 @@ static const VexecKernelDecl decls[] = {
 	{"st_x", 1, geom, "LWGEOM_x_point", LIB, VEXEC_DECL_CHECK, vexec_postgis_is_point},
 	{"st_y", 1, geom, "LWGEOM_y_point", LIB, VEXEC_DECL_CHECK, vexec_postgis_is_point},
 	{"st_area", 1, geom, "ST_Area", LIB, VEXEC_DECL_CHECK, gs_metrics_safe},
+	{"st_length", 1, geom, "LWGEOM_length2d_linestring", LIB, VEXEC_DECL_PREFILTER, gs_length_prefilter},
 	{"st_npoints", 1, geom, "LWGEOM_npoints", LIB, VEXEC_DECL_CHECK, gs_metrics_safe},
 	PREDICATE("st_intersects", "ST_Intersects", pf_intersects),
 	PREDICATE("st_touches", "touches", pf_touches),
@@ -729,7 +730,7 @@ vexec_postgis_prefilter(PG_FUNCTION_ARGS)
 	FmgrInfo	flinfo;
 	Datum		result;
 
-	if (d == NULL || d->kind != VEXEC_DECL_PREFILTER)
+	if (d == NULL || d->nargs != 2 || d->kind != VEXEC_DECL_PREFILTER)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("vexec_postgis has no prefilter for \"%s\"", name)));
@@ -819,6 +820,7 @@ vexec_postgis_declarations(PG_FUNCTION_ARGS)
 		values[3] = CStringGetTextDatum(decls[i].kind == VEXEC_DECL_NEVER_RAISES ? "never raises" :
 										decls[i].kind == VEXEC_DECL_CHECK ?
 										(decls[i].fn == gs_metrics_safe ? "check: linear geometry" : "check: a point") :
+										decls[i].fn == gs_length_prefilter ? "prefilter: XY line length" :
 										"prefilter: the boxes' short-circuit");
 		values[4] = PointerGetDatum(construct_array_builtin(vers, nvers, TEXTOID));
 		values[5] = BoolGetDatum(registered);

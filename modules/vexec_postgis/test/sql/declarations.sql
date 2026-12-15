@@ -35,7 +35,7 @@ BEGIN
 END
 $$;
 SELECT name, (prefilter_outcome(name)).*
-FROM vexec_postgis.declarations() WHERE declaration LIKE 'prefilter%' ORDER BY name;
+FROM vexec_postgis.declarations() WHERE cardinality(argtypes) = 2 AND declaration LIKE 'prefilter%' ORDER BY name;
 
 -- what decides, and what does not: by the kinds of the two values
 CREATE TABLE decided AS

@@ -410,3 +410,84 @@ gs_read(Datum d, GsInfo *info)
 		info->has_box = computed_box(&b, off, type, count, info);
 	info->known = true;
 }
+
+/* A serialized XY LineString body, including the members of a MultiLineString. */
+static bool
+line_length_xy(const Bytes *b, Size *offset, double *length)
+{
+	uint32		type;
+	uint32		count;
+	Size		at = *offset;
+	double		previous[2];
+
+	if (!rd_u32(b, at, &type) || type != GS_LINE ||
+		!rd_u32(b, at + sizeof(uint32), &count))
+		return false;
+	at += 2 * sizeof(uint32);
+	if (count > (b->len - at) / sizeof(previous))
+		return false;
+	*length = 0.0;
+	*offset = at + count * sizeof(previous);
+	if (count < 2)
+		return true;
+	memcpy(previous, b->p + at, sizeof(previous));
+	for (uint32 i = 1; i < count; i++)
+	{
+		double		next[2];
+		double		dx;
+		double		dy;
+
+		at += sizeof(previous);
+		memcpy(next, b->p + at, sizeof(next));
+		dx = previous[0] - next[0];
+		dy = previous[1] - next[1];
+		*length += sqrt(dx * dx + dy * dy);
+		memcpy(previous, next, sizeof(previous));
+	}
+	return isfinite(*length);
+}
+
+bool
+gs_length_xy(Datum d, double *length)
+{
+	struct varlena *v = PG_DETOAST_DATUM_PACKED(d);
+	Bytes		b = {.p = (const uint8 *) VARDATA_ANY(v),
+					 .len = VARSIZE_ANY_EXHDR(v)};
+	Size		at = 4;
+	uint32		type;
+	bool		known = false;
+
+	/* The common XY layout contains only a version flag and an optional box. */
+	if (b.len < at || (b.p[3] & ~GF_BBOX) != GF_V2)
+		goto done;
+	if (b.p[3] & GF_BBOX)
+		at += 4 * sizeof(float);
+	if (!rd_u32(&b, at, &type))
+		goto done;
+	if (type == GS_LINE)
+		known = line_length_xy(&b, &at, length);
+	else if (type == GS_MULTILINE)
+	{
+		uint32		count;
+
+		if (!rd_u32(&b, at + sizeof(uint32), &count))
+			goto done;
+		at += 2 * sizeof(uint32);
+		if (count > (b.len - at) / (2 * sizeof(uint32)))
+			goto done;
+		*length = 0.0;
+		for (uint32 i = 0; i < count; i++)
+		{
+			double		member;
+
+			if (!line_length_xy(&b, &at, &member))
+				goto done;
+			*length += member;
+		}
+		known = isfinite(*length);
+	}
+done:
+	if ((Pointer) v != DatumGetPointer(d))
+		pfree(v);
+	return known && at == b.len;
+}

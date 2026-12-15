@@ -66,5 +66,6 @@ typedef struct GsInfo
  * bytes.
  */
 extern void gs_read(Datum d, GsInfo *info);
+extern bool gs_length_xy(Datum d, double *length);
 
 #endif							/* VEXEC_POSTGIS_READER_H */

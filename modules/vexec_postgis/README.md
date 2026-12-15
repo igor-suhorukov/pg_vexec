@@ -13,6 +13,7 @@ called by vexec through fmgr.
 | never raises | `&&` and the other eleven 2-D box operators (`geometry_overlaps`, `_same`, `_contains`, `_within`, `_left`, `_overleft`, `_below`, `_overbelow`, `_overright`, `_right`, `_overabove`, `_above`); `ST_SRID(geometry)` | calls PostGIS's function on every row |
 | check: the value is a point | `ST_X`, `ST_Y` | calls PostGIS's function where the check passes; any other row goes to PostgreSQL's evaluator, where PostGIS raises its error |
 | prefilter: the boxes' short-circuit | `ST_Intersects`, `ST_Touches`, `ST_Overlaps`, `ST_Crosses`, `ST_Disjoint`, `ST_Contains`, `ST_ContainsProperly`, `ST_Covers`, `ST_Within`, `ST_CoveredBy`, `ST_Equals` | evaluates the bounding-box checks and eligible point-in-polygon tests described below. PostgreSQL evaluates undecided rows in order |
+| prefilter: XY line length | `ST_Length(geometry)` | accumulates segment lengths directly from serialized 2-D LineStrings and MultiLineStrings. PostgreSQL evaluates other inputs and nonfinite lengths |
 
 For a constant polygon or multipolygon of up to 1 MiB with finite, closed
 2-D rings and a cached box, the pack builds a Y-interval index once per

@@ -33,7 +33,7 @@ BEGIN
 END
 $$;
 SELECT name, (prefilter_outcome(name)).*
-FROM vexec_postgis.declarations() WHERE declaration LIKE 'prefilter%' ORDER BY name;
+FROM vexec_postgis.declarations() WHERE cardinality(argtypes) = 2 AND declaration LIKE 'prefilter%' ORDER BY name;
          name          | pairs | decided | decided_true | differ 
 -----------------------+-------+---------+--------------+--------
  geometry_contained_3d | 11664 |    8649 |          613 |      0

@@ -13,7 +13,7 @@ RESET client_min_messages;
 SELECT pack, extension, versions, declarations FROM vexec.kernel_packs();
      pack      | extension |     versions     | declarations 
 ---------------+-----------+------------------+--------------
- vexec_postgis | postgis   | {3.7.0rc2,3.7.0} |           36
+ vexec_postgis | postgis   | {3.7.0rc2,3.7.0} |           37
 (1 row)
 
 SELECT function, declaration FROM vexec.declared_calls() ORDER BY function COLLATE "C";
@@ -48,6 +48,7 @@ SELECT function, declaration FROM vexec.declared_calls() ORDER BY function COLLA
  st_disjoint(geometry,geometry)           | prefilter
  st_equals(geometry,geometry)             | prefilter
  st_intersects(geometry,geometry)         | prefilter
+ st_length(geometry)                      | prefilter
  st_npoints(geometry)                     | check
  st_overlaps(geometry,geometry)           | prefilter
  st_srid(geometry)                        | never raises
@@ -55,7 +56,7 @@ SELECT function, declaration FROM vexec.declared_calls() ORDER BY function COLLA
  st_within(geometry,geometry)             | prefilter
  st_x(geometry)                           | check
  st_y(geometry)                           | check
-(36 rows)
+(37 rows)
 
 -- how force mode's vector nodes run a query
 CREATE FUNCTION vexec_how(q text, with_analyze bool DEFAULT false) RETURNS SETOF text

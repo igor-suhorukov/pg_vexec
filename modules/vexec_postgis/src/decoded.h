@@ -17,6 +17,8 @@ extern const VexecDecodedBatchOps gs_decoded_batch_ops;
 extern const VexecDecodedOps gs_decoded_ops;
 extern const VexecDecodedOps gs_box3d_ops;
 extern const VexecDecodedOps gs_metrics_ops;
+extern const VexecDecodedOps gs_length_ops;
+extern Datum gs_length_prefilter(PG_FUNCTION_ARGS);
 extern const VexecDecodedFieldOps gs_metrics_fields;
 extern Datum gs_metrics_safe(PG_FUNCTION_ARGS);
 extern const VexecDecodedOps *gs_decoded_for(const VexecKernelDecl *decl);

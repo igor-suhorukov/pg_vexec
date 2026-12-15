@@ -199,6 +199,56 @@ const VexecDecodedOps gs_decoded_ops = {
 	.supports = supports, .evaluate = evaluate
 };
 
+Datum
+gs_length_prefilter(PG_FUNCTION_ARGS)
+{
+	double		length;
+
+	if (gs_length_xy(PG_GETARG_DATUM(0), &length))
+		PG_RETURN_FLOAT8(length);
+	ereturn(fcinfo->context, (Datum) 0,
+			(errcode(ERRCODE_DATA_EXCEPTION), errmsg("geometry requires PostGIS evaluation")));
+}
+
+static bool
+length_supports(const VexecKernelDecl *decl)
+{
+	return decl->fn == gs_length_prefilter;
+}
+
+static void
+length_decode(Datum value, void *out)
+{
+	double	   *length = out;
+
+	if (!gs_length_xy(value, length))
+		*length = get_float8_nan();
+}
+
+static void
+length_evaluate(const VexecKernelDecl *decl, int nrows, const VexecDecodedView *args,
+				const uint64 *active, NullableDatum *results, uint64 *decided)
+{
+	for (int r = 0; r < nrows; r++)
+	{
+		uint64		bit = UINT64CONST(1) << (r & 63);
+		double		length;
+
+		if (!(active[r >> 6] & bit))
+			continue;
+		length = *(const double *) ((const char *) args[0].values + r * args[0].stride);
+		if (isnan(length))
+			continue;
+		results[r] = (NullableDatum) {Float8GetDatum(length), false};
+		decided[r >> 6] |= bit;
+	}
+}
+
+const VexecDecodedOps gs_length_ops = {
+	.value_size = sizeof(double), .decode = length_decode,
+	.supports = length_supports, .evaluate = length_evaluate
+};
+
 static void
 box_pairs(const VexecKernelDecl *decl, const void *probe, const void *build, int nrows, bool reverse,
 		 uint64 *matches, uint64 *known)
