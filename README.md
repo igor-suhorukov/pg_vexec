@@ -1,17 +1,251 @@
 # pg_vexec
 
-pg_vexec is a PostgreSQL 19 extension for analytical queries. When a report
-scans thousands of orders to calculate a total, PostgreSQL can use pg_vexec
-to process many rows at once. You can keep your existing tables, SQL queries,
-and database client.
+**Faster analytics on standard PostgreSQL 19.**
 
-In `auto` mode, PostgreSQL compares the estimated cost of its usual operations
-with the batch operations that pg_vexec offers for scans, filters, joins,
-aggregates, and sorts. A single query can use both.
+pg_vexec is an extension that speeds up analytical queries by processing
+rows in batches. Run reports directly on your existing tables and keep the
+SQL, drivers, and tools your team already knows.
+
+[Try it with Docker](#quick-start-with-docker) ·
+[Install on PostgreSQL 19](#use-an-existing-postgresql-19-server)
+
+In a local ClickBench comparison on a warm 10-million-row Parquet file,
+PostgreSQL with pg_vexec and `vexec_parquet` ran all 43 queries in **2.17 s**.
+ClickHouse Local took **2.56 s** on the same file, a **1.18×** speedup for
+pg_vexec with 16 physical cores available to each engine.
+[Benchmark results and setup](#benchmark-totals)
+
+## What you can use it for
+
+- **Product analytics.** Summarize events and orders for product reports and
+  customer-facing dashboards.
+- **GIS.** Speed up supported spatial joins and proximity queries with
+  PostGIS. [Supported spatial operations](modules/vexec_postgis/README.md#spatial-joins)
+- **Spatiotemporal analytics.** Find where vehicles were at a given time or
+  which locations they passed with MobilityDB.
+  [BerlinMOD measurements](doc/benchmarks/2026-12-15-berlinmod-executor/README.md)
+- **BI and ML.** Run reporting joins and rollups, prepare model features with
+  SQL, or score rows in batches with a trained Python model.
+  [Batch inference examples](examples/batch_udf/README.md#scikit-learn)
+
+We believe modern LLMs understand and work with PostgreSQL's SQL dialect
+better than they do with the dialect of any other production OLTP or OLAP
+database.
+
+Use a schema-aware assistant to draft and refine queries faster. Your team
+can review and test each change in the PostgreSQL tools it already knows.
+
+## Quick start with Docker
+
+Start PostgreSQL 19 with pg_vexec preinstalled. Replace the example password
+before running these commands.
+
+```sh
+image=ghcr.io/igor-suhorukov/pg_vexec:19
+docker pull "$image"
+docker run -d --name vexec \
+  -e POSTGRES_PASSWORD='replace-with-your-password' \
+  -p 127.0.0.1:5433:5432 \
+  -v vexec-data:/var/lib/postgresql \
+  "$image" -c vexec.mode=auto
+```
+
+The database files are stored in the Docker volume `vexec-data`. To stop the
+server and return to it later, use `docker stop vexec` and `docker start vexec`.
+
+Check when PostgreSQL is ready. Once it reports `accepting connections`, open
+`psql`, the SQL client included in the container.
+
+```sh
+docker exec vexec pg_isready -h 127.0.0.1 -U postgres
+docker exec -it vexec psql -U postgres -d postgres
+```
+
+You can also connect from a PostgreSQL client on your computer. Use host
+`127.0.0.1`, port `5433`, database `postgres`, user `postgres`, and the
+password you chose above.
+
+### Run your first query
+
+In `psql`, check that the mode is `auto`. Then create 100,000 sample orders in
+a temporary table and add up their amounts. The table lasts for this connection.
+
+```sql
+SHOW vexec.mode;
+
+CREATE TEMP TABLE demo_orders AS
+SELECT n AS order_id, 100 + (n % 100) AS amount_cents
+FROM generate_series(1, 100000) AS orders(n);
+
+ANALYZE demo_orders;
+SELECT sum(amount_cents) AS total_cents FROM demo_orders;
+```
+
+The total is `14950000` cents. Use `EXPLAIN ANALYZE` in the same connection
+to see how PostgreSQL calculated it.
+
+```sql
+EXPLAIN (ANALYZE, VEXEC, COSTS OFF)
+SELECT sum(amount_cents) FROM demo_orders;
+```
+
+Look for `Vec Seq Scan` or `Vec Aggregate` to see which steps ran in batches.
+In `auto` mode, PostgreSQL weighs batch execution for scans, filters, joins,
+aggregates, and sorts against its usual operations. A plan can use both.
+The `VEXEC` details show the alternatives the planner considered.
+
+To compare a query with ordinary PostgreSQL execution, switch off batch
+processing for your connection, run the query again, and restore the default.
+
+```sql
+SET vexec.mode = off;
+EXPLAIN (ANALYZE, COSTS OFF)
+SELECT sum(amount_cents) FROM demo_orders;
+RESET vexec.mode;
+```
+
+Compare execution times in both modes on a report or dashboard query of
+your own. Type `\q` when you are ready to leave `psql`.
+
+### Docker image tags
+
+The quick start uses the base image. Choose another tag for additional
+integrations. All tags support Linux on AMD64 and ARM64.
+
+| Image tag | When to use it |
+| --- | --- |
+| `19` | Run analytical queries on ordinary PostgreSQL tables. |
+| `19-parquet` | Also read or write Parquet data on local storage or Amazon S3. |
+| `19-full` | Parquet and CLI profiles with pgvector, PostGIS, pg_trgm, hstore and pgcrypto. |
+| `19-ml` | Parquet, PL/Python, NumPy, SciPy, scikit-learn and joblib for batch inference. |
+
+These tags follow the project's `main` branch. To keep a deployment on a
+specific release, use its Git tag and add `-parquet`, `-full`, or `-ml`
+for the corresponding image.
+
+## Benchmark totals
+
+These local measurements compare the same workloads with pg_vexec disabled
+(`vexec.mode = off`) and with cost-based batch execution enabled
+(`vexec.mode = auto`). Speedup is the `off` time divided by the `auto` time.
+
+| Workload | pg_vexec off | pg_vexec auto | Speedup |
+| --- | ---: | ---: | ---: |
+| TPC-DS, SF1 with ORCA, all 99 queries | 43.11 s | 31.68 s | **1.36×** |
+| TPC-H, SF1 with ORCA, all 22 queries | 8.09 s | 3.86 s | **2.09×** |
+| PostgreSQL 19, 243 regression tests | 9.21 s | 8.46 s | **1.09×** |
+| PostGIS 3.7.0, 137 core tests and 2 uninstall checks | 10.44 s | 9.56 s | **1.09×** |
+| MobilityDB 1.4.0, 190 regression tests | 306.76 s | 122.36 s | **2.51×** |
+| BerlinMOD/R, all 17 range queries on 154 trips | 2.698 s | 1.852 s | **1.46×** |
+| ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 218.00 s | 2.17 s | **100.55×** |
+
+The ClickBench baseline uses the same `vexec_parquet` table. The timing
+includes changes in parallel worker selection and the use of Parquet
+metadata. The TPC totals use the project's distributed Apache Cloudberry
+port with ORCA. For queries on a single PostgreSQL server with ordinary
+tables, see the [single-node TPC measurements](doc/benchmarks/2026-12-15-local-batches/README.md).
+
+In `auto`, upstream expected-output checks reported differences in 31
+PostgreSQL, 3 PostGIS, and 1 MobilityDB test files. The regression rows
+report elapsed time.
+
+<details>
+<summary>Selected queries and tests</summary>
+
+| Query or test | pg_vexec off | pg_vexec auto | Speedup |
+| --- | ---: | ---: | ---: |
+| TPC-DS Q88 | 1,138 ms | 134 ms | 8.49× |
+| TPC-H Q17 | 870 ms | 120 ms | 7.25× |
+| PostgreSQL `select_parallel`, one sweep | 326 ms | 301 ms | 1.08× |
+| PostGIS `computed_columns` | 213 ms | 168 ms | 1.27× |
+| MobilityDB `079_tgeo_deprecated_tbl` | 210.70 s | 33.49 s | 6.29× |
+| BerlinMOD/R Q4, vehicles passing query points | 320.31 ms | 38.00 ms | 8.43× |
+| BerlinMOD/R Q17, most-visited query points | 322.82 ms | 39.88 ms | 8.10× |
+| ClickBench Q21, count rows matching a URL substring | 1,575.11 ms | 64.11 ms | 24.57× |
+| ClickBench Q24, wide Parquet top 10 | 1,588.66 ms | 125.74 ms | 12.63× |
+| ClickBench Q27, first 10 nonempty search phrases by time | 1,497.30 ms | 21.77 ms | 68.77× |
+
+ClickHouse Local 26.9.13.15 took 124 ms on Q21, 172 ms on Q24, and 40 ms on
+Q27. Results matched on Q21 and Q27, and the ordered `WatchID` values
+matched on Q24.
+
+</details>
+
+<details>
+<summary>Benchmark setup</summary>
+
+- Local runs used pg_vexec `7cf7d53`, PostgreSQL 19 and an AMD Ryzen 9
+  9955HX3D.
+- TPC totals sum one timed sweep per mode on the project's Apache Cloudberry
+  port with ORCA, a coordinator, four segments and heap tables. All 121
+  answers in both modes matched DuckDB 1.5.5. [TPC runner](test/tpc/run.sh)
+- PostgreSQL and PostGIS report median suite wall times over five runs per
+  mode after a warmup. MobilityDB reports one full suite wall time per mode.
+  [Regression setup](doc/benchmarks/2026-12-15-mobilitydb-local/README.md#release-regression-checks)
+- BerlinMOD/R uses all 17 range queries with the local indexed fixture of
+  154 trips and five vehicles. The run derives query parameters from those
+  trips and uses the array form of MobilityDB's `minDistance` for Q5.
+  Totals are medians from five timed sweeps per mode after a warmup, with
+  128 MB `work_mem`. The result rows matched in both modes. [Fixture loader](doc/benchmarks/2026-12-15-berlinmod-executor/load-berlin.sql) · [BerlinMOD/R queries](https://github.com/MobilityDB/MobilityDB-BerlinMOD/blob/master/BerlinMOD/berlinmod_r_queries.sql)
+- ClickBench uses the same warm 10-million-row Parquet file and 16 physical
+  cores for both engines. PostgreSQL uses `vexec_parquet` with `ANALYZE hits`,
+  `parallel_workers=16` and `vexec.enable_agg_split=off`. ClickHouse Local
+  uses `File(Parquet)` with `max_threads=16`. Plans launched 16 workers on
+  35 queries in `off` and 41 in `auto`. The other `off` plans ran serially, and
+  `auto` answered Q01 and Q07 from Parquet metadata. The table uses one warm
+  `off` sweep and the median of three warm sweeps for `auto` and ClickHouse.
+  Each engine uses its local client timer and SQL dialect. [Parquet fixture and harness](doc/benchmarks/2026-12-14-clickbench-parquet/README.md#reproduction)
+
+</details>
+
+## Use an existing PostgreSQL 19 server
+
+To install the core extension from a checkout, you need a C compiler, GNU
+Make, and the server development headers for your PostgreSQL 19 installation.
+Use that installation's `pg_config` path in both commands. Run the install
+step with permission to write to the PostgreSQL installation.
+
+```sh
+make PG_CONFIG=/usr/local/pgsql/bin/pg_config EXTENSIONS=vexec
+make PG_CONFIG=/usr/local/pgsql/bin/pg_config EXTENSIONS=vexec install
+```
+
+Add `vexec` to `shared_preload_libraries` in `postgresql.conf`, keeping any
+libraries already listed. Set `vexec.mode = auto` and restart PostgreSQL.
+These settings also apply when attaching an existing PostgreSQL 19 data
+volume to the Docker image. The image configures preloading when it
+initializes a new database cluster.
+
+Preloading enables the planner. If you also want the SQL functions that
+list available operations, run `CREATE EXTENSION vexec;` in your database.
 
 `force` mode exercises vector alternatives for testing. Queries that read
 only system catalogs, including expanded metadata views, retain cost-based
 selection in this mode so that selective index probes remain available.
+
+## Work with Parquet and other integrations
+
+With the `19-parquet` image, enable Parquet once in each database where you
+want to use it. This example stores two temperature readings and calculates
+their average, 21 °C.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vexec_parquet;
+CREATE TABLE readings (station text, temperature_c integer) USING vexec_parquet;
+INSERT INTO readings VALUES ('North', 18), ('South', 24);
+SELECT avg(temperature_c) FROM readings;
+```
+
+| If you want to… | Guide |
+| --- | --- |
+| Query existing Parquet files or configure S3 storage | [Parquet tables](modules/vexec_parquet/README.md) |
+| Send or receive Arrow data with a Flight SQL client | [Arrow Flight SQL setup](modules/vexec_flight/README.md#settings) |
+| Use batch execution for pgvector distance calculations | [Supported pgvector versions and functions](modules/vexec_pgvector/README.md) |
+| Use batch execution for PostGIS spatial queries | [Supported PostGIS versions and functions](modules/vexec_postgis/README.md) |
+
+The images include the pg_vexec integrations for pgvector and PostGIS.
+Install the corresponding pgvector or PostGIS extension separately to use its
+types and functions.
 
 ## Run SQL from the shell
 
@@ -41,114 +275,6 @@ extensions, including compatibility with their vexec packs.
 For scikit-learn inference, use
 `--profile ml --param model_path=/models/score.joblib` with the
 [CLI ML examples](cli/pgvexec/README.md#ml-inference-from-files).
-
-## Quick start with Docker
-
-Choose a prebuilt image from GitHub Container Registry. All tags support
-Linux on AMD64 and ARM64.
-
-| Image tag | When to use it |
-| --- | --- |
-| `19` | Run analytical queries on ordinary PostgreSQL tables. |
-| `19-parquet` | Also read or write Parquet data on local storage or Amazon S3. |
-| `19-full` | Parquet and CLI profiles with pgvector, PostGIS, pg_trgm, hstore and pgcrypto. |
-| `19-ml` | Parquet, PL/Python, NumPy, SciPy, scikit-learn and joblib for batch inference. |
-
-These tags follow the project's `main` branch. To keep a deployment on a
-specific release, use its Git tag, adding `-parquet`, `-full` or `-ml` for those images.
-
-With Docker installed, run the following in a terminal. Replace the password
-and use `19-parquet` on the first line if you want Parquet support.
-
-```sh
-image=ghcr.io/igor-suhorukov/pg_vexec:19
-docker pull "$image"
-docker run -d --name vexec \
-  -e POSTGRES_PASSWORD='replace-with-your-password' \
-  -p 127.0.0.1:5433:5432 \
-  -v vexec-data:/var/lib/postgresql \
-  "$image" -c vexec.mode=auto
-```
-
-The database files are stored in the Docker volume `vexec-data`. To stop the
-server and return to it later, use `docker stop vexec` and `docker start vexec`.
-
-Check when PostgreSQL is ready. Once it reports `accepting connections`, open
-`psql`, the SQL client included in the container.
-
-```sh
-docker exec vexec pg_isready -h 127.0.0.1 -U postgres
-docker exec -it vexec psql -U postgres -d postgres
-```
-
-You can also connect from a PostgreSQL client on your computer. Use host
-`127.0.0.1`, port `5433`, database `postgres`, user `postgres`, and the
-password you chose above.
-
-## Run your first query
-
-In `psql`, check that the mode is `auto`. Then create 100,000 sample orders in
-a temporary table and add up their amounts. The table lasts for this connection.
-
-```sql
-SHOW vexec.mode;
-
-CREATE TEMP TABLE demo_orders AS
-SELECT n AS order_id, 100 + (n % 100) AS amount_cents
-FROM generate_series(1, 100000) AS orders(n);
-
-ANALYZE demo_orders;
-SELECT sum(amount_cents) AS total_cents FROM demo_orders;
-```
-
-The total is `14950000` cents. In the same connection, use `EXPLAIN ANALYZE`
-to run the query again and see how PostgreSQL calculated it.
-
-```sql
-EXPLAIN (ANALYZE, VEXEC, COSTS OFF)
-SELECT sum(amount_cents) FROM demo_orders;
-```
-
-Look for `Vec Seq Scan` or `Vec Aggregate`. These steps read rows or calculate
-the total in batches. A plain `Seq Scan` is also a valid choice in `auto`
-mode, especially for small tables. The `VEXEC` details show which alternatives
-the planner considered.
-
-To compare a query with ordinary PostgreSQL execution, switch off batch
-processing for your connection, run the query again, and restore the default.
-
-```sql
-SET vexec.mode = off;
-EXPLAIN (ANALYZE, COSTS OFF)
-SELECT sum(amount_cents) FROM demo_orders;
-RESET vexec.mode;
-```
-
-Type `\q` to leave `psql` when you are done.
-
-## Work with Parquet and other integrations
-
-With the `19-parquet` image, enable Parquet once in each database where you
-want to use it. This example stores two temperature readings and calculates
-their average, 21 °C.
-
-```sql
-CREATE EXTENSION IF NOT EXISTS vexec_parquet;
-CREATE TABLE readings (station text, temperature_c integer) USING vexec_parquet;
-INSERT INTO readings VALUES ('North', 18), ('South', 24);
-SELECT avg(temperature_c) FROM readings;
-```
-
-| If you want to… | Guide |
-| --- | --- |
-| Query existing Parquet files or configure S3 storage | [Parquet tables](modules/vexec_parquet/README.md) |
-| Send or receive Arrow data with a Flight SQL client | [Arrow Flight SQL setup](modules/vexec_flight/README.md#settings) |
-| Use batch execution for pgvector distance calculations | [Supported pgvector versions and functions](modules/vexec_pgvector/README.md) |
-| Use batch execution for PostGIS spatial queries | [Supported PostGIS versions and functions](modules/vexec_postgis/README.md) |
-
-The images include the pg_vexec integrations for pgvector and PostGIS.
-Install the corresponding pgvector or PostGIS extension separately to use its
-types and functions.
 
 ## Run user-defined functions in batches
 
@@ -245,27 +371,6 @@ consume the data through their Python APIs.
 
 Clients that expect text can select `embedding::text` or set
 `vexec.arrow_embeddings = off` before preparing a query. [Embedding formats and compatibility](modules/vexec_flight/README.md#embeddings-and-real-arrays)
-
-## Use an existing PostgreSQL 19 server
-
-To install the core extension from a checkout, you need a C compiler, GNU
-Make, and the server development headers for your PostgreSQL 19 installation.
-Use that installation's `pg_config` path in both commands. Run the install
-step with permission to write to the PostgreSQL installation.
-
-```sh
-make PG_CONFIG=/usr/local/pgsql/bin/pg_config EXTENSIONS=vexec
-make PG_CONFIG=/usr/local/pgsql/bin/pg_config EXTENSIONS=vexec install
-```
-
-Add `vexec` to `shared_preload_libraries` in `postgresql.conf`, keeping any
-libraries already listed. Set `vexec.mode = auto` and restart PostgreSQL.
-These settings also apply when attaching an existing PostgreSQL 19 data
-volume to the Docker image. The image configures preloading when it
-initializes a new database cluster.
-
-Preloading enables the planner. If you also want the SQL functions that
-list available operations, run `CREATE EXTENSION vexec;` in your database.
 
 ## Further reading
 
