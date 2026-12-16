@@ -67,5 +67,6 @@ typedef struct GsInfo
  */
 extern void gs_read(Datum d, GsInfo *info);
 extern bool gs_length_xy(Datum d, double *length);
+extern bool gs_segment_length_xy(Datum left, Datum right, double *length);
 
 #endif							/* VEXEC_POSTGIS_READER_H */

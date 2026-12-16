@@ -413,6 +413,49 @@ gs_read(Datum d, GsInfo *info)
 
 /* A serialized XY LineString body, including the members of a MultiLineString. */
 static bool
+inline_xy_point(Datum value, const uint8 **srid, double coords[2])
+{
+	const struct varlena *datum = (const struct varlena *) DatumGetPointer(value);
+	const uint8 *data;
+	uint32 type;
+	uint32 count;
+
+	if (VARATT_IS_EXTERNAL(datum) || VARATT_IS_COMPRESSED(datum) ||
+		VARSIZE_ANY_EXHDR(datum) != 4 + 2 * sizeof(uint32) + 2 * sizeof(double))
+		return false;
+	data = (const uint8 *) VARDATA_ANY(datum);
+	if (data[3] != GF_V2)
+		return false;
+	memcpy(&type, data + 4, sizeof(type));
+	memcpy(&count, data + 4 + sizeof(type), sizeof(count));
+	if (type != GS_POINT || count != 1)
+		return false;
+	memcpy(coords, data + 4 + sizeof(type) + sizeof(count), 2 * sizeof(double));
+	*srid = data;
+	return isfinite(coords[0]) && isfinite(coords[1]);
+}
+
+bool
+gs_segment_length_xy(Datum left, Datum right, double *length)
+{
+	const uint8 *left_srid;
+	const uint8 *right_srid;
+	double a[2];
+	double b[2];
+	double dx;
+	double dy;
+
+	if (!inline_xy_point(left, &left_srid, a) ||
+		!inline_xy_point(right, &right_srid, b) ||
+		memcmp(left_srid, right_srid, 3) != 0)
+		return false;
+	dx = a[0] - b[0];
+	dy = a[1] - b[1];
+	*length = sqrt(dx * dx + dy * dy);
+	return isfinite(*length);
+}
+
+static bool
 line_length_xy(const Bytes *b, Size *offset, double *length)
 {
 	uint32		type;

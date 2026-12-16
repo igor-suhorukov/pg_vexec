@@ -128,6 +128,7 @@ extern Datum vexec_declared_calls(PG_FUNCTION_ARGS);
 
 /* eval.c: a declared call's kernel, which has no variant (call_rows()) */
 extern const VexecKernelDef vexec_declared_kernel;
+extern const VexecKernelDef vexec_binary_float8_kernel;
 
 /* The families, each its own file. */
 extern void vexec_kernels_compare(void (*add) (Oid, const VexecKernelDef *, const void *));

@@ -125,7 +125,7 @@
 
 #define VEXEC_KERNELS_RENDEZVOUS	"vexec/kernels_v1"	/* the major version is
 														 * in the name */
-#define VEXEC_KERNELS_MINOR			20
+#define VEXEC_KERNELS_MINOR			21
 #define VEXEC_KERNELS_MAGIC			0x56584B31	/* "VXK1" */
 #define VEXEC_KERNELS_MAX			32	/* packs in one server */
 
@@ -273,6 +273,8 @@ typedef struct VexecRadiusJoin
 	VexecJoinBoxReader (*boxes) (int32 left_typmod, int32 right_typmod, double radius);
 } VexecRadiusJoin;
 
+typedef bool (*VexecBinaryFloat8) (Datum left, Datum right, double *result);
+
 /* A pack: the extension it serves, its versions, its declarations. */
 typedef struct VexecKernelPack
 {
@@ -362,6 +364,9 @@ typedef struct VexecKernelPack
 	 * that admits partial aggregation. Return the original aggregate OID
 	 * for plan invalidation, or NULL to keep the expression. */
 	Expr *(*partial_group_projection) (Expr *expr, Oid *original);
+	/* Minor 21. Fuse outer(inner(left, right)). Return false from the
+	 * evaluator to run the original expression in PostgreSQL's row order. */
+	VexecBinaryFloat8 (*fuse_binary_float8) (const FuncExpr *outer, const FuncExpr *inner);
 } VexecKernelPack;
 
 /* Whether a pack has a member: it was built with a struct that long. */

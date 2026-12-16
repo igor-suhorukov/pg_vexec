@@ -917,6 +917,48 @@ compile_length_reverse(VexecCompileContext *cc, FuncExpr *f)
 	return e;
 }
 
+/* The original expression owns permission checks and row-ordered redo. */
+static pg_noinline VexecExpr *
+compile_fused_binary_float8(VexecCompileContext *cc, FuncExpr *f)
+{
+	VexecDeclared declared;
+	FuncExpr *inner;
+	VexecBinaryFloat8 evaluate;
+	VexecExpr *e;
+
+	if (f->funcresulttype != FLOAT8OID ||
+		list_length(f->args) != 1 || !IsA(linitial(f->args), FuncExpr))
+		return NULL;
+	inner = linitial_node(FuncExpr, f->args);
+	if (inner->funcretset || list_length(inner->args) != 2 ||
+		!vexec_declared_find(f->funcid, &declared) ||
+		!VEXEC_KERNEL_PACK_HAS(declared.pack, fuse_binary_float8) ||
+		!declared.pack->fuse_binary_float8 ||
+		!vexec_kernel_permitted(inner->funcid) ||
+		!func_strict(f->funcid) || !func_strict(inner->funcid))
+		return NULL;
+	evaluate = declared.pack->fuse_binary_float8(f, inner);
+	if (!evaluate)
+		return NULL;
+	e = new_expr(cc, VE_CALL, (Expr *) f, 2);
+	e->kernel = &vexec_binary_float8_kernel;
+	e->funcid = f->funcid;
+	e->strict = e->fused = true;
+	if (!cc->estimate)
+	{
+		VexecBinaryFloat8 *kernel = MemoryContextAlloc(cc->mcxt, sizeof(*kernel));
+
+		*kernel = evaluate;
+		e->extra = kernel;
+	}
+	e->args[0] = vexec_compile_expr(cc, linitial(inner->args));
+	e->args[1] = vexec_compile_expr(cc, lsecond(inner->args));
+	if (!e->args[0] || !e->args[1])
+		return NULL;
+	cc->nkernels++;
+	return e;
+}
+
 /* The marker and the array function remain in the original expression.
  * ExecInitExpr checks their permissions and supplies the scalar redo path. */
 static VexecExpr *
@@ -1078,10 +1120,16 @@ compile_vector(VexecCompileContext *cc, Expr *expr)
 
 				if (f->funcretset)
 					return NULL;
-				if (f->funcid >= FirstNormalObjectId &&
-					((e = compile_vector_udf(cc, f)) != NULL || (e = compile_batch_udf(cc, f)) != NULL))
-					return e;
-				e = compile_length_reverse(cc, f);
+				if (f->funcid >= FirstNormalObjectId)
+				{
+					e = compile_vector_udf(cc, f);
+					if (!e)
+						e = compile_batch_udf(cc, f);
+					if (!e)
+						e = compile_fused_binary_float8(cc, f);
+				}
+				else
+					e = compile_length_reverse(cc, f);
 				if (e)
 					return e;
 				return compile_call(cc, expr, VE_CALL, f->funcid, f->args, f->inputcollid);

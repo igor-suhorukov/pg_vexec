@@ -160,6 +160,7 @@ REGRESS += vexec_dense_minmax
 REGRESS += vexec_dense_bigint
 
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
+OBJS += expr/k_fused.o
 
 PG_CONFIG ?= pg_config
 # Experimental resident spatial index. Rebuild from clean objects when switching.

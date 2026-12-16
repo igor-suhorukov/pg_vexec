@@ -85,6 +85,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/miscnodes.h"
+#include "nodes/nodeFuncs.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -786,6 +787,29 @@ partial_hull_projection(Expr *expr, Oid *original)
 	return (Expr *) area;
 }
 
+static VexecBinaryFloat8
+segment_length(const FuncExpr *outer, const FuncExpr *inner)
+{
+	Node *left = linitial(inner->args);
+	Node *right = lsecond(inner->args);
+	Oid geometry = inner->funcresulttype;
+	int32 typmod = exprTypmod(left);
+	Oid ext;
+
+	if (!IsA(left, Var) || !IsA(right, Var) ||
+		exprType(left) != geometry || exprType(right) != geometry ||
+		typmod < 0 || typmod != exprTypmod(right) ||
+		((typmod >> 2) & 0x3f) != GS_POINT || (typmod & 3) != 0 ||
+		func_volatile(inner->funcid) != PROVOLATILE_IMMUTABLE ||
+		func_volatile(outer->funcid) != PROVOLATILE_IMMUTABLE)
+		return NULL;
+	ext = getExtensionOfObject(TypeRelationId, geometry);
+	if (!postgis_c_routine(outer->funcid, ext, "LWGEOM_length2d_linestring") ||
+		!postgis_c_routine(inner->funcid, ext, "LWGEOM_makeline"))
+		return NULL;
+	return gs_segment_length_xy;
+}
+
 static const VexecKernelPack pack = {
 	.size = sizeof(VexecKernelPack),
 	.minor = VEXEC_KERNELS_MINOR,
@@ -816,6 +840,7 @@ static const VexecKernelPack pack = {
 	.distance_join = &distance_join,
 	.can_prepare_index_recheck = can_prepare_index_recheck,
 	.partial_group_projection = partial_hull_projection,
+	.fuse_binary_float8 = segment_length,
 };
 
 /*
