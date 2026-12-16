@@ -21,7 +21,7 @@ typedef struct EdgeRange
 	double ymin, ymax;
 	float xmin, xmax;
 	uint16 first, last;
-	int right;
+	int next;	/* first entry after this subtree */
 } EdgeRange;
 
 /* The 1 MiB limit includes the header, so vertex indices fit in 16 bits. */
@@ -114,7 +114,8 @@ general:
 	return general_point_xy(value, srid, x, y);
 }
 
-/* A leaf indexes up to 16 successive edges. The left child is adjacent. */
+/* A leaf indexes up to 16 successive edges. Store the nodes in preorder
+ * so traversal can enter the left child or skip the entire subtree. */
 static int
 index_edges(GsPolygon *poly, const char *points, int stride, int first, int last)
 {
@@ -149,12 +150,12 @@ index_edges(GsPolygon *poly, const char *points, int stride, int first, int last
 		int left = index_edges(poly, points, stride, first, mid);
 		int right = index_edges(poly, points, stride, mid, last);
 
-		node->right = right;
 		node->xmin = Min(poly->ranges[left].xmin, poly->ranges[right].xmin);
 		node->xmax = Max(poly->ranges[left].xmax, poly->ranges[right].xmax);
 		node->ymin = Min(poly->ranges[left].ymin, poly->ranges[right].ymin);
 		node->ymax = Max(poly->ranges[left].ymax, poly->ranges[right].ymax);
 	}
+	node->next = poly->nranges;
 	return id;
 }
 
@@ -253,34 +254,41 @@ static bool
 crossings(const EdgeRange *ranges, int id, const char *points, int stride, double x,
 		  double y, int *winding)
 {
-	const EdgeRange *range = &ranges[id];
-	XY a;
+	int end = ranges[id].next;
 
-	/* The horizontal ray runs rightwards. xmax is rounded outwards. */
-	if (y < range->ymin || y > range->ymax || x > range->xmax)
-		return true;
-	if (range->right)
-		return crossings(ranges, id + 1, points, stride, x, y, winding) &&
-			crossings(ranges, range->right, points, stride, x, y, winding);
-	a = vertex(points, range->first, stride);
-	for (int i = range->first + 1; i <= range->last; i++)
+	while (id < end)
 	{
-		XY b = vertex(points, i, stride);
-		if (y >= Min(a.y, b.y) && y <= Max(a.y, b.y))
-		{
-			double u = (b.x - a.x) * (y - a.y);
-			double v = (x - a.x) * (b.y - a.y);
-			double det = u - v;
-			double bound = 8 * DBL_EPSILON * (fabs(u) + fabs(v)) + DBL_MIN;
+		const EdgeRange *range = &ranges[id];
+		XY a;
 
-			if (!isfinite(det) || fabs(det) <= bound)
-				return false;
-			if (a.y <= y && y < b.y && det > 0)
-				++*winding;
-			if (b.y <= y && y < a.y && det < 0)
-				--*winding;
+		if (y < range->ymin || y > range->ymax || x > range->xmax)
+		{
+			id = range->next;
+			continue;
 		}
-		a = b;
+		id++;
+		if (id < range->next)
+			continue;
+		a = vertex(points, range->first, stride);
+		for (int i = range->first + 1; i <= range->last; i++)
+		{
+			XY b = vertex(points, i, stride);
+			if (y >= Min(a.y, b.y) && y <= Max(a.y, b.y))
+			{
+				double u = (b.x - a.x) * (y - a.y);
+				double v = (x - a.x) * (b.y - a.y);
+				double det = u - v;
+				double bound = 8 * DBL_EPSILON * (fabs(u) + fabs(v)) + DBL_MIN;
+
+				if (!isfinite(det) || fabs(det) <= bound)
+					return false;
+				if (a.y <= y && y < b.y && det > 0)
+					++*winding;
+				if (b.y <= y && y < a.y && det < 0)
+					--*winding;
+			}
+			a = b;
+		}
 	}
 	return true;
 }
@@ -410,9 +418,9 @@ envelope_winding(const GsPolygon *poly, int id, XY lo, XY hi, int *winding)
 			(vertex(points, range->first, sizeof(XY)).y > lo.y);
 		return true;
 	}
-	if (range->right)
+	if (id + 1 < range->next)
 		return envelope_winding(poly, id + 1, lo, hi, winding) &&
-			envelope_winding(poly, range->right, lo, hi, winding);
+			envelope_winding(poly, poly->ranges[id + 1].next, lo, hi, winding);
 	a = vertex(points, range->first, sizeof(XY));
 	for (int i = range->first + 1; i <= range->last; i++)
 	{
