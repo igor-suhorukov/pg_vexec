@@ -327,6 +327,37 @@ With the other image tags, install the extension files separately. To enable
 pgvector in a database, run `CREATE EXTENSION vector;`.
 [Upgrade instructions for existing databases](modules/vexec_pgvector/README.md#upgrading-to-pgvector-100)
 
+### Cluster vectors in Docker
+
+After [building the clustering image](modules/vexec_cluster/README.md#cluster-vectors-in-docker),
+start a disposable PostgreSQL server and check when it accepts connections.
+
+```sh
+docker run -d --rm --network none --name vexec-cluster \
+  -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" pg-vexec:cluster
+docker exec vexec-cluster pg_isready -h 127.0.0.1 -U postgres
+```
+
+Once the server is ready, try both methods on two groups of six points.
+
+```sh
+docker exec -i vexec-cluster psql -X -U postgres -v ON_ERROR_STOP=1 <<'SQL'
+CREATE EXTENSION vexec;
+CREATE EXTENSION vexec_cluster;
+CREATE TABLE samples (id bigint PRIMARY KEY, embedding real[]);
+INSERT INTO samples SELECT i, ARRAY[100 * (i / 6), i % 6] FROM generate_series(0, 11) i;
+SELECT * FROM vexec_cluster.kmeans('samples', 'id', 'embedding', 2) ORDER BY id;
+SELECT * FROM vexec_cluster.hdbscan('samples', 'id', 'embedding', 3, 2) ORDER BY id;
+SQL
+```
+
+Both PostgreSQL functions run on the CPU. The [Vulkan example](modules/vexec_cluster/README.md#run-hdbscan-with-vulkan)
+exports the same vectors and runs HDBSCAN in a separate `hdbscan:vulkan` container.
+Only that container needs GPU access. Use `--device` for
+[Intel or AMD](modules/vexec_cluster/README.md#intel-or-amd) or
+`--runtime=nvidia` for [NVIDIA](modules/vexec_cluster/README.md#nvidia).
+Run `docker stop vexec-cluster` when you are done with the sample data.
+
 ### Build and run the MobilityDB image
 
 From the repository root, build on the published full image.

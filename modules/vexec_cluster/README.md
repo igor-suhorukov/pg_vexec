@@ -2,6 +2,9 @@
 
 > **Experimental.** The SQL API for HDBSCAN and K-means may change in future releases.
 
+[PostgreSQL in Docker](#cluster-vectors-in-docker) ·
+[HDBSCAN with Vulkan](#run-hdbscan-with-vulkan)
+
 This optional [pg_vexec](../../README.md) extension clusters a column of
 vectors on PostgreSQL 19 and the Cloudberry port. Both functions read the
 source with the caller's privileges through PostgreSQL's executor. They
@@ -55,6 +58,152 @@ SELECT * FROM vexec_cluster.hdbscan('samples', 'id', 'embedding',
                                     min_cluster_size => 3, min_samples => 2)
 ORDER BY id;
 ```
+
+## Cluster vectors in Docker
+
+The PostgreSQL extension runs both algorithms on the CPU. You can also
+[run HDBSCAN with Vulkan](#run-hdbscan-with-vulkan) on the same data outside
+PostgreSQL.
+
+From the pg_vexec repository root, build the base image from the current
+commit with Docker Buildx. If the HDBSCAN repository is private, export a
+read-only token as `HDBSCAN_TOKEN` first. Both image builds below pass the
+credential through a BuildKit secret.
+
+```sh
+git archive HEAD | \
+  HDBSCAN_NETRC="${HDBSCAN_TOKEN:+machine github.com login x-access-token password $HDBSCAN_TOKEN}" \
+  docker buildx build --load --secret id=hdbscan_netrc,env=HDBSCAN_NETRC \
+  --build-arg REVISION="$(git rev-parse HEAD)" \
+  -f docker/simple/Dockerfile.base -t pg-vexec:cluster -
+```
+
+Start a disposable PostgreSQL 19 instance with no network access. The
+commands below connect through the container's local socket.
+
+```sh
+docker run -d --rm --name vexec-cluster --network none \
+  -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" \
+  pg-vexec:cluster -c vexec.mode=auto
+docker exec vexec-cluster sh -ec '
+  for i in $(seq 1 60); do
+    pg_isready -q -h 127.0.0.1 -U postgres && exit 0
+    sleep 1
+  done
+  exit 1'
+
+docker exec -i vexec-cluster psql -X -U postgres -v ON_ERROR_STOP=1 <<'SQL'
+CREATE EXTENSION vexec;
+CREATE EXTENSION vexec_cluster;
+CREATE TABLE samples (id bigint PRIMARY KEY, embedding real[]);
+INSERT INTO samples
+SELECT i, ARRAY[100 * (i / 6), i % 6] FROM generate_series(0, 11) i;
+
+SELECT cluster_id, array_agg(id ORDER BY id) AS members
+FROM vexec_cluster.kmeans('samples', 'id', 'embedding', 2)
+GROUP BY cluster_id ORDER BY min(id);
+
+SELECT cluster_id, array_agg(id ORDER BY id) AS members
+FROM vexec_cluster.hdbscan('samples', 'id', 'embedding', 3, 2)
+GROUP BY cluster_id ORDER BY min(id);
+SQL
+```
+
+Each query should return two groups, IDs 0–5 and IDs 6–11. Compare the
+members of each group because cluster numbers can differ across runs.
+Keep this container running for the export below. When finished, run
+`docker stop vexec-cluster` to remove the container and its sample data.
+
+## Run HDBSCAN with Vulkan
+
+This Linux example runs the upstream HDBSCAN implementation in a separate
+`hdbscan:vulkan` container. Only this container needs GPU access. The
+PostgreSQL function `vexec_cluster.hdbscan` always uses the CPU.
+
+From the pg_vexec repository root, build the [Vulkan image](../../docker/simple/Dockerfile.hdbscan-vulkan).
+It uses the same HDBSCAN revision as pg_vexec and includes Mesa drivers for
+Intel and AMD GPUs. On NVIDIA hosts the container runtime supplies the driver.
+
+```sh
+HDBSCAN_NETRC="${HDBSCAN_TOKEN:+machine github.com login x-access-token password $HDBSCAN_TOKEN}" \
+  docker buildx build --load --secret id=hdbscan_netrc,env=HDBSCAN_NETRC \
+  -t hdbscan:vulkan - < docker/simple/Dockerfile.hdbscan-vulkan
+```
+
+In a fresh working directory, export the sample vectors from the running
+PostgreSQL container. `array_to_json` converts each array to a bracketed list.
+
+```sh
+docker exec vexec-cluster psql -X -U postgres -v ON_ERROR_STOP=1 \
+  -c 'COPY (SELECT id, array_to_json(embedding) AS embedding FROM samples ORDER BY id)
+      TO STDOUT WITH (FORMAT csv, HEADER)' > samples.csv
+```
+
+Save this SQL script next to `samples.csv` and run it with one of the GPU
+commands below. It lists the devices visible inside `hdbscan:vulkan`,
+reports the selected device and clusters the exported vectors.
+
+```sh
+cat > cluster.sql <<'SQL'
+SELECT index, name, device_type, selected FROM hdbscan_vulkan_devices();
+SELECT hdbscan_gpu_info();
+CREATE TABLE points AS
+SELECT * FROM read_csv('samples.csv', header = true,
+                        columns = {'id':'BIGINT', 'embedding':'FLOAT[]'});
+SELECT label, list(key ORDER BY key) AS members
+FROM hdbscan('SELECT id, embedding FROM points ORDER BY id',
+             min_cluster_size := 3, min_samples := 2, backend := 'vulkan')
+GROUP BY label ORDER BY min(key);
+
+-- Release cached Vulkan resources before the CLI exits.
+SET hdbscan_vulkan_device = '__no_device__';
+SET VARIABLE cleanup_info = hdbscan_gpu_info();
+SQL
+```
+
+The final two statements work around a shutdown crash observed with NVIDIA
+driver 570.195.03. In this revision, changing the selector and calling
+`hdbscan_gpu_info()` releases the previous device. The name `__no_device__`
+deliberately matches nothing. Keep these statements after the last GPU query.
+
+### Intel or AMD
+
+Choose the GPU's render node on the Docker host. Docker's
+[`--device` flag](https://docs.docker.com/reference/cli/docker/container/run/#device)
+passes that device to the container. Adjust the path to match the host.
+For Intel, replace `AMD` with `Intel` in the SQL setting.
+
+```sh
+ls -l /dev/dri/by-path/*-render
+render=/dev/dri/renderD128
+docker run --rm -i --network none --device="$render" \
+  -v "$PWD/samples.csv:/data/samples.csv:ro" hdbscan:vulkan \
+  -cmd "SET hdbscan_vulkan_device = 'AMD';" < cluster.sql
+```
+
+### NVIDIA
+
+Configure the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html)
+on the Docker host. This command exposes GPU 0 and requests the `graphics`
+driver capability for Vulkan.
+
+```sh
+docker run --rm -i --network none --runtime=nvidia \
+  -e NVIDIA_VISIBLE_DEVICES=0 -e NVIDIA_DRIVER_CAPABILITIES=graphics,utility \
+  -v "$PWD/samples.csv:/data/samples.csv:ro" hdbscan:vulkan \
+  -cmd "SET hdbscan_vulkan_device = 'NVIDIA';" < cluster.sql
+```
+
+### Verify GPU selection
+
+Check the row with `selected = true` and the name from `hdbscan_gpu_info()`.
+For a hardware run, look for `integrated` or `discrete` in `device_type`.
+The expected groups are again IDs 0–5 and 6–11.
+
+Both commands select a device by a case-sensitive substring of its name.
+The query fails if no device matches. For a software check, omit
+`--device="$render"` and the `-cmd` option with its SQL argument from the
+Intel or AMD command. Mesa's `llvmpipe` runs Vulkan on the CPU.
 
 ## Input and results
 
