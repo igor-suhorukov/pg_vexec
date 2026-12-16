@@ -49,6 +49,7 @@ x-run: &run
     - ..:/src:ro
     - ${VEXEC_WORK:-/nonexistent}:/work
     - ${VEXEC_PORT_STAGE:-/nonexistent}:/cbstage:ro
+    - ${HDBSCAN_SRC:-/nonexistent}:/hdbscan:ro
     # the port's sources, whose own tests a leg may run (shm.sh: pg19/test/ic)
     - ${VEXEC_PORT_SRC:-/nonexistent}:/cbsrc:ro
     # ch_table_engines' tree and its engine library, for the legs that load
@@ -58,6 +59,7 @@ x-run: &run
     - ${CHTE_ENGINE_LIB:-/nonexistent}:/engine:ro
   environment:
     VEXEC_SRC: /src
+    HDBSCAN_SRC: ${HDBSCAN_SRC:+/hdbscan}
     VEXEC_WORK: /work
     CHTE_ENGINE: /engine/libchte_engine.so
     CHTE_PARTS: ${CHTE_PARTS:-}
@@ -217,6 +219,7 @@ services:
     image: pg_accel/vexec-dev:${VEXEC_VANILLA_FLAVOR:-vanilla}-orca
     volumes:
       - ..:/src:ro
+      - ${HDBSCAN_SRC:-/nonexistent}:/hdbscan:ro
       - ${VEXEC_WORK:-/nonexistent}:/work
       - ${VEXEC_ORCA_STAGE:-/nonexistent}:/orcastage:ro
       - ${VEXEC_PORT_SRC:-/nonexistent}:/cbsrc:ro

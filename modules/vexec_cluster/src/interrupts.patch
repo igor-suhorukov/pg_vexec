@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Against duckdb-hdbscan 2a86f42. Only the single-threaded CPU fit runs here.
+--- cpu_hdbscan.cpp
++++ cpu_fit.cpp
+@@ -4,2 +4,3 @@
+ #include "cpu_hdbscan.hpp"
++#include "src/hdbscan.h"
+ #include "distance.hpp"
+@@ -102,2 +103,4 @@
+         for (size_t i = begin; i < end; ++i) {
++            if (vxc_cancel_pending())
++                throw std::runtime_error("cancelled");
+             const float* row_i = X + i * n;
+@@ -206,2 +209,4 @@
+     for (size_t iter = 0; iter < m; ++iter) {
++        if (vxc_cancel_pending())
++            throw std::runtime_error("cancelled");
+         in_mst[static_cast<size_t>(u)] = 1;

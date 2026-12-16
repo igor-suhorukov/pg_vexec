@@ -6,11 +6,13 @@
 #   vexec            the vectorized planner and executor
 #   vexec_pgvector   its kernel pack for pgvector (VK)
 #   vexec_postgis    its kernel pack for PostGIS (VK)
+#   vexec_cluster    vector clustering, when HDBSCAN_SRC names a checkout
+#                    of duckdb-hdbscan (modules/vexec_cluster/README.md)
 #   vexec_flight     Arrow Flight SQL while vexec's executor is active (V10, VI);
 #                    it needs nghttp2, protobuf-c and its compiler, protobuf's
 #                    well-known .proto files and OpenSSL
 #
-# The three beside vexec compile against vexec's headers in include/ here,
+# The kernel packs and Flight compile against vexec's headers in include/ here,
 # not against the installed ones, so that a commit builds as one: they need
 # vexec installed only to run.
 #
@@ -24,7 +26,7 @@
 
 PG_CONFIG ?= pg_config
 PROTOC_C ?= protoc-c
-EXTENSIONS ?= vexec vexec_pgvector vexec_postgis vexec_flight
+EXTENSIONS ?= vexec vexec_pgvector vexec_postgis vexec_flight $(if $(HDBSCAN_SRC),vexec_cluster)
 
 all install uninstall clean:
 	@set -e; for m in $(EXTENSIONS); do \

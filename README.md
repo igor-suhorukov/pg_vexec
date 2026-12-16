@@ -319,6 +319,7 @@ SELECT avg(temperature_c) FROM readings;
 | Query existing Parquet files or configure S3 storage | [Parquet tables](modules/vexec_parquet/README.md) |
 | Send or receive Arrow data with a Flight SQL client | [Arrow Flight SQL setup](modules/vexec_flight/README.md#settings) |
 | Use batch execution for pgvector distance calculations | [Supported pgvector versions and functions](modules/vexec_pgvector/README.md) |
+| Cluster numeric arrays, pgvector or Lance columns | [HDBSCAN and local or distributed K-means](modules/vexec_cluster/README.md) |
 | Use batch execution for PostGIS spatial queries | [Supported PostGIS versions and functions](modules/vexec_postgis/README.md) |
 
 The `19-full` and `19-mobilitydb` images include pgvector 1.0.0 and PostGIS.

@@ -46,5 +46,9 @@ if [ "$rc" -eq 0 ] && [ "${VEXEC_WITH_PYTHON:-0}" = 1 ]; then
 	PGHOST="$D/sock" PGUSER=postgres make -s -C "$BUILD/modules/vexec_python" \
 		PG_CONFIG="$BINDIR/pg_config" REGRESS_OPTS=--dbname=vexec_python_regression installcheck || rc=$?
 fi
+if [ "$rc" -eq 0 ] && [ -n "${HDBSCAN_SRC:-}" ]; then
+	PGHOST="$D/sock" PGUSER=postgres make -s -C "$BUILD/modules/vexec_cluster" \
+		PG_CONFIG="$BINDIR/pg_config" REGRESS_OPTS="--inputdir=test --outputdir=test --dbname=vexec_cluster_regression" installcheck || rc=$?
+fi
 server_stop "$D"
 exit $rc

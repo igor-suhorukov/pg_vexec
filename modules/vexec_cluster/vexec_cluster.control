@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+comment = 'HDBSCAN and local or distributed K-means for vector columns'
+default_version = '1.0'
+module_pathname = '$libdir/vexec_cluster'
+relocatable = false
+schema = vexec_cluster
+requires = 'vexec'

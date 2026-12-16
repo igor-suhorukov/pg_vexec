@@ -139,6 +139,12 @@ DB=vexec_cluster
 out=$(cq 0 $DB "SET client_min_messages = warning; CREATE EXTENSION gp_sql; CREATE EXTENSION gp_ao; CREATE EXTENSION pax; CREATE EXTENSION vexec; CREATE EXTENSION vexec_test")
 [ -n "$out" ] && { echo "the extensions: $out"; exit 1; }
 
+if [ -n "${HDBSCAN_SRC:-}" ]; then
+	"$BINDIR/psql" -X -q -h "$(sockdir 0)" -p "$(port 0)" -U postgres -d "$DB" \
+		-f "${VEXEC_SRC:-/src}/modules/vexec_cluster/test/cloudberry.sql" || exit 1
+	echo "  ok distributed K-means on $SEGMENTS segments"
+fi
+
 # the interconnect the leg was asked for, on every node
 if [ -n "$INTERCONNECT" ]; then
 	for n in $NODES; do
