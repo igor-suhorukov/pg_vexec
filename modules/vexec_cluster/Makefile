@@ -10,7 +10,7 @@ EXTRA_CLEAN += .vulkan .vulkan-0 .vulkan-1 vk_context.cpp vk_context.o vk_contex
                vk_hdbscan.o vk_hdbscan.bc dynload.o dynload.bc
 
 # Keep the managed checkout separate from a caller's read-only source tree.
-HDBSCAN_COMMIT := 2a86f42bc51f3e9fd4104abf4a40f70ca1bb0b4a
+HDBSCAN_COMMIT := 4e0cc2a350ef668067a0aa858a10cef6c2ea3d0c
 hdbscan_dir := $(if $(strip $(HDBSCAN_SRC)),$(HDBSCAN_SRC),.cache/duckdb-hdbscan-$(HDBSCAN_COMMIT))
 engine := $(hdbscan_dir)/src
 headers := $(addprefix $(engine)/,cpu_hdbscan.hpp distance.hpp parallel.hpp postprocess.hpp)

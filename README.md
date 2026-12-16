@@ -329,6 +329,10 @@ pgvector in a database, run `CREATE EXTENSION vector;`.
 
 ### Cluster vectors in Docker
 
+GitHub Actions builds `vexec_cluster` with `HDBSCAN_VULKAN=1` for amd64 and arm64
+using the [pinned HDBSCAN sources](modules/vexec_cluster/README.md#build-and-install).
+The base image supports CPU execution without GPU drivers.
+
 After [building the clustering image](modules/vexec_cluster/README.md#cluster-vectors-in-docker),
 start a disposable PostgreSQL server and check when it accepts connections.
 

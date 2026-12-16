@@ -17,7 +17,7 @@ Use a C++17 compiler, GNU patch, Git and PostgreSQL 19 development files.
 The default root build includes `vexec_cluster`. When `HDBSCAN_SRC` is unset
 or empty, the first build clones
 [duckdb-hdbscan](https://github.com/igor-suhorukov/duckdb-hdbscan)
-at `2a86f42bc51f3e9fd4104abf4a40f70ca1bb0b4a` under
+at commit [`4e0cc2a350ef668067a0aa858a10cef6c2ea3d0c`](https://github.com/igor-suhorukov/duckdb-hdbscan/commit/4e0cc2a350ef668067a0aa858a10cef6c2ea3d0c) under
 `modules/vexec_cluster/.cache/`. Subsequent builds reuse that checkout,
 including after `make clean`. The module compiles the C++ compute kernels
 directly. It needs no upstream SQL engine, submodules, pgvector or Lance.
@@ -44,8 +44,12 @@ before both commands. The supplied checkout is used as is and can be
 read-only. To populate the cache separately, run
 `make -C modules/vexec_cluster fetch-hdbscan` with the same `PG_CONFIG`.
 
-The [image workflow](../../.github/workflows/publish-image.yml) fetches
-the dependency in the Docker build stage using BuildKit. For a private
+The [image workflow](../../.github/workflows/publish-image.yml) builds
+`vexec_cluster` with `HDBSCAN_VULKAN=1` on both `linux/amd64` and `linux/arm64`.
+It tests HDBSCAN and K-means on Mesa's software Vulkan device (`llvmpipe`)
+in a separate image, so the runners need no GPU.
+
+The Docker build fetches the pinned sources using BuildKit. For a private
 repository, set the Actions secret `HDBSCAN_TOKEN` in pg_vexec to a token
 with read access to the contents of duckdb-hdbscan. The build mounts the
 credential only for `fetch-hdbscan`. Public access needs no secret.
@@ -89,6 +93,7 @@ token as `HDBSCAN_TOKEN`. The build passes it through a BuildKit secret.
 git archive HEAD | \
   HDBSCAN_NETRC="${HDBSCAN_TOKEN:+machine github.com login x-access-token password $HDBSCAN_TOKEN}" \
   docker buildx build --load --secret id=hdbscan_netrc,env=HDBSCAN_NETRC \
+  --build-arg HDBSCAN_VULKAN=1 \
   --build-arg REVISION="$(git rev-parse HEAD)" \
   -f docker/simple/Dockerfile.base -t pg-vexec:cluster -
 ```

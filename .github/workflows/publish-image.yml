@@ -47,7 +47,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build the image from the triggering commit
+      - name: Build the base image with Vulkan support for vexec_cluster
         env:
           HDBSCAN_TOKEN: ${{ secrets.HDBSCAN_TOKEN }}
         run: |
@@ -60,6 +60,7 @@ jobs:
             "${secrets[@]}" \
             --file docker/simple/Dockerfile.base \
             --build-arg BASE_IMAGE=postgres:19-trixie \
+            --build-arg HDBSCAN_VULKAN=1 \
             --build-arg REVISION="$GITHUB_SHA" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
