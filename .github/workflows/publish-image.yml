@@ -48,8 +48,16 @@ jobs:
           persist-credentials: false
 
       - name: Build the image from the triggering commit
+        env:
+          HDBSCAN_TOKEN: ${{ secrets.HDBSCAN_TOKEN }}
         run: |
+          secrets=()
+          if [[ -n "$HDBSCAN_TOKEN" ]]; then
+            export HDBSCAN_NETRC="machine github.com login x-access-token password $HDBSCAN_TOKEN"
+            secrets+=(--secret id=hdbscan_netrc,env=HDBSCAN_NETRC)
+          fi
           git archive "$GITHUB_SHA" | docker build --pull --platform "linux/$ARCH" \
+            "${secrets[@]}" \
             --file docker/simple/Dockerfile.base \
             --build-arg BASE_IMAGE=postgres:19-trixie \
             --build-arg REVISION="$GITHUB_SHA" \

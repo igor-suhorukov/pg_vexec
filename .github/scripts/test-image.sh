@@ -49,6 +49,10 @@ if [[ "$profile" == mobilitydb ]]; then
   test "$instants" = 2
 fi
 "${psql[@]}" -c 'CREATE EXTENSION vexec' -c 'SELECT count(*) FROM vexec.kernels()'
+"${psql[@]}" -c 'CREATE EXTENSION vexec_cluster' \
+  -c 'CREATE TABLE cluster_points AS SELECT i AS id, ARRAY[(i/5)*100,i%5]::real[] AS v FROM generate_series(0,9) i'
+test "$("${psql[@]}" -Atc "SELECT count(*) FROM vexec_cluster.kmeans('cluster_points','id','v',2) WHERE cluster_id = id/5")" = 10
+test "$("${psql[@]}" -Atc "SELECT count(*) FROM vexec_cluster.hdbscan('cluster_points','id','v',3,2) WHERE cluster_id = id/5")" = 10
 if [[ "$extra_extension" == vexec_parquet ]]; then
   "${psql[@]}" -c 'CREATE EXTENSION vexec_parquet' \
     -c 'CREATE TABLE readings (value int) USING vexec_parquet' \

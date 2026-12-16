@@ -1,5 +1,7 @@
 # vexec_cluster
 
+> **Experimental.** The SQL API for HDBSCAN and K-means may change in future releases.
+
 This optional [pg_vexec](../../README.md) extension clusters a column of
 vectors on PostgreSQL 19 and the Cloudberry port. Both functions read the
 source with the caller's privileges through PostgreSQL's executor. They
@@ -7,23 +9,35 @@ return one row per non-NULL embedding and leave the source unchanged.
 
 ## Build and install
 
-Use a C++17 compiler, GNU patch, PostgreSQL 19 development files and a
-checkout of [duckdb-hdbscan](https://github.com/igor-suhorukov/duckdb-hdbscan)
-at `2a86f42bc51f3e9fd4104abf4a40f70ca1bb0b4a`. Only its CPU implementation
-is compiled. The build applies two cancellation checks to a private copy of
-`cpu_hdbscan.cpp`. The checkout can be read-only. DuckDB, Vulkan, pgvector
-and Lance are all unnecessary for the build.
+Use a C++17 compiler, GNU patch, Git and PostgreSQL 19 development files.
+The default root build includes `vexec_cluster`. When `HDBSCAN_SRC` is unset
+or empty, the first build clones
+[duckdb-hdbscan](https://github.com/igor-suhorukov/duckdb-hdbscan)
+at `2a86f42bc51f3e9fd4104abf4a40f70ca1bb0b4a` under
+`modules/vexec_cluster/.cache/`. Subsequent builds reuse that checkout,
+including after `make clean`. Only the CPU engine is compiled. The build
+applies two cancellation checks to a private copy of `cpu_hdbscan.cpp`.
+DuckDB, Vulkan, pgvector and Lance are all unnecessary for the build.
 
-From the pg_vexec root, with an absolute path to the checkout, run
+To build just vexec and the clustering module from the pg_vexec root, run
 
 ```sh
-export HDBSCAN_SRC=/path/to/duckdb-hdbscan
 make PG_CONFIG=/usr/local/pgsql/bin/pg_config EXTENSIONS="vexec vexec_cluster"
 make PG_CONFIG=/usr/local/pgsql/bin/pg_config EXTENSIONS="vexec vexec_cluster" install
 ```
 
-Setting `HDBSCAN_SRC` also adds the module to the default root build. Install
-the same binaries on each Cloudberry node. Follow the [preload instructions
+For offline builds set `export HDBSCAN_SRC=/absolute/path/to/duckdb-hdbscan`
+before both commands. The supplied checkout is used as is and can be
+read-only. To populate the cache separately, run
+`make -C modules/vexec_cluster fetch-hdbscan` with the same `PG_CONFIG`.
+
+The [image workflow](../../.github/workflows/publish-image.yml) fetches
+the dependency in the Docker build stage using BuildKit. For a private
+repository, set the Actions secret `HDBSCAN_TOKEN` in pg_vexec to a token
+with read access to the contents of duckdb-hdbscan. The build mounts the
+credential only for `fetch-hdbscan`. Public access needs no secret.
+
+Install the same binaries on each Cloudberry node. Follow the [preload instructions
 for vexec](../../README.md) to use its vectorized planner. The clustering
 library loads on demand. On the port install `gp_core` before `vexec_cluster`
 so that the installer registers the segment worker.
