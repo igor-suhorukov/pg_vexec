@@ -98,10 +98,12 @@ is_vector_node(CustomScan *cscan)
 		Plan	   *outer = cscan->scan.plan.lefttree;
 		Plan	   *inner = cscan->scan.plan.righttree;
 
-		if (cscan->scan.scanrelid != 0 || outer == NULL || inner == NULL ||
-			cscan->custom_plans != NIL || list_length(cscan->custom_exprs) != 4)
-			elog(ERROR, "vexec plan check: a VecHashJoin not in its canonical form");
 		vexec_join_plan_decode(cscan, &plan);
+		if (cscan->scan.scanrelid != 0 || outer == NULL || inner == NULL ||
+			list_length(cscan->custom_plans) != (plan.slot_probe ? 1 : 0) ||
+			(plan.slot_probe && !IsA(linitial(cscan->custom_plans), HashJoin)) ||
+			list_length(cscan->custom_exprs) != 4)
+			elog(ERROR, "vexec plan check: a VecHashJoin not in its canonical form");
 		if (plan.nouter != list_length(outer->targetlist) ||
 			plan.ninner != list_length(inner->targetlist) ||
 			list_length(cscan->custom_scan_tlist) != plan.nouter + plan.ninner)

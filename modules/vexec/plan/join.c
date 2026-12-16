@@ -37,6 +37,8 @@
 #include "postgres.h"
 
 #include "catalog/pg_am_d.h"
+#include "catalog/pg_operator_d.h"
+#include "catalog/pg_statistic.h"
 #include "catalog/pg_type.h"
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
@@ -45,6 +47,7 @@
 #include "optimizer/cost.h"
 #include "optimizer/extendplan.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/planmain.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
 #include "optimizer/restrictinfo.h"
@@ -53,6 +56,7 @@
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/selfuncs.h"
 
 #include "gp_core_api.h"
 #include "vexec.h"
@@ -676,6 +680,47 @@ add_batch_probe_join(PlannerInfo *root, VexecPlanState *ps, VexecAlt *alt,
 	}
 }
 
+/*
+ * Use statistics only to rule out an unlikely fast path. The executor
+ * verifies the complete build, including changes since ANALYZE.
+ */
+static bool
+slot_build_candidate(PlannerInfo *root, Path *inner, Var *key, bool text_key)
+{
+	VariableStatData vardata;
+	bool		usable = true;
+
+	examine_variable(root, (Node *) key, inner->parent->relid, &vardata);
+	if (HeapTupleIsValid(vardata.statsTuple) && vardata.acl_ok)
+	{
+		Form_pg_statistic stats = (Form_pg_statistic) GETSTRUCT(vardata.statsTuple);
+		double		nonnull_rows = inner->rows * (1.0 - stats->stanullfrac);
+		bool		isdefault;
+		double		distinct = get_variable_numdistinct(&vardata, &isdefault);
+		AttStatsSlot histogram;
+
+		if (!isdefault && distinct + 0.5 < nonnull_rows)
+			usable = false;
+		else if (!text_key && get_attstatsslot(&histogram, vardata.statsTuple,
+											 STATISTIC_KIND_HISTOGRAM,
+											 Int4LessOperator, ATTSTATSSLOT_VALUES))
+		{
+			/* Even the larger fingerprint directory's byte budget allows
+			 * fewer than six direct slots per build row. */
+			if (histogram.valuetype == INT4OID && histogram.nvalues > 1)
+			{
+				int64		lo = DatumGetInt32(histogram.values[0]);
+				int64		hi = DatumGetInt32(histogram.values[histogram.nvalues - 1]);
+
+				usable = hi - lo < 6.0 * inner->rows;
+			}
+			free_attstatsslot(&histogram);
+		}
+	}
+	ReleaseVariableStats(vardata);
+	return usable;
+}
+
 static void
 add_slot_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
 				  JoinPathExtraData *extra, HashPath *rowpath, Path *outer,
@@ -684,9 +729,11 @@ add_slot_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
 	const GpCoreApi *core;
 	ListCell   *lc;
 	OpExpr	   *op;
+	Var		   *key;
 	bool		text_key;
 	double		payload_bytes;
 	double		build_bytes;
+	Cost		validation_cost;
 	VexecCost	cost = {0};
 	CustomPath *cp;
 
@@ -728,15 +775,26 @@ add_slot_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
 	if (payload_bytes > vexec_l2_cache_bytes ||
 		build_bytes + payload_bytes > get_hash_memory_limit() / 2)
 		return;
+	key = linitial_node(Var, op->args);
+	if (key->varno != inner->parent->relid)
+		key = lsecond_node(Var, op->args);
+	if (!slot_build_candidate(root, inner, key, text_key))
+		return;
 
-	/* A slot probe avoids the generic join projection on each match. */
-	cost.startup = rowpath->jpath.path.startup_cost + vexec_batch_setup_cost;
-	cost.total = Max(cost.startup, rowpath->jpath.path.total_cost + vexec_batch_setup_cost -
+	/* Allow for a validation pass and a fresh build in the native plan. */
+	validation_cost = inner->total_cost + inner->rows * cpu_tuple_cost;
+	cost.startup = rowpath->jpath.path.startup_cost + validation_cost + vexec_batch_setup_cost;
+	cost.total = Max(cost.startup, rowpath->jpath.path.total_cost + validation_cost +
+					 vexec_batch_setup_cost -
 					 (outer->rows + rowpath->jpath.path.rows) * cpu_operator_cost);
 	cp = (CustomPath *) hashjoin_path(joinrel, jointype, extra->inner_unique,
 									 extra->restrictlist, outer, inner, clauses,
 									 rowpath->jpath.path.rows, &cost);
 	cp->methods = &slot_hashjoin_path_methods;
+	/* Both branches must return the same projection. Core can put an
+	 * additional projection above the custom node. */
+	cp->flags &= ~CUSTOMPATH_SUPPORT_PROJECTION;
+	cp->custom_paths = lappend(cp->custom_paths, rowpath);
 	add_path(joinrel, &cp->path);
 }
 
@@ -1250,6 +1308,14 @@ plan_vechashjoin(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 	cscan->scan.scanrelid = 0;
 	cscan->flags = best_path->flags;
 	cscan->custom_plans = NIL;
+	if (plan.slot_probe)
+	{
+		Plan	   *fallback = lthird(custom_plans);
+
+		fallback = change_plan_targetlist(fallback, copyObject(tlist),
+										 best_path->path.parallel_safe);
+		cscan->custom_plans = list_make1(fallback);
+	}
 	cscan->custom_scan_tlist = scan_tlist;
 	{
 		NullingContext ctx = {scan_tlist, NIL};

@@ -424,6 +424,8 @@ typedef struct HjState
 	Datum	   *slot_values;
 	bool	   *slot_nulls;
 	bool		slot_probe_active;
+	PlanState  *slot_fallback;
+	int			slot_eflags;
 	uint64	   *member_bits;	/* exact key-only build, one bit per integer */
 	int64		member_first;	/* signed word number of bit zero */
 	int			member_words;
@@ -3444,11 +3446,12 @@ inner_keep(HjState *s, HjBatch *hb, const int *rows, int n)
  * the participant's share of it, into its chunks, each copied into the
  * area as it fills (MultiExecParallelHash).
  */
-static void
-build(HjState *s)
+static bool
+build(HjState *s, bool bounded)
 {
 	HjSide	   *in = &s->side[1];
 	int		   *run = palloc(sizeof(int) * VEXEC_BATCH_ROWS);
+	int64		rows_left = bounded ? Max((int64) (4 * s->plan.inner_rows), vexec_batch_rows) : 0;
 
 	table_reset(s);
 	while (side_next(s, in))
@@ -3457,6 +3460,9 @@ build(HjState *s)
 		int			n = hb->nrows;
 		int			nrun = 0;
 
+		/* The slot probe budgets even rows that have NULL keys. */
+		if (bounded && (rows_left -= n) < 0)
+			goto too_large;
 		for (int r = vexec_bits_next(hb->rows, n, 0); r >= 0; r = vexec_bits_next(hb->rows, n, r + 1))
 		{
 			bool		dirty_child = hb->child_dirty != NULL && vexec_bit(hb->child_dirty, r);
@@ -3508,6 +3514,11 @@ build(HjState *s)
 		inner_keep(s, hb, run, nrun);
 		if (s->shared != NULL)
 			publish_chunks(s, false);
+		else if (bounded)
+		{
+			if (table_full(s))
+				goto too_large;
+		}
 		else
 			maybe_spill(s);
 		CHECK_FOR_INTERRUPTS();
@@ -3519,7 +3530,7 @@ build(HjState *s)
 		publish_chunks(s, true);
 		s->inner_rows += s->nrows;
 		table_reset(s);
-		return;
+		return true;
 	}
 	s->built = true;
 	if (!s->spilled)
@@ -3528,6 +3539,11 @@ build(HjState *s)
 			s->inner_rows += s->nrows;
 		table_link(s);
 	}
+	return true;
+
+too_large:
+	pfree(run);
+	return false;
 }
 
 /*
@@ -4165,7 +4181,7 @@ shared_build(HjState *s)
 	phase = BarrierAttach(&sh->barrier);
 	if (phase == HJS_BUILD)
 	{
-		build(s);
+		build(s, false);
 		if (BarrierArriveAndWait(&sh->barrier, hj_wait_event))
 			shared_buckets(s);
 		phase = HJS_ALLOCATE;
@@ -4272,7 +4288,7 @@ build_phase(HjState *s)
 			}
 			s->outer_not_empty = true;
 		}
-		build(s);
+		build(s, false);
 		if (s->ob && s->side[0].cur.probe_dict &&
 			(s->spilled || !prepare_dict_matches(s, s->side[0].cur.probe_dict)))
 			s->side[0].cur.probe_dict = NULL;
@@ -5849,35 +5865,28 @@ slot_probe_next(HjState *s)
 	}
 }
 
-static void
+static bool
 slot_probe_build(HjState *s)
 {
 	int			ninner = s->plan.ninner;
 	Size		count;
 
-	/* Both children are unfiltered heap scans with plain column targets.
-	 * The probe is still unread if the build needs the ordinary join. */
-	build(s);
-	if (s->spilled)
-	{
-		spill_outer(s);
-		s->phase = HJ_NEXT_PART;
-		return;
-	}
+	/* Validate the small build before consuming any probe rows. */
+	if (!build(s, true))
+		return false;
 	if (s->nrows == 0 && !s->fill_outer)
 	{
 		s->phase = HJ_DONE;
-		return;
+		return true;
 	}
-	s->phase = HJ_PROBE;
 	if (s->keys[0].kind == HJ_KEY_BYTES ? !slot_text_unique(s) :
 		(!s->dense_width || s->dense_duplicates || s->dense_rids))
-		return;
+		return false;
 	if (((uint64) s->nrows + 1) * ninner > MaxAllocSize / sizeof(Datum))
-		return;
+		return false;
 	count = ((Size) s->nrows + 1) * ninner;
 	if (table_memory(s) + count * (sizeof(Datum) + sizeof(bool)) > s->memlimit)
-		return;
+		return false;
 	s->slot_values = MemoryContextAllocZero(s->tablecxt, Max(count, 1) * sizeof(Datum));
 	s->slot_nulls = MemoryContextAlloc(s->tablecxt, Max(count, 1) * sizeof(bool));
 	memset(s->slot_nulls, true, ninner * sizeof(bool));
@@ -5898,6 +5907,33 @@ slot_probe_build(HjState *s)
 	}
 	(void) table_memory(s);
 	s->slot_probe_active = true;
+	s->phase = HJ_PROBE;
+	return true;
+}
+
+static TupleTableSlot *
+slot_native_exec(PlanState *ps)
+{
+	HjState    *s = (HjState *) ps;
+
+	return ExecProcNode(s->slot_fallback);
+}
+
+static void
+slot_start_fallback(HjState *s)
+{
+	CustomScanState *css = &s->node.css;
+	CustomScan *plan = castNode(CustomScan, css->ss.ps.plan);
+	MemoryContext old = MemoryContextSwitchTo(s->node.mcxt);
+
+	/* The native plan owns fresh scans under the same snapshot. */
+	table_reset(s);
+	s->built = false;
+	s->slot_fallback = ExecInitNode(linitial(plan->custom_plans), css->ss.ps.state,
+								   s->slot_eflags);
+	css->custom_ps = list_make1(s->slot_fallback);
+	ExecSetExecProcNode(&css->ss.ps, slot_native_exec);
+	MemoryContextSwitchTo(old);
 }
 
 static TupleTableSlot *
@@ -5905,11 +5941,14 @@ hj_exec(CustomScanState *css)
 {
 	HjState    *s = (HjState *) css;
 
-	if (s->slot_key && !s->node.finished)
+	if (s->plan.slot_probe && !s->node.finished)
 	{
 		s->node.ran = true;
-		if (s->phase == HJ_BUILD)
-			slot_probe_build(s);
+		if (s->phase == HJ_BUILD && (!s->slot_key || !slot_probe_build(s)))
+		{
+			slot_start_fallback(s);
+			return slot_native_exec(&css->ss.ps);
+		}
 		if (s->slot_probe_active)
 			return slot_probe_next(s);
 	}
@@ -6239,6 +6278,11 @@ setup_direct_probe(HjState *s, List *okeys)
 	key = linitial_node(Var, okeys);
 	if (key->varno != INDEX_VAR || key->varattno <= 0 || key->varattno > s->plan.nouter)
 		return;
+	/* The payload is priced against L2. The build also owns its column
+	 * buffers, normalized keys and lookup directory. */
+	s->memlimit = 4 * Min(s->memlimit / 4, vexec_l2_cache_bytes);
+	if (s->memlimit == 0)
+		return;
 	/* Discarding before conversion is valid for built-in integer columns. */
 	for (int i = 0; i < s->side[0].ncols; i++)
 	{
@@ -6335,6 +6379,7 @@ hj_begin(CustomScanState *css, EState *estate, int eflags)
 
 	/* the children: neither runs backward or marks (nodeHashjoin.c) */
 	eflags &= ~(EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK);
+	s->slot_eflags = eflags;
 	outerPlanState(css) = ExecInitNode(outerPlan(cscan), estate, eflags);
 	innerPlanState(css) = ExecInitNode(innerPlan(cscan), estate, eflags);
 
@@ -6506,6 +6551,16 @@ hj_rescan(CustomScanState *css)
 	PlanState  *outer = outerPlanState(css);
 	PlanState  *inner = innerPlanState(css);
 
+	if (s->slot_fallback)
+	{
+		if (css->ss.ps.chgParam)
+			UpdateChangedParamSet(s->slot_fallback, css->ss.ps.chgParam);
+		if (!s->slot_fallback->chgParam)
+			ExecReScan(s->slot_fallback);
+		vexec_node_rescan(&s->node);
+		return;
+	}
+
 	/*
 	 * The table again where it is all in memory and neither the inner side's
 	 * parameters nor its keys' changed, its rows' matches forgotten
@@ -6584,6 +6639,7 @@ hj_end(CustomScanState *css)
 	}
 	if (s->match != NULL && s->match->eager_econtext != NULL)
 		FreeExprContext(s->match->eager_econtext, true);
+	ExecEndNode(s->slot_fallback);
 	ExecEndNode(outerPlanState(css));
 	ExecEndNode(innerPlanState(css));
 	vexec_node_end(&s->node);
@@ -6795,6 +6851,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyInteger("Probe Payload Values Deferred", NULL, s->deferred_values, es);
 	if (es->analyze && s->slot_probe_active)
 		ExplainPropertyBool("Direct Slot Probe", true, es);
+	if (es->analyze && s->slot_fallback)
+		ExplainPropertyBool("Native Hash Join Fallback", true, es);
 	if (es->verbose)
 	{
 		StringInfoData buf;

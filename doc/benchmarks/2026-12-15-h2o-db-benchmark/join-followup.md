@@ -25,9 +25,10 @@ them back to rows.
 The candidate builds the existing integer directory and caches the build
 payload in PostgreSQL's slot representation. With a complete dense build
 and no duplicate keys, each probe uses a direct lookup and projects from
-the heap slot and cached payload. Duplicate or sparse builds can use the
-general join. The planner considers this path for row output over two
-unfiltered heap scans with one key and a small estimated build.
+the heap slot and cached payload. In this experiment, duplicate or sparse
+builds used the general vector join. The planner considers this path for
+row output over two unfiltered heap scans with one key and a small
+estimated build.
 
 | Case | Layout | Baseline auto, ms | Candidate auto, ms |
 | --- | --- | ---: | ---: |
@@ -142,3 +143,96 @@ cases, and 16 PostGIS integration tests. Run `python3 verify-final.py .`
 after extracting the archive to verify the recorded checks.
 
 [Combined measurements, plans, and regression checks](join-combined-measurements.zip)
+
+## Native fallback for slot probes
+
+The integer slot path introduced in `c5532b2` and the text slot path in
+`5beda5a` received the fast-probe cost even when the build later proved
+sparse or had duplicate keys. Those builds used the general vector join
+over row scans. The fix uses build-key statistics to keep clearly sparse
+or duplicate builds on the native plan. A slot plan also carries a
+PostgreSQL Hash Join. It switches to that plan before consuming any probe
+rows when build validation fails. The planner charges for the validation
+pass and the possible native rebuild.
+
+Twelve measured pairs used the same analyzed heaps and a wide projection
+over 1.4 million probe rows and roughly 10,000 build rows. The parent
+build is `b7e658d`. The native reference ran the parent build with
+`vexec.mode=off`.
+
+| Build | Native, ms | Parent auto, ms | Fixed auto, ms | Fixed change vs parent |
+| --- | ---: | ---: | ---: | ---: |
+| Sparse int4 | 108.18 | 219.37 | 109.37 | −50.01% |
+| Duplicate int4 | 112.72 | 209.87 | 115.21 | −45.13% |
+| Duplicate text | 118.11 | 225.81 | 119.36 | −47.07% |
+| Dense int4 | 109.55 | 64.34 | 65.89 | +4.53% |
+| Unique text | 128.02 | 88.68 | 87.73 | −2.59% |
+
+The three analyzed cases selected PostgreSQL Hash Join in the fixed
+build. Separate stale-statistics cases exercised runtime fallback for the
+same key shapes. They improved by 41–46% versus the parent and ran
+6–10% above the native-only reference with the validation pass. All eight
+case fingerprints matched across the three arms.
+
+A prepared slot plan with `work_mem` reduced to 64 KiB stopped validation
+after 4,096 of 10,000 build rows and ran its native fallback. The output
+fingerprint matched with reordered and repeated targets. A correlated
+subquery also returned matching fingerprints across two executions of
+the fallback.
+
+Prepare the fixture in a disposable baseline database and clone it for
+the candidate database. Run the [per-query guard](join-fallback.py) with
+`--prepare DSN` for setup, then with `--baseline DSN --candidate DSN`
+for the paired comparisons and answer checks.
+
+### Full H2O.ai and release checks
+
+The H2O.ai refresh used the PostgreSQL build, heap layouts, and settings
+described above. All seven input CSVs matched the recorded checksums. Each
+case used six paired runs of `off` and `auto` on the fixed build. The
+totals sum the server execution median for each case and layout. All 48
+answer checks matched. Both layouts of J1–J4 used direct slot probes, and
+both J5 layouts used PostgreSQL Hash Join.
+
+| Cases | Off | Auto | Speedup |
+| --- | ---: | ---: | ---: |
+| All 24 | 44.852 s | 27.383 s | 1.64× |
+| 14 GROUP BY | 24.019 s | 9.294 s | 2.58× |
+| 10 JOIN | 20.833 s | 18.088 s | 1.15× |
+
+In six pairs against the parent build, the eight slot cases ranged from
+−0.44% to +4.94% in median paired execution time. The largest increases
+were on sorted J3 and J4. In eight more pairs with the binaries exchanged,
+these cases changed by −1.40% and −2.59%, respectively. The same-binary
+control measured +0.66% and +3.23% for those cases.
+
+The release guards compare the fixed build with `b7e658d`. PostgreSQL 19
+`REL_19_STABLE` ran the 243-test schedule. PostGIS 3.7.0 ran 137 core
+tests and two uninstall checks. Both suites matched the parent outputs,
+including the existing differences from upstream expected files. ClickBench
+ran all 43 queries on the cloned 10M-row Parquet fixture. Query plan
+signatures matched, and all 86 answer checks matched with deterministic
+tie breaking.
+
+| Mode | PostgreSQL wall time | PostGIS active time | ClickBench sum of query medians |
+| --- | ---: | ---: | ---: |
+| off | −1.21% | −0.33% | |
+| auto | −0.78% | −0.22% | −0.07% |
+| force | −0.28% | +0.39% | +0.13% |
+
+PostgreSQL and PostGIS report the median paired percentage change from five
+and three measured pairs per mode, respectively. The initial PostgreSQL
+`force` run measured +2.31%. A separate seven-pair repeat measured −0.28%,
+shown in the table. A seven-pair control running the same binary in both
+arms measured −1.14%. ClickBench pooled four measured pairs per server
+assignment with the two binaries exchanged for the second assignment.
+Sixteen-pair spot checks of seven ClickBench query and mode combinations
+included a same-binary control. The largest repeat difference was in
+`auto` Q42, where the candidate measured +3.48% and +10.34% across the
+two assignments, and the same-binary control measured +8.04%.
+The fixed build also passed 52 pg_vexec regressions, 12 metamorphic cases,
+and 16 PostGIS integration tests.
+
+After extracting the archive, run `python3 verify.py .` to verify the
+recorded checks and `python3 report.py .` to recalculate paired changes.
+[Measurements, plans, and guard results](join-fallback-measurements.zip)
