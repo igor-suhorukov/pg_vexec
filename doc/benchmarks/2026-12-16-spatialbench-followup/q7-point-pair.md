@@ -73,7 +73,9 @@ The Q11 GeoParquet setting sweep kept the exact count of 176,391.
 Increasing `work_mem` from 128 MB to 256 MB eliminated 19,405 temp
 blocks written but moved the median from 6.227 s to 6.400 s. At
 128 MB, raising the total parallel worker budget to 12 and 16 gave
-medians of 5.007 s and 4.790 s, respectively.
+medians of 5.007 s and 4.790 s, respectively. The
+[inline Q11 query](q11-inline.md) uses the original eight-worker
+budget and has its own paired measurements.
 
 The [measurement archive](q7-measurements.tar.gz) contains raw elapsed
 times, plans, answer checks, the guard results, and the Q7 timing
