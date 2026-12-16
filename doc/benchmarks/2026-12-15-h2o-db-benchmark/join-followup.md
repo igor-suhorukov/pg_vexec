@@ -19,8 +19,8 @@ all projected columns.
 The baseline `auto` used PostgreSQL Hash Join. On J1, forcing a vector join
 over two VecScans took 1,006 ms shuffled and 938 ms sorted, versus 710 ms
 and 690 ms in `auto`. Forcing the same vector join over row scans took
-1,226 ms and 1,206 ms. Neither scan substitution alone addressed the cost
-of materializing joined columns and converting them back to a row.
+1,226 ms and 1,206 ms. Those plans materialized joined columns and converted
+them back to rows.
 
 The candidate builds the existing integer directory and caches the build
 payload in PostgreSQL's slot representation. With a complete dense build
@@ -55,3 +55,20 @@ the same analyzed 10M-row Parquet table. Plan signatures and the
 tie-broken answer checks matched.
 
 [Integer join measurements, checks, and drivers](join-integer-measurements.zip)
+
+## Small text build
+
+J4 uses the same slot output with deterministic text equality. The build
+checks uniqueness with a bounded walk through the existing hash directory.
+The lookup compares the complete key after a hash hit. With seven measured
+pairs, shuffled J4 fell from 965.22 to 708.43 ms (−26.45% paired) and sorted
+J4 from 758.47 to 503.12 ms (−34.33% paired). The integer-only build used
+PostgreSQL Hash Join in both layouts. Both 8,998,412-row answers matched
+`off`. Exact multiset checks also covered empty strings, compressed
+text keys, NULLs, left joins, and duplicate-key fallback.
+
+Caching the preceding short text key sped up sorted J4 by 10.72% in five
+paired runs and increased shuffled time by 6.71%. The retained lookup
+hashes each non-NULL probe key.
+
+[Text join measurements and checks](join-text-measurements.zip)

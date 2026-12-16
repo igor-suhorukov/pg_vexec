@@ -5713,8 +5713,69 @@ hj_resolve(VexecNode *node, int row)
 	}
 }
 
+static uint32
+slot_text_lookup(HjState *s, Datum datum)
+{
+	struct varlena *value = (struct varlena *) DatumGetPointer(datum);
+	HjKeyVal	key;
+	uint32		hash;
+	uint32		link;
+
+	if (VARATT_IS_EXTERNAL(value) || VARATT_IS_COMPRESSED(value))
+		value = pg_detoast_datum_packed(value);
+	key.u.p = VARDATA_ANY(value);
+	key.len = VARSIZE_ANY_EXHDR(value);
+	hash = murmurhash32(vexec_hash_bytes(key.u.p, key.len));
+	link = hash_head(s, hash);
+	while (link)
+	{
+		HjChunk    *chunk = s->chunks[(link - 1) >> HJ_CHUNK_SHIFT];
+		int			row = (link - 1) & (HJ_CHUNK_ROWS - 1);
+
+		if (chunk->hashes[row] == hash && key_equal(&s->keys[0], &key, &chunk->keys[row]))
+			break;
+		link = chunk->next[row];
+	}
+	if ((Pointer) value != DatumGetPointer(datum))
+		pfree(value);
+	return link;
+}
+
+/* Confirm uniqueness with a bounded walk back from each bucket head. */
+static bool
+slot_text_unique(HjState *s)
+{
+	int64		budget = 8 * s->nrows;
+
+	for (int c = 0; c < s->nchunks; c++)
+	{
+		HjChunk    *chunk = s->chunks[c];
+
+		for (int r = 0; r < chunk->nrows; r++)
+		{
+			uint32		rid1 = (((uint32) c << HJ_CHUNK_SHIFT) | (uint32) r) + 1;
+			uint32		hash = chunk->hashes[r];
+			uint32		link = hash_head(s, hash);
+
+			while (link != rid1)
+			{
+				HjChunk    *other = s->chunks[(link - 1) >> HJ_CHUNK_SHIFT];
+				int			row = (link - 1) & (HJ_CHUNK_ROWS - 1);
+
+				if (--budget < 0 ||
+					(other->hashes[row] == hash &&
+					 key_equal(&s->keys[0], &chunk->keys[r], &other->keys[row])))
+					return false;
+				link = other->next[row];
+			}
+		}
+		CHECK_FOR_INTERRUPTS();
+	}
+	return true;
+}
+
 /*
- * For a row consumer of a dense, unique build, project straight from the
+ * For a row consumer of a unique build, project straight from the
  * probe slot and the cached build payload. Build row zero supplies the
  * NULL-extended payload of an unmatched left join row.
  */
@@ -5726,6 +5787,7 @@ slot_probe_next(HjState *s)
 	int			nouter = s->plan.nouter;
 	int			ninner = s->plan.ninner;
 	int			ntargets = s->node.ntargets;
+	bool		text_key = s->keys[0].kind == HJ_KEY_BYTES;
 
 	for (;;)
 	{
@@ -5744,7 +5806,9 @@ slot_probe_next(HjState *s)
 			return ExecClearTuple(result);
 		}
 		key = slot_getattr(slot, s->slot_key, &isnull);
-		if (!isnull)
+		if (!isnull && text_key)
+			link = slot_text_lookup(s, key);
+		else if (!isnull)
 		{
 			index = (uint64) DatumGetInt32(key) - (uint64) s->dense_min;
 			if (index < s->dense_width)
@@ -5797,8 +5861,10 @@ slot_probe_build(HjState *s)
 		return;
 	}
 	s->phase = HJ_PROBE;
-	if (!s->dense_width || s->dense_duplicates || s->dense_rids ||
-		((uint64) s->nrows + 1) * ninner > MaxAllocSize / sizeof(Datum))
+	if (s->keys[0].kind == HJ_KEY_BYTES ? !slot_text_unique(s) :
+		(!s->dense_width || s->dense_duplicates || s->dense_rids))
+		return;
+	if (((uint64) s->nrows + 1) * ninner > MaxAllocSize / sizeof(Datum))
 		return;
 	count = ((Size) s->nrows + 1) * ninner;
 	if (table_memory(s) + count * (sizeof(Datum) + sizeof(bool)) > s->memlimit)
@@ -6168,7 +6234,8 @@ setup_slot_probe(HjState *s, List *okeys)
 		return;
 	node->row_input = true;
 	if (!s->simple || s->nkeys != 1 || s->nl1 != 0 || s->dev || plan->qual ||
-		s->keys[0].type[0] != INT4OID || !IsA(linitial(okeys), Var) ||
+		(s->keys[0].type[0] != INT4OID && s->keys[0].kind != HJ_KEY_BYTES) ||
+		!IsA(linitial(okeys), Var) ||
 		s->side[0].ps->initPlan || s->side[1].ps->initPlan ||
 		!s->side[0].read_ahead || !vexec_state_read_ahead_safe(s->side[1].ps))
 		return;

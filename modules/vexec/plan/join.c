@@ -684,6 +684,7 @@ add_slot_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
 	const GpCoreApi *core;
 	ListCell   *lc;
 	OpExpr	   *op;
+	bool		text_key;
 	double		payload_bytes;
 	double		build_bytes;
 	VexecCost	cost = {0};
@@ -703,7 +704,9 @@ add_slot_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
 		list_length(clauses) != 1 || list_length(extra->restrictlist) != 1)
 		return;
 	op = castNode(OpExpr, linitial_node(RestrictInfo, clauses)->clause);
-	if (op->opfuncid != F_INT4EQ ||
+	text_key = op->opfuncid == F_TEXTEQ &&
+		(!OidIsValid(op->inputcollid) || get_collation_isdeterministic(op->inputcollid));
+	if ((op->opfuncid != F_INT4EQ && !text_key) ||
 		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
 		return;
 	foreach(lc, joinrel->reltarget->exprs)
@@ -717,7 +720,7 @@ add_slot_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
 		get_rel_relam(planner_rt_fetch(outer->parent->relid, root)->relid) != HEAP_TABLE_AM_OID ||
 		get_rel_relam(planner_rt_fetch(inner->parent->relid, root)->relid) != HEAP_TABLE_AM_OID)
 		return;
-	/* Only the address directory and slot payload are read during probing. */
+	/* Size the lookup directory and the build payload used during probing. */
 	payload_bytes = inner->rows * (2 * sizeof(uint32) +
 		list_length(inner->pathtarget->exprs) * (sizeof(Datum) + sizeof(bool)));
 	build_bytes = vexec_hash_build_bytes(inner->rows, inner->pathtarget->width,
@@ -726,7 +729,7 @@ add_slot_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
 		build_bytes + payload_bytes > get_hash_memory_limit() / 2)
 		return;
 
-	/* One direct-address lookup replaces hashing and bucket comparisons. */
+	/* A slot probe avoids the generic join projection on each match. */
 	cost.startup = rowpath->jpath.path.startup_cost + vexec_batch_setup_cost;
 	cost.total = Max(cost.startup, rowpath->jpath.path.total_cost + vexec_batch_setup_cost -
 					 (outer->rows + rowpath->jpath.path.rows) * cpu_operator_cost);
