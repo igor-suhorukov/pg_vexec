@@ -138,8 +138,8 @@ These local measurements compare the same workloads with pg_vexec disabled
 | PostGIS 3.7.0, 137 core tests and 2 uninstall checks | 10.44 s | 9.56 s | **1.09×** |
 | MobilityDB 1.4.0, 190 regression tests | 306.76 s | 122.36 s | **2.51×** |
 | BerlinMOD/R, all 17 range queries on 154 trips | 2.698 s | 1.852 s | **1.46×** |
-| Apache Sedona SpatialBench, SF1, all 12 queries, heap | 37.715 s | 9.573 s | **3.94×** |
-| Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 58.403 s | 11.170 s | **5.23×** |
+| Apache Sedona SpatialBench, SF1, all 12 queries, heap | 21.018 s | 6.951 s | **3.02×** |
+| Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 32.071 s | 8.023 s | **4.00×** |
 | ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 218.00 s | 2.17 s | **100.55×** |
 | Star Schema Benchmark, SF1, all 13 queries, serial | 4.440 s | 1.968 s | **2.26×** |
 | Star Schema Benchmark, SF1, all 13 queries, two local workers available | 1.643 s | 1.239 s | **1.33×** |
@@ -153,57 +153,65 @@ metadata. The TPC totals use the project's distributed Apache Cloudberry
 port with ORCA. For queries on a single PostgreSQL server with ordinary
 tables, see the [single-node TPC measurements](doc/benchmarks/2026-12-15-local-batches/README.md).
 
-Apache Sedona SpatialBench v0.1.0 SF1 ran on one PostgreSQL 19 server with
-PostGIS 3.7.0. Both modes inherited the same server configuration, with
-up to eight parallel workers total and eight per Gather. Indexed joins
-used shared heap tables. Totals sum per-query median client times. Each
-configuration ran one warmup and three timed executions per query, with
-two timed executions for Q10 and Q11. In `auto`, Q1 and Q3 prune
-validated GeoParquet groups before the exact distance filter. Q5
-distributes point collection across workers and Q10 prepares spatial
-rechecks from the detoasted GiST key. Q11 shares the worker budget across its indexed
-membership scans and rejects unmatched integer probe rows before forming batches.
-Q12 uses a cell-bounded nearest-neighbor search. All 48 query and
-configuration results matched the published SF1 answers after normalization.
+Apache Sedona SpatialBench v0.1.0 SF1 ran on PostgreSQL 19 `REL_19_STABLE`
+with PostGIS 3.7.0, 128 MB `work_mem`, and up to eight parallel workers
+total and per Gather. Both modes used the same SQL and indexes. Indexed
+joins used shared heap tables. Totals sum per-query median client times
+after one warmup and three timed runs per query, with two timed runs for
+Q10 and Q11. All 48 query and configuration results matched the published
+SF1 answers after normalization.
+
+In `auto`, Q1 and Q3 prune GeoParquet groups before the exact distance
+filter. Q5 distributes point collection across workers, and Q7 computes
+planar point-pair lengths in the batch. Q10 prepares polygons from the
+detoasted GiST key. Q10 and Q11 traverse the prepared edge ranges
+iteratively. The inline Q11 query uses one parallel hash join for the
+two indexed memberships. Q12 uses a cell-bounded nearest-neighbor search.
 
 <details>
 <summary>Apache Sedona SpatialBench SF1 per-query timings</summary>
 
 | Query | Heap off (ms) | Heap auto (ms) | GeoParquet off (ms) | GeoParquet auto (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Q1 | 125.939 | 127.532 | 294.069 | 33.582 |
-| Q2 | 90.877 | 93.225 | 245.819 | 253.242 |
-| Q3 | 149.345 | 149.128 | 330.756 | 25.413 |
-| Q4 | 175.516 | 173.089 | 343.363 | 199.748 |
-| Q5 | 3,504.140 | 928.843 | 3,652.598 | 968.546 |
-| Q6 | 134.616 | 135.767 | 332.869 | 344.709 |
-| Q7 | 193.865 | 194.830 | 379.740 | 339.250 |
-| Q8 | 47.780 | 46.461 | 76.191 | 67.516 |
-| Q9 | 29.208 | 29.121 | 45.192 | 45.899 |
-| Q10 | 5,567.450 | 2,259.836 | 9,154.266 | 2,280.689 |
-| Q11 | 27,241.806 | 5,251.204 | 43,027.354 | 6,379.068 |
-| Q12 | 454.709 | 183.806 | 520.847 | 232.722 |
-| **Total** | 37,715.251 | 9,572.842 | 58,403.065 | 11,170.383 |
+| Q1 | 121.516 | 120.692 | 285.037 | 34.649 |
+| Q2 | 89.883 | 90.623 | 238.561 | 238.301 |
+| Q3 | 148.331 | 144.941 | 314.578 | 26.089 |
+| Q4 | 185.813 | 179.128 | 340.032 | 193.600 |
+| Q5 | 3,428.080 | 1,000.848 | 3,573.111 | 1,080.448 |
+| Q6 | 129.873 | 130.216 | 346.158 | 348.940 |
+| Q7 | 188.935 | 189.688 | 375.063 | 190.801 |
+| Q8 | 47.064 | 37.237 | 74.779 | 66.802 |
+| Q9 | 27.999 | 27.682 | 46.004 | 45.423 |
+| Q10 | 5,463.448 | 1,602.725 | 8,792.047 | 1,806.398 |
+| Q11 | 10,737.779 | 3,244.314 | 17,187.123 | 3,757.760 |
+| Q12 | 449.762 | 182.870 | 498.768 | 233.407 |
+| **Total** | 21,018.482 | 6,950.964 | 32,071.261 | 8,022.618 |
 
 </details>
 
-The [latest measurement archive](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q11-direct-probe-measurements.zip)
-contains the plans, raw timings, and answer checks. The
-[Q1 and Q3 distance pruning study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q1-q3-distance-pruning.md),
-[Q5 partial collection study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q5-partial-collect.md),
-[Q10 runtime-key study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q10-detoasted-key.md),
-[Q11 single-row batch study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q11-single-row-batches.md),
-and [Q11 direct probe study](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q11-direct-probe.md)
-report the paired query measurements. The
-[earlier run on `0ffd67a`](doc/benchmarks/2026-12-15-spatialbench-off-auto/measurements-current.zip)
+The [SF1 measurement archive](doc/benchmarks/2026-12-16-spatialbench-containment/sf1-measurements.tar.gz) includes
+the SQL, plans, raw timings, and answer checks. The
+[prepared containment study](doc/benchmarks/2026-12-16-spatialbench-containment/edge-tree.md),
+[Q7 point-pair study](doc/benchmarks/2026-12-16-spatialbench-followup/q7-point-pair.md),
+and [inline Q11 study](doc/benchmarks/2026-12-16-spatialbench-followup/q11-inline.md)
+report the paired optimization measurements. The
+[earlier distance pruning](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q1-q3-distance-pruning.md),
+[partial collection](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q5-partial-collect.md),
+[runtime key](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q10-detoasted-key.md),
+[single-row batching](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q11-single-row-batches.md),
+and [direct probe studies](doc/benchmarks/2026-12-15-spatialbench-local-tuning/q11-direct-probe.md)
+include their paired query measurements. The [earlier fixture run](doc/benchmarks/2026-12-15-spatialbench-off-auto/measurements-current.zip)
 and [planner experiments](doc/benchmarks/2026-12-15-spatialbench-planning/README.md)
-show the earlier plans. The [run on `76d7656`](doc/benchmarks/2026-12-15-spatialbench-off-auto/measurements.zip)
+record the initial plans and inputs. The [run on `76d7656`](doc/benchmarks/2026-12-15-spatialbench-off-auto/measurements.zip)
 includes the explicit zone-driven Q11 variant.
 
-SedonaDB 0.5.0 completed the same SF1 query set in 9.862 s on the shared
-GeoParquet files and 14.138 s on the published Parquet input. The
-[local SedonaDB comparison](doc/benchmarks/2026-12-15-spatialbench-sedonadb/README.md)
-includes per-query timings and the saved plans for both inputs.
+In a separate alternating comparison on the shared GeoParquet files,
+pg_vexec `auto` completed SF1 in 8.082 s and SedonaDB 0.5.0 in
+9.352 s. The [engine comparison](doc/benchmarks/2026-12-16-spatialbench-containment/sedonadb-comparison.md)
+includes all per-query timings and plans.
+
+An [earlier SedonaDB run](doc/benchmarks/2026-12-15-spatialbench-sedonadb/README.md)
+completed SF1 in 14.138 s on the published Parquet input.
 
 The Star Schema Benchmark totals sum the median execution times per query
 over seven paired runs on one PostgreSQL 19 server with heap tables. All 13
