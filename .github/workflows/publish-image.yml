@@ -65,6 +65,13 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --tag pg-vexec:ci -
 
+      - name: Test Vulkan kernels on Mesa's software device
+        run: |
+          docker build --platform "linux/$ARCH" \
+            --build-arg BASE_IMAGE=pg-vexec:ci \
+            --tag pg-vexec:ci-vulkan - < docker/simple/Dockerfile.hdbscan-vulkan
+          bash .github/scripts/test-image.sh pg-vexec:ci-vulkan '' vulkan
+
       - name: Build the Parquet image on the local base
         run: |
           git archive "$GITHUB_SHA" | docker build --platform "linux/$ARCH" \

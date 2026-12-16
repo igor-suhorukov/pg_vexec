@@ -23,7 +23,7 @@ PG_MODULE_MAGIC;
 
 /* Use SQL casts owned by the installed pgvector, independent of search_path,
  * its binary layout, or whether it was installed before vexec_cluster. */
-static const char *
+const char *
 embedding_cast(Oid type)
 {
 	Oid			ext;
@@ -71,7 +71,7 @@ vector_source(Oid relid, const char *id, const char *embedding)
 	Oid			am = rel->rd_rel->relam;
 	Oid			idtype = get_atttype(relid, get_attnum(relid, id));
 	Oid			type = get_atttype(relid, get_attnum(relid, embedding));
-	Source		src;
+	Source		src = {0};
 
 	if (!OidIsValid(idtype) || !OidIsValid(type))
 		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN),
@@ -129,7 +129,7 @@ scan_vectors(const Source *source, bool ordered, VisitPoint visit, void *state)
 
 			if (vecnull)
 				continue;
-			if (idnull)
+			if (idnull && !source->null_id_is_noise)
 				ereport(ERROR, (errmsg("NULL id for a non-NULL embedding")));
 			array = DatumGetArrayTypeP(vec);
 			if (ARR_NDIM(array) != 1 || ARR_ELEMTYPE(array) != FLOAT8OID ||
@@ -143,7 +143,7 @@ scan_vectors(const Source *source, bool ordered, VisitPoint visit, void *state)
 				if (!isfinite(point[j]))
 					ereport(ERROR, (errmsg("vector coordinates must be finite")));
 			old = MemoryContextSwitchTo(caller);
-			visit(state, DatumGetInt64(id), dim, point);
+			visit(state, idnull ? -1 : DatumGetInt64(id), dim, point);
 			MemoryContextSwitchTo(old);
 			if (array != (ArrayType *) DatumGetPointer(vec))
 				pfree(array);

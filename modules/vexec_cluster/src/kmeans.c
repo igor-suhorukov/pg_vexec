@@ -7,21 +7,50 @@
 #include "miscadmin.h"
 #include "utils/array.h"
 #include "utils/float.h"
+#include "utils/builtins.h"
 #include "utils/memutils.h"
 #include "utils/tuplestore.h"
 
 #include "kmeans.h"
 
+void
+kmeans_options(Step *step, text *backend, text *device, text *precision)
+{
+	const char *name = text_to_cstring(precision);
+
+	step->backend = parse_backend(backend);
+	step->device = device_selector(device);
+	step->coopmat = vxc_gpu.coopmat;
+	step->fp64 = pg_strcasecmp(name, "fp64") == 0;
+	if (!step->fp64 && pg_strcasecmp(name, "fp32") != 0)
+		ereport(ERROR, (errmsg("compute_precision must be fp32 or fp64")));
+}
+
 static double
-squared_distance(const double *a, const double *b, int dim)
+squared_distance(const double *a, const double *b, int dim, bool fp64)
 {
 	double		sum = 0;
 
-	for (int i = 0; i < dim; i++)
+	if (fp64)
 	{
-		double		diff = a[i] - b[i];
+		for (int i = 0; i < dim; i++)
+		{
+			double		diff = a[i] - b[i];
 
-		sum += diff * diff;
+			sum += diff * diff;
+		}
+	}
+	else
+	{
+		float		value = 0;
+
+		for (int i = 0; i < dim; i++)
+		{
+			float		diff = (float) a[i] - (float) b[i];
+
+			value += diff * diff;
+		}
+		sum = value;
 	}
 	if (!isfinite(sum))
 		ereport(ERROR, (errmsg("K-means squared distance overflow")));
@@ -41,7 +70,12 @@ consider_seed(Step *step, int64 id, int dim, const double *point, double distanc
 	{
 		if (!step->seed)
 			step->seed = palloc_array(double, dim);
-		memcpy(step->seed, point, sizeof(double) * dim);
+		for (int j = 0; j < dim; j++)
+		{
+			step->seed[j] = step->fp64 ? point[j] : (float) point[j];
+			if (!isfinite(step->seed[j]))
+				ereport(ERROR, (errmsg("K-means coordinate exceeds FP32 range")));
+		}
 		step->seed_id = id;
 		step->seed_distance = distance;
 	}
@@ -56,7 +90,8 @@ add_partial(Step *step, int cluster, int64 count, const double *point)
 		ereport(ERROR, (errmsg("K-means cluster size overflow")));
 	for (int j = 0; j < step->dim; j++)
 	{
-		sum[j] += point[j];
+		/* Round individual coordinates, but keep partial sums in float8. */
+		sum[j] += step->fp64 || count != 1 ? point[j] : (float) point[j];
 		if (!isfinite(sum[j]))
 			ereport(ERROR, (errmsg("K-means coordinate sum overflow")));
 	}
@@ -72,6 +107,8 @@ emit_assignment(Step *step, int64 id, int cluster, double distance)
 	tuplestore_putvalues(rs->setResult, rs->setDesc, row, nulls);
 }
 
+static void finish_point(Step *step, int64 id, int dim, const double *point, int cluster, double best);
+
 /* Same kernel for a local matrix and a segment's streaming scan. */
 void
 visit_point(void *state, int64 id, int dim, const double *point)
@@ -84,7 +121,7 @@ visit_point(void *state, int64 id, int dim, const double *point)
 		ereport(ERROR, (errmsg("inconsistent vector dimensions")));
 	for (int c = 0; c < step->k; c++)
 	{
-		double		d = squared_distance(point, step->centers + (Size) c * dim, dim);
+		double		d = squared_distance(point, step->centers + (Size) c * dim, dim, step->fp64);
 
 		if (d < best)
 		{
@@ -92,6 +129,12 @@ visit_point(void *state, int64 id, int dim, const double *point)
 			cluster = c;
 		}
 	}
+	finish_point(step, id, dim, point, cluster, best);
+}
+
+static void
+finish_point(Step *step, int64 id, int dim, const double *point, int cluster, double best)
+{
 	if (step->phase == SEED)
 		consider_seed(step, id, dim, point, step->k ? best : 0);
 	else if (step->phase == UPDATE)
@@ -108,18 +151,116 @@ visit_point(void *state, int64 id, int dim, const double *point)
 	}
 }
 
+/* Cap host workspace and the duration of individual GPU submissions. */
+static int
+batch_size(int dim)
+{
+	return Max(1, Min(65536, (16 * 1024 * 1024) / sizeof(double) / dim));
+}
+
+static void
+run_batch(Step *step, int rows, const int64 *ids, const double *points)
+{
+	VxcNearest *nearest = NULL;
+	bool		auto_mode = step->backend == VXC_AUTO;
+	bool		use_gpu = false;
+	char		detail[512] = "";
+
+	/* Keep small batches on the CPU unless a device was explicitly named.
+	 * One unit of work is one coordinate compared with one center. */
+	if (step->backend == VXC_VULKAN ||
+		(auto_mode && (*step->device || (double) rows * step->dim * step->k >= 4.0e6)))
+	{
+		nearest = palloc_array(VxcNearest, rows);
+		use_gpu = vxc_kmeans_gpu(step->fp64, auto_mode, step->coopmat, step->reuse_input,
+								 step->device, points, rows,
+								 step->dim, step->centers, step->k, nearest, detail, sizeof(detail));
+		CHECK_FOR_INTERRUPTS();
+		if (!use_gpu && !auto_mode)
+			ereport(ERROR, (errmsg("K-means Vulkan failed: %s", detail)));
+	}
+	if (vxc_gpu.trace && !step->traced)
+	{
+		if (use_gpu)
+			ereport(NOTICE, (errmsg("K-means assignments: vulkan %s", detail)));
+		else
+			ereport(NOTICE, (errmsg("K-means assignments: cpu (%s)%s%s",
+								   step->fp64 ? "fp64" : "fp32", *detail ? ", " : "", detail)));
+		step->traced = true;
+	}
+	for (int i = 0; i < rows; i++)
+	{
+		const double *point = points + (Size) i * step->dim;
+
+		if ((i & 255) == 0)
+			CHECK_FOR_INTERRUPTS();
+		if (!use_gpu)
+			visit_point(step, ids[i], step->dim, point);
+		else
+		{
+			if (nearest[i].cluster >= (uint32) step->k || !isfinite(nearest[i].squared) ||
+				nearest[i].squared < 0)
+				ereport(ERROR, (errmsg("invalid K-means GPU assignment or squared distance overflow")));
+			finish_point(step, ids[i], step->dim, point, nearest[i].cluster, nearest[i].squared);
+		}
+	}
+	if (nearest)
+		pfree(nearest);
+}
+
+typedef struct WorkerBatch
+{
+	Step	   *step;
+	int			rows;
+	int			capacity;
+	int64	   *ids;
+	double	   *points;
+} WorkerBatch;
+
+static void
+collect_point(void *state, int64 id, int dim, const double *point)
+{
+	WorkerBatch *batch = state;
+
+	if (dim != batch->step->dim)
+		ereport(ERROR, (errmsg("inconsistent vector dimensions")));
+	batch->ids[batch->rows] = id;
+	memcpy(batch->points + (Size) batch->rows * dim, point, dim * sizeof(double));
+	if (++batch->rows == batch->capacity)
+	{
+		run_batch(batch->step, batch->rows, batch->ids, batch->points);
+		batch->rows = 0;
+	}
+}
+
+void
+scan_step(const Source *source, Step *step)
+{
+	if (step->phase == SEED || step->backend == VXC_CPU)
+		scan_vectors(source, false, visit_point, step);
+	else
+	{
+		WorkerBatch batch = {.step = step, .capacity = batch_size(step->dim)};
+
+		batch.ids = palloc_array(int64, batch.capacity);
+		batch.points = palloc_array(double, (Size) batch.capacity * step->dim);
+		scan_vectors(source, false, collect_point, &batch);
+		if (batch.rows)
+			run_batch(step, batch.rows, batch.ids, batch.points);
+	}
+}
+
 static void
 run_step(const Source *source, const Dataset *local, Step *step)
 {
 	if (local)
 	{
-		for (int i = 0; i < local->rows; i++)
-		{
-			if ((i & 255) == 0)
-				CHECK_FOR_INTERRUPTS();
-			visit_point(step, local->ids[i], local->dim,
-						local->points64 + (Size) i * local->dim);
-		}
+		int			limit = batch_size(local->dim);
+
+		step->reuse_input = local->rows <= limit;
+		for (int i = 0; i < local->rows; i += limit)
+			run_batch(step, Min(limit, local->rows - i), local->ids + i,
+					  local->points64 + (Size) i * local->dim);
 	}
 	else
 		dispatch_step(source, step);
@@ -139,7 +280,7 @@ seed_local(const Dataset *data, Step *step, double *nearest)
 		if (step->k)
 		{
 			const double *last = step->centers + (Size) (step->k - 1) * data->dim;
-			double		d = squared_distance(point, last, data->dim);
+			double		d = squared_distance(point, last, data->dim, step->fp64);
 
 			if (step->k == 1 || d < nearest[i])
 				nearest[i] = d;
@@ -148,9 +289,8 @@ seed_local(const Dataset *data, Step *step, double *nearest)
 	}
 }
 
-PG_FUNCTION_INFO_V1(vxc_kmeans);
-Datum
-vxc_kmeans(PG_FUNCTION_ARGS)
+static void
+run_kmeans(FunctionCallInfo fcinfo)
 {
 	int			k = PG_GETARG_INT32(3);
 	int			iterations = PG_GETARG_INT32(4);
@@ -162,6 +302,16 @@ vxc_kmeans(PG_FUNCTION_ARGS)
 	double	   *nearest = NULL;
 	Step		step = {.phase = SEED, .segment = -1};
 
+	/* Existing views retain version 1.1 double precision and CPU execution. */
+	if (PG_NARGS() == 7)
+	{
+		step.legacy = true;
+		step.backend = VXC_CPU;
+		step.fp64 = true;
+		step.device = "";
+	}
+	else
+		kmeans_options(&step, PG_GETARG_TEXT_PP(7), PG_GETARG_TEXT_PP(8), PG_GETARG_TEXT_PP(9));
 	InitMaterializedSRF(fcinfo, 0);
 	step.rs = (ReturnSetInfo *) fcinfo->resultinfo;
 	if (k < 1 || iterations < 1 || !isfinite(tolerance) || tolerance < 0)
@@ -219,8 +369,12 @@ vxc_kmeans(PG_FUNCTION_ARGS)
 			if (!step.counts[c])
 				continue;		/* retain the previous center */
 			for (int j = 0; j < step.dim; j++)
+			{
 				mean[j] /= step.counts[c];
-			delta = squared_distance(center, mean, step.dim);
+				if (!step.fp64)
+					mean[j] = (float) mean[j];
+			}
+			delta = squared_distance(center, mean, step.dim, step.fp64);
 			movement = Max(movement, delta);
 			memcpy(center, mean, sizeof(double) * step.dim);
 		}
@@ -231,5 +385,22 @@ vxc_kmeans(PG_FUNCTION_ARGS)
 	/* Assign against the last update, even at the iteration limit. */
 	step.phase = ASSIGN;
 	run_step(&source, local, &step);
+}
+
+PG_FUNCTION_INFO_V1(vxc_kmeans);
+Datum
+vxc_kmeans(PG_FUNCTION_ARGS)
+{
+	/* Errors and statement cancellation must not keep input buffers alive
+	 * beyond this call. Only shader pipelines persist in the session. */
+	PG_TRY();
+	{
+		run_kmeans(fcinfo);
+	}
+	PG_FINALLY();
+	{
+		vxc_kmeans_finish();
+	}
+	PG_END_TRY();
 	PG_RETURN_NULL();
 }

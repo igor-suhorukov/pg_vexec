@@ -1,25 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-# Standalone Vulkan example for modules/vexec_cluster/README.md.
-# Keep the HDBSCAN revision in sync with modules/vexec_cluster/Makefile.
-FROM debian:trixie-slim AS build
+# Add a Vulkan loader and Linux drivers to a Vulkan-enabled PostgreSQL image.
+# NVIDIA Container Toolkit supplies the proprietary driver at container start.
+ARG BASE_IMAGE=pg-vexec:cluster
+FROM ${BASE_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake ninja-build python3 git ca-certificates libvulkan-dev glslc
-WORKDIR /src
-ARG HDBSCAN_COMMIT=2a86f42bc51f3e9fd4104abf4a40f70ca1bb0b4a
-RUN --mount=type=secret,id=hdbscan_netrc,target=/root/.netrc \
-    git clone --no-checkout https://github.com/igor-suhorukov/duckdb-hdbscan . \
-    && git checkout --detach "$HDBSCAN_COMMIT"
-RUN git submodule update --init --depth 1 duckdb
-RUN cmake -S duckdb -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DOVERRIDE_GIT_DESCRIBE=v2.0.1 -DBUILD_UNITTESTS=OFF \
-    -DDUCKDB_EXTENSION_CONFIGS=/src/extension_config.cmake \
-    -DSTATICALLY_LINK_EXTENSIONS='core_functions hdbscan' \
-    -DHDBSCAN_ENABLE_VULKAN=ON && cmake --build build --target shell -j2
-
-FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libstdc++6 libvulkan1 mesa-vulkan-drivers libxext6 libegl1 \
+    libvulkan1 mesa-vulkan-drivers libxext6 libegl1 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=build /src/build/duckdb /usr/local/bin/duckdb
-WORKDIR /data
-ENTRYPOINT ["duckdb", "-batch", "-bail", ":memory:"]

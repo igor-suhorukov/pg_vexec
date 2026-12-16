@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: Apache-2.0
+# Keep one instance, select devices via SQL and poll between submissions.
+--- vulkan/context.cpp
++++ vk_context.cpp
+@@ -1 +1,2 @@
++#include "src/hdbscan.h"
+ #include "vulkan/context.hpp"
+@@ -134,3 +135,3 @@
+         }
+-        if (instance != VK_NULL_HANDLE && api.vkDestroyInstance) {
++        if (loader && instance != VK_NULL_HANDLE && api.vkDestroyInstance) {
+             api.vkDestroyInstance(instance, nullptr);
+@@ -477,5 +478,3 @@
+ std::string EffectiveSelector() { // g_init_mutex held, or before any thread exists
+-    if (!g_requested_selector.empty()) return g_requested_selector;
+-    const char *env = std::getenv("DUCKDB_HDBSCAN_VULKAN_DEVICE");
+-    return (env && env[0] != '\0') ? std::string(env) : std::string();
++    return g_requested_selector;
+ }
+@@ -561,3 +560,3 @@
+     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+-    app.pApplicationName = "duckdb_hdbscan";
++    app.pApplicationName = "vexec_cluster";
+     app.apiVersion = VK_API_VERSION_1_2;
+@@ -599,2 +598,18 @@
+
++// One instance owns the loader for the PostgreSQL backend lifetime. Repeated
++// ICD unloads can make NVIDIA devices disappear after a few enumerations.
++// Logical devices borrow its instance and retain their own device dispatch.
++static std::unique_ptr<ContextOwner> session_instance;
++static bool BorrowInstance(Api &api, VkInstance &instance) {
++    if (!session_instance) {
++        std::unique_ptr<ContextOwner> owner(new ContextOwner());
++        if (!OpenInstance(owner->api, owner->loader, owner->instance)) return false;
++        session_instance = std::move(owner);
++    }
++    api = session_instance->api;
++    instance = session_instance->instance;
++    return true;
++}
++void CloseInstance() { session_instance.reset(); }
++
+ Context *Acquire() {
+@@ -612,3 +627,3 @@
+
+-    if (!OpenInstance(api, own.loader, own.instance)) return nullptr;
++    if (!BorrowInstance(api, own.instance)) return nullptr;
+
+@@ -645,2 +660,6 @@
+     enabled.shaderInt64 = ctx->info_.has_shader_int64 ? VK_TRUE : VK_FALSE;
++    VkPhysicalDeviceFeatures2 capabilities{};
++    capabilities.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
++    api.vkGetPhysicalDeviceFeatures2(own.physical, &capabilities);
++    enabled.shaderFloat64 = capabilities.features.shaderFloat64;
+
+@@ -728,3 +743,2 @@
+     Api local_api;
+-    void *local_loader = nullptr;
+     VkInstance local_instance = VK_NULL_HANDLE;
+@@ -739,9 +753,5 @@
+         const std::string saved_error = g_last_error;
+-        if (!OpenInstance(local_api, local_loader, local_instance)) {
++        if (!BorrowInstance(local_api, local_instance)) {
+             error = g_last_error;
+             g_last_error = saved_error; // a listing must not overwrite a fit's diagnosis
+-            if (local_instance != VK_NULL_HANDLE && local_api.vkDestroyInstance) {
+-                local_api.vkDestroyInstance(local_instance, nullptr);
+-            }
+-            if (local_loader) CloseLibrary(local_loader);
+             return out;
+@@ -769,6 +779,2 @@
+
+-    if (!borrowed) {
+-        if (local_instance != VK_NULL_HANDLE) local_api.vkDestroyInstance(local_instance, nullptr);
+-        if (local_loader) CloseLibrary(local_loader);
+-    }
+     return out;
+@@ -840,3 +850,6 @@
+     const VkMemoryPropertyFlags preferred =
++        // CPU scans of uncached BAR memory can cost a PCIe transaction
++        // per assignment. Favor cached host memory for readback.
++        kind == BufferKind::Download ? (required | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) :
+         host_visible ? (required | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) : required;
+
+@@ -1047,2 +1053,3 @@
+ bool ContextOwner::SubmitAndWait(Record record) {
++    if (vxc_cancel_pending()) return false;
+     ContextOwner &own = *this;
+@@ -1193,1 +1193,2 @@
++#include "src/vulkan_details.inc"
+ } // namespace vk

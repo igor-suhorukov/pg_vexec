@@ -1,0 +1,72 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// One subgroup computes a 16-row by 16-center tile at a time. FP16 operands,
+// FP32 accumulation and squared norms. Only the winning distance leaves the GPU.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x_id = 0) in;
+struct Nearest { float squared; uint cluster; };
+layout(std430, binding = 0) readonly buffer Rows { float x[]; };
+layout(std430, binding = 1) readonly buffer Centers { float centers[]; };
+layout(std430, binding = 2) writeonly buffer Output { Nearest result[]; };
+layout(push_constant) uniform Params { uint rows; uint dim; uint k; uint first; } pc;
+const uint T = 16;
+shared float16_t left[256], right[256];
+shared float dot_tile[256], norm[16], center_norm[16];
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint base = pc.first + gl_WorkGroupID.x * T;
+    uint i = base + lane;
+    float best = uintBitsToFloat(0x7F800000u);
+    uint label = 0;
+    if (lane < T && i < pc.rows) {
+        float s = 0;
+        for (uint j = 0; j < pc.dim; ++j) {
+            float v = x[i * pc.dim + j];
+            s += v * v;
+        }
+        norm[lane] = s;
+    }
+    for (uint c = 0; c < pc.k; c += T) {
+        barrier();
+        if (lane < T && c + lane < pc.k) {
+            float s = 0;
+            for (uint j = 0; j < pc.dim; ++j) {
+                float v = centers[(c + lane) * pc.dim + j];
+                s += v * v;
+            }
+            center_norm[lane] = s;
+        }
+        coopmat<float, gl_ScopeSubgroup, T, T, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, T, T, gl_MatrixUseAccumulator>(0.0);
+        for (uint j = 0; j < pc.dim; j += T) {
+            barrier();
+            for (uint e = lane; e < 256; e += gl_WorkGroupSize.x) {
+                uint r = e / T, d = j + e % T;
+                left[e] = float16_t(base+r < pc.rows && d < pc.dim ? x[(base+r)*pc.dim+d] : 0.0);
+                right[(e%T)*T+r] = float16_t(c+r < pc.k && d < pc.dim ? centers[(c+r)*pc.dim+d] : 0.0);
+            }
+            barrier();
+            coopmat<float16_t, gl_ScopeSubgroup, T, T, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, T, T, gl_MatrixUseB> b;
+            coopMatLoad(a, left, 0, T, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, right, 0, T, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        coopMatStore(acc, dot_tile, 0, T, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        if (lane < T && i < pc.rows) {
+            for (uint j = 0; j < T && c+j < pc.k; ++j) {
+                float d = max(0.0, norm[lane]+center_norm[j]-2.0*dot_tile[lane*T+j]);
+                if (d < best) {
+                    best = d;
+                    label = c+j;
+                }
+            }
+        }
+    }
+    if (lane < T && i < pc.rows)
+        result[i] = Nearest(best, label);
+}

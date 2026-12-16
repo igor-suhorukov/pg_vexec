@@ -39,9 +39,43 @@ BEGIN
         IF n <> 1400 THEN
             RAISE EXCEPTION 'distributed K-means mismatch with gp.optimizer=%: %', mode, n;
         END IF;
+        SELECT count(*) INTO n
+        FROM vexec_cluster.kmeans('"Worker points"', 'id','v',2,distributed=>true,
+                                  backend=>'auto',device=>'no such device',compute_precision=>'fp64')
+        WHERE cluster_id = id%2 AND distance = abs(id%7 - 3);
+        IF n <> 1400 THEN
+            RAISE EXCEPTION 'distributed FP64 auto mismatch with gp.optimizer=%', mode;
+        END IF;
+        SELECT count(*) INTO n
+        FROM vexec_cluster.hdbscan_medoids('"Worker points"','id','v',200,2,backend=>'cpu')
+        WHERE medoid_id IN (3,10);
+        IF n <> 2 THEN
+            RAISE EXCEPTION 'coordinator HDBSCAN medoids mismatch with gp.optimizer=%', mode;
+        END IF;
     END LOOP;
 END
 $$;
+
+-- An opt-in check for clusters where every segment has a GPU.
+\getenv segment_device VEXEC_CLUSTER_DEVICE
+\if :{?segment_device}
+SELECT set_config('vexec_cluster.vulkan_device', :'segment_device', true);
+DO $$
+DECLARE
+    prec text;
+    n int;
+BEGIN
+    FOREACH prec IN ARRAY ARRAY['fp32','fp64'] LOOP
+        SELECT count(*) INTO n
+          FROM vexec_cluster.kmeans('"Worker points"','id','v',2,
+                 distributed=>true,backend=>'vulkan',compute_precision=>prec)
+          WHERE cluster_id = id%2 AND distance = abs(id%7 - 3);
+        IF n <> 1400 THEN RAISE EXCEPTION 'distributed Vulkan mismatch for %',prec; END IF;
+    END LOOP;
+END
+$$;
+\echo 'distributed Vulkan assignments passed in FP32 and FP64'
+\endif
 
 -- The point at 11 changes sides after the first update. The second
 -- update must recompute both means, including groups absent on a segment.

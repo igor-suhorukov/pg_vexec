@@ -72,6 +72,16 @@ vxc_kmeans_step(PG_FUNCTION_ARGS)
 	Oid			relid;
 	Source		source;
 
+	if (PG_NARGS() == 5)
+	{
+		step.backend = VXC_CPU;
+		step.fp64 = true;
+	}
+	else
+	{
+		kmeans_options(&step, PG_GETARG_TEXT_PP(5), PG_GETARG_TEXT_PP(6), PG_GETARG_TEXT_PP(7));
+		step.coopmat = PG_GETARG_BOOL(8);
+	}
 	InitMaterializedSRF(fcinfo, 0);
 	step.rs = (ReturnSetInfo *) fcinfo->resultinfo;
 	step.segment = pg_strtoint32(GetConfigOptionByName("gp.contentid", NULL, false));
@@ -106,7 +116,7 @@ vxc_kmeans_step(PG_FUNCTION_ARGS)
 	relid = DatumGetObjectId(DirectFunctionCall1(regclassin,
 												CStringGetDatum(text_to_cstring(PG_GETARG_TEXT_PP(0)))));
 	source = vector_source(relid, NameStr(*PG_GETARG_NAME(1)), NameStr(*PG_GETARG_NAME(2)));
-	scan_vectors(&source, false, visit_point, &step);
+	scan_step(&source, &step);
 	if (step.phase == SEED && step.seed)
 	{
 		ArrayType  *point = pack_points(step.seed, 1, step.dim, 1);
@@ -147,9 +157,9 @@ void
 dispatch_step(const Source *source, Step *step)
 {
 	const char *phase = step->phase == SEED ? "seed" : step->phase == UPDATE ? "update" : "assign";
-	Oid			types[] = {TEXTOID, TEXTOID, TEXTOID, TEXTOID, FLOAT8ARRAYOID};
+	Oid			types[] = {TEXTOID, TEXTOID, TEXTOID, TEXTOID, FLOAT8ARRAYOID, TEXTOID, TEXTOID, TEXTOID, BOOLOID};
 	MemoryContext caller = CurrentMemoryContext;
-	Datum		args[5];
+	Datum		args[9];
 	Portal		portal;
 
 	SPI_connect();
@@ -158,9 +168,16 @@ dispatch_step(const Source *source, Step *step)
 	args[2] = CStringGetTextDatum(source->embedding);
 	args[3] = CStringGetTextDatum(phase);
 	args[4] = PointerGetDatum(pack_points(step->centers, step->k, step->dim, 2));
-	portal = SPI_cursor_open_with_args(NULL,
+	args[5] = CStringGetTextDatum(step->backend == VXC_CPU ? "cpu" :
+								 step->backend == VXC_AUTO ? "auto" : "vulkan");
+	args[6] = CStringGetTextDatum(step->device);
+	args[7] = CStringGetTextDatum(step->fp64 ? "fp64" : "fp32");
+	args[8] = BoolGetDatum(step->coopmat);
+	portal = SPI_cursor_open_with_args(NULL, step->legacy ?
 		"SELECT * FROM vexec_cluster._kmeans_step($1, $2::pg_catalog.name, "
-		"$3::pg_catalog.name, $4, $5)", 5, types, args, NULL, true, 0);
+		"$3::pg_catalog.name, $4, $5)" :
+		"SELECT * FROM vexec_cluster._kmeans_step($1, $2::pg_catalog.name, "
+		"$3::pg_catalog.name, $4, $5, $6, $7, $8, $9)", step->legacy ? 5 : 9, types, args, NULL, true, 0);
 	for (;;)
 	{
 		SPI_cursor_fetch(portal, true, 256);

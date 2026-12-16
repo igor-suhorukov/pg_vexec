@@ -1,0 +1,37 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Each invocation compares one row with each center in ascending order.
+#ifdef FP64
+#extension GL_ARB_gpu_shader_fp64 : require
+#define Scalar double
+#else
+#define Scalar float
+#endif
+layout(local_size_x = 64) in;
+struct Nearest { Scalar squared; uint cluster; };
+layout(std430, binding = 0) readonly buffer Rows { Scalar x[]; };
+layout(std430, binding = 1) readonly buffer Centers { Scalar centers[]; };
+layout(std430, binding = 2) writeonly buffer Output { Nearest result[]; };
+layout(push_constant) uniform Params { uint rows; uint dim; uint k; uint first; } pc;
+void main() {
+    uint i = pc.first + gl_GlobalInvocationID.x;
+    if (i >= pc.rows) return;
+    Scalar best = 0;
+    uint label = 0;
+    for (uint c = 0; c < pc.k; ++c) {
+        precise Scalar sum = 0;
+        for (uint j = 0; j < pc.dim; ++j) {
+            Scalar delta = x[i * pc.dim + j] - centers[c * pc.dim + j];
+            sum += delta * delta;
+        }
+        if (isinf(sum) || isnan(sum)) {
+            best = sum;
+            break;
+        }
+        if (c == 0 || sum < best) {
+            best = sum;
+            label = c;
+        }
+    }
+    result[i] = Nearest(best, label);
+}

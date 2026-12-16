@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: Apache-2.0
+# Use PostgreSQL session settings instead of process environment variables.
+--- vulkan/vk_hdbscan.cpp
++++ vk_hdbscan.cpp
+@@ -1 +1,3 @@
++#include "src/hdbscan.h"
++#include <cmath>
+ #include "vulkan/vk_hdbscan.hpp"
+@@ -206,4 +208,3 @@
+ bool TraceEnabled() {
+-    const char *env = std::getenv("DUCKDB_HDBSCAN_VULKAN_TRACE");
+-    return env && env[0] == '1';
++    return vxc_gpu.trace;
+ }
+@@ -214,4 +215,3 @@
+ bool WantExpanded() {
+-    const char *env = std::getenv("DUCKDB_HDBSCAN_VULKAN_EXPANDED");
+-    return env && env[0] == '1';
++    return vxc_gpu.expanded;
+ }
+@@ -224,4 +224,3 @@
+ bool WantCoopmat() {
+-    const char *env = std::getenv("DUCKDB_HDBSCAN_VULKAN_COOPMAT");
+-    return env && env[0] == '1';
++    return vxc_gpu.coopmat;
+ }
+@@ -254,4 +253,3 @@
+ bool ForceMedoids() {
+-    const char *env = std::getenv("DUCKDB_HDBSCAN_VULKAN_MEDOID_FORCE");
+-    return env && env[0] == '1';
++    return vxc_gpu.force_medoids || vxc_require_vulkan();
+ }
+@@ -334,3 +332,5 @@
+         // measured rather than read off a property for the §7.5 reason.
+-        uint32_t sg = ActualSubgroupSize();
++        // CoopmatUsable already ran the probe. GetPipeline holds the
++        // same non-recursive mutex that ActualSubgroupSize would lock.
++        uint32_t sg = g_subgroup_size;
+         if (sg == 0) sg = ctx.Info().subgroup_size;
+@@ -361,5 +361,6 @@
+
+-// Squared L2 norm per row, matching NormL2's plain linear sum (distance.cpp:682)
+-// so the shader's cosine agrees with the CPU's on the same reduction order.
+-std::vector<float> RowNorms(const float *X, size_t m, size_t n) {
++// Take each row's square root once on the host for cosine. A shader
++// approximation per pair can change the MST for nearly parallel vectors.
++enum class NormMode { None, Squared, Cosine };
++std::vector<float> RowNorms(const float *X, size_t m, size_t n, NormMode mode) {
+     std::vector<float> norms(m);
+@@ -369,3 +370,3 @@
+         for (size_t j = 0; j < n; ++j) acc += row[j] * row[j];
+-        norms[i] = acc;
++        norms[i] = mode == NormMode::Cosine ? std::sqrt(acc) : acc;
+     }
+@@ -385,3 +386,3 @@
+ // back before the dispatches need headroom.
+-bool UploadInputs(Context &ctx, const float *X, size_t m, size_t n, bool needs_norms,
++bool UploadInputs(Context &ctx, const float *X, size_t m, size_t n, NormMode mode,
+                   Buffer &x_dev, Buffer &norm_dev) {
+@@ -391,3 +392,3 @@
+     // rather than a null descriptor.
+-    const uint64_t norm_bytes = needs_norms ? m * sizeof(float) : sizeof(float);
++    const uint64_t norm_bytes = mode != NormMode::None ? m * sizeof(float) : sizeof(float);
+
+@@ -405,4 +406,4 @@
+         if (!norm_stage.Valid()) return false;
+-        if (needs_norms) {
+-            const std::vector<float> norms = RowNorms(X, m, n);
++        if (mode != NormMode::None) {
++            const std::vector<float> norms = RowNorms(X, m, n, mode);
+             std::memcpy(norm_stage.Mapped(), norms.data(), norm_bytes);
+@@ -716,6 +717,6 @@
+ bool UploadGathered(Context &ctx, const float *X, size_t n, const std::vector<uint32_t> &order,
+-                    bool needs_norms, Buffer &x_dev, Buffer &norm_dev) {
++                    NormMode mode, Buffer &x_dev, Buffer &norm_dev) {
+     const size_t p = order.size();
+     const uint64_t x_bytes = static_cast<uint64_t>(p) * n * sizeof(float);
+-    const uint64_t norm_bytes = needs_norms ? p * sizeof(float) : sizeof(float);
++    const uint64_t norm_bytes = mode != NormMode::None ? p * sizeof(float) : sizeof(float);
+     const size_t row_bytes = n * sizeof(float);
+@@ -737,3 +738,3 @@
+         if (!norm_stage.Valid()) return false;
+-        if (needs_norms) {
++        if (mode != NormMode::None) {
+             // NormL2's plain linear sum (distance.cpp:682), over the gathered
+@@ -745,3 +746,3 @@
+                 for (size_t j = 0; j < n; ++j) acc += row[j] * row[j];
+-                norms[t] = acc;
++                norms[t] = mode == NormMode::Cosine ? std::sqrt(acc) : acc;
+             }
+@@ -964,3 +965,4 @@
+
+-    const bool needs_norms = (metric_id == 2) || expanded || coopmat;
++    const NormMode needs_norms = metric_id == 2 ? NormMode::Cosine :
++        expanded || coopmat ? NormMode::Squared : NormMode::None;
+     const uint64_t core_bytes = static_cast<uint64_t>(m) * sizeof(float);
+@@ -1023,3 +1025,4 @@
+
+-    const bool needs_norms = (metric_id == 2) || expanded || coopmat;
++    const NormMode needs_norms = metric_id == 2 ? NormMode::Cosine :
++        expanded || coopmat ? NormMode::Squared : NormMode::None;
+
+@@ -1039,2 +1042,3 @@
+
++    vxc_time_mark(0);
+     BoruvkaRestart restart;
+@@ -1101,3 +1105,4 @@
+
+-    const bool needs_norms = (metric_id == 2) || expanded;
++    const NormMode needs_norms = metric_id == 2 ? NormMode::Cosine :
++        expanded ? NormMode::Squared : NormMode::None;
+     Buffer x_dev, norm_dev;
+@@ -1149,4 +1154,3 @@
+ bool Forced() {
+-    const char *env = std::getenv("DUCKDB_HDBSCAN_VULKAN");
+-    return env && env[0] == '1';
++    return false;
+ }

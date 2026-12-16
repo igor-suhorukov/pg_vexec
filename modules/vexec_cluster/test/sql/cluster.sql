@@ -73,3 +73,74 @@ SELECT count(*) FROM vexec_cluster.hdbscan('arrays','id','d');
 RESET ROLE;
 DROP OWNED BY vxc_reader;
 DROP ROLE vxc_reader;
+
+-- Equal medoid costs resolve to the smaller ID. Noise never wins.
+SELECT id, cluster_id FROM vexec_cluster.hdbscan_with_medoids(
+    '"Sample points"','Row ID','Value',3,2,backend=>'cpu') WHERE is_medoid ORDER BY id;
+SELECT * FROM vexec_cluster.hdbscan_medoids(
+    '"Sample points"','Row ID','Value',3,2,metric=>'l1') ORDER BY medoid_id;
+CREATE TABLE labeled AS SELECT i AS id, i/6 AS label, ARRAY[100*(i/6),i%6] AS v
+FROM generate_series(0,11) i;
+SELECT vexec_cluster.hdbscan_relative_validity('labeled','label','v',2,'cpu');
+UPDATE labeled SET label = NULL;
+SELECT vexec_cluster.hdbscan_relative_validity('labeled','label','v',2) IS NULL AS all_noise;
+SELECT count(*) FROM vexec_cluster.hdbscan_medoids('labeled','id','v',3,2,
+    max_cluster_size_fraction=>0.5);
+SELECT * FROM vexec_cluster.hdbscan('labeled','id','v',backend=>'invalid');
+SELECT * FROM vexec_cluster.hdbscan('labeled','id','v',metric=>'unknown');
+SELECT * FROM vexec_cluster.hdbscan('labeled','id','v',alpha=>0);
+SELECT * FROM vexec_cluster.hdbscan('labeled','id','v',cluster_selection_method=>'unknown');
+
+-- Auto falls back to CPU. Forced Vulkan must not silently do so.
+SET vexec_cluster.vulkan_device = 'vxc-device-that-does-not-exist';
+SELECT vexec_cluster.hdbscan_backend(), count(*) FROM vexec_cluster.hdbscan('labeled','id','v',3,2);
+DO $$
+BEGIN
+    PERFORM * FROM vexec_cluster.hdbscan('labeled','id','v',3,2,backend=>'vulkan');
+    RAISE EXCEPTION 'unexpected success';
+EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM NOT LIKE 'HDBSCAN failed: %Vulkan%' THEN RAISE; END IF;
+END
+$$;
+RESET vexec_cluster.vulkan_device;
+
+-- Aggregate order follows the ID, even with reverse input. Groups are independent.
+WITH input AS (
+    SELECT g, i, ARRAY[g*1000+100*(i/6),i%6]::numeric[] AS v
+    FROM generate_series(1,2) g, generate_series(11,0,-1) i
+), groups AS (
+    SELECT g, vexec_cluster.hdbscan_agg(i, v, vexec_cluster.hdbscan_options(3,2,'cpu')) AS members,
+           vexec_cluster.hdbscan_relative_validity_agg(i/6, v,
+               vexec_cluster.hdbscan_options(min_samples=>2)) AS score
+    FROM input GROUP BY g
+)
+SELECT g, score, count(*), array_agg(id ORDER BY id) FILTER (WHERE is_medoid) AS medoids
+FROM groups CROSS JOIN LATERAL unnest(members)
+GROUP BY g,score ORDER BY g;
+SELECT cardinality(vexec_cluster.hdbscan_agg(id,v)),
+       vexec_cluster.hdbscan_relative_validity_agg(NULL::bigint,v) IS NULL AS noise
+FROM labeled;
+SELECT vexec_cluster.hdbscan_agg(NULL::bigint,NULL::real[]) IS NULL AS empty_group;
+SELECT vexec_cluster.hdbscan_agg(id,v,vexec_cluster.hdbscan_options(3+id,2)) FROM labeled;
+SELECT vexec_cluster.hdbscan_agg(id,ARRAY[1,NULL]) FROM labeled;
+SELECT vexec_cluster.hdbscan_agg(id,ARRAY['NaN'::real]) FROM labeled;
+SELECT vexec_cluster.hdbscan_agg(id,CASE WHEN id=1 THEN ARRAY[1] ELSE v END) FROM labeled;
+SELECT vexec_cluster.hdbscan_agg(NULL::bigint,v) FROM labeled;
+SELECT * FROM vexec_cluster.hdbscan_vulkan_support(100,4,device=>'no such device');
+SELECT count(*) FROM vexec_cluster.hdbscan_vulkan_capabilities('no such device');
+SELECT * FROM vexec_cluster.hdbscan_vulkan_support(100,0);
+
+-- Adjacent integers above 2^24 round together in the default precision.
+CREATE TABLE precise AS SELECT i id, ARRAY[16777216+i]::double precision[] v FROM generate_series(0,1) i;
+SELECT * FROM vexec_cluster.kmeans('precise','id','v',2);
+SELECT * FROM vexec_cluster.kmeans('precise','id','v',2,compute_precision=>'fp64') ORDER BY id;
+SELECT count(*) FROM vexec_cluster.kmeans('labeled','id','v',2,backend=>'auto',device=>'no such device');
+SELECT * FROM vexec_cluster.kmeans('labeled','id','v',2,compute_precision=>'bad');
+DO $$
+BEGIN
+    PERFORM * FROM vexec_cluster.kmeans('labeled','id','v',2,backend=>'vulkan',device=>'no such device');
+    RAISE EXCEPTION 'unexpected success';
+EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM NOT LIKE 'K-means Vulkan failed:%' THEN RAISE; END IF;
+END
+$$;

@@ -53,6 +53,13 @@ fi
   -c 'CREATE TABLE cluster_points AS SELECT i AS id, ARRAY[(i/5)*100,i%5]::real[] AS v FROM generate_series(0,9) i'
 test "$("${psql[@]}" -Atc "SELECT count(*) FROM vexec_cluster.kmeans('cluster_points','id','v',2) WHERE cluster_id = id/5")" = 10
 test "$("${psql[@]}" -Atc "SELECT count(*) FROM vexec_cluster.hdbscan('cluster_points','id','v',3,2) WHERE cluster_id = id/5")" = 10
+test "$("${psql[@]}" -Atc "SELECT array_agg(medoid_id ORDER BY medoid_id) FROM vexec_cluster.hdbscan_medoids('cluster_points','id','v',3,2,'cpu')")" = '{2,7}'
+if [[ "$profile" == vulkan ]]; then
+  docker exec -i "$container" psql -X -U postgres -v device=llvmpipe \
+    < modules/vexec_cluster/test/vulkan.sql
+  docker exec -i "$container" psql -X -U postgres -v device=llvmpipe \
+    < modules/vexec_cluster/test/vulkan_matrix.sql
+fi
 if [[ "$extra_extension" == vexec_parquet ]]; then
   "${psql[@]}" -c 'CREATE EXTENSION vexec_parquet' \
     -c 'CREATE TABLE readings (value int) USING vexec_parquet' \

@@ -3,6 +3,7 @@
 #define VEXEC_CLUSTER_H
 
 #include "funcapi.h"
+#include "hdbscan.h"
 
 typedef struct Source
 {
@@ -11,6 +12,7 @@ typedef struct Source
 	const char *id;
 	const char *embedding;
 	char	   *sql;
+	bool		null_id_is_noise;
 } Source;
 
 typedef void (*VisitPoint) (void *state, int64 id, int dim, const double *point);
@@ -29,5 +31,13 @@ typedef struct Dataset
 } Dataset;
 
 extern Dataset load_vectors(const Source *source, bool single_precision);
+
+extern void append_point(void *state, int64 id, int dim, const double *point);
+extern const char *embedding_cast(Oid type);
+extern const char *device_selector(text *value);
+extern VxcBackend parse_backend(text *value);
+extern VxcOptions vxc_options(Datum *args);
+extern void fit_vectors(const Dataset *data, const VxcOptions *opts,
+						int64_t *labels, float *probabilities, char *medoids, double *validity);
 
 #endif

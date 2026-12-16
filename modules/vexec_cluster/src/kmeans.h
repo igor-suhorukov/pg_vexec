@@ -14,6 +14,13 @@ typedef enum Phase
 typedef struct Step
 {
 	Phase		phase;
+	bool		fp64;
+	VxcBackend	backend;
+	const char *device;
+	bool		traced;
+	bool		coopmat;
+	bool		reuse_input;
+	bool		legacy;
 	int			k;				/* number of centers available so far */
 	int			dim;
 	double	   *centers;
@@ -28,6 +35,8 @@ typedef struct Step
 	int			segment;		/* -1 for local or coordinator */
 } Step;
 
+extern void kmeans_options(Step *step, text *backend, text *device, text *precision);
+extern void scan_step(const Source *source, Step *step);
 extern void visit_point(void *state, int64 id, int dim, const double *point);
 extern void consider_seed(Step *step, int64 id, int dim, const double *point, double distance);
 extern void add_partial(Step *step, int cluster, int64 count, const double *point);

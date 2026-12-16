@@ -348,15 +348,19 @@ CREATE TABLE samples (id bigint PRIMARY KEY, embedding real[]);
 INSERT INTO samples SELECT i, ARRAY[100 * (i / 6), i % 6] FROM generate_series(0, 11) i;
 SELECT * FROM vexec_cluster.kmeans('samples', 'id', 'embedding', 2) ORDER BY id;
 SELECT * FROM vexec_cluster.hdbscan('samples', 'id', 'embedding', 3, 2) ORDER BY id;
+SELECT * FROM vexec_cluster.hdbscan_medoids('samples', 'id', 'embedding', 3, 2);
 SQL
 ```
 
-Both PostgreSQL functions run on the CPU. The [Vulkan example](modules/vexec_cluster/README.md#run-hdbscan-with-vulkan)
-exports the same vectors and runs HDBSCAN in a separate `hdbscan:vulkan` container.
-Only that container needs GPU access. Use `--device` for
-[Intel or AMD](modules/vexec_cluster/README.md#intel-or-amd) or
-`--runtime=nvidia` for [NVIDIA](modules/vexec_cluster/README.md#nvidia).
-Run `docker stop vexec-cluster` when you are done with the sample data.
+The two medoids have IDs 2 and 8. Both HDBSCAN and K-means can use Vulkan
+directly in PostgreSQL. [K-means](modules/vexec_cluster/README.md#k-means)
+uses FP32 by default. Pass `compute_precision => 'fp64'` for double precision.
+To try GPU execution, follow the
+[GPU container instructions](modules/vexec_cluster/README.md#run-hdbscan-with-vulkan)
+for [Intel or AMD](modules/vexec_cluster/README.md#intel-or-amd) or
+[NVIDIA](modules/vexec_cluster/README.md#nvidia). The PostgreSQL process
+needs access to the GPU when its container starts. Run
+`docker stop vexec-cluster` to remove this CPU example first.
 
 ### Build and run the MobilityDB image
 

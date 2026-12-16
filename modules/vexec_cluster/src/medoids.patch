@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# Use one backend thread and poll cancellation during the quadratic CPU pass.
+--- postprocess.cpp
++++ medoids.cpp
+@@ -1,2 +1,4 @@
+ #include "postprocess.hpp"
++#include "src/hdbscan.h"
++#include <stdexcept>
+ #include "distance.hpp"
+@@ -138,2 +140,3 @@
+         for (size_t pi = begin; pi < end; ++pi) {
++            if (vxc_cancel_pending()) throw std::runtime_error("cancelled");
+             const float* row_p = X + mem[pi] * n;
+@@ -153 +156 @@
+-    size_t threads = (work >= 4.0e6) ? DefaultThreadCount() : 1;
++    size_t threads = 1;

@@ -138,3 +138,125 @@ CONTEXT:  SQL statement "SELECT id::pg_catalog.int8, d::pg_catalog.float8[] FROM
 RESET ROLE;
 DROP OWNED BY vxc_reader;
 DROP ROLE vxc_reader;
+-- Equal medoid costs resolve to the smaller ID. Noise never wins.
+SELECT id, cluster_id FROM vexec_cluster.hdbscan_with_medoids(
+    '"Sample points"','Row ID','Value',3,2,backend=>'cpu') WHERE is_medoid ORDER BY id;
+id|cluster_id
+2|0
+8|1
+(2 rows)
+SELECT * FROM vexec_cluster.hdbscan_medoids(
+    '"Sample points"','Row ID','Value',3,2,metric=>'l1') ORDER BY medoid_id;
+cluster_id|medoid_id|embedding
+0|2|{0,2}
+1|8|{100,2}
+(2 rows)
+CREATE TABLE labeled AS SELECT i AS id, i/6 AS label, ARRAY[100*(i/6),i%6] AS v
+FROM generate_series(0,11) i;
+SELECT vexec_cluster.hdbscan_relative_validity('labeled','label','v',2,'cpu');
+hdbscan_relative_validity
+0.98
+(1 row)
+UPDATE labeled SET label = NULL;
+SELECT vexec_cluster.hdbscan_relative_validity('labeled','label','v',2) IS NULL AS all_noise;
+all_noise
+t
+(1 row)
+SELECT count(*) FROM vexec_cluster.hdbscan_medoids('labeled','id','v',3,2,
+    max_cluster_size_fraction=>0.5);
+count
+0
+(1 row)
+SELECT * FROM vexec_cluster.hdbscan('labeled','id','v',backend=>'invalid');
+ERROR:  backend must be auto, cpu, vulkan or gpu
+SELECT * FROM vexec_cluster.hdbscan('labeled','id','v',metric=>'unknown');
+ERROR:  HDBSCAN failed: Unknown distance metric: unknown
+SELECT * FROM vexec_cluster.hdbscan('labeled','id','v',alpha=>0);
+ERROR:  alpha must be positive and finite in float32
+SELECT * FROM vexec_cluster.hdbscan('labeled','id','v',cluster_selection_method=>'unknown');
+ERROR:  cluster_selection_method must be eom or leaf
+-- Auto falls back to CPU. Forced Vulkan must not silently do so.
+SET vexec_cluster.vulkan_device = 'vxc-device-that-does-not-exist';
+SELECT vexec_cluster.hdbscan_backend(), count(*) FROM vexec_cluster.hdbscan('labeled','id','v',3,2);
+hdbscan_backend|count
+cpu|12
+(1 row)
+DO $$
+BEGIN
+    PERFORM * FROM vexec_cluster.hdbscan('labeled','id','v',3,2,backend=>'vulkan');
+    RAISE EXCEPTION 'unexpected success';
+EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM NOT LIKE 'HDBSCAN failed: %Vulkan%' THEN RAISE; END IF;
+END
+$$;
+RESET vexec_cluster.vulkan_device;
+-- Aggregate order follows the ID, even with reverse input. Groups are independent.
+WITH input AS (
+    SELECT g, i, ARRAY[g*1000+100*(i/6),i%6]::numeric[] AS v
+    FROM generate_series(1,2) g, generate_series(11,0,-1) i
+), groups AS (
+    SELECT g, vexec_cluster.hdbscan_agg(i, v, vexec_cluster.hdbscan_options(3,2,'cpu')) AS members,
+           vexec_cluster.hdbscan_relative_validity_agg(i/6, v,
+               vexec_cluster.hdbscan_options(min_samples=>2)) AS score
+    FROM input GROUP BY g
+)
+SELECT g, score, count(*), array_agg(id ORDER BY id) FILTER (WHERE is_medoid) AS medoids
+FROM groups CROSS JOIN LATERAL unnest(members)
+GROUP BY g,score ORDER BY g;
+g|score|count|medoids
+1|0.98|12|{2,8}
+2|0.98|12|{2,8}
+(2 rows)
+SELECT cardinality(vexec_cluster.hdbscan_agg(id,v)),
+       vexec_cluster.hdbscan_relative_validity_agg(NULL::bigint,v) IS NULL AS noise
+FROM labeled;
+cardinality|noise
+12|t
+(1 row)
+SELECT vexec_cluster.hdbscan_agg(NULL::bigint,NULL::real[]) IS NULL AS empty_group;
+empty_group
+t
+(1 row)
+SELECT vexec_cluster.hdbscan_agg(id,v,vexec_cluster.hdbscan_options(3+id,2)) FROM labeled;
+ERROR:  HDBSCAN options must be constant within each group
+SELECT vexec_cluster.hdbscan_agg(id,ARRAY[1,NULL]) FROM labeled;
+ERROR:  expected a nonempty one-dimensional vector without NULL elements
+SELECT vexec_cluster.hdbscan_agg(id,ARRAY['NaN'::real]) FROM labeled;
+ERROR:  vector coordinates must be finite
+SELECT vexec_cluster.hdbscan_agg(id,CASE WHEN id=1 THEN ARRAY[1] ELSE v END) FROM labeled;
+ERROR:  inconsistent vector dimensions
+SELECT vexec_cluster.hdbscan_agg(NULL::bigint,v) FROM labeled;
+ERROR:  NULL id for a non-NULL embedding
+SELECT * FROM vexec_cluster.hdbscan_vulkan_support(100,4,device=>'no such device');
+core_distances|mst|medoids|coopmat
+f|f|f|f
+(1 row)
+SELECT count(*) FROM vexec_cluster.hdbscan_vulkan_capabilities('no such device');
+count
+0
+(1 row)
+SELECT * FROM vexec_cluster.hdbscan_vulkan_support(100,0);
+ERROR:  invalid HDBSCAN input or medoid dimensions
+-- Adjacent integers above 2^24 round together in the default precision.
+CREATE TABLE precise AS SELECT i id, ARRAY[16777216+i]::double precision[] v FROM generate_series(0,1) i;
+SELECT * FROM vexec_cluster.kmeans('precise','id','v',2);
+ERROR:  k exceeds the number of distinct input vectors
+SELECT * FROM vexec_cluster.kmeans('precise','id','v',2,compute_precision=>'fp64') ORDER BY id;
+id|cluster_id|distance
+0|0|0
+1|1|0
+(2 rows)
+SELECT count(*) FROM vexec_cluster.kmeans('labeled','id','v',2,backend=>'auto',device=>'no such device');
+count
+12
+(1 row)
+SELECT * FROM vexec_cluster.kmeans('labeled','id','v',2,compute_precision=>'bad');
+ERROR:  compute_precision must be fp32 or fp64
+DO $$
+BEGIN
+    PERFORM * FROM vexec_cluster.kmeans('labeled','id','v',2,backend=>'vulkan',device=>'no such device');
+    RAISE EXCEPTION 'unexpected success';
+EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM NOT LIKE 'K-means Vulkan failed:%' THEN RAISE; END IF;
+END
+$$;

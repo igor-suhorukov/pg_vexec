@@ -29,7 +29,7 @@
 #                       and vexec_flight includes libpq-be.h
 #
 # The Makefile builds vexec, vexec_pgvector, vexec_postgis, vexec_flight and
-# vexec_cluster. The latter fetches its pinned duckdb-hdbscan CPU sources.
+# vexec_cluster. The latter fetches its pinned HDBSCAN compute sources.
 # Not vexec_parquet: neither Debian trixie nor PGDG packages its Arrow C++, which
 # docker/simple/Dockerfile.execparquet adds on this image.  Not pgvector or PostGIS,
 # without which the packs load and bind nothing.
@@ -45,7 +45,7 @@ ARG REPO=https://github.com/igor-suhorukov/pg_vexec.git
 ARG REF=main
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential git ca-certificates patch \
+        build-essential git ca-certificates patch glslc libvulkan-dev \
         "postgresql-server-dev-$PG_MAJOR=$PG_VERSION" \
         libnghttp2-dev libprotobuf-c-dev protobuf-c-compiler libprotobuf-dev libssl-dev libkrb5-dev
 COPY . /build-context/
@@ -57,6 +57,7 @@ RUN if [ -n "$REVISION" ]; then \
     fi
 # Expose the optional read-only GitHub credential only during the fetch.
 ARG HDBSCAN_SRC
+ARG HDBSCAN_VULKAN=1
 RUN --mount=type=secret,id=hdbscan_netrc,target=/root/.netrc \
     make -C /src/modules/vexec_cluster PG_CONFIG="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" fetch-hdbscan
 RUN REVISION="${REVISION:-$(git -C /src rev-parse HEAD)}" \
