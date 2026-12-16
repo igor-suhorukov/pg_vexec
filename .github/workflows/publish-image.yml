@@ -47,7 +47,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build the base image with Vulkan support for vexec_cluster
+      - name: Build and test the base image without vexec_cluster
+        run: |
+          git archive "$GITHUB_SHA" -- . ':(exclude)modules/vexec_cluster' | \
+            docker build --pull --platform "linux/$ARCH" \
+            --file docker/simple/Dockerfile.base \
+            --build-arg BASE_IMAGE=postgres:19-trixie \
+            --build-arg REVISION="$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag pg-vexec:ci -
+          bash .github/scripts/test-image.sh pg-vexec:ci
+
+      - name: Build and test Parquet without vexec_cluster
+        run: |
+          git archive "$GITHUB_SHA" -- . ':(exclude)modules/vexec_cluster' | \
+            docker build --platform "linux/$ARCH" \
+            --file docker/simple/Dockerfile.execparquet \
+            --build-arg BASE_IMAGE=pg-vexec:ci \
+            --build-arg REVISION="$GITHUB_SHA" \
+            --tag pg-vexec:ci-parquet -
+          bash .github/scripts/test-image.sh pg-vexec:ci-parquet vexec_parquet parquet
+
+      - name: Build vexec_cluster with Vulkan for the full and ML images
         env:
           HDBSCAN_TOKEN: ${{ secrets.HDBSCAN_TOKEN }}
         run: |
@@ -56,36 +78,19 @@ jobs:
             export HDBSCAN_NETRC="machine github.com login x-access-token password $HDBSCAN_TOKEN"
             secrets+=(--secret id=hdbscan_netrc,env=HDBSCAN_NETRC)
           fi
-          git archive "$GITHUB_SHA" | docker build --pull --platform "linux/$ARCH" \
-            "${secrets[@]}" \
-            --file docker/simple/Dockerfile.base \
-            --build-arg BASE_IMAGE=postgres:19-trixie \
+          git archive "$GITHUB_SHA" docker/simple/Dockerfile.cluster modules/vexec_cluster | \
+            docker build --platform "linux/$ARCH" "${secrets[@]}" \
+            --file docker/simple/Dockerfile.cluster \
+            --build-arg BASE_IMAGE=pg-vexec:ci \
             --build-arg HDBSCAN_VULKAN=1 \
-            --build-arg REVISION="$GITHUB_SHA" \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --tag pg-vexec:ci -
-
-      - name: Test Vulkan kernels on Mesa's software device
-        run: |
-          docker build --platform "linux/$ARCH" \
-            --build-arg BASE_IMAGE=pg-vexec:ci \
-            --tag pg-vexec:ci-vulkan - < docker/simple/Dockerfile.hdbscan-vulkan
-          bash .github/scripts/test-image.sh pg-vexec:ci-vulkan '' vulkan
-
-      - name: Build the Parquet image on the local base
-        run: |
-          git archive "$GITHUB_SHA" | docker build --platform "linux/$ARCH" \
-            --file docker/simple/Dockerfile.execparquet \
-            --build-arg BASE_IMAGE=pg-vexec:ci \
-            --build-arg REVISION="$GITHUB_SHA" \
-            --tag pg-vexec:ci-parquet -
+            --tag pg-vexec:ci-cluster -
 
       - name: Build the full image with pgvector and PostGIS
         run: |
           git archive "$GITHUB_SHA" | docker build --platform "linux/$ARCH" \
             --file docker/simple/Dockerfile.full \
             --build-arg BASE_IMAGE=pg-vexec:ci-parquet \
+            --build-arg CLUSTER_IMAGE=pg-vexec:ci-cluster \
             --tag pg-vexec:ci-full -
 
       - name: Build the MobilityDB image on the local full image
@@ -99,12 +104,18 @@ jobs:
           git archive "$GITHUB_SHA" | docker build --platform "linux/$ARCH" \
             --file docker/simple/Dockerfile.ml \
             --build-arg BASE_IMAGE=pg-vexec:ci-parquet \
+            --build-arg CLUSTER_IMAGE=pg-vexec:ci-cluster \
             --tag pg-vexec:ci-ml -
 
-      - name: Start PostgreSQL and test the images
+      - name: Test Vulkan kernels on Mesa's software device
         run: |
-          bash .github/scripts/test-image.sh pg-vexec:ci
-          bash .github/scripts/test-image.sh pg-vexec:ci-parquet vexec_parquet
+          docker build --platform "linux/$ARCH" \
+            --build-arg BASE_IMAGE=pg-vexec:ci-ml \
+            --tag pg-vexec:ci-vulkan - < docker/simple/Dockerfile.hdbscan-vulkan
+          bash .github/scripts/test-image.sh pg-vexec:ci-vulkan vexec_parquet vulkan
+
+      - name: Test the full, MobilityDB and ML images
+        run: |
           bash .github/scripts/test-image.sh pg-vexec:ci-full vexec_parquet full
           bash .github/scripts/test-image.sh pg-vexec:ci-mobilitydb vexec_parquet mobilitydb
           bash .github/scripts/test-image.sh pg-vexec:ci-ml vexec_parquet ml

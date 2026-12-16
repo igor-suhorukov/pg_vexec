@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# Package the extension once for Dockerfile.full and Dockerfile.ml.
+# docker build -f docker/simple/Dockerfile.cluster -t pg_vexec:19-cluster .
+ARG BASE_IMAGE=pg_vexec:19
+FROM ${BASE_IMAGE} AS build
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential git ca-certificates patch glslc libvulkan-dev \
+        "postgresql-server-dev-$PG_MAJOR=$PG_VERSION"
+WORKDIR /src/modules/vexec_cluster
+COPY modules/vexec_cluster/ ./
+ARG HDBSCAN_SRC
+ARG HDBSCAN_VULKAN=1
+# Expose the optional read-only GitHub credential only during the fetch.
+RUN --mount=type=secret,id=hdbscan_netrc,target=/root/.netrc \
+    make PG_CONFIG="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" fetch-hdbscan
+RUN pg_config="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
+ && make -j"$(nproc)" PG_CONFIG="$pg_config" \
+ && make PG_CONFIG="$pg_config" DESTDIR=/cluster install
+
+FROM scratch
+COPY --from=build /cluster/ /cluster/

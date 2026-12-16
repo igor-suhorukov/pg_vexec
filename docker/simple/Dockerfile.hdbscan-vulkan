@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Add a Vulkan loader and Linux drivers to a Vulkan-enabled PostgreSQL image.
 # NVIDIA Container Toolkit supplies the proprietary driver at container start.
-ARG BASE_IMAGE=pg-vexec:cluster
+ARG BASE_IMAGE=pg_vexec:19-ml
 FROM ${BASE_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libvulkan1 mesa-vulkan-drivers libxext6 libegl1 \

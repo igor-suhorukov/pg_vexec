@@ -116,9 +116,9 @@ integrations. All tags support Linux on AMD64 and ARM64.
 | --- | --- |
 | `19` | Run analytical queries on ordinary PostgreSQL tables. |
 | `19-parquet` | Also read or write Parquet data on local storage or Amazon S3. |
-| `19-full` | Parquet and CLI profiles with pgvector 1.0.0, PostGIS, pg_trgm, hstore and pgcrypto. |
+| `19-full` | Parquet, `vexec_cluster`, pgvector 1.0.0, PostGIS, pg_trgm, hstore and pgcrypto. |
 | `19-mobilitydb` | Everything in `19-full`, plus MobilityDB 1.3.3 for moving-object trajectories. |
-| `19-ml` | Parquet, PL/Python, NumPy, SciPy, scikit-learn and joblib for batch inference. |
+| `19-ml` | Parquet, `vexec_cluster`, PL/Python, NumPy, SciPy, scikit-learn and joblib for batch inference. |
 
 These tags follow the project's `main` branch. To keep a deployment on a
 specific release, use its Git tag and add `-parquet`, `-full`, `-mobilitydb`,
@@ -331,14 +331,18 @@ pgvector in a database, run `CREATE EXTENSION vector;`.
 
 GitHub Actions builds `vexec_cluster` with `HDBSCAN_VULKAN=1` for amd64 and arm64
 using the [pinned HDBSCAN sources](modules/vexec_cluster/README.md#build-and-install).
-The base image supports CPU execution without GPU drivers.
+The `19` and `19-parquet` images build and run without `vexec_cluster`.
+The `19-full`, `19-ml` and `19-mobilitydb` images include it and support
+CPU execution without GPU drivers. The
+[CLI profiles](cli/pgvexec/README.md#extensions-and-profiles)
+`--profile full` in `19-full` and `--profile ml` in `19-ml` enable it automatically.
 
-After [building the clustering image](modules/vexec_cluster/README.md#cluster-vectors-in-docker),
-start a disposable PostgreSQL server and check when it accepts connections.
+Start a disposable PostgreSQL server with the ML image and check when it
+accepts connections.
 
 ```sh
 docker run -d --rm --network none --name vexec-cluster \
-  -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" pg-vexec:cluster
+  -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" ghcr.io/igor-suhorukov/pg_vexec:19-ml
 docker exec vexec-cluster pg_isready -h 127.0.0.1 -U postgres
 ```
 
@@ -525,7 +529,7 @@ Clients that expect text can select `embedding::text` or set
 - Try the opt-in [ASOF join for indexed time-series lookups](doc/benchmarks/2026-12-14-asof/README.md#using-the-experimental-operator) and review its measurements and limitations.
 - See how the extension works with PostgreSQL and the Apache Cloudberry port in the [architecture overview](doc/vectorized-postgresql-extension.md).
 - Compare query timings across configurations in the [ClickBench and TPC-H measurements](doc/vectorized-postgresql-extension.md#measurements).
-- To build a Docker image yourself, use the [base image Dockerfile](docker/simple/Dockerfile.base), [Parquet image Dockerfile](docker/simple/Dockerfile.execparquet), [full image Dockerfile](docker/simple/Dockerfile.full), [MobilityDB image Dockerfile](docker/simple/Dockerfile.mobilitydb), or [ML image Dockerfile](docker/simple/Dockerfile.ml).
+- To build a Docker image yourself, see the [base image Dockerfile](docker/simple/Dockerfile.base), [Parquet, full and ML build instructions](cli/pgvexec/README.md#build-the-docker-images), or [MobilityDB image Dockerfile](docker/simple/Dockerfile.mobilitydb).
 
 ## License
 

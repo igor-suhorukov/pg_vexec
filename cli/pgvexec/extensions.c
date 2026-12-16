@@ -42,9 +42,10 @@ bool extension_profile(Extensions *e, const char *profile)
     if (!strcmp(profile,"base")) return true;
     if (!strcmp(profile,"vector")) return extension_request(e,"vector");
     if (!strcmp(profile,"gis")) return extension_request(e,"postgis");
-    if (!strcmp(profile,"ml")) return extension_request(e,"plpython3u");
+    if (!strcmp(profile,"ml")) return extension_request(e,"plpython3u") && extension_request(e,"vexec_cluster");
     if (!strcmp(profile,"full")) return extension_request(e,"vector") && extension_request(e,"postgis") &&
-        extension_request(e,"pg_trgm") && extension_request(e,"hstore") && extension_request(e,"pgcrypto");
+        extension_request(e,"pg_trgm") && extension_request(e,"hstore") && extension_request(e,"pgcrypto") &&
+        extension_request(e,"vexec_cluster");
     fprintf(stderr,"pgvexec: unknown profile: %s (expected base, vector, gis, ml or full)\n",profile);
     return false;
 }

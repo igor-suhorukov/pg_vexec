@@ -61,8 +61,20 @@ installation targets remain separate.
 The PostgreSQL executable directory defaults to the one recorded at build
 time. Override it with `PGVEXEC_BINDIR` or `--pg-bindir DIR`.
 
-The Parquet Dockerfile, `docker/simple/Dockerfile.execparquet`, also installs
-`pgvexec`. After building that image locally, run it with this entrypoint:
+## Build the Docker images
+
+Build `19` and `19-parquet` from the repository root. Both images build
+without HDBSCAN or Vulkan tools. The Parquet image adds `pgvexec`.
+
+```sh
+revision=$(git rev-parse HEAD)
+git archive "$revision" | docker build -f docker/simple/Dockerfile.base \
+  --build-arg REVISION="$revision" -t pg_vexec:19 -
+git archive "$revision" | docker build -f docker/simple/Dockerfile.execparquet \
+  --build-arg REVISION="$revision" -t pg_vexec:19-parquet -
+```
+
+Run the CLI against a local file with the Parquet image.
 
 ```sh
 docker run --rm -i --user postgres --entrypoint pgvexec \
@@ -73,6 +85,18 @@ docker run --rm -i --user postgres --entrypoint pgvexec \
 
 The container's `postgres` user must be able to read the mounted files.
 Use `-it` instead of `-i` for an interactive prompt.
+
+For `19-full` or `19-ml`, build the [extension package](../../docker/simple/Dockerfile.cluster)
+once from the same revision. The intermediate `19-cluster` image contains
+only the `vexec_cluster` installation files. Then build
+the [full](../../docker/simple/Dockerfile.full) or [ML](#ml-docker-image)
+image using the commands below.
+
+```sh
+git archive "$revision" docker/simple/Dockerfile.cluster modules/vexec_cluster | \
+  docker build -f docker/simple/Dockerfile.cluster \
+  --build-arg HDBSCAN_VULKAN=1 -t pg_vexec:19-cluster -
+```
 
 ## Extensions and profiles
 
@@ -105,8 +129,8 @@ the workspace's saved selections:
 | `base` | None | None |
 | `vector` | `vector`, `vexec_pgvector` | `vexec_pgvector` |
 | `gis` | `postgis`, `vexec_postgis` | `vexec_postgis` |
-| `ml` | `plpython3u` | None |
-| `full` | `vector` and `gis` profiles, `pg_trgm`, `hstore`, `pgcrypto` | Both packs |
+| `ml` | `plpython3u`, `vexec_cluster` | None |
+| `full` | `vector` and `gis` profiles, `pg_trgm`, `hstore`, `pgcrypto`, `vexec_cluster` | Both packs |
 
 Every profile includes `vexec` and `vexec_parquet`. Selecting `pgvector` or
 `vector` automatically selects `vexec_pgvector`; selecting `postgis`
@@ -118,6 +142,12 @@ libraries fail before `initdb`/PostgreSQL startup and before reading stdin.
 The `ml` profile enables PL/Python; its Python packages are supplied by the
 ML image or installed separately in the server's Python environment. Combine
 `--profile full --profile ml` to enable both sets.
+
+Both `19-full` and `19-ml` ship the experimental
+[`vexec_cluster` extension](../../modules/vexec_cluster/README.md). Their
+matching profiles enable HDBSCAN and K-means on numeric arrays. The `full`
+profile also supports pgvector columns. For a local installation, install
+`vexec_cluster` before using either profile.
 
 For an extension that requires its own `shared_preload_libraries` entry, add
 `--preload LIBRARY`, for example `--preload auto_explain`. This option is also
@@ -153,9 +183,9 @@ restores the target workspace's configuration and adds the explicit flags of
 the current invocation. Selections saved only in the previous workspace do
 not carry over to a new workspace.
 
-The full Docker image adds pinned pgvector 1.0.0 and PostGIS 3.7.0 to the
-Parquet image. PostGIS is built without raster or protobuf/MVT support.
-Build the base and Parquet images first, then:
+The full Docker image adds `vexec_cluster`, pgvector 1.0.0 and PostGIS 3.7.0
+to the Parquet image. PostGIS is built without raster or protobuf/MVT support.
+First [build the Parquet image and extension package](#build-the-docker-images).
 
 ```sh
 docker build -t pg_vexec:19-full - < docker/simple/Dockerfile.full
@@ -283,8 +313,9 @@ cache. Load trusted joblib artifacts built with the same package versions.
 
 ### ML Docker image
 
-Build the [ML image](../../docker/simple/Dockerfile.ml) on the matching
-Parquet image. It includes PL/Python, Debian's NumPy, SciPy, scikit-learn and
+Build the [ML image](../../docker/simple/Dockerfile.ml) from the matching
+[Parquet image and extension package](#build-the-docker-images). It includes
+`vexec_cluster`, PL/Python, Debian's NumPy, SciPy, scikit-learn and
 joblib packages, plus the SQL and training examples in `/opt/pgvexec/examples`.
 The build prints their versions. Training in this image keeps them consistent
 with inference. BLAS/OpenMP use one thread by default; override

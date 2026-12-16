@@ -85,27 +85,30 @@ double-precision behavior.
 
 ## Cluster vectors in Docker
 
-From the pg_vexec repository root, build PostgreSQL 19 with the Vulkan
-kernels compiled in. For a private HDBSCAN repository, export a read-only
-token as `HDBSCAN_TOKEN`. The build passes it through a BuildKit secret.
+The `19` and `19-parquet` images build and run without `vexec_cluster`.
+The `19-full` and `19-ml` images install it from a
+[separate package](../../cli/pgvexec/README.md#build-the-docker-images).
+Their [`pgvexec` profiles](../../cli/pgvexec/README.md#extensions-and-profiles)
+enable clustering automatically. Try the following command with `19-ml`
+and `--profile ml`, or substitute `19-full` and `--profile full`.
 
 ```sh
-git archive HEAD | \
-  HDBSCAN_NETRC="${HDBSCAN_TOKEN:+machine github.com login x-access-token password $HDBSCAN_TOKEN}" \
-  docker buildx build --load --secret id=hdbscan_netrc,env=HDBSCAN_NETRC \
-  --build-arg HDBSCAN_VULKAN=1 \
-  --build-arg REVISION="$(git rev-parse HEAD)" \
-  -f docker/simple/Dockerfile.base -t pg-vexec:cluster -
+docker run --rm --user postgres --entrypoint pgvexec \
+  ghcr.io/igor-suhorukov/pg_vexec:19-ml --profile ml -csv \
+  -c "CREATE TEMP TABLE samples AS
+        SELECT i AS id, ARRAY[100*(i/6),i%6]::real[] AS v FROM generate_series(0,11) i;
+      SELECT * FROM vexec_cluster.hdbscan_medoids('samples','id','v',3,2) ORDER BY medoid_id"
 ```
 
-For CPU execution start the following disposable server. For GPU execution
+For CPU execution start the following disposable PostgreSQL server and
+enable the extension in each database as shown below. For GPU execution
 skip this command and start the [Vulkan image](#run-hdbscan-with-vulkan)
 instead. Both examples use the same table and SQL.
 
 ```sh
 docker run -d --rm --name vexec-cluster --network none \
   -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" \
-  pg-vexec:cluster -c vexec.mode=auto
+  ghcr.io/igor-suhorukov/pg_vexec:19-ml -c vexec.mode=auto
 ```
 
 ### Create sample data
@@ -148,11 +151,12 @@ before starting a different container. This removes the sample data.
 ## Run HDBSCAN with Vulkan
 
 HDBSCAN runs inside PostgreSQL. The following Linux example adds the
-Vulkan loader and Mesa drivers to the [base image](#cluster-vectors-in-docker).
+Vulkan loader and Mesa drivers to the `19-ml` image.
 Build it from the repository root, then start **one** container below.
 
 ```sh
-docker build -t pg-vexec:cluster-vulkan - < docker/simple/Dockerfile.hdbscan-vulkan
+docker build --build-arg BASE_IMAGE=ghcr.io/igor-suhorukov/pg_vexec:19-ml \
+  -t pg-vexec:cluster-vulkan - < docker/simple/Dockerfile.hdbscan-vulkan
 ```
 
 ### Intel or AMD

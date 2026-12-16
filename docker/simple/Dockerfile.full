@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # PostgreSQL + vexec + Parquet + the dependencies of pgvexec --profile full.
-# Build on the matching Parquet image; no source checkout of pg_vexec is needed.
+# Use the matching Parquet image and the files built by Dockerfile.cluster.
 #
 # docker build -t pg_vexec:19-full - < docker/simple/Dockerfile.full
 # docker run --rm -i --user postgres --entrypoint pgvexec pg_vexec:19-full \
@@ -9,6 +9,8 @@
 # Versions match the vexec kernel packs. PostGIS includes geometry/geography
 # and topology; raster and protobuf/MVT support are omitted.
 ARG BASE_IMAGE=pg_vexec:19-parquet
+ARG CLUSTER_IMAGE=pg_vexec:19-cluster
+FROM ${CLUSTER_IMAGE} AS cluster
 FROM ${BASE_IMAGE} AS build
 ARG PGVECTOR_TAG=v1.0.0
 ARG PGVECTOR_COMMIT=5ffa949c3f286ec8fe3b37ec4c17dd24d2522afc
@@ -37,6 +39,7 @@ RUN apt-get update \
         libxml2 libgeos-c1t64 libproj25 libjson-c5 \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /
+COPY --from=cluster /cluster/ /
 RUN ! ldd "/usr/lib/postgresql/$PG_MAJOR/lib/vector.so" | grep 'not found' \
  && ! ldd "/usr/lib/postgresql/$PG_MAJOR/lib/postgis-3.so" | grep 'not found' \
  && test -f "$(pg_config --sharedir)/extension/hstore.control" \

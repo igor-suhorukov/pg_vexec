@@ -31,6 +31,19 @@ if [[ "$preload" != "$expected_preload" ]]; then
   echo "$image: expected shared_preload_libraries=$expected_preload, got '$preload'" >&2
   exit 1
 fi
+if [[ "$profile" == full || "$profile" == ml ]]; then
+  embedding_type='real[]'
+  if [[ "$profile" == full ]]; then
+    embedding_type='vector(2)'
+  fi
+  clustered=$(docker exec --user postgres "$container" pgvexec -no-init --profile "$profile" -csv -noheader \
+    -c "CREATE TEMP TABLE points AS
+          SELECT i AS id, ARRAY[(i/5)*100,i%5]::$embedding_type AS v FROM generate_series(0,9) i;
+        SELECT count(*) FROM vexec_cluster.kmeans('points','id','v',2)
+        JOIN vexec_cluster.hdbscan('points','id','v',3,2) USING (id,cluster_id)
+        WHERE cluster_id = id/5")
+  test "$clustered" = 10
+fi
 if [[ "$profile" == full ]]; then
   result=$(docker exec --user postgres "$container" pgvexec -no-init --profile full -csv -noheader \
     -c "SELECT '[1,2,3]'::vector <-> '[1,2,4]'::vector, ST_AsText(ST_Point(17,25)), 'key=>value'::hstore->'key', similarity('hello','hello'), length(digest('abc','sha256'))")
@@ -49,11 +62,16 @@ if [[ "$profile" == mobilitydb ]]; then
   test "$instants" = 2
 fi
 "${psql[@]}" -c 'CREATE EXTENSION vexec' -c 'SELECT count(*) FROM vexec.kernels()'
-"${psql[@]}" -c 'CREATE EXTENSION vexec_cluster' \
-  -c 'CREATE TABLE cluster_points AS SELECT i AS id, ARRAY[(i/5)*100,i%5]::real[] AS v FROM generate_series(0,9) i'
-test "$("${psql[@]}" -Atc "SELECT count(*) FROM vexec_cluster.kmeans('cluster_points','id','v',2) WHERE cluster_id = id/5")" = 10
-test "$("${psql[@]}" -Atc "SELECT count(*) FROM vexec_cluster.hdbscan('cluster_points','id','v',3,2) WHERE cluster_id = id/5")" = 10
-test "$("${psql[@]}" -Atc "SELECT array_agg(medoid_id ORDER BY medoid_id) FROM vexec_cluster.hdbscan_medoids('cluster_points','id','v',3,2,'cpu')")" = '{2,7}'
+if [[ -z "$profile" || "$profile" == parquet ]]; then
+  test "$("${psql[@]}" -Atc "SELECT count(*) FROM pg_available_extensions WHERE name='vexec_cluster'")" = 0
+  docker exec "$container" sh -ec 'test ! -e "$(pg_config --pkglibdir)/vexec_cluster.so"'
+else
+  "${psql[@]}" -c 'CREATE EXTENSION vexec_cluster' \
+    -c 'CREATE TABLE cluster_points AS SELECT i AS id, ARRAY[(i/5)*100,i%5]::real[] AS v FROM generate_series(0,9) i'
+  test "$("${psql[@]}" -Atc "SELECT count(*) FROM vexec_cluster.kmeans('cluster_points','id','v',2) WHERE cluster_id = id/5")" = 10
+  test "$("${psql[@]}" -Atc "SELECT count(*) FROM vexec_cluster.hdbscan('cluster_points','id','v',3,2) WHERE cluster_id = id/5")" = 10
+  test "$("${psql[@]}" -Atc "SELECT array_agg(medoid_id ORDER BY medoid_id) FROM vexec_cluster.hdbscan_medoids('cluster_points','id','v',3,2,'cpu')")" = '{2,7}'
+fi
 if [[ "$profile" == vulkan ]]; then
   docker exec -i "$container" psql -X -U postgres -v device=llvmpipe \
     < modules/vexec_cluster/test/vulkan.sql

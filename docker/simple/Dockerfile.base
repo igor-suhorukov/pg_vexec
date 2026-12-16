@@ -28,8 +28,7 @@
 #   libkrb5-dev         gssapi/gssapi.h: PGDG's server is built with GSSAPI,
 #                       and vexec_flight includes libpq-be.h
 #
-# The Makefile builds vexec, vexec_pgvector, vexec_postgis, vexec_flight and
-# vexec_cluster. The latter fetches its pinned HDBSCAN compute sources.
+# The base supplies vexec, vexec_pgvector, vexec_postgis and vexec_flight.
 # Not vexec_parquet: neither Debian trixie nor PGDG packages its Arrow C++, which
 # docker/simple/Dockerfile.execparquet adds on this image.  Not pgvector or PostGIS,
 # without which the packs load and bind nothing.
@@ -45,7 +44,7 @@ ARG REPO=https://github.com/igor-suhorukov/pg_vexec.git
 ARG REF=main
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential git ca-certificates patch glslc libvulkan-dev \
+        build-essential git ca-certificates \
         "postgresql-server-dev-$PG_MAJOR=$PG_VERSION" \
         libnghttp2-dev libprotobuf-c-dev protobuf-c-compiler libprotobuf-dev libssl-dev libkrb5-dev
 COPY . /build-context/
@@ -55,21 +54,17 @@ RUN if [ -n "$REVISION" ]; then \
     else \
         git clone --depth 1 --branch "$REF" "$REPO" /src; \
     fi
-# Expose the optional read-only GitHub credential only during the fetch.
-ARG HDBSCAN_SRC
-ARG HDBSCAN_VULKAN=1
-RUN --mount=type=secret,id=hdbscan_netrc,target=/root/.netrc \
-    make -C /src/modules/vexec_cluster PG_CONFIG="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" fetch-hdbscan
 RUN REVISION="${REVISION:-$(git -C /src rev-parse HEAD)}" \
  && pg_config="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
- && make -C /src -j"$(nproc)" PG_CONFIG="$pg_config" \
- && make -C /src PG_CONFIG="$pg_config" DESTDIR=/out install \
+ && extensions="vexec vexec_pgvector vexec_postgis vexec_flight" \
+ && make -C /src -j"$(nproc)" PG_CONFIG="$pg_config" EXTENSIONS="$extensions" \
+ && make -C /src PG_CONFIG="$pg_config" EXTENSIONS="$extensions" DESTDIR=/out install \
  && mkdir -p "/out$("$pg_config" --sharedir)" \
  && printf '%s\n' "$REVISION" > "/out$("$pg_config" --sharedir)/pg_vexec.commit"
 
 FROM ${BASE_IMAGE}
 RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libnghttp2-14 libprotobuf-c1 libstdc++6 \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libnghttp2-14 libprotobuf-c1 \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /
 RUN sed -Ei --follow-symlinks \

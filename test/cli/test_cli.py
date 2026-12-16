@@ -166,9 +166,10 @@ class CliTest(unittest.TestCase):
         self.assertTrue(listed["vexec_pgvector"]["enabled"])
 
     def test_extension_full_profile(self):
-        self.require_extensions("vector", "vexec_pgvector", "postgis", "vexec_postgis", "hstore", "pg_trgm", "pgcrypto")
+        extensions = ("vector", "vexec_pgvector", "postgis", "vexec_postgis", "hstore", "pg_trgm", "pgcrypto", "vexec_cluster")
+        self.require_extensions(*extensions)
         listed = {x["name"]: x for x in json.loads(self.run_cli("--profile", "base", "--profile", "full", "-json", "--list-extensions").stdout)}
-        for name in ("vector", "vexec_pgvector", "postgis", "vexec_postgis", "hstore", "pg_trgm", "pgcrypto"):
+        for name in extensions:
             self.assertTrue(listed[name]["enabled"])
         self.assertEqual(listed["vector"]["integration"], "compatible pack loaded")
         self.assertEqual(listed["postgis"]["integration"], "compatible pack loaded")
@@ -245,16 +246,18 @@ class CliTest(unittest.TestCase):
         config.write_bytes(saved)
 
     def test_ml_profile_and_saved_pipeline(self):
-        self.require_extensions("plpython3u")
+        self.require_extensions("plpython3u", "vexec_cluster")
         # Keep this optional in the base suite; the ML image supplies these modules.
         probe = self.run_cli("--profile", "ml", "-json", "-c", """
             CREATE FUNCTION ml_available() RETURNS bool LANGUAGE plpython3u AS $$
 import importlib.util
 return all(importlib.util.find_spec(name) is not None for name in ('numpy','sklearn','joblib'))
 $$;
-            SELECT ml_available() AS available;
+            SELECT ml_available() AS available, vexec_cluster.hdbscan_backend() AS backend;
         """)
-        if not json.loads(probe.stdout)[0]["available"]:
+        capabilities = json.loads(probe.stdout)[0]
+        self.assertIn(capabilities["backend"], ("cpu", "vulkan"))
+        if not capabilities["available"]:
             self.skipTest("scikit-learn is not installed in the server Python environment")
         artifact = self.root / "pipeline ' v1.joblib"
         examples = Path(__file__).resolve().parents[2] / "examples" / "batch_udf"
