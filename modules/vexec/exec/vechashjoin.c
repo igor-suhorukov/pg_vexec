@@ -5,6 +5,7 @@
  *	  VecHashJoin: a hash join, PostgreSQL's HashJoin and its Hash in one
  *	  node, its build side read into a table of columns and its probe side a
  *	  batch at a time (pg_vector_executor.md §3.8).
+ *	  A row consumer can also probe a small build directly from heap slots.
  *
  * The node is written from PostgreSQL's own (nodeHashjoin.c, nodeHash.c),
  * and keeps its order of reads and of evaluation:
@@ -416,6 +417,11 @@ typedef struct HjState
 	AttrNumber	direct_probe_key;
 	AttrNumber	direct_probe_qual[2];
 	uint64		direct_probe_rejected;
+	AttrNumber	slot_key;
+	AttrNumber *slot_targets;
+	Datum	   *slot_values;
+	bool	   *slot_nulls;
+	bool		slot_probe_active;
 	uint64	   *member_bits;	/* exact key-only build, one bit per integer */
 	int64		member_first;	/* signed word number of bit zero */
 	int			member_words;
@@ -603,9 +609,13 @@ vexec_create_hashjoin_state(CustomScan *cscan)
 List *
 vexec_join_plan_encode(const VexecJoinPlan *plan)
 {
-	return list_make4(list_make5(makeInteger(plan->jointype), makeBoolean(plan->inner_unique),
-								 makeInteger(plan->nouter), makeInteger(plan->ninner),
-								 makeBoolean(plan->device)),
+	List	   *head = list_make5(makeInteger(plan->jointype), makeBoolean(plan->inner_unique),
+								  makeInteger(plan->nouter), makeInteger(plan->ninner),
+								  makeBoolean(plan->device));
+
+	if (plan->slot_probe)
+		head = lappend(head, makeBoolean(true));
+	return list_make4(head,
 					  plan->hashoperators,
 					  plan->hashcollations,
 					  makeFloat(psprintf("%.1f", plan->inner_rows)));
@@ -625,6 +635,7 @@ vexec_join_plan_decode(CustomScan *cscan, VexecJoinPlan *plan)
 	plan->nouter = intVal(lthird(head));
 	plan->ninner = intVal(lfourth(head));
 	plan->device = list_length(head) > 4 && boolVal(list_nth(head, 4));
+	plan->slot_probe = list_length(head) > 5 && boolVal(list_nth(head, 5));
 	plan->hashoperators = lsecond(priv);
 	plan->hashcollations = lthird(priv);
 	plan->inner_rows = floatVal(lfourth(priv));
@@ -2222,8 +2233,8 @@ dense_row_ranges(HjState *s, int64 lo, uint64 width)
 	s->dense_rids = rids;
 }
 
-/* Private, in-memory inner joins only. Inspect the complete build before
- * exposing the table. Each slot heads the rows of exactly one integer key. */
+/* Inspect the complete private build before exposing the directory.
+ * Each slot heads the rows of exactly one integer key. */
 static bool
 table_link_dense(HjState *s, uint64 fingerprint_slots)
 {
@@ -2231,7 +2242,7 @@ table_link_dense(HjState *s, uint64 fingerprint_slots)
 	uint64 span, width;
 	uint32 *slots;
 
-	if (s->jointype != JOIN_INNER || !s->simple || s->nkeys != 1 ||
+	if ((s->jointype != JOIN_INNER && !s->slot_key) || !s->simple || s->nkeys != 1 ||
 		s->keys[0].kind != HJ_KEY_INT || s->dev || s->shared || s->spilled || !s->nrows)
 		return false;
 	for (int c = 0; c < s->nchunks; c++)
@@ -2261,7 +2272,8 @@ table_link_dense(HjState *s, uint64 fingerprint_slots)
 	s->dense_width = width;
 	/* The span bounds the distinct count. At least four rows per slot
 	 * amortize the second build pass; both arrays must fit together. */
-	if (s->nrows >= HJ_CHUNK_ROWS && width <= (uint64) s->nrows / 4 &&
+	if (s->jointype == JOIN_INNER && s->nrows >= HJ_CHUNK_ROWS &&
+		width <= (uint64) s->nrows / 4 &&
 		(uint64) s->nrows <= MaxAllocSize / sizeof(uint32) &&
 		table_memory(s) + (width + 1 + s->nrows) * sizeof(uint32) <= s->memlimit)
 	{
@@ -5701,10 +5713,132 @@ hj_resolve(VexecNode *node, int row)
 	}
 }
 
+/*
+ * For a row consumer of a dense, unique build, project straight from the
+ * probe slot and the cached build payload. Build row zero supplies the
+ * NULL-extended payload of an unmatched left join row.
+ */
+static TupleTableSlot *
+slot_probe_next(HjState *s)
+{
+	PlanState  *outer = s->side[0].ps;
+	TupleTableSlot *result = s->node.css.ss.ps.ps_ResultTupleSlot;
+	int			nouter = s->plan.nouter;
+	int			ninner = s->plan.ninner;
+	int			ntargets = s->node.ntargets;
+
+	for (;;)
+	{
+		TupleTableSlot *slot = ExecProcNode(outer);
+		bool		isnull;
+		Datum		key;
+		uint64		index;
+		uint32		link = 0;
+		const Datum *values;
+		const bool *nulls;
+
+		CHECK_FOR_INTERRUPTS();
+		if (TupIsNull(slot))
+		{
+			s->node.finished = true;
+			return ExecClearTuple(result);
+		}
+		key = slot_getattr(slot, s->slot_key, &isnull);
+		if (!isnull)
+		{
+			index = (uint64) DatumGetInt32(key) - (uint64) s->dense_min;
+			if (index < s->dense_width)
+				link = s->heads[index];
+		}
+		if (!link && !s->fill_outer)
+			continue;
+
+		slot_getsomeattrs(slot, nouter);
+		values = s->slot_values + (Size) link * ninner;
+		nulls = s->slot_nulls + (Size) link * ninner;
+		ExecClearTuple(result);
+		for (int i = 0; i < ntargets; i++)
+		{
+			int col = s->slot_targets[i];
+
+			if (col < nouter)
+			{
+				result->tts_values[i] = slot->tts_values[col];
+				result->tts_isnull[i] = slot->tts_isnull[col];
+			}
+			else
+			{
+				result->tts_values[i] = values[col - nouter];
+				result->tts_isnull[i] = nulls[col - nouter];
+			}
+		}
+		return ExecStoreVirtualTuple(result);
+	}
+}
+
+static void
+slot_probe_build(HjState *s)
+{
+	int			ninner = s->plan.ninner;
+	Size		count;
+
+	/* Both children are unfiltered heap scans with plain column targets.
+	 * The probe is still unread if the build needs the ordinary join. */
+	build(s);
+	if (s->spilled)
+	{
+		spill_outer(s);
+		s->phase = HJ_NEXT_PART;
+		return;
+	}
+	if (s->nrows == 0 && !s->fill_outer)
+	{
+		s->phase = HJ_DONE;
+		return;
+	}
+	s->phase = HJ_PROBE;
+	if (!s->dense_width || s->dense_duplicates || s->dense_rids ||
+		((uint64) s->nrows + 1) * ninner > MaxAllocSize / sizeof(Datum))
+		return;
+	count = ((Size) s->nrows + 1) * ninner;
+	if (table_memory(s) + count * (sizeof(Datum) + sizeof(bool)) > s->memlimit)
+		return;
+	s->slot_values = MemoryContextAllocZero(s->tablecxt, Max(count, 1) * sizeof(Datum));
+	s->slot_nulls = MemoryContextAlloc(s->tablecxt, Max(count, 1) * sizeof(bool));
+	memset(s->slot_nulls, true, ninner * sizeof(bool));
+	for (int c = 0; c < s->nchunks; c++)
+	{
+		HjChunk    *chunk = s->chunks[c];
+
+		for (int r = 0; r < chunk->nrows; r++)
+		{
+			Size first = (((Size) c << HJ_CHUNK_SHIFT) + r + 1) * ninner;
+
+			for (int i = 0; i < ninner; i++)
+				s->slot_values[first + i] =
+					vexec_vec_datum(chunk->batch, &chunk->batch->cols[i], r,
+									&s->slot_nulls[first + i]);
+		}
+		CHECK_FOR_INTERRUPTS();
+	}
+	(void) table_memory(s);
+	s->slot_probe_active = true;
+}
+
 static TupleTableSlot *
 hj_exec(CustomScanState *css)
 {
-	return vexec_node_exec(&((HjState *) css)->node);
+	HjState    *s = (HjState *) css;
+
+	if (s->slot_key && !s->node.finished)
+	{
+		s->node.ran = true;
+		if (s->phase == HJ_BUILD)
+			slot_probe_build(s);
+		if (s->slot_probe_active)
+			return slot_probe_next(s);
+	}
+	return vexec_node_exec(&s->node);
 }
 
 /* ---------------------------------------------------------------------
@@ -6022,6 +6156,42 @@ setup_direct_probe(HjState *s, List *okeys)
 }
 
 static void
+setup_slot_probe(HjState *s, List *okeys)
+{
+	VexecNode  *node = &s->node;
+	Plan	   *plan = node->css.ss.ps.plan;
+	Var		   *key;
+	ListCell   *lc;
+	int			i = 0;
+
+	if (!s->plan.slot_probe)
+		return;
+	node->row_input = true;
+	if (!s->simple || s->nkeys != 1 || s->nl1 != 0 || s->dev || plan->qual ||
+		s->keys[0].type[0] != INT4OID || !IsA(linitial(okeys), Var) ||
+		s->side[0].ps->initPlan || s->side[1].ps->initPlan ||
+		!s->side[0].read_ahead || !vexec_state_read_ahead_safe(s->side[1].ps))
+		return;
+	key = linitial_node(Var, okeys);
+	if (key->varno != INDEX_VAR || key->varattno <= 0 || key->varattno > s->plan.nouter)
+		return;
+	s->slot_targets = palloc_array(AttrNumber, Max(node->ntargets, 1));
+	foreach(lc, plan->targetlist)
+	{
+		Expr	   *expr = lfirst_node(TargetEntry, lc)->expr;
+		Var		   *var;
+
+		if (!IsA(expr, Var))
+			return;
+		var = (Var *) expr;
+		if (var->varno != INDEX_VAR || var->varattno <= 0 || var->varattno > s->nscan)
+			return;
+		s->slot_targets[i++] = var->varattno - 1;
+	}
+	s->slot_key = key->varattno;
+}
+
+static void
 hj_begin(CustomScanState *css, EState *estate, int eflags)
 {
 	HjState    *s = (HjState *) css;
@@ -6230,6 +6400,7 @@ hj_begin(CustomScanState *css, EState *estate, int eflags)
 		!reads_inner_column((Node *) cscan->scan.plan.qual, &s->plan.nouter) &&
 		(s->nl1 == 0 || integer_inequality(s, s->unequal_col));
 	setup_direct_probe(s, okeys);
+	setup_slot_probe(s, okeys);
 }
 
 static void
@@ -6263,6 +6434,7 @@ hj_rescan(CustomScanState *css)
 	else
 	{
 		table_reset(s);
+		s->slot_probe_active = false;
 		spill_close_all(s);
 		s->spilled = false;
 		s->jf_spill = false;
@@ -6525,6 +6697,8 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	hj_explain_device(s, es);
 	if (es->analyze && s->deferred_values)
 		ExplainPropertyInteger("Probe Payload Values Deferred", NULL, s->deferred_values, es);
+	if (es->analyze && s->slot_probe_active)
+		ExplainPropertyBool("Direct Slot Probe", true, es);
 	if (es->verbose)
 	{
 		StringInfoData buf;

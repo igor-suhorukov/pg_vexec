@@ -149,6 +149,7 @@ typedef struct VexecJoinPlan
 	double		inner_rows;		/* the planner's estimate of the build side */
 	bool		device;			/* V8c: the device's probes, priced cheaper;
 								 * decided again as the node begins */
+	bool		slot_probe;		/* project from a heap slot and a small build */
 } VexecJoinPlan;
 
 /*

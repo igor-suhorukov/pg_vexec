@@ -69,6 +69,11 @@ static const CustomPathMethods vechashjoin_path_methods = {
 	.PlanCustomPath = plan_vechashjoin,
 };
 
+static const CustomPathMethods slot_hashjoin_path_methods = {
+	.CustomName = "SlotHashJoin",
+	.PlanCustomPath = plan_vechashjoin,
+};
+
 /* "1 hash clause", "2 hash clauses" */
 static const char *
 count_of(int n, const char *one, const char *many)
@@ -671,6 +676,67 @@ add_batch_probe_join(PlannerInfo *root, VexecPlanState *ps, VexecAlt *alt,
 	}
 }
 
+static void
+add_slot_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
+				  JoinPathExtraData *extra, HashPath *rowpath, Path *outer,
+				  Path *inner, List *clauses)
+{
+	const GpCoreApi *core;
+	ListCell   *lc;
+	OpExpr	   *op;
+	double		payload_bytes;
+	double		build_bytes;
+	VexecCost	cost = {0};
+	CustomPath *cp;
+
+	if ((jointype != JOIN_INNER && jointype != JOIN_LEFT) ||
+		!bms_equal(joinrel->relids, root->all_query_rels) ||
+		root->parse->commandType != CMD_SELECT || root->parse->hasAggs ||
+		root->parse->hasWindowFuncs || root->parse->rowMarks ||
+		root->parse->sortClause || root->parse->distinctClause ||
+		outer->pathtype != T_SeqScan || inner->pathtype != T_SeqScan ||
+		outer->parent->reloptkind != RELOPT_BASEREL ||
+		inner->parent->reloptkind != RELOPT_BASEREL ||
+		outer->parent->baserestrictinfo || inner->parent->baserestrictinfo ||
+		outer->rows < 1000000 || inner->rows > outer->rows / 128 ||
+		rowpath->jpath.path.rows > outer->rows * 1.25 ||
+		list_length(clauses) != 1 || list_length(extra->restrictlist) != 1)
+		return;
+	op = castNode(OpExpr, linitial_node(RestrictInfo, clauses)->clause);
+	if (op->opfuncid != F_INT4EQ ||
+		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
+		return;
+	foreach(lc, joinrel->reltarget->exprs)
+		if (!IsA(lfirst(lc), Var))
+			return;
+	foreach(lc, root->processed_tlist)
+		if (!IsA(lfirst_node(TargetEntry, lc)->expr, Var))
+			return;
+	core = vexec_gp_core();
+	if ((core && !core->is_single_node()) ||
+		get_rel_relam(planner_rt_fetch(outer->parent->relid, root)->relid) != HEAP_TABLE_AM_OID ||
+		get_rel_relam(planner_rt_fetch(inner->parent->relid, root)->relid) != HEAP_TABLE_AM_OID)
+		return;
+	/* Only the address directory and slot payload are read during probing. */
+	payload_bytes = inner->rows * (2 * sizeof(uint32) +
+		list_length(inner->pathtarget->exprs) * (sizeof(Datum) + sizeof(bool)));
+	build_bytes = vexec_hash_build_bytes(inner->rows, inner->pathtarget->width,
+										list_length(inner->pathtarget->exprs), 1);
+	if (payload_bytes > vexec_l2_cache_bytes ||
+		build_bytes + payload_bytes > get_hash_memory_limit() / 2)
+		return;
+
+	/* One direct-address lookup replaces hashing and bucket comparisons. */
+	cost.startup = rowpath->jpath.path.startup_cost + vexec_batch_setup_cost;
+	cost.total = Max(cost.startup, rowpath->jpath.path.total_cost + vexec_batch_setup_cost -
+					 (outer->rows + rowpath->jpath.path.rows) * cpu_operator_cost);
+	cp = (CustomPath *) hashjoin_path(joinrel, jointype, extra->inner_unique,
+									 extra->restrictlist, outer, inner, clauses,
+									 rowpath->jpath.path.rows, &cost);
+	cp->methods = &slot_hashjoin_path_methods;
+	add_path(joinrel, &cp->path);
+}
+
 /*
  * A hash join's vector alternative (§3.3.3, Hash joins): an inner, left,
  * semi, anti or right join with hash-joinable clauses, where the join's
@@ -805,6 +871,8 @@ vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 		else
 		{
 			add_path(joinrel, added);
+			if (orig_jointype == jointype)
+				add_slot_hashjoin(root, joinrel, jointype, extra, rowpath, outer, inner, clauses);
 			if (orig_jointype == JOIN_INNER && list_length(extra->restrictlist) == 1 &&
 				nkernel == 1)
 			{
@@ -1108,6 +1176,7 @@ plan_vechashjoin(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 	plan.jointype = jointype;
 	plan.inner_unique = boolVal(lsecond(priv));
 	plan.device = list_length(priv) > 4 && boolVal(list_nth(priv, 4));
+	plan.slot_probe = best_path->methods == &slot_hashjoin_path_methods;
 	{
 		VexecPlanState *ps = vexec_plan_state(root);
 
