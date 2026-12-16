@@ -251,6 +251,8 @@ typedef struct HjSide
 	HjBatch		cur;			/* the child's batch, or rows read */
 	HjBatch		one;			/* a row resolved alone */
 	VexecBatch *onebatch;
+	AttrNumber	spill_key_col;	/* payload attribute holding the int4 key, or 0 */
+	int			spill_hash_col;	/* zero-based hash column in the spill tuple */
 	TupleDesc	spilldesc;		/* the side's columns, its keys, the hash */
 	TupleTableSlot *spillslot;	/* virtual */
 	TupleTableSlot *readslot;	/* virtual for fixed spills, otherwise minimal */
@@ -2854,7 +2856,7 @@ spill_write(HjState *s, HjSide *side, TupleTableSlot *row, const HjKeyVal *kv, u
 	ExecClearTuple(out);
 	memcpy(out->tts_values, row->tts_values, sizeof(Datum) * side->ncols);
 	memcpy(out->tts_isnull, row->tts_isnull, sizeof(bool) * side->ncols);
-	for (int k = 0; k < s->nkeys; k++)
+	for (int k = 0; k < side->spill_hash_col - side->ncols; k++)
 	{
 		HjKey	   *key = &s->keys[k];
 		Datum		d;
@@ -2881,8 +2883,8 @@ spill_write(HjState *s, HjSide *side, TupleTableSlot *row, const HjKeyVal *kv, u
 		out->tts_values[side->ncols + k] = d;
 		out->tts_isnull[side->ncols + k] = false;
 	}
-	out->tts_values[side->ncols + s->nkeys] = UInt32GetDatum(hash);
-	out->tts_isnull[side->ncols + s->nkeys] = false;
+	out->tts_values[side->spill_hash_col] = UInt32GetDatum(hash);
+	out->tts_isnull[side->spill_hash_col] = false;
 	if (side->fixed_spill_size)
 	{
 		int natts = side->spilldesc->natts;
@@ -2976,6 +2978,14 @@ spill_keys(HjState *s, HjSide *side, HjKeyVal *kv, uint32 *hash, MemoryContext c
 {
 	TupleTableSlot *rs = side->readslot;
 
+	*hash = DatumGetUInt32(rs->tts_values[side->spill_hash_col]);
+	if (side->spill_key_col)
+	{
+		Assert(!rs->tts_isnull[side->spill_key_col - 1]);
+		kv->u.i = DatumGetInt32(rs->tts_values[side->spill_key_col - 1]);
+		return;
+	}
+
 	for (int k = 0; k < s->nkeys; k++)
 	{
 		HjKey	   *key = &s->keys[k];
@@ -2995,7 +3005,6 @@ spill_keys(HjState *s, HjSide *side, HjKeyVal *kv, uint32 *hash, MemoryContext c
 		else
 			key_from_datum(key, side->sidx, d, &kv[k], cxt, true);
 	}
-	*hash = DatumGetUInt32(rs->tts_values[side->ncols + s->nkeys]);
 }
 
 static void
@@ -3209,7 +3218,7 @@ split_partition(HjState *s, HjPart *part)
 		MemoryContextReset(s->readcxt);
 		while ((len = spill_read(s, side, files[i])) != 0)
 		{
-			uint32		hash = DatumGetUInt32(side->readslot->tts_values[side->ncols + s->nkeys]);
+			uint32		hash = DatumGetUInt32(side->readslot->tts_values[side->spill_hash_col]);
 
 			BufFileWrite(part_file(s, i, part_of(hash, s->level)), side->spill_record, len);
 			MemoryContextReset(s->readcxt);
@@ -6064,11 +6073,31 @@ side_init(HjState *s, HjSide *side, PlanState *ps, int sidx, int first_attno, in
 	hjbatch_init(s, &side->cur);
 	hjbatch_init(s, &side->one);
 
-	/* the grace join's rows: the side's columns, its keys, the hash */
-	side->spilldesc = CreateTemplateTupleDesc(ncols + s->nkeys + 1);
+	/*
+	 * A plain int4 key is already present in the payload. On variable
+	 * records, keep only the hash and recover the key from its column.
+	 */
+	side->spill_hash_col = ncols + s->nkeys;
+	if (s->simple && s->nkeys == 1 && s->keys[0].type[sidx] == INT4OID &&
+		s->keys[0].kind == HJ_KEY_INT && IsA(linitial(keyexprs), Var) &&
+		(s->jointype == JOIN_INNER || s->jointype == JOIN_LEFT || s->jointype == JOIN_RIGHT))
+	{
+		Var		   *key = linitial_node(Var, keyexprs);
+		int			col = key->varattno - first_attno + 1;
+
+		if (key->varno == INDEX_VAR && col > 0 && col <= ncols)
+			for (i = 0; i < ncols; i++)
+				if (!TupleDescAttr(side->desc, i)->attbyval)
+				{
+					side->spill_key_col = col;
+					side->spill_hash_col = ncols;
+					break;
+				}
+	}
+	side->spilldesc = CreateTemplateTupleDesc(side->spill_hash_col + 1);
 	for (i = 0; i < ncols; i++)
 		TupleDescCopyEntry(side->spilldesc, i + 1, side->desc, i + 1);
-	for (i = 0; i < s->nkeys; i++)
+	for (i = 0; i < side->spill_hash_col - ncols; i++)
 	{
 		HjKey	   *k = &s->keys[i];
 		Oid			typid = k->kind == HJ_KEY_INT || k->kind == HJ_KEY_BITS ? INT8OID :
@@ -6076,7 +6105,7 @@ side_init(HjState *s, HjSide *side, PlanState *ps, int sidx, int first_attno, in
 
 		TupleDescInitEntry(side->spilldesc, ncols + i + 1, NULL, typid, -1, 0);
 	}
-	TupleDescInitEntry(side->spilldesc, ncols + s->nkeys + 1, NULL, INT4OID, -1, 0);
+	TupleDescInitEntry(side->spilldesc, side->spill_hash_col + 1, NULL, INT4OID, -1, 0);
 	TupleDescFinalize(side->spilldesc);
 	/* Serialize native-width fields when every attribute is by value and the fixed
 	 * record fits both the fully populated tuple and its smallest possible

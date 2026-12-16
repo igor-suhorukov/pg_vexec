@@ -223,6 +223,9 @@ server execution times from six paired runs per case. All 48 result checks
 matched, and all `auto` join plans used PostgreSQL's `Hash Join`.
 [H2O.ai per-query results and raw measurements](doc/benchmarks/2026-12-15-h2o-db-benchmark/off-auto.md)
 
+The JOIN follow-up measures direct heap-slot probes and compact spill records
+across all ten cases. [H2O.ai JOIN follow-up](doc/benchmarks/2026-12-15-h2o-db-benchmark/join-followup.md)
+
 In `auto`, upstream expected-output checks reported differences in 31
 PostgreSQL, 3 PostGIS, and 1 MobilityDB test files. The regression rows
 report elapsed time.
