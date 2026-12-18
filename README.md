@@ -141,6 +141,7 @@ These local measurements compare the same workloads with pg_vexec disabled
 | Apache Sedona SpatialBench, SF1, all 12 queries, heap | 21.018 s | 6.951 s | **3.02×** |
 | Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 32.071 s | 8.023 s | **4.00×** |
 | ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 218.00 s | 2.17 s | **100.55×** |
+| NYC Taxi, Direct Parquet, 41.17 million rows, all 4 queries | 21.125 s | 0.213 s | **99.07×** |
 | TSBS, 4,000 hosts and 4,000 trucks over seven days, all 45 cases | 224.721 s | 61.937 s | **3.63×** |
 | TSBS, DevOps and IoT, all 29 distinct query types | 212.033 s | 55.689 s | **3.81×** |
 | Star Schema Benchmark, SF1, all 13 queries, serial | 4.440 s | 1.968 s | **2.26×** |
@@ -154,6 +155,13 @@ includes changes in parallel worker selection and the use of Parquet
 metadata. The TPC totals use the project's distributed Apache Cloudberry
 port with ORCA. For queries on a single PostgreSQL server with ordinary
 tables, see the [single-node TPC measurements](doc/benchmarks/2026-12-15-local-batches/README.md).
+
+NYC Taxi ran all four queries on the twelve original 2024 yellow-taxi
+Parquet files, containing 41,169,720 rows. Both modes used the same
+`vexec_parquet` table and 16 physical cores. The total sums per-query
+medians from five timed runs after a warmup. ClickHouse Local took
+0.384 s on the same input, making pg_vexec auto **1.80×** faster.
+[NYC Taxi Direct Parquet measurements](doc/benchmarks/2026-12-18-nyc-taxi/direct-parquet-current.md)
 
 Apache Sedona SpatialBench v0.1.0 SF1 ran on PostgreSQL 19 `REL_19_STABLE`
 with PostGIS 3.7.0, 128 MB `work_mem`, and up to eight parallel workers
