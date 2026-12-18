@@ -141,7 +141,8 @@ These local measurements compare the same workloads with pg_vexec disabled
 | Apache Sedona SpatialBench, SF1, all 12 queries, heap | 21.018 s | 6.951 s | **3.02×** |
 | Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 32.071 s | 8.023 s | **4.00×** |
 | ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 218.00 s | 2.17 s | **100.55×** |
-| TSBS CPU-only, 4,000 hosts over seven days, all 16 query types | 12.537 s | 3.842 s | **3.26×** |
+| TSBS, 4,000 hosts and 4,000 trucks over seven days, all 45 cases | 224.721 s | 61.937 s | **3.63×** |
+| TSBS, DevOps and IoT, all 29 distinct query types | 212.033 s | 55.689 s | **3.81×** |
 | Star Schema Benchmark, SF1, all 13 queries, serial | 4.440 s | 1.968 s | **2.26×** |
 | Star Schema Benchmark, SF1, all 13 queries, two local workers available | 1.643 s | 1.239 s | **1.33×** |
 | H2O.ai Database-like Ops, 10 million input rows, all 24 cases, serial | 44.852 s | 27.383 s | **1.64×** |
@@ -214,12 +215,16 @@ includes all per-query timings and plans.
 An [earlier SedonaDB run](doc/benchmarks/2026-12-15-spatialbench-sedonadb/README.md)
 completed SF1 in 14.138 s on the published Parquet input.
 
-TSBS CPU-only generated 241,920,000 readings at ten-second intervals.
-Both modes queried the same indexed heap on one PostgreSQL 19 server
-with up to seven workers per Gather. Totals sum the median server times from
-six timed pairs per query type after one warmup pair. Row counts and
-result hashes matched in all 96 timed pairs.
-[TSBS per-query timings and plans](doc/benchmarks/2026-12-18-tsbs/README.md)
+TSBS used 2,854,853,834 rows across 12 measurement tables on one
+PostgreSQL 19 server with up to seven workers per Gather.
+The complete query matrix covers 16 DevOps cases, 13 IoT cases and 16
+CPU-only cases. DevOps loads all nine measurement tables. Its queries
+use the same 16 templates as CPU-only on a separate dataset. The DevOps
+and IoT subtotal counts each template once. Totals sum median server
+times from four timed pairs per case after one warmup pair. All 180
+timed pairs passed the answer checks, including eight pairs checked
+with a tolerance for floating-point averages.
+[All 45 TSBS results, plans and answer checks](doc/benchmarks/2026-12-18-tsbs-complete/README.md)
 
 The Star Schema Benchmark totals sum the median execution times per query
 over seven paired runs on one PostgreSQL 19 server with heap tables. All 13
@@ -250,10 +255,11 @@ report elapsed time.
 | ClickBench Q21, count rows matching a URL substring | 1,575.11 ms | 64.11 ms | 24.57× |
 | ClickBench Q24, wide Parquet top 10 | 1,588.66 ms | 125.74 ms | 12.63× |
 | ClickBench Q27, first 10 nonempty search phrases by time | 1,497.30 ms | 21.77 ms | 68.77× |
-| TSBS, hourly averages of ten CPU metrics per host | 3,627.02 ms | 598.09 ms | 6.06× |
-| TSBS, hourly CPU maxima for 32 hosts | 339.78 ms | 207.78 ms | 1.64× |
-| TSBS, high CPU usage across all hosts | 452.57 ms | 267.47 ms | 1.69× |
-| TSBS, latest reading per host | 17.63 ms | 8.69 ms | 2.03× |
+| TSBS DevOps, hourly averages of ten CPU metrics per host | 3,563.85 ms | 569.14 ms | 6.26× |
+| TSBS DevOps, high CPU usage across all hosts | 460.52 ms | 301.20 ms | 1.53× |
+| TSBS IoT, average daily driving time | 61,824.09 ms | 9,177.18 ms | 6.74× |
+| TSBS IoT, long driving sessions | 4,018.85 ms | 4,331.38 ms | 0.93× |
+| TSBS IoT, latest truck locations | 16.25 ms | 8.20 ms | 1.98× |
 
 ClickHouse Local 26.9.13.15 took 124 ms on Q21, 172 ms on Q24, and 40 ms on
 Q27. Results matched on Q21 and Q27, and the ordered `WatchID` values
@@ -265,7 +271,7 @@ matched on Q24.
 <summary>Benchmark setup</summary>
 
 - Local runs used PostgreSQL 19 and an AMD Ryzen 9 9955HX3D. The TSBS
-  run used pg_vexec `6cbc3e7`. The original local runs used `7cf7d53`.
+  run used pg_vexec `27f309f`. The original local runs used `7cf7d53`.
 - TPC totals sum one timed sweep per mode on the project's Apache Cloudberry
   port with ORCA, a coordinator, four segments and heap tables. All 121
   answers in both modes matched DuckDB 1.5.5. [TPC runner](test/tpc/run.sh)
