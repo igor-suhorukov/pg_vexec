@@ -36,6 +36,7 @@
  */
 #include "postgres.h"
 
+#include "access/stratnum.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_operator_d.h"
 #include "catalog/pg_statistic.h"
@@ -552,6 +553,57 @@ runtime_filter_may_take(JoinType jointype)
 		(jointype == JOIN_INNER || jointype == JOIN_RIGHT || jointype == JOIN_SEMI);
 }
 
+/* An equality probe can also be driven by the filtered build keys
+ * through a B-tree. In a multiway scalar aggregate, a cheap-looking
+ * full scan can displace an alternative selective join driver when
+ * estimates miss cross-table correlations. Keep the credit for a probe
+ * with selective restrictions of its own, or where there is no other
+ * selective input. The ordinary hash cost and the executor's runtime
+ * filter remain available. */
+static bool
+indexed_join_probe(PlannerInfo *root, RelOptInfo *rel, OpExpr *op)
+{
+	Var *key = linitial_node(Var, op->args);
+	ListCell *lc;
+	int relid = -1;
+	bool indexed = false;
+
+	if (!root->parse->hasAggs || root->parse->groupClause != NIL ||
+		rel->rows < rel->tuples / 8 ||
+		bms_num_members(root->all_baserels) < 4)
+		return false;
+	if (key->varno != rel->relid)
+		key = lsecond_node(Var, op->args);
+	if (key->varno != rel->relid || key->varattno <= 0)
+		return false;
+	foreach(lc, rel->indexlist)
+	{
+		IndexOptInfo *index = lfirst_node(IndexOptInfo, lc);
+
+		if (index->relam == BTREE_AM_OID && index->nkeycolumns > 0 &&
+			index->indexkeys[0] == key->varattno &&
+			(index->indpred == NIL || index->predOK) &&
+			get_op_opfamily_strategy(op->opno, index->opfamily[0]) == BTEqualStrategyNumber)
+		{
+			indexed = true;
+			break;
+		}
+	}
+	if (!indexed)
+		return false;
+	while ((relid = bms_next_member(root->all_baserels, relid)) >= 0)
+	{
+		RelOptInfo *base = root->simple_rel_array[relid];
+
+		if (base && base->rtekind == RTE_RELATION &&
+			base->baserestrictinfo &&
+			base->tuples >= Max(vexec_min_rows, VEXEC_DEFAULT_MIN_ROWS) &&
+			base->rows <= base->tuples / 64)
+			return true;
+	}
+	return false;
+}
+
 /*
  * Price a runtime filter on a large heap probe only when a filtered,
  * unique base-table build is estimated to fit in memory. The output
@@ -579,6 +631,8 @@ cost_heap_join_filter(PlannerInfo *root, Path *outer, Path *inner,
 	op = castNode(OpExpr, linitial_node(RestrictInfo, clauses)->clause);
 	if ((op->opfuncid != F_INT2EQ && op->opfuncid != F_INT4EQ && op->opfuncid != F_INT8EQ) ||
 		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
+		return false;
+	if (indexed_join_probe(root, rel, op))
 		return false;
 	core = vexec_gp_core();
 	if ((core && !core->is_single_node()) ||

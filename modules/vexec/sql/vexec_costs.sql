@@ -230,3 +230,50 @@ BEGIN
   END IF;
 END $$;
 ROLLBACK;
+-- Do not credit a dense indexed heap scan when another selective input
+-- can drive the joins. Keep the credit if the join key has no index.
+BEGIN;
+SET LOCAL vexec.mode=off;
+CREATE UNLOGGED TABLE cost_credit_probe AS
+  SELECT i AS id, i%1000 AS k FROM generate_series(1,1000000) i;
+CREATE INDEX ON cost_credit_probe(k);
+CREATE INDEX ON cost_credit_probe(id);
+CREATE UNLOGGED TABLE cost_credit_dim AS SELECT i AS k, i%100 AS category FROM generate_series(0,999) i;
+ALTER TABLE cost_credit_dim ADD PRIMARY KEY(k);
+CREATE UNLOGGED TABLE cost_credit_anchor AS SELECT i AS id, (i%26000=0) AS selected FROM generate_series(1,130000) i;
+ALTER TABLE cost_credit_anchor ADD PRIMARY KEY(id);
+ALTER TABLE cost_credit_anchor ALTER COLUMN selected SET STATISTICS 10000;
+CREATE UNLOGGED TABLE cost_credit_tail AS SELECT i AS id FROM generate_series(1,130000) i;
+ALTER TABLE cost_credit_tail ADD PRIMARY KEY(id);
+ANALYZE cost_credit_probe,cost_credit_dim,cost_credit_anchor,cost_credit_tail;
+DO $$
+DECLARE q text := 'SELECT min(p.id) FROM cost_credit_probe p, cost_credit_dim d, cost_credit_anchor a,cost_credit_tail t WHERE p.k=d.k AND p.id=a.id AND a.id=t.id AND d.category=0 AND a.selected';
+  p jsonb; credited float8; ordinary float8; native int; actual int; indexed boolean;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather=0;
+  SET LOCAL vexec.mode=off;
+  EXECUTE q INTO native;
+  SET LOCAL vexec.mode=auto;
+  FOREACH indexed IN ARRAY ARRAY[true,false] LOOP
+    IF NOT indexed THEN DROP INDEX cost_credit_probe_k_idx; END IF;
+    SET LOCAL vexec.enable_join_filter=on;
+    EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO p;
+    SELECT (value->>'Total Cost')::float8 INTO credited
+      FROM jsonb_array_elements(p->0->'Vexec'->'Alternatives')
+      WHERE value->>'Node'='VecHashJoin' AND value->>'Target'='p, d';
+    EXECUTE q INTO actual;
+    IF actual IS DISTINCT FROM native OR actual<>26000 THEN
+      RAISE EXCEPTION 'wrong indexed-filter join answer';
+    END IF;
+    SET LOCAL vexec.enable_join_filter=off;
+    EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO p;
+    SELECT (value->>'Total Cost')::float8 INTO ordinary
+      FROM jsonb_array_elements(p->0->'Vexec'->'Alternatives')
+      WHERE value->>'Node'='VecHashJoin' AND value->>'Target'='p, d';
+    IF credited IS NULL OR ordinary IS NULL OR
+       (indexed AND credited<>ordinary) OR (NOT indexed AND credited>=ordinary) THEN
+      RAISE EXCEPTION 'wrong heap filter credit: indexed %, credited %, ordinary %',indexed,credited,ordinary;
+    END IF;
+  END LOOP;
+END $$;
+ROLLBACK;
