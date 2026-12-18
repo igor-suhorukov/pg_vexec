@@ -134,6 +134,7 @@ These local measurements compare the same workloads with pg_vexec disabled
 | --- | ---: | ---: | ---: |
 | TPC-DS, SF1 with ORCA, all 99 queries | 43.11 s | 31.68 s | **1.36×** |
 | TPC-H, SF1 with ORCA, all 22 queries | 8.09 s | 3.86 s | **2.09×** |
+| CH-benCHmark, 10 warehouses, all 22 analytical queries | 6.081 s | 5.431 s | **1.12×** |
 | PostgreSQL 19, 243 regression tests | 9.21 s | 8.46 s | **1.09×** |
 | PostGIS 3.7.0, 137 core tests and 2 uninstall checks | 10.44 s | 9.56 s | **1.09×** |
 | MobilityDB 1.4.0, 190 regression tests | 306.76 s | 122.36 s | **2.51×** |
@@ -155,6 +156,47 @@ includes changes in parallel worker selection and the use of Parquet
 metadata. The TPC totals use the project's distributed Apache Cloudberry
 port with ORCA. For queries on a single PostgreSQL server with ordinary
 tables, see the [single-node TPC measurements](doc/benchmarks/2026-12-15-local-batches/README.md).
+
+CH-benCHmark ran on a single PostgreSQL 19 `REL_19_STABLE` server using
+BenchBase's ten-warehouse heap fixture, 128 MB `work_mem`, and up to three
+workers per Gather. The total sums median server execution times from
+three timed pairs per query after a warmup pair. All 22 answers matched.
+
+<details>
+<summary>CH-benCHmark per-query timings</summary>
+
+| Query | pg_vexec off (ms) | pg_vexec auto (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| Q1 | 68.340 | 36.577 | 1.87× |
+| Q2 | 231.664 | 174.262 | 1.33× |
+| Q3 | 99.130 | 65.236 | 1.52× |
+| Q4 | 456.023 | 433.865 | 1.05× |
+| Q5 | 199.222 | 196.201 | 1.02× |
+| Q6 | 28.646 | 22.150 | 1.29× |
+| Q7 | 85.689 | 81.207 | 1.06× |
+| Q8 | 111.316 | 99.151 | 1.12× |
+| Q9 | 44.812 | 30.892 | 1.45× |
+| Q10 | 1,872.778 | 1,726.855 | 1.08× |
+| Q11 | 64.713 | 33.875 | 1.91× |
+| Q12 | 28.850 | 21.133 | 1.37× |
+| Q13 | 79.567 | 61.156 | 1.30× |
+| Q14 | 27.393 | 22.239 | 1.23× |
+| Q15 | 513.924 | 398.733 | 1.29× |
+| Q16 | 753.680 | 744.981 | 1.01× |
+| Q17 | 169.119 | 103.915 | 1.63× |
+| Q18 | 559.811 | 571.249 | 0.98× |
+| Q19 | 93.604 | 32.821 | 2.85× |
+| Q20 | 52.866 | 39.039 | 1.35× |
+| Q21 | 501.169 | 499.315 | 1.00× |
+| Q22 | 38.806 | 36.201 | 1.07× |
+| **Total** | **6,081.122** | **5,431.053** | **1.12×** |
+
+</details>
+
+The OFF/AUTO sweep used pg_vexec `e3067e1` in AUTO. A follow-up on
+`62c3d87` retained all 22 plan shapes and matching answers.
+[CH-benCHmark measurements](doc/benchmarks/2026-12-18-chbenchmark-optimizations/02-shared-input.md#ch-benchmark-timings) ·
+[Regression follow-up](doc/benchmarks/2026-12-18-chbenchmark-optimizations/04-shared-input-regressions.md)
 
 NYC Taxi ran all four queries on the twelve original 2024 yellow-taxi
 Parquet files, containing 41,169,720 rows. Both modes used the same
