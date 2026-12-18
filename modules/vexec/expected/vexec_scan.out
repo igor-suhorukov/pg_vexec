@@ -1561,6 +1561,45 @@ COPY (SELECT vexec_check('SELECT i, extract(epoch FROM t), date_part(''epoch'',t
     FROM vday')) TO STDOUT;
 18 rows, md5 07bf15371830e01ec38c6d1ecd059eb5
 DROP TABLE vday;
+-- Whole batches in one calendar year, mixed with dispersed batches and
+-- outliers at the AD/BC boundary, the timestamp limits and infinity.
+BEGIN;
+SET LOCAL vexec.mode=off;
+SET LOCAL TIME ZONE 'UTC';
+CREATE TEMP TABLE year_interval AS
+SELECT g AS id,
+  CASE WHEN g%101=0 THEN NULL
+       WHEN g%103=0 THEN 'infinity'::timestamp
+       WHEN g%107=0 THEN '-infinity'::timestamp
+       WHEN g%109=0 THEN '4714-11-24 00:00:00 BC'::timestamp
+       WHEN g%113=0 THEN '294276-12-31 23:59:59.999999'::timestamp
+       WHEN g%127=0 THEN '0001-12-31 23:59:59.999999 BC'::timestamp
+       WHEN g%131=0 THEN '0001-01-01'::timestamp
+       ELSE (ARRAY['4714-11-24 BC'::timestamp,'0001-01-01 BC','0001-01-01',
+             '1970-01-01','2024-01-01','294276-01-01'])
+               [1+CASE WHEN g<=49152 THEN (g-1)/8192 ELSE g%6 END]
+             + (g%17)*interval '1 day'
+  END AS ts
+FROM generate_series(1,53248) g;
+DO $$
+DECLARE q text; result text; p jsonb;
+BEGIN
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT id,date_part(''year'',ts) AS y FROM year_interval',
+    'SELECT id,date_part(''year'',ts::timestamptz) AS y FROM year_interval WHERE id%3<>0',
+    'SELECT id,CASE WHEN id%101=0 THEN date_part(''year'',ts) ELSE 0 END AS y FROM year_interval',
+    'SELECT date_part(''year'',ts) AS y,count(*) FROM year_interval GROUP BY y'
+  ] LOOP
+    result := vexec_check(q);
+    IF result LIKE 'DIFFERS%' OR result LIKE 'ERROR%' THEN RAISE EXCEPTION '%: %',q,result; END IF;
+  END LOOP;
+  SET LOCAL vexec.mode=force;
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,TIMING OFF,FORMAT JSON) SELECT date_part(''year'',ts) FROM year_interval' INTO p;
+  IF NOT jsonb_path_exists(p,'$.**."Kernel Steps" ? (@ > 0)') THEN
+    RAISE EXCEPTION 'year kernel was not exercised';
+  END IF;
+END $$;
+ROLLBACK;
 -- The end of a 400-year cycle, leap and common centuries, BC and date limits.
 CREATE TEMP TABLE vcalendar (d date);
 INSERT INTO vcalendar VALUES ('4714-11-24 BC'), ('0001-12-31 BC'), ('0001-01-01'),

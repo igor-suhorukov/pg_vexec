@@ -500,6 +500,70 @@ extract_ts(VexecKernelCall *kc)
 }
 
 /*
+ * A batch of timestamps often belongs to one calendar year. Compute the
+ * first active timestamp's January-to-January interval, then use two
+ * comparisons for rows in that interval. A small sample avoids this path
+ * on dispersed batches; the other rows use the ordinary calendar calculation.
+ */
+static void
+date_part_year(VexecKernelCall *kc)
+{
+	const VexecVec *v = kc->args[1];
+	const Timestamp *values = v->values;
+	float8	   *out = kc->result->values;
+	int			first = vexec_bits_next(kc->active, kc->nrows, 0);
+	Timestamp	start,
+				end,
+				t;
+	int			year,
+				astronomical;
+	int			tested = 0,
+				matched = 0;
+	int128		lo,
+				hi;
+
+	if (first < 0)
+		return;
+	t = values[vexec_arg_row(v, first)];
+	if (kc->nrows < 32 || !IS_VALID_TIMESTAMP(t))
+	{
+		extract_ts(kc);
+		return;
+	}
+	year = (int) year_field(DTK_YEAR, timestamp_day(t) + POSTGRES_EPOCH_JDATE);
+	astronomical = year > 0 ? year : year + 1;
+	/* The first and last calendar years extend past the timestamp range. */
+	lo = (int128) (date2j(astronomical, 1, 1) - POSTGRES_EPOCH_JDATE) * USECS_PER_DAY;
+	hi = (int128) (date2j(astronomical + 1, 1, 1) - POSTGRES_EPOCH_JDATE) * USECS_PER_DAY;
+	start = (Timestamp) Max(lo, (int128) MIN_TIMESTAMP);
+	end = (Timestamp) Min(hi, (int128) END_TIMESTAMP);
+	for (int i = first; i >= 0 && tested < 16;
+		 i = vexec_bits_next(kc->active, kc->nrows, i + 1))
+	{
+		t = values[vexec_arg_row(v, i)];
+		matched += t >= start && t < end;
+		tested++;
+	}
+	if (tested < 8 || matched * 2 < tested)
+	{
+		extract_ts(kc);
+		return;
+	}
+	VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)
+	{
+		t = values[vexec_arg_row(v, i)];
+		if (likely(t >= start && t < end))
+			out[i] = (float8) year;
+		else if (TIMESTAMP_NOT_FINITE(t))
+			out[i] = TIMESTAMP_IS_NOBEGIN(t) ? -get_float8_infinity() : get_float8_infinity();
+		else if (unlikely(t < MIN_TIMESTAMP))
+			vexec_fail(kc, i);
+		else
+			out[i] = (float8) year_field(DTK_YEAR, timestamp_day(t) + POSTGRES_EPOCH_JDATE);
+	}
+}
+
+/*
  * The field of an extract or date_part, decoded as the function decodes it,
  * or false: not a constant, or a field these kernels do not compute.
  */
@@ -579,6 +643,8 @@ field_bind(VexecExpr *call, const void *info)
 	}
 	else
 		return false;
+	if (f->kind == DT_DATE_PART_TS && f->val == DTK_YEAR)
+		f->fn = date_part_year;
 	call->extra = f;
 	return true;
 }
