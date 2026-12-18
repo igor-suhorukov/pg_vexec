@@ -269,6 +269,7 @@ vexec_cost_hashjoin(PlannerInfo *root, Path *rowpath, Path *outer, Path *inner,
 	Cost		save_startup;
 	Cost		save_run;
 	double		hash_rows;
+	JoinType	jointype = castNode(HashPath, rowpath)->jpath.jointype;
 
 	memset(cost, 0, sizeof(VexecCost));
 	cost->row_startup = rowpath->startup_cost;
@@ -277,6 +278,12 @@ vexec_cost_hashjoin(PlannerInfo *root, Path *rowpath, Path *outer, Path *inner,
 
 	save_startup = (save_op + save_tuple) * inner->rows;
 	hash_rows = hash_join_tuple_count(root, castNode(HashPath, rowpath), extra);
+	/* An index-only probe has already paid for handing out every row.
+	 * A left join can emit the preserved rows as batches even when they
+	 * miss the hash table. Credit that work up to the probe cardinality,
+	 * since core's match estimate omits null-extended tuples. */
+	if (jointype == JOIN_LEFT && outer->pathtype == T_IndexOnlyScan)
+		hash_rows = Max(hash_rows, outer->rows);
 	save_run = save_op * outer->rows + save_tuple * Min(rowpath->rows, hash_rows);
 	/* A vector scan with a lazy qual/target returns slots, not batches.
 	 * Its row output is already charged in the child; add the parent's

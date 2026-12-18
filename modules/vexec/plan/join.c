@@ -854,6 +854,10 @@ vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 	else if (outer == NULL || inner == NULL ||
 			 PATH_REQ_OUTER(outer) != NULL || PATH_REQ_OUTER(inner) != NULL)
 		refusal = "a parameterized input";
+	else if (jointype == JOIN_RIGHT && IS_DUMMY_REL(outerrel))
+		/* The opposite left join can emit the preserved input without
+		 * building a hash table over it. */
+		refusal = "a right join with an empty probe";
 	else if (ps->mode != VEXEC_MODE_FORCE && Max(outer->rows, inner->rows) < vexec_min_rows)
 		refusal = psprintf("%.0f rows at most a side, fewer than vexec.min_rows",
 						   Max(outer->rows, inner->rows));

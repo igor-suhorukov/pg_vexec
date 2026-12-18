@@ -166,3 +166,27 @@ BEGIN
   IF actual IS DISTINCT FROM native THEN RAISE EXCEPTION 'wrong multiway join answer'; END IF;
 END $$;
 ROLLBACK;
+-- A selective left join still emits every preserved index-only probe row.
+-- Keep the vector path feeding the aggregate, even when few rows match.
+CREATE TABLE cost_outer_fact AS
+  SELECT i%10000+1 AS k, repeat('x',384) pad FROM generate_series(1,100000) i;
+CREATE INDEX ON cost_outer_fact(k);
+CREATE TABLE cost_outer_dim AS SELECT i id, i%100 category FROM generate_series(1,10000) i;
+ALTER TABLE cost_outer_dim ADD PRIMARY KEY(id);
+VACUUM FREEZE ANALYZE cost_outer_fact, cost_outer_dim;
+DO $$
+DECLARE q text; p jsonb; n bigint;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather=0;
+  SET LOCAL vexec.mode=auto;
+  q := 'SELECT count(d.category) FROM cost_outer_fact f LEFT JOIN cost_outer_dim d
+        ON f.k=d.id AND d.category<1';
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF NOT jsonb_path_exists(p,'$.**."Custom Plan Provider" ? (@ == "VecHashJoin")') OR
+     NOT jsonb_path_exists(p,'$.**."Node Type" ? (@ == "Index Only Scan")') THEN
+    RAISE EXCEPTION 'lost the index-only vector outer join: %',p;
+  END IF;
+  EXECUTE q INTO n;
+  IF n<>1000 THEN RAISE EXCEPTION 'wrong preserved join answer'; END IF;
+END $$;
+DROP TABLE cost_outer_fact,cost_outer_dim;
