@@ -662,7 +662,7 @@ add_batch_probe_join(PlannerInfo *root, VexecPlanState *ps, VexecAlt *alt,
 	Path	   *path;
 
 	vexec_cost_hashjoin(root, &rowpath->jpath.path, probe, inner,
-						1, 1, true, vexec_is_vector_path(inner), &cost);
+						1, 1, true, vexec_is_vector_path(inner), extra, &cost);
 	if (heap_filter)
 		credit_heap_join_filter(probe, &cost);
 	path = hashjoin_path(joinrel, jointype, extra->inner_unique, extra->restrictlist,
@@ -909,7 +909,7 @@ vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 			nkernel++;
 	}
 	vexec_cost_hashjoin(root, &rowpath->jpath.path, outer, inner, list_length(clauses),
-						nkernel, vexec_is_vector_path(outer), vexec_is_vector_path(inner), &cost);
+						nkernel, vexec_is_vector_path(outer), vexec_is_vector_path(inner), extra, &cost);
 	heap_filter = ps->mode == VEXEC_MODE_AUTO && orig_jointype == JOIN_INNER &&
 		extra->inner_unique && list_length(extra->restrictlist) == 1 && nkernel == 1 &&
 		cost_heap_join_filter(root, outer, inner, clauses, rowpath->jpath.path.rows);
@@ -974,7 +974,7 @@ vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 				vexec_cost_hashjoin(root, &prowpath->jpath.path, pouter, pinner,
 									list_length(clauses), nkernel,
 									vexec_is_vector_path(pouter), vexec_is_vector_path(pinner),
-									&pcost);
+								extra, &pcost);
 				ppath = hashjoin_path(joinrel, jointype, extra->inner_unique, extra->restrictlist,
 									  pouter, pinner, clauses, prowpath->jpath.path.rows, &pcost);
 				ppath->parallel_safe = true;

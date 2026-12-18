@@ -42,6 +42,7 @@
 
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/paths.h"
 #include "utils/rel.h"
 #include "utils/spccache.h"
 
@@ -218,6 +219,35 @@ vexec_cost_rowout(Path *path)
 }
 
 /*
+ * final_cost_hashjoin() charges cpu_tuple_cost for tuples passing the hash
+ * clauses.  Its estimate can be smaller than the join relation's row
+ * estimate, especially when the latter describes a multiway join.  Use
+ * the same estimate as core (approx_tuple_count), including its early-stop
+ * cases, to bound the credit for emitting output tuples.
+ */
+static double
+hash_join_tuple_count(PlannerInfo *root, HashPath *path,
+					  const JoinPathExtraData *extra)
+{
+	Path	   *outer = path->jpath.outerjoinpath;
+	Path	   *inner = path->jpath.innerjoinpath;
+	SpecialJoinInfo sjinfo;
+	Selectivity selectivity = 1.0;
+
+	if (path->jpath.jointype == JOIN_SEMI || path->jpath.jointype == JOIN_ANTI ||
+		extra->inner_unique)
+	{
+		double		matched = rint(outer->rows * extra->semifactors.outer_match_frac);
+
+		return path->jpath.jointype == JOIN_ANTI ? outer->rows - matched : matched;
+	}
+	init_dummy_sjinfo(&sjinfo, outer->parent->relids, inner->parent->relids);
+	foreach_ptr(Node, clause, path->path_hashclauses)
+		selectivity *= clause_selectivity(root, clause, 0, JOIN_INNER, &sjinfo);
+	return clamp_row_est(selectivity * outer->rows * inner->rows);
+}
+
+/*
  * A hash join's vector alternative.  rowpath is PostgreSQL's HashPath for
  * the same inputs (initial_cost_hashjoin, final_cost_hashjoin): a
  * cpu_operator_cost a hash clause and a cpu_tuple_cost an inner row to
@@ -230,7 +260,7 @@ vexec_cost_rowout(Path *path)
 void
 vexec_cost_hashjoin(PlannerInfo *root, Path *rowpath, Path *outer, Path *inner,
 					int nclauses, int nclauses_kernel, bool outer_vector, bool inner_vector,
-					VexecCost *cost)
+					const JoinPathExtraData *extra, VexecCost *cost)
 {
 	double		save_op = (1.0 - vexec_cpu_operator_factor) * cpu_operator_cost * nclauses_kernel;
 	double		save_tuple = (1.0 - vexec_cpu_tuple_factor) * cpu_tuple_cost;
@@ -238,15 +268,16 @@ vexec_cost_hashjoin(PlannerInfo *root, Path *rowpath, Path *outer, Path *inner,
 	double		conv_inner = vexec_convert_cost * path_width_cols(inner) * inner->rows;
 	Cost		save_startup;
 	Cost		save_run;
+	double		hash_rows;
 
-	(void) root;
 	memset(cost, 0, sizeof(VexecCost));
 	cost->row_startup = rowpath->startup_cost;
 	cost->row_total = rowpath->total_cost;
 	cost->rows = rowpath->rows;
 
 	save_startup = (save_op + save_tuple) * inner->rows;
-	save_run = save_op * outer->rows + save_tuple * rowpath->rows;
+	hash_rows = hash_join_tuple_count(root, castNode(HashPath, rowpath), extra);
+	save_run = save_op * outer->rows + save_tuple * Min(rowpath->rows, hash_rows);
 	/* A vector scan with a lazy qual/target returns slots, not batches.
 	 * Its row output is already charged in the child; add the parent's
 	 * packing cost instead of subtracting a boundary that still happens. */

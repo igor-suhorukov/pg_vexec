@@ -101,3 +101,68 @@ BEGIN
   IF p::text NOT LIKE '%VecInsert%' THEN RAISE EXCEPTION 'skipped eligible insert: %',p; END IF;
 END $$;
 DROP TABLE short_insert;
+-- Multiway join cardinality can exceed the tuple count costed by a specific
+-- hash join. A vector path must not subtract CPU costs that core never charged.
+BEGIN;
+SET LOCAL vexec.mode=off;
+SET LOCAL work_mem='128MB';
+SET LOCAL max_parallel_workers_per_gather=3;
+CREATE UNLOGGED TABLE cost_stock AS
+  SELECT w AS s_w_id, i AS s_i_id, repeat('x',300) extra
+  FROM generate_series(1,10) w, generate_series(1,10000) i;
+ALTER TABLE cost_stock ADD PRIMARY KEY(s_w_id,s_i_id);
+CREATE UNLOGGED TABLE cost_customer AS
+  SELECT w c_w_id,d c_d_id,c c_id,chr(65+c%26)::char(2) c_state,repeat('x',600) extra
+  FROM generate_series(1,10) w, generate_series(1,10) d, generate_series(1,300) c;
+ALTER TABLE cost_customer ADD PRIMARY KEY(c_w_id,c_d_id,c_id);
+CREATE UNLOGGED TABLE cost_orders AS
+  SELECT c_w_id o_w_id,c_d_id o_d_id,c_id o_id,c_id o_c_id,date '2020-01-01' o_entry_d
+  FROM cost_customer;
+ALTER TABLE cost_orders ADD PRIMARY KEY(o_w_id,o_d_id,o_id);
+CREATE UNIQUE INDEX ON cost_orders(o_w_id,o_d_id,o_c_id,o_id);
+CREATE UNLOGGED TABLE cost_lines AS
+  SELECT o_w_id ol_w_id,o_d_id ol_d_id,o_id ol_o_id,i ol_number,
+    1+mod(o_id*31+i*13+o_w_id*17+o_d_id*19,10000) ol_i_id,10::numeric(6,2) ol_amount
+  FROM cost_orders,generate_series(1,10) i;
+ALTER TABLE cost_lines ADD PRIMARY KEY(ol_w_id,ol_d_id,ol_o_id,ol_number);
+CREATE UNLOGGED TABLE cost_supplier AS
+  SELECT i su_suppkey,65+i%26 su_nationkey FROM generate_series(0,9999) i;
+ALTER TABLE cost_supplier ADD PRIMARY KEY(su_suppkey);
+CREATE UNLOGGED TABLE cost_nation AS
+  SELECT i n_nationkey,chr(i) n_name,i%5 n_regionkey FROM generate_series(65,90) i;
+ALTER TABLE cost_nation ADD PRIMARY KEY(n_nationkey);
+CREATE UNLOGGED TABLE cost_region AS
+  SELECT i r_regionkey,i::text r_name FROM generate_series(0,4) i;
+ALTER TABLE cost_region ADD PRIMARY KEY(r_regionkey);
+ANALYZE cost_stock;
+ANALYZE cost_customer;
+ANALYZE cost_orders;
+ANALYZE cost_lines;
+ANALYZE cost_supplier;
+ANALYZE cost_nation;
+ANALYZE cost_region;
+DO $$
+DECLARE q text := $q$
+  SELECT n_name,sum(ol_amount) revenue
+  FROM cost_customer,cost_orders,cost_lines,cost_stock,cost_supplier,cost_nation,cost_region
+  WHERE c_id=o_c_id AND c_w_id=o_w_id AND c_d_id=o_d_id
+    AND ol_o_id=o_id AND ol_w_id=o_w_id AND ol_d_id=o_d_id
+    AND ol_w_id=s_w_id AND ol_i_id=s_i_id AND mod(s_w_id*s_i_id,10000)=su_suppkey
+    AND ascii(substring(c_state from 1 for 1))=su_nationkey
+    AND su_nationkey=n_nationkey AND n_regionkey=r_regionkey AND r_name='2'
+    AND o_entry_d>=date '2007-01-02'
+  GROUP BY n_name ORDER BY revenue DESC$q$;
+  p jsonb; native jsonb; actual jsonb;
+BEGIN
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO p;
+  IF jsonb_path_exists(p,'$.**."Total Cost" ? (@ < 0)') THEN
+    RAISE EXCEPTION 'negative multiway join cost';
+  END IF;
+  SET LOCAL vexec.mode=off;
+  EXECUTE 'SELECT jsonb_agg(x ORDER BY n_name) FROM (' || q || ') x' INTO native;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'SELECT jsonb_agg(x ORDER BY n_name) FROM (' || q || ') x' INTO actual;
+  IF actual IS DISTINCT FROM native THEN RAISE EXCEPTION 'wrong multiway join answer'; END IF;
+END $$;
+ROLLBACK;

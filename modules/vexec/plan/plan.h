@@ -202,7 +202,8 @@ extern void vexec_cost_scan_device(PlannerInfo *root, RelOptInfo *rel, double by
 extern void vexec_cost_hashjoin(PlannerInfo *root, Path *rowpath,
 								Path *outer, Path *inner, int nclauses,
 								int nclauses_kernel, bool outer_vector,
-								bool inner_vector, VexecCost *cost);
+								bool inner_vector, const JoinPathExtraData *extra,
+								VexecCost *cost);
 extern void vexec_cost_plan_hashjoin(Plan *join, Plan *outer, Plan *inner, int nclauses,
 									 int nclauses_kernel, VexecCost *cost);
 extern bool vexec_join_device(JoinType jointype, List *hashclauses, double outer_rows,
