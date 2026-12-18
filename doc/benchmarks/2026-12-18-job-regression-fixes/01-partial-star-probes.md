@@ -6,7 +6,7 @@ December 18, 2026. Baseline pg_vexec revision `0fae6328d89f3de53b19f299d406049f9
 
 The baseline's indexed-probe test could withhold the credit for a selective private parallel hash build, even when the only selective dimension was the build itself. The resulting plan could use a native parallel Seq Scan over the whole fact table. In the original 3.4 scalar reproduction the credited plan emitted about 19,492 rows per participant from the fact scan, while the uncredited plan emitted 2,000,405.
 
-Several candidate rules were screened on all 113 JOB queries and 52 SSB query/worker combinations.
+Several candidate rules were screened on all 113 JOB queries and 54 SSB query/worker combinations.
 
 | Candidate | Changed JOB plan structures | Parallel SSB reproductions restored | Serial SSB plan structures changed |
 | --- | ---: | ---: | ---: |

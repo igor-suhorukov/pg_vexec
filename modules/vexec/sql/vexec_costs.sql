@@ -314,4 +314,34 @@ BEGIN
     RAISE EXCEPTION 'wrong filtered star join answer';
   END IF;
 END $$;
+-- A shared equality key still qualifies for the dense-probe guard.
+-- During GEQO, retain a graded partial credit for moderate restrictions.
+SET LOCAL vexec.mode=off;
+CREATE UNLOGGED TABLE cost_star_key2 AS SELECT id FROM cost_star_key;
+ALTER TABLE cost_star_key2 ADD PRIMARY KEY(id);
+ANALYZE cost_star_key2;
+DO $$
+DECLARE q text := 'SELECT sum(f.amount) FROM cost_star_fact f,cost_star_key k,cost_star_key2 k2,cost_star_date d
+ WHERE f.k=k.id AND f.k=k2.id AND f.d=d.id AND k.category=0 AND f.e<23';
+  p jsonb; credited float8; ordinary float8; native bigint; actual bigint;
+BEGIN
+  SET LOCAL geqo=on;
+  SET LOCAL geqo_threshold=4;
+  SET LOCAL enable_nestloop=off;
+  EXECUTE q INTO native;
+  SET LOCAL vexec.mode=auto;
+  SET LOCAL vexec.enable_join_filter=on;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  credited := (p#>>'{0,Plan,Total Cost}')::float8;
+  EXECUTE q INTO actual;
+  IF actual IS DISTINCT FROM native THEN
+    RAISE EXCEPTION 'wrong graded filter join answer';
+  END IF;
+  SET LOCAL vexec.enable_join_filter=off;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  ordinary := (p#>>'{0,Plan,Total Cost}')::float8;
+  IF credited>=ordinary THEN
+    RAISE EXCEPTION 'lost graded partial filter credit: %, %',credited,ordinary;
+  END IF;
+END $$;
 ROLLBACK;
