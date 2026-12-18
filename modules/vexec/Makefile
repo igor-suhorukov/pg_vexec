@@ -26,6 +26,7 @@ OBJS = \
 	egress/ingest.o \
 	egress/params.o \
 	egress/receiver.o \
+	egress/remote.o \
 	egress/routine.o \
 	egress/run.o \
 	egress/ctas.o \

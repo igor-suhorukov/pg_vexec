@@ -50,6 +50,9 @@ extern int64 vexec_egress_send_batch(DestReceiver *dest, VexecNode *node,
 									 VexecBatch *batch, const int *colmap);
 extern VEXEC_API int64 vexec_egress_vector_batches(DestReceiver *dest);
 
+/* remote.c */
+extern DestReceiver *vexec_remote_receiver(QueryDesc *query);
+
 /* run.c */
 extern void vexec_egress_run_install(void);
 extern void vexec_ctas_install(void);

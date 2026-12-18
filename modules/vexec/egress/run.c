@@ -23,8 +23,8 @@
  * only (VecAgg, a node with a lazy qual or target); a portal fetched a
  * count of rows at a time, or backward.  Hooks loaded after vexec's wrap
  * this one and run as usual; for the batches, those loaded before it are
- * passed over.  With vexec.mode off no receiver is the egress's, so the
- * hook adds one comparison to a statement.
+ * passed over. Large text results from Gather can use a specialized
+ * destination while standard_ExecutorRun still drives the statement.
  *
  *-------------------------------------------------------------------------
  */
@@ -167,14 +167,23 @@ static void
 vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
 	QueryDesc  *saved = running_query;
+	DestReceiver *dest = queryDesc->dest;
 
 	running_query = queryDesc;
 	PG_TRY();
 	{
+		/* Only replace the receiver immediately above standard_ExecutorRun.
+		 * An earlier hook may require the original receiver's private state. */
+		if (!prev_executor_run && !saved && dest && count == 0 && ScanDirectionIsForward(direction) &&
+			(vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE) &&
+			(dest->mydest == DestRemote || dest->mydest == DestRemoteExecute))
+			queryDesc->dest = vexec_remote_receiver(queryDesc);
 		run_query(queryDesc, direction, count);
 	}
 	PG_FINALLY();
 	{
+		if (!prev_executor_run)
+			queryDesc->dest = dest;
 		running_query = saved;
 	}
 	PG_END_TRY();
