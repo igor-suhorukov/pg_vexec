@@ -47,6 +47,12 @@ def check(statement, direct):
 
 check("SELECT i,v,x FROM remote_values;", True)
 check("SELECT ts,i,v,x FROM remote_values;", True)
+# Repeat instants on either side of a daylight-saving transition, then
+# exercise a different output style and a timestamp that changes every row.
+check("SET DateStyle='Postgres, DMY'; SELECT i,ts,x FROM remote_values;", True)
+check("SET timezone='Asia/Kathmandu'; SELECT i,ts,x FROM remote_values;", True)
+check("SELECT i,timestamptz '2025-01-01 UTC' + i*interval '1 microsecond',x FROM remote_values;", True)
+check("SELECT i,ts,ts,x FROM remote_values;", False)
 check("SELECT i,v,x,ts FROM remote_values WHERE i >= $1 \\bind 1\n\\g", True)
 check("SELECT " + ",".join(["x"] * 96) + " FROM remote_values;", True)
 check("SELECT i,x::text FROM remote_values;", False)

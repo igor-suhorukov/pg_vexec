@@ -13,11 +13,14 @@
 #include "libpq/protocol.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "pgtime.h"
 #include "tcop/pquery.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/datetime.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/timestamp.h"
 
 #include "gp_core_api.h"
 #include "motion/motion.h"
@@ -33,6 +36,12 @@ typedef struct IntegerReceiver
 	StringInfoData row;
 	int			timecol;
 	FmgrInfo	time_out;
+	TimestampTz last_time;
+	pg_tz	   *zone;
+	int			style;
+	int			order;
+	int			length;
+	char		formatted[MAXDATELEN + 1];
 } IntegerReceiver;
 
 static void
@@ -77,6 +86,31 @@ write_integers(StringInfo row, TupleTableSlot *slot, int start, int end)
 	}
 }
 
+/* Nearby readings often share an instant. Cache only the most recent
+ * conversion, including the settings used by timestamptz_out. The cached
+ * bytes are in server encoding and live only for this executor run. */
+static void
+write_time(IntegerReceiver *r, Datum value)
+{
+	TimestampTz time = DatumGetTimestampTz(value);
+
+	if (!r->length || r->last_time != time || r->zone != session_timezone ||
+		r->style != DateStyle || r->order != DateOrder)
+	{
+		char *text = OutputFunctionCall(&r->time_out, value);
+
+		r->length = strlen(text);
+		Assert(r->length <= MAXDATELEN);
+		memcpy(r->formatted, text, r->length + 1);
+		pfree(text);
+		r->last_time = time;
+		r->zone = session_timezone;
+		r->style = DateStyle;
+		r->order = DateOrder;
+	}
+	pq_sendcountedtext(&r->row, r->formatted, r->length);
+}
+
 static bool
 integer_receive(TupleTableSlot *slot, DestReceiver *self)
 {
@@ -106,12 +140,7 @@ integer_receive(TupleTableSlot *slot, DestReceiver *self)
 		if (slot->tts_isnull[t])
 			pq_sendint32(row, -1);
 		else
-		{
-			char *text = OutputFunctionCall(&r->time_out, slot->tts_values[t]);
-
-			pq_sendcountedtext(row, text, strlen(text));
-			pfree(text);
-		}
+			write_time(r, slot->tts_values[t]);
 	}
 	write_integers(row, slot, t + 1, n);
 	pq_endmessage_reuse(row);
