@@ -13,11 +13,15 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/pathnode.h"
+#include "optimizer/planner.h"
 #include "parser/parse_relation.h"
 #include "parser/parsetree.h"
+#include "partitioning/partdesc.h"
 #include "utils/acl.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
 
 #include "gp_core_api.h"
@@ -171,11 +175,66 @@ bounded_join(Query *q, int fact, int count)
 	return true;
 }
 
+/* Estimate the actual join output with core's statistics and join selectivity.
+ * Plan only the projected input, in a separate planner state: the estimate
+ * needs no executable plan, vector alternatives, or changes to the caller's
+ * query. A shared input makes both consumers serial. With parallel fact paths,
+ * allow only selective inputs: gathering all the raw rows can cost much more
+ * than gathering the original partial aggregates. The serial materialization
+ * also costs more than repeating a scan when most fact rows survive. */
+static bool
+selective_input(Query *rows, PlannerGlobal *glob, int fact, double largest)
+{
+	MemoryContext scratch = AllocSetContextCreate(CurrentMemoryContext,
+												 "vexec shared input estimate",
+												 ALLOCSET_SMALL_SIZES);
+	MemoryContext oldcontext = MemoryContextSwitchTo(scratch);
+	PlannerGlobal *estimate = makeNode(PlannerGlobal);
+	PlannerInfo *root;
+	RelOptInfo *factrel;
+	Path *path;
+	double filtered;
+	double limit;
+	bool share;
+
+	estimate->boundParams = glob->boundParams;
+	estimate->parallelModeOK = glob->parallelModeOK;
+	estimate->maxParallelHazard = glob->maxParallelHazard;
+	estimate->default_pgs_mask = glob->default_pgs_mask;
+	root = subquery_planner(estimate, copyObject(rows), NULL, NULL, NULL,
+							false, 0.0, NULL);
+	path = get_cheapest_fractional_path(fetch_upper_rel(root, UPPERREL_FINAL, NULL), 0.0);
+	factrel = root->simple_rel_array[fact];
+	if (factrel && factrel->tuples > 0)
+		largest = Min(largest, factrel->tuples);
+	/* A computed join key may have no distinct-value statistics. Estimate
+	 * selectivity from the base restrictions as well, assuming the unique
+	 * dimension joins themselves do not discard additional fact rows. */
+	filtered = largest;
+	for (int i = 1; i <= list_length(rows->rtable); i++)
+	{
+		RelOptInfo *rel = root->simple_rel_array[i];
+
+		if (rel && rel->tuples > 0)
+			filtered *= Min(rel->rows / rel->tuples, 1.0);
+	}
+	/* Measured break-even: 5% versus 10% with parallel input paths,
+	 * and about 50-60% for serial scans. Small inputs within a batch
+	 * need no such fractional bound. */
+	limit = factrel && factrel->partial_pathlist ? largest / 16.0 : largest / 2.0;
+	share = Max(path->rows, filtered) <= Max(limit, (double) vexec_batch_rows);
+	if (estimate->partition_directory)
+		DestroyPartitionDirectory(estimate->partition_directory);
+	MemoryContextSwitchTo(oldcontext);
+	MemoryContextDelete(scratch);
+	return share;
+}
+
 /* The shared tuple consists of two fixed-width values. Keep its estimated
  * materialization comfortably smaller than a scan of the fact heap and
  * within work_mem even without crediting the dimension filters. */
 static bool
-worth_sharing(Query *q, Query *sub, int count)
+worth_sharing(Query *q, Query *sub, Query *rows, int count, PlannerGlobal *glob)
 {
 	double largest = 0;
 	double fact_bytes = 0;
@@ -211,7 +270,8 @@ worth_sharing(Query *q, Query *sub, int count)
 	}
 	bytes = largest * (MAXALIGN(SizeofMinimalTupleHeader) + 2 * sizeof(Datum) + 2 * sizeof(void *));
 	return largest >= Max(vexec_min_rows, 8192) && bytes <= work_mem * 1024.0 &&
-		bytes * 3 <= fact_bytes && bounded_join(q, fact, count);
+		bytes * 3 <= fact_bytes && bounded_join(q, fact, count) &&
+		selective_input(rows, glob, fact, largest);
 }
 
 static Node *
@@ -247,7 +307,7 @@ rebind_input(Node *n, SharedInput *input)
 }
 
 void
-vexec_share_aggregate_input(Query *q)
+vexec_share_aggregate_input(Query *q, PlannerGlobal *glob)
 {
 	int count = list_length(q->rtable) - 1;
 	RangeTblEntry *group, *root_ref, *scalar_ref;
@@ -292,12 +352,14 @@ vexec_share_aggregate_input(Query *q)
 		sub->havingQual || sub->sortClause || list_length(sub->targetList) != 1 ||
 		!plain_input(sub, count) || !equal(q->jointree, sub->jointree) ||
 		inspect_expression((Node *) linitial_node(TargetEntry, sub->targetList)->expr, &scalar) ||
-		!scalar.sum || !equal(sum, scalar.sum) || !worth_sharing(q, sub, count))
+		!scalar.sum || !equal(sum, scalar.sum))
 		return;
 
 	rows = shape_rows(q);
 	shape_column(rows, (Expr *) input.key);
 	shape_column(rows, (Expr *) input.value);
+	if (!worth_sharing(q, sub, rows, count, glob))
+		return;
 	for (int i = 1; i <= count; i++)
 	{
 		RTEPermissionInfo *a = getRTEPermissionInfo(rows->rteperminfos, rt_fetch(i, rows->rtable));

@@ -47,7 +47,7 @@ extern void vexec_route_window_udfs(Query *, PlannerGlobal *);
 extern void vexec_adjacent_ranks(Query *q);
 extern void vexec_share_dimensions(Query *q);
 extern void vexec_share_fact_measures(Query *q);
-extern void vexec_share_aggregate_input(Query *q);
+extern void vexec_share_aggregate_input(Query *q, PlannerGlobal *glob);
 extern void vexec_count_membership(Query *q);
 extern void vexec_cascade_rollups(Query *q);
 extern void vexec_filter_shared_cte(Query *q);

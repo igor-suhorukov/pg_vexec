@@ -222,7 +222,7 @@ SET LOCAL ROLE shared_input_reader;
 DO $$
 DECLARE src text := 'shared_fact f,shared_supplier s,shared_region r
   WHERE mod(f.a*f.b,100)=s.id AND s.rid=r.id AND r.id=1';
-  q text; p jsonb; part text; n int;
+  q text; p jsonb; part text; n int; workers int;
 BEGIN
   FOREACH part IN ARRAY ARRAY[src,replace(src,'r.id=1','r.id=999')] LOOP
     q := 'SELECT f.item,sum(f.qty) AS total FROM '||part||' GROUP BY f.item
@@ -246,6 +246,26 @@ BEGIN
     END IF;
     DROP TABLE shared_ref,shared_got;
   END LOOP;
+  -- Sharing all joined rows would materialize the entire fact input and
+  -- discard the parallel partial aggregates. Keep the two original paths.
+  part := replace(src,' AND r.id=1','');
+  q := 'SELECT f.item,sum(f.qty) AS total FROM '||part||' GROUP BY f.item
+      HAVING sum(f.qty)>(SELECT sum(f.qty)*.005 FROM '||part||')';
+  SET LOCAL vexec.mode=off;
+  EXECUTE 'CREATE TEMP TABLE shared_ref AS '||q;
+  FOREACH workers IN ARRAY ARRAY[0,3] LOOP
+    PERFORM set_config('max_parallel_workers_per_gather',workers::text,true);
+    SET LOCAL vexec.mode=auto;
+    EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+    IF p::text LIKE '%vexec_shared_input%' THEN RAISE EXCEPTION 'dense input was shared'; END IF;
+    EXECUTE 'CREATE TEMP TABLE shared_got AS '||q;
+    IF EXISTS (TABLE shared_got EXCEPT ALL TABLE shared_ref)
+      OR EXISTS (TABLE shared_ref EXCEPT ALL TABLE shared_got) THEN
+      RAISE EXCEPTION 'dense aggregate input changed the answer';
+    END IF;
+    DROP TABLE shared_got;
+  END LOOP;
+  DROP TABLE shared_ref;
   q := 'SELECT f.item,sum(f.qty) AS total FROM '||src||' GROUP BY f.item
       HAVING sum(f.qty)>(SELECT sum(f.qty)*.005 FROM '||replace(src,'r.id=1','r.id=2')||')';
   EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
