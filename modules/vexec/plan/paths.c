@@ -1309,6 +1309,40 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 	if (alt == NULL && !add)
 		return;
 
+	/* A highly selective heap driver can distribute index probes among
+	 * workers even when the heap is too small for a partial SeqScan.
+	 * A serial VecScan may win on its own filter cost, yet gather all
+	 * surviving keys in one batch and lose that parallel join work.
+	 * Keep the streaming index driver when only a few keys are expected,
+	 * but enough to give each participant a key to probe.
+	 * Limit this choice to smaller joins: changing base scan costs during
+	 * genetic join search can change the order of all the other joins. */
+	if (ps->mode == VEXEC_MODE_AUTO && rel->partial_pathlist &&
+		rel->reloptkind == RELOPT_BASEREL &&
+		rel->rows <= 32 && rel->rows <= rel->tuples / 1024 &&
+		(rel->has_eclass_joins || rel->joininfo) &&
+		(!enable_geqo || bms_num_members(root->all_baserels) < geqo_threshold) &&
+		rte->relkind == RELKIND_RELATION &&
+		get_rel_relam(rte->relid) == HEAP_TABLE_AM_OID &&
+		compute_parallel_worker(rel, rel->pages, -1, max_parallel_workers_per_gather) == 0)
+	{
+		foreach(lc, rel->partial_pathlist)
+		{
+			Path *partial = lfirst(lc);
+
+			if (IsA(partial, IndexPath) && partial->parallel_aware &&
+				rel->rows >= partial->parallel_workers + (parallel_leader_participation ? 1 : 0))
+			{
+				const GpCoreApi *core = vexec_gp_core();
+
+				if (core && !core->is_single_node())
+					break;
+				vexec_alt_refuse(ps, alt, "a selective join driver with a streaming partial index path");
+				return;
+			}
+		}
+	}
+
 	if (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_MATVIEW)
 		refusal = rte->relkind == RELKIND_FOREIGN_TABLE ? "a foreign table" : "not a table";
 	else if (rte->tablesample != NULL)

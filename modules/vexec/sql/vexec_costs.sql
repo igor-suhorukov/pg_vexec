@@ -190,3 +190,43 @@ BEGIN
   IF n<>1000 THEN RAISE EXCEPTION 'wrong preserved join answer'; END IF;
 END $$;
 DROP TABLE cost_outer_fact,cost_outer_dim;
+-- Keep a small heap's partial index path available as a streaming join
+-- driver when the heap is too small for a partial sequential scan.
+BEGIN;
+SET LOCAL vexec.mode=off;
+CREATE UNLOGGED TABLE cost_driver_key AS
+  SELECT i AS id, CASE WHEN i%26000=0 THEN 'yes' ELSE 'no' END AS label
+  FROM generate_series(1,130000) i;
+ALTER TABLE cost_driver_key ADD PRIMARY KEY(id);
+CREATE INDEX ON cost_driver_key(id) INCLUDE(label);
+ALTER TABLE cost_driver_key ALTER COLUMN label SET STATISTICS 10000;
+CREATE UNLOGGED TABLE cost_driver_fact AS
+  SELECT i AS id, CASE WHEN i%5=0 THEN 26000 ELSE i%130000+1 END AS k
+  FROM generate_series(1,500000) i;
+CREATE INDEX ON cost_driver_fact(k);
+ANALYZE cost_driver_key, cost_driver_fact;
+DO $$
+DECLARE q text := 'SELECT min(f.id) FROM cost_driver_key d JOIN cost_driver_fact f ON f.k=d.id WHERE d.label=''yes''';
+  p jsonb; native int; actual int;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather=3;
+  SET LOCAL min_parallel_table_scan_size='64MB';
+  SET LOCAL min_parallel_index_scan_size='0';
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO p;
+  IF NOT jsonb_path_exists(p,'$.Vexec.Alternatives[*] ? (@.Target == "d" && @.Reason == "a selective join driver with a streaming partial index path")') THEN
+    RAISE EXCEPTION 'lost the streaming partial index alternative: %',p;
+  END IF;
+  EXECUTE q INTO actual;
+  SET LOCAL vexec.mode=off;
+  EXECUTE q INTO native;
+  IF actual IS DISTINCT FROM native OR actual<>5 THEN
+    RAISE EXCEPTION 'wrong streaming join answer';
+  END IF;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||replace(q,'''yes''','''absent''') INTO p;
+  IF jsonb_path_exists(p,'$.Vexec.Alternatives[*] ? (@.Target == "d" && @.Reason == "a selective join driver with a streaming partial index path")') THEN
+    RAISE EXCEPTION 'discarded a single-key scan: %',p;
+  END IF;
+END $$;
+ROLLBACK;
