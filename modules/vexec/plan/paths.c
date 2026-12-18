@@ -526,6 +526,8 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			vexec_split_fact_join(parse);
 			vexec_rewrite_correlated(parse);
 			vexec_rewrite_scalar_aggregates(parse);
+			if (glob->parallelModeOK)
+				vexec_batch_membership(parse);
 			vexec_rewrite_membership(parse);
 			vexec_transfer_predicates(parse);
 			vexec_hoist_invariants(parse);

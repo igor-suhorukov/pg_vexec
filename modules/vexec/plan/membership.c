@@ -1,27 +1,40 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* A self join on (a.k = b.k AND a.x <> b.x) used only for key membership. */
+/* Plan filters that observe only membership of a key. */
 #include "postgres.h"
 
+#include "access/genam.h"
+#include "access/stratnum.h"
+#include "access/table.h"
 #include "access/transam.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace_d.h"
+#include "catalog/pg_operator_d.h"
 #include "catalog/pg_proc_d.h"
+#include "catalog/pg_statistic.h"
 #include "catalog/pg_type_d.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "parser/analyze.h"
+#include "parser/parse_relation.h"
 #include "parser/parser.h"
 #include "parser/parsetree.h"
-#include "parser/parse_relation.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/acl.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/rel.h"
+#include "utils/syscache.h"
+#include "utils/timestamp.h"
 
+#include "gp_core_api.h"
+#include "motion/motion.h"
 #include "plan/plan.h"
+#include "plan/shape.h"
 
 static bool
 plain_select(Query *q)
@@ -61,6 +74,220 @@ base_table(RangeTblEntry *rte)
 {
 	return rte->rtekind == RTE_RELATION && rte->relkind == RELKIND_RELATION &&
 		!rte->tablesample && !rte->securityQuals && !(rte->inh && has_subclass(rte->relid));
+}
+
+/*
+ * A small dimension lookup can drive many overlapping, parameterized bitmap
+ * heap scans. An ARRAY InitPlan lets the btree combine those TIDs before the
+ * heap visit. Keep both the dimension query and the original equality.
+ */
+static bool
+lookup_index(Oid relid, AttrNumber first, Oid equality, Oid coll,
+			 AttrNumber second, Oid range_op)
+{
+	Relation rel = table_open(relid, NoLock);
+	List *indexes = RelationGetIndexList(rel);
+	ListCell *lc;
+	bool found = false;
+
+	foreach(lc, indexes)
+	{
+		Relation idx = try_index_open(lfirst_oid(lc), AccessShareLock);
+		Form_pg_index def;
+
+		if (!idx)
+			continue;
+		def = idx->rd_index;
+		if (idx->rd_rel->relam == BTREE_AM_OID && def->indisvalid && !def->indcheckxmin &&
+			def->indkey.values[0] == first && idx->rd_indcollation[0] == coll &&
+			get_op_opfamily_strategy(equality, idx->rd_opfamily[0]) == BTEqualStrategyNumber &&
+			RelationGetIndexPredicate(idx) == NIL)
+		{
+			if (second == InvalidAttrNumber)
+				found = def->indisunique && def->indimmediate && def->indnkeyatts == 1;
+			else
+				found = def->indnkeyatts >= 2 && def->indkey.values[1] == second &&
+					get_op_opfamily_strategy(range_op, idx->rd_opfamily[1]) == BTLessStrategyNumber;
+		}
+		index_close(idx, AccessShareLock);
+		if (found)
+			break;
+	}
+	list_free(indexes);
+	table_close(rel, NoLock);
+	return found;
+}
+
+/* In the local indexed time-series sweep, separate probes won for 1-8
+ * keys and short windows (~360 rows/key). At 16-64 keys and 8640 rows/key
+ * the combined bitmap won. Require a selective set and thousands of hits
+ * per key, with a margin for histogram resolution.
+ *
+ * Count whole histogram bins in the window. Statistics only decide whether
+ * the batched probe is worthwhile. Small scans and sparse keys stay native. */
+static bool
+many_probes(Oid relid, AttrNumber key, AttrNumber time, int keys,
+			TimestampTz lo, TimestampTz hi)
+{
+	HeapTuple tuple;
+	AttStatsSlot hist;
+	double rows, distinct;
+	bool enough = false;
+
+	if (object_aclcheck(RelationRelationId, relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+		return false;
+	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	rows = ((Form_pg_class) GETSTRUCT(tuple))->reltuples;
+	ReleaseSysCache(tuple);
+	tuple = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(relid),
+							Int16GetDatum(key), BoolGetDatum(false));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	distinct = ((Form_pg_statistic) GETSTRUCT(tuple))->stadistinct;
+	ReleaseSysCache(tuple);
+	if (distinct < 0)
+		distinct *= -rows;
+	if (distinct < 8 * keys || rows < 4096 * distinct)
+		return false;
+	tuple = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(relid),
+							Int16GetDatum(time), BoolGetDatum(false));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	if (get_attstatsslot(&hist, tuple, STATISTIC_KIND_HISTOGRAM, InvalidOid, ATTSTATSSLOT_VALUES))
+	{
+		int bins = 0;
+
+		if (hist.valuetype == TIMESTAMPTZOID && hist.nvalues > 1)
+		{
+			for (int i = 1; i < hist.nvalues; i++)
+				if (DatumGetTimestampTz(hist.values[i - 1]) >= lo &&
+					DatumGetTimestampTz(hist.values[i]) < hi)
+					bins++;
+			enough = rows * bins >= 4096 * distinct * (hist.nvalues - 1);
+		}
+		free_attstatsslot(&hist);
+	}
+	ReleaseSysCache(tuple);
+	return enough;
+}
+
+/* An immediate unique index bounds the array even for stale statistics.
+ * Accept only the uncorrelated, literal form of dimension.name IN (...). */
+static int
+lookup_keys(Query *sub)
+{
+	RangeTblEntry *dim;
+	ScalarArrayOpExpr *filter;
+	Var *name;
+	ArrayExpr *array;
+	ListCell *lc;
+	int n;
+
+	if (!plain_select(sub) || list_length(sub->rtable) != 1 ||
+		list_length(sub->targetList) != 1 ||
+		!local_column((Node *) linitial_node(TargetEntry, sub->targetList)->expr) ||
+		!sub->jointree->quals || !IsA(sub->jointree->quals, ScalarArrayOpExpr))
+		return 0;
+	dim = linitial_node(RangeTblEntry, sub->rtable);
+	filter = (ScalarArrayOpExpr *) sub->jointree->quals;
+	if (!base_table(dim) || get_rel_persistence(dim->relid) == RELPERSISTENCE_TEMP ||
+		!filter->useOr || filter->opno != TextEqualOperator ||
+		!local_column(linitial(filter->args)) || !IsA(lsecond(filter->args), ArrayExpr))
+		return 0;
+	name = linitial_node(Var, filter->args);
+	array = lsecond_node(ArrayExpr, filter->args);
+	n = list_length(array->elements);
+	if (n < 16 || n > 64 || array->multidims || array->element_typeid != TEXTOID)
+		return 0;
+	foreach(lc, array->elements)
+		if (!IsA(lfirst(lc), Const) || lfirst_node(Const, lc)->constisnull)
+			return 0;
+	if (!lookup_index(dim->relid, name->varattno, filter->opno, filter->inputcollid,
+					  InvalidAttrNumber, InvalidOid))
+		return 0;
+	return n;
+}
+
+void
+vexec_batch_membership(Query *q)
+{
+	RangeTblEntry *fact;
+	List *quals;
+	ListCell *lc;
+	SubLink *link = NULL;
+	OpExpr *test;
+	Var *key;
+	OpExpr *lower = NULL, *upper = NULL;
+	Var *time;
+	ScalarArrayOpExpr *any;
+	const GpCoreApi *core;
+	int keys;
+
+	if (!q->hasSubLinks || !q->groupClause || !q->hasAggs || !shape_plain(q) ||
+		!vexec_enable_scan || !enable_bitmapscan || max_parallel_workers_per_gather < 2 ||
+		max_parallel_workers < 2 || q->cteList || q->limitCount || q->limitOffset ||
+		list_length(q->jointree->fromlist) != 1 ||
+		!IsA(linitial(q->jointree->fromlist), RangeTblRef))
+		return;
+	quals = make_ands_implicit((Expr *) q->jointree->quals);
+	if (list_length(quals) != 3)
+		return;
+	foreach(lc, quals)
+	{
+		Node *node = lfirst(lc);
+
+		if (IsA(node, SubLink))
+			link = (SubLink *) node;
+		else if (IsA(node, OpExpr))
+		{
+			OpExpr *op = (OpExpr *) node;
+
+			if (list_length(op->args) != 2 || !local_column(linitial(op->args)) ||
+				!IsA(lsecond(op->args), Const) || lsecond_node(Const, op->args)->constisnull)
+				return;
+			switch (get_opcode(op->opno))
+			{
+				case F_TIMESTAMPTZ_GE: lower = op; break;
+				case F_TIMESTAMPTZ_LT: upper = op; break;
+				default: return;
+			}
+		}
+	}
+	if (!link || !upper || !lower || !equal(linitial(lower->args), linitial(upper->args)) ||
+		link->subLinkType != ANY_SUBLINK || !IsA(link->testexpr, OpExpr))
+		return;
+	test = (OpExpr *) link->testexpr;
+	if (test->opno != Int4EqualOperator || !local_column(linitial(test->args)) ||
+		!IsA(lsecond(test->args), Param) || lsecond_node(Param, test->args)->paramkind != PARAM_SUBLINK)
+		return;
+	key = linitial_node(Var, test->args);
+	time = linitial_node(Var, lower->args);
+	fact = rt_fetch(key->varno, q->rtable);
+	core = vexec_gp_core();
+	if ((core && !core->is_single_node()) || time->varno != key->varno || !base_table(fact) ||
+		get_rel_persistence(fact->relid) == RELPERSISTENCE_TEMP ||
+		contain_volatile_functions((Node *) q))
+		return;
+	keys = lookup_keys(castNode(Query, link->subselect));
+	if (!keys || !many_probes(fact->relid, key->varattno, time->varattno, keys,
+							  DatumGetTimestampTz(lsecond_node(Const, lower->args)->constvalue),
+							  DatumGetTimestampTz(lsecond_node(Const, upper->args)->constvalue)) ||
+		!lookup_index(fact->relid, key->varattno, test->opno, InvalidOid, time->varattno, upper->opno))
+		return;
+
+	/* ANY and IN have the same duplicate, NULL and empty-set semantics. */
+	link = copyObject(link);
+	link->subLinkType = ARRAY_SUBLINK;
+	link->testexpr = NULL;
+	link->operName = NIL;
+	any = makeNode(ScalarArrayOpExpr);
+	any->opno = test->opno;
+	any->useOr = true;
+	any->args = list_make2(key, link);
+	any->location = test->location;
+	q->jointree->quals = (Node *) make_ands_explicit(list_make3(any, lower, upper));
 }
 
 /* Certify one use: IN (SELECT key FROM cte), optionally joined to a
