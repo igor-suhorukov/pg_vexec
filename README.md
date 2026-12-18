@@ -135,6 +135,7 @@ These local measurements compare the same workloads with pg_vexec disabled
 | TPC-DS, SF1 with ORCA, all 99 queries | 43.11 s | 31.68 s | **1.36×** |
 | TPC-H, SF1 with ORCA, all 22 queries | 8.09 s | 3.86 s | **2.09×** |
 | CH-benCHmark, 10 warehouses, all 22 analytical queries | 6.081 s | 5.431 s | **1.12×** |
+| Join Order Benchmark (JOB), IMDb 74.19 million rows, all 113 queries | 94.210 s | 90.503 s | **1.04×** |
 | PostgreSQL 19, 243 regression tests | 9.21 s | 8.46 s | **1.09×** |
 | PostGIS 3.7.0, 137 core tests and 2 uninstall checks | 10.44 s | 9.56 s | **1.09×** |
 | MobilityDB 1.4.0, 190 regression tests | 306.76 s | 122.36 s | **2.51×** |
@@ -197,6 +198,143 @@ The OFF/AUTO sweep used pg_vexec `e3067e1` in AUTO. A follow-up on
 `62c3d87` retained all 22 plan shapes and matching answers.
 [CH-benCHmark measurements](doc/benchmarks/2026-12-18-chbenchmark-optimizations/02-shared-input.md#ch-benchmark-timings) ·
 [Regression follow-up](doc/benchmarks/2026-12-18-chbenchmark-optimizations/04-shared-input-regressions.md)
+
+Join Order Benchmark (JOB) ran all 113 original queries on the May 2013
+IMDb snapshot, with 74,190,187 rows across 21 heap tables and all 44 standard
+indexes. Both modes used PostgreSQL 19 `REL_19_STABLE`, pg_vexec `4241ecd`,
+128 MB `work_mem`, 2 GB `shared_buffers`, JIT off, and up to three local
+workers per Gather. The total sums median server execution times from
+three timed pairs per query after an answer-check warmup pair. All 113
+answers matched in both modes and against the earlier DuckDB-verified
+answer set.
+
+<details>
+<summary>Join Order Benchmark per-query timings</summary>
+
+| Query | pg_vexec off (ms) | pg_vexec auto (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| 1a | 16.237 | 9.176 | 1.77× |
+| 1b | 14.797 | 7.823 | 1.89× |
+| 1c | 15.356 | 9.404 | 1.63× |
+| 1d | 15.259 | 8.275 | 1.84× |
+| 2a | 168.029 | 167.071 | 1.01× |
+| 2b | 166.483 | 162.426 | 1.02× |
+| 2c | 157.235 | 156.763 | 1.00× |
+| 2d | 216.670 | 209.811 | 1.03× |
+| 3a | 44.115 | 50.861 | 0.87× |
+| 3b | 30.793 | 28.804 | 1.07× |
+| 3c | 95.667 | 99.590 | 0.96× |
+| 4a | 38.623 | 41.716 | 0.93× |
+| 4b | 29.432 | 14.470 | 2.03× |
+| 4c | 48.549 | 51.933 | 0.93× |
+| 5a | 36.727 | 23.445 | 1.57× |
+| 5b | 35.303 | 25.071 | 1.41× |
+| 5c | 45.740 | 23.195 | 1.97× |
+| 6a | 4.106 | 3.459 | 1.19× |
+| 6b | 84.361 | 77.331 | 1.09× |
+| 6c | 2.672 | 1.596 | 1.67× |
+| 6d | 1,796.458 | 1,761.136 | 1.02× |
+| 6e | 4.590 | 4.193 | 1.09× |
+| 6f | 1,897.639 | 2,026.651 | 0.94× |
+| 7a | 355.886 | 418.113 | 0.85× |
+| 7b | 123.567 | 120.257 | 1.03× |
+| 7c | 1,051.702 | 364.428 | 2.89× |
+| 8a | 275.719 | 314.015 | 0.88× |
+| 8b | 43.496 | 33.009 | 1.32× |
+| 8c | 1,132.076 | 994.434 | 1.14× |
+| 8d | 401.481 | 379.259 | 1.06× |
+| 9a | 70.950 | 53.184 | 1.33× |
+| 9b | 298.269 | 324.357 | 0.92× |
+| 9c | 109.420 | 99.191 | 1.10× |
+| 9d | 877.037 | 805.285 | 1.09× |
+| 10a | 100.134 | 87.692 | 1.14× |
+| 10b | 61.317 | 52.590 | 1.17× |
+| 10c | 1,869.131 | 1,979.249 | 0.94× |
+| 11a | 22.779 | 22.632 | 1.01× |
+| 11b | 14.412 | 15.522 | 0.93× |
+| 11c | 63.808 | 63.996 | 1.00× |
+| 11d | 62.606 | 61.176 | 1.02× |
+| 12a | 147.512 | 70.121 | 2.10× |
+| 12b | 20.706 | 12.227 | 1.69× |
+| 12c | 215.232 | 208.542 | 1.03× |
+| 13a | 432.256 | 436.556 | 0.99× |
+| 13b | 205.228 | 197.341 | 1.04× |
+| 13c | 194.082 | 187.386 | 1.04× |
+| 13d | 666.454 | 651.103 | 1.02× |
+| 14a | 152.802 | 148.940 | 1.03× |
+| 14b | 61.544 | 54.853 | 1.12× |
+| 14c | 267.234 | 255.403 | 1.05× |
+| 15a | 83.080 | 77.801 | 1.07× |
+| 15b | 12.856 | 14.207 | 0.90× |
+| 15c | 185.543 | 183.239 | 1.01× |
+| 15d | 198.401 | 203.560 | 0.97× |
+| 16a | 101.485 | 101.325 | 1.00× |
+| 16b | 6,029.980 | 6,077.928 | 0.99× |
+| 16c | 546.001 | 550.896 | 0.99× |
+| 16d | 455.870 | 446.828 | 1.02× |
+| 17a | 3,950.504 | 3,929.953 | 1.01× |
+| 17b | 2,920.203 | 2,878.510 | 1.01× |
+| 17c | 2,807.524 | 2,706.112 | 1.04× |
+| 17d | 2,836.176 | 2,839.510 | 1.00× |
+| 17e | 3,957.660 | 3,919.912 | 1.01× |
+| 17f | 3,735.183 | 3,728.377 | 1.00× |
+| 18a | 1,350.448 | 1,319.043 | 1.02× |
+| 18b | 63.698 | 62.489 | 1.02× |
+| 18c | 1,595.397 | 1,656.761 | 0.96× |
+| 19a | 84.586 | 70.208 | 1.20× |
+| 19b | 43.621 | 45.971 | 0.95× |
+| 19c | 674.922 | 718.127 | 0.94× |
+| 19d | 1,621.050 | 1,778.384 | 0.91× |
+| 20a | 997.290 | 1,030.400 | 0.97× |
+| 20b | 838.880 | 814.020 | 1.03× |
+| 20c | 462.785 | 445.449 | 1.04× |
+| 21a | 29.793 | 26.403 | 1.13× |
+| 21b | 24.802 | 22.858 | 1.09× |
+| 21c | 57.791 | 24.477 | 2.36× |
+| 22a | 172.389 | 177.859 | 0.97× |
+| 22b | 117.916 | 111.348 | 1.06× |
+| 22c | 587.491 | 580.025 | 1.01× |
+| 22d | 310.517 | 306.464 | 1.01× |
+| 23a | 64.615 | 113.969 | 0.57× |
+| 23b | 23.369 | 20.231 | 1.16× |
+| 23c | 88.307 | 66.060 | 1.34× |
+| 24a | 155.258 | 166.474 | 0.93× |
+| 24b | 9.165 | 9.862 | 0.93× |
+| 25a | 680.214 | 683.784 | 0.99× |
+| 25b | 104.670 | 82.370 | 1.27× |
+| 25c | 2,610.986 | 2,306.549 | 1.13× |
+| 26a | 8,006.256 | 7,974.494 | 1.00× |
+| 26b | 148.106 | 78.231 | 1.89× |
+| 26c | 25,597.612 | 25,342.767 | 1.01× |
+| 27a | 6.789 | 7.957 | 0.85× |
+| 27b | 4.223 | 3.806 | 1.11× |
+| 27c | 16.728 | 12.096 | 1.38× |
+| 28a | 473.374 | 293.646 | 1.61× |
+| 28b | 391.765 | 143.552 | 2.73× |
+| 28c | 346.213 | 165.483 | 2.09× |
+| 29a | 11.552 | 9.866 | 1.17× |
+| 29b | 11.475 | 10.622 | 1.08× |
+| 29c | 433.481 | 432.237 | 1.00× |
+| 30a | 1,815.888 | 291.144 | 6.24× |
+| 30b | 113.865 | 116.311 | 0.98× |
+| 30c | 864.132 | 899.702 | 0.96× |
+| 31a | 437.864 | 447.715 | 0.98× |
+| 31b | 123.776 | 47.068 | 2.63× |
+| 31c | 442.861 | 440.927 | 1.00× |
+| 32a | 2.982 | 2.199 | 1.36× |
+| 32b | 57.410 | 58.745 | 0.98× |
+| 33a | 14.143 | 13.540 | 1.04× |
+| 33b | 10.355 | 11.419 | 0.91× |
+| 33c | 26.631 | 27.008 | 0.99× |
+| **Total** | **94,209.588** | **90,503.339** | **1.04×** |
+
+</details>
+
+[JOB OFF/AUTO measurements](doc/benchmarks/2026-12-18-job-regression-fixes/03-off-auto-measurements.tar.gz) ·
+[Streaming index driver study](doc/benchmarks/2026-12-18-job-optimizations/01-streaming-index-driver.md) ·
+[Indexed runtime-filter cost study](doc/benchmarks/2026-12-18-job-optimizations/02-indexed-runtime-filter-credit.md) ·
+[Parallel runtime-filter fix](doc/benchmarks/2026-12-18-job-regression-fixes/01-partial-star-probes.md) ·
+[GEQO filter credit fix](doc/benchmarks/2026-12-18-job-regression-fixes/02-graded-geqo-filter-credit.md)
 
 NYC Taxi ran all four queries on the twelve original 2024 yellow-taxi
 Parquet files, containing 41,169,720 rows. Both modes used the same
