@@ -54,7 +54,8 @@ typedef enum ArithOp
 	AO_MOD,
 	AO_NEG,
 	AO_ABS,
-	AO_CAST						/* to the result's type */
+	AO_CAST,					/* to the result's type */
+	AO_ROUND
 } ArithOp;
 
 typedef enum ArithKind
@@ -684,6 +685,19 @@ float_to_float(VexecKernelCall *kc)
 	}
 }
 
+/* Both SQL names of PostgreSQL's dround() return rint(arg). */
+static void
+float8_round(VexecKernelCall *kc)
+{
+	const VexecVec *v = kc->args[0];
+	const float8 *values = v->values;
+	float8	   *out = kc->result->values;
+	int			mask = v->encoding == VEXEC_CONST ? 0 : -1;
+
+	for (int i = 0; i < kc->nrows; i++)
+		out[i] = rint(values[i & mask]);
+}
+
 static bool
 arith_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 {
@@ -750,7 +764,7 @@ arith_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 				int a = args[0]->shape.width == 4 ? 0 : 1;
 				int b = kc->nargs > 1 ? (args[1]->shape.width == 4 ? 0 : 1) : a;
 
-				v->fn = float8_arith_fns[a][b];
+				v->fn = info->op == AO_ROUND ? float8_round : float8_arith_fns[a][b];
 			}
 			break;
 		case AK_INT_TO_FLOAT:
@@ -827,6 +841,7 @@ static const struct
 	A(F_INT4_INT2, AO_CAST, AK_INT, 4), A(F_INT8_INT2, AO_CAST, AK_INT, 8),
 	A(F_INT8_INT4, AO_CAST, AK_INT, 8),
 	A(F_FLOAT4UM, AO_NEG, AK_FLOAT4, 4), A(F_FLOAT8UM, AO_NEG, AK_FLOAT8, 8),
+	A(F_DROUND, AO_ROUND, AK_FLOAT8, 8), A(F_ROUND_FLOAT8, AO_ROUND, AK_FLOAT8, 8),
 	A(F_FLOAT8_FLOAT4, AO_CAST, AK_FLOAT_TO_FLOAT, 8),
 	A(F_FLOAT4_INT2, AO_CAST, AK_INT_TO_FLOAT, 4), A(F_FLOAT4_INT4, AO_CAST, AK_INT_TO_FLOAT, 4),
 	A(F_FLOAT4_INT8, AO_CAST, AK_INT_TO_FLOAT, 4),

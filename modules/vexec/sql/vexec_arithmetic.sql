@@ -173,6 +173,42 @@ BEGIN
     END LOOP;
   END LOOP;
 END $$;
+-- Both round(float8) and dround(float8) use rint. Check sparse and flat
+-- batches, ties, signed zero, nonfinite values and the finite float limits.
+CREATE TEMP TABLE round_input AS
+SELECT i AS id, (ARRAY['-Infinity'::float8,'Infinity'::float8,'NaN'::float8,
+  '-0'::float8,'0'::float8,-0.5::float8,0.5::float8,-1.5::float8,1.5::float8,
+  -2.5::float8,2.5::float8,'1.7976931348623157e308'::float8,
+  '4.9406564584124654e-324'::float8,NULL::float8])[1+i%14] AS x
+FROM generate_series(1,4097)i;
+DO $$
+DECLARE fmt text; q text; p jsonb; bad boolean;
+BEGIN
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    FOREACH q IN ARRAY ARRAY[
+      'SELECT id,round(x) AS v FROM round_input',
+      'SELECT id,dround(x) AS v FROM round_input WHERE id%7<>0',
+      'SELECT id,CASE WHEN id%3=0 THEN round(x) END AS v FROM round_input'
+    ] LOOP
+      SET LOCAL vexec.mode=off;
+      EXECUTE 'CREATE TEMP TABLE arith_expected AS '||q;
+      SET LOCAL vexec.mode=force;
+      EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) '||q INTO p;
+      IF NOT jsonb_path_exists(p,'$.** ? (@."Kernel Steps" > 0 && @."Fallback Steps" == 0)')
+      THEN RAISE EXCEPTION 'missing round kernel in %: %',fmt,q; END IF;
+      EXECUTE 'CREATE TEMP TABLE arith_actual AS '||q;
+      SET LOCAL vexec.mode=off;
+      SELECT EXISTS ((SELECT id,float8send(v) FROM arith_actual EXCEPT ALL
+                        SELECT id,float8send(v) FROM arith_expected)
+        UNION ALL (SELECT id,float8send(v) FROM arith_expected EXCEPT ALL
+                        SELECT id,float8send(v) FROM arith_actual)) INTO bad;
+      IF bad THEN RAISE EXCEPTION 'round mismatch in %: %',fmt,q; END IF;
+      DROP TABLE arith_actual,arith_expected;
+    END LOOP;
+  END LOOP;
+END $$;
+DROP TABLE round_input;
 -- Native division must guard the CPU trap even when operand widths differ.
 DO $$
 DECLARE q text; mode text; expected text; actual text;
