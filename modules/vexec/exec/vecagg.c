@@ -163,6 +163,7 @@
 #include "storage/buffile.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"
+#include "utils/float.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -189,6 +190,7 @@
 typedef enum VexecAggKeyKind
 {
 	KEY_BITS,					/* a by-value type equal where its bits are */
+	KEY_FLOAT8,					/* by-value float8, PostgreSQL's equality */
 	KEY_BYTES,					/* text of a deterministic collation, bytea:
 								 * equal where their bytes are */
 	KEY_FMGR					/* the type's hash and equality functions */
@@ -1014,6 +1016,10 @@ group_equal(VexecAggState *s, const char *group)
 				if (key_bits(gk[i], k->typlen) != p->value)
 					return false;
 				break;
+			case KEY_FLOAT8:
+				if (!float8_eq(DatumGetFloat8(gk[i]), DatumGetFloat8(p->value)))
+					return false;
+				break;
 			case KEY_BYTES:
 				{
 					varlena    *vl = (varlena *) DatumGetPointer(packed ? packed_ref(group, gk[i]) :
@@ -1115,6 +1121,17 @@ key_hash(VexecAggKeyCol *k, VexecAggProbe *p)
 			return (uint32) murmurhash64((uint64) p->value);
 		case KEY_BYTES:
 			return vexec_hash_bytes(p->bytes, p->len);	/* C4 */
+		case KEY_FLOAT8:
+			{
+				float8		value = DatumGetFloat8(p->value);
+
+				/* Match hashfloat8: signed zeros and all NaNs compare equal. */
+				if (value == 0.0)
+					return 0;
+				if (isnan(value))
+					value = get_float8_nan();
+				return hash_bytes((const unsigned char *) &value, sizeof(value));
+			}
 		default:
 			if (p->scaled)
 				return vexec_scaled_hash_numeric((int64) p->value, p->scale);	/* F10 */
@@ -1197,7 +1214,8 @@ batch_keys(VexecAggState *s, const int *rows, int nlist)
 	{
 		VexecAggKeyCol *k = &s->keys[i];
 		VexecVec   *v = &in->cols[k->col];
-		bool		ints = k->kind == KEY_BITS && v->encoding == VEXEC_FLAT &&
+		bool		fixed = (k->kind == KEY_BITS || k->kind == KEY_FLOAT8) &&
+			v->encoding == VEXEC_FLAT &&
 			v->shape.layout == VEXEC_FIXED && !v->shape.arrow_values &&
 			(v->shape.width == 2 || v->shape.width == 4 || v->shape.width == 8) &&
 			v->shape.stride == v->shape.width && v->shape.width == k->typlen;
@@ -1225,7 +1243,7 @@ batch_keys(VexecAggState *s, const int *rows, int nlist)
 			VexecAggProbe *p = &s->rowkeys[row * nk + i];
 			uint32		h = pg_rotate_left32(s->rowhash[row], 1);
 
-			if (ints)
+			if (fixed)
 			{
 				p->isnull = v->validity != NULL && !vexec_bit(v->validity, row);
 				if (!p->isnull)
@@ -1233,7 +1251,13 @@ batch_keys(VexecAggState *s, const int *rows, int nlist)
 					if (v->shape.width == 4)
 						p->value = (Datum) (uint32) ((const int32 *) v->values)[row];
 					else if (v->shape.width == 8)
-						p->value = (Datum) ((const int64 *) v->values)[row];
+					{
+						uint64		bits;
+
+						/* Preserve the original float's Datum, including -0 and NaNs. */
+						memcpy(&bits, (const char *) v->values + (Size) row * 8, sizeof(bits));
+						p->value = (Datum) bits;
+					}
 					else
 						p->value = (Datum) (uint16) ((const int16 *) v->values)[row];
 				}
@@ -9332,6 +9356,10 @@ key_kind(Oid eqop, Oid collation, Form_pg_attribute att)
 			if (att->attbyval)
 				return KEY_BITS;
 			break;
+		case F_FLOAT8EQ:
+			if (att->attbyval && att->attlen == sizeof(float8))
+				return KEY_FLOAT8;
+			break;
 		case F_BYTEAEQ:
 			return KEY_BYTES;
 		case F_TEXTEQ:
@@ -9364,6 +9392,8 @@ key_setup(VexecAggKeyCol *k, TupleDesc desc, int col, Oid eqop, Oid collation)
 	k->numeric = k->kind == KEY_FMGR && get_opcode(eqop) == F_NUMERIC_EQ;
 	if (!get_op_hash_functions(eqop, &lhash, &rhash))
 		elog(ERROR, "vexec: no hash function for the grouping operator %u", eqop);
+	if (k->kind == KEY_FLOAT8 && lhash != F_HASHFLOAT8)
+		k->kind = KEY_FMGR;
 	fmgr_info(lhash, &k->hash);
 	fmgr_info(get_opcode(eqop), &k->eq);
 }

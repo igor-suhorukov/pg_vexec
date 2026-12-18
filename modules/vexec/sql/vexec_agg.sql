@@ -1592,3 +1592,45 @@ BEGIN
     THEN RAISE EXCEPTION 'volatile detail filtering was moved'; END IF;
 END $$;
 ROLLBACK;
+-- Float8 grouping uses the native equality and hash of normalized zeros
+-- and NaNs, including when groups cross a parallel exchange or spill.
+BEGIN;
+CREATE TABLE float_keys AS
+SELECT g AS id, CASE WHEN g%5=0 THEN g::float8/3 ELSE
+  (ARRAY['-Infinity'::float8,'Infinity'::float8,'NaN'::float8,-'NaN'::float8,
+    '-0'::float8,'0'::float8,1.5::float8,-1.5::float8,NULL::float8])[1+g%9] END AS x,
+  nullif(g%7,0) AS k
+FROM generate_series(1,60000) g;
+ANALYZE float_keys;
+DO $$
+DECLARE fmt text; q text; workers int; p jsonb;
+BEGIN
+  SET LOCAL parallel_setup_cost=0;
+  SET LOCAL parallel_tuple_cost=0;
+  SET LOCAL min_parallel_table_scan_size=0;
+  SET LOCAL work_mem='128kB';
+  FOREACH workers IN ARRAY ARRAY[0,2] LOOP
+    PERFORM set_config('max_parallel_workers_per_gather',workers::text,true);
+    FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+      PERFORM set_config('vexec.batch_format',fmt,true);
+      FOREACH q IN ARRAY ARRAY[
+        'SELECT x,count(*) n,sum(id) s FROM float_keys GROUP BY x',
+        'SELECT k,x,count(*) n,sum(id) s FROM float_keys GROUP BY k,x',
+        'SELECT x,k,count(*) n FROM float_keys WHERE id%3<>0 GROUP BY x,k'
+      ] LOOP
+        SET LOCAL vexec.mode=off;
+        EXECUTE 'CREATE TEMP TABLE float_ref AS '||q;
+        SET LOCAL vexec.mode=force;
+        EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) '||q INTO p;
+        IF p::text NOT LIKE '%VecAgg%' THEN RAISE EXCEPTION 'missing vector group: %',q; END IF;
+        EXECUTE 'CREATE TEMP TABLE float_got AS '||q;
+        SET LOCAL vexec.mode=off;
+        IF EXISTS ((TABLE float_got EXCEPT ALL TABLE float_ref)
+          UNION ALL (TABLE float_ref EXCEPT ALL TABLE float_got))
+        THEN RAISE EXCEPTION 'float groups differ in % with % workers: %',fmt,workers,q; END IF;
+        DROP TABLE float_ref,float_got;
+      END LOOP;
+    END LOOP;
+  END LOOP;
+END $$;
+ROLLBACK;
