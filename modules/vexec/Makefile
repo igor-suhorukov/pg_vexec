@@ -156,6 +156,7 @@ REGRESS += vexec_distinct_budget
 REGRESS += vexec_group_casts
 REGRESS += vexec_filter_casts
 REGRESS += vexec_batch_membership
+REGRESS += vexec_lateral_probe
 REGRESS += vexec_text_metadata
 REGRESS += vexec_array_memory
 REGRESS += vexec_modulo_prefilter

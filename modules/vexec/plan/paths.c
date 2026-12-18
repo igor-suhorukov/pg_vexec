@@ -1726,11 +1726,150 @@ cost_hashed_exists(PlannerInfo *root, RelOptInfo *rel)
 	}
 }
 
+/* Only an immediate, unconditional integer key proves that a given lookup
+ * cannot be repeated by another participant in the outer scan. */
+static bool
+unique_probe_key(RelOptInfo *outer, AttrNumber attno)
+{
+	ListCell *lc;
+
+	foreach(lc, outer->indexlist)
+	{
+		IndexOptInfo *index = lfirst_node(IndexOptInfo, lc);
+
+		if (index->unique && index->immediate && index->nkeycolumns == 1 &&
+			index->indexkeys[0] == attno && index->indpred == NIL &&
+			index->relam == BTREE_AM_OID && index->opfamily[0] == INTEGER_BTREE_FAM_OID)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Core normally excludes a LIMIT subquery from parallel joins: different
+ * participants could observe different subsets. A lateral top-one probe
+ * over an outer unique key is special. Exactly one worker visits each outer
+ * row, supplies its own nestloop Param and finishes that entire index probe.
+ * No worker has to reproduce another worker's LIMIT or read a leader Param.
+ * Keep the proof local to a two-input join and the actual ordered index path.
+ */
+static void
+parallel_lateral_probe(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte)
+{
+	Query *sub = rte->subquery;
+	SubqueryScanPath *scan;
+	LimitPath *limit;
+	IndexPath *probe;
+	IndexOptInfo *index;
+	IndexClause *clause;
+	OpExpr *op;
+	Param *param;
+	PlannerParamItem *item;
+	Var *key;
+	RelOptInfo *outer;
+	RangeTblEntry *table;
+	RangeTblEntry *driver;
+	ListCell *lc;
+	const GpCoreApi *core;
+	int workers;
+
+	if (!vexec_enable_scan || !root->glob->parallelModeOK ||
+		root->glob->maxParallelHazard != PROPARALLEL_SAFE ||
+		max_parallel_workers_per_gather < 2 || max_parallel_workers < 2 ||
+		root->parent_root || root->parse->commandType != CMD_SELECT ||
+		root->parse->hasRowSecurity || root->parse->limitCount ||
+		bms_num_members(root->all_baserels) != 2 || rte->security_barrier ||
+		rel->reloptkind != RELOPT_BASEREL || rel->baserestrictinfo ||
+		list_length(rel->pathlist) != 1 || !IsA(linitial(rel->pathlist), SubqueryScanPath) ||
+		list_length(rel->subplan_params) != 1 || !rel->subroot || rel->subroot->init_plans ||
+		rel->subroot->parse->hasRowSecurity || rte->securityQuals ||
+		!limit_one(sub->limitCount) || sub->limitOffset || sub->limitOption != LIMIT_OPTION_COUNT ||
+		!sub->sortClause || sub->hasRowSecurity || sub->hasSubLinks ||
+		sub->hasTargetSRFs || sub->cteList || sub->rowMarks || list_length(sub->rtable) != 1)
+		return;
+	core = vexec_gp_core();
+	if (core && !core->is_single_node())
+		return;
+
+	/* Exclude temporary tables, foreign scans, expressions, and any extra
+	 * restrictions. A plain heap index scan has no other worker-local state. */
+	table = linitial_node(RangeTblEntry, sub->rtable);
+	if (table->rtekind != RTE_RELATION || table->relkind != RELKIND_RELATION ||
+		table->tablesample || table->securityQuals ||
+		get_rel_persistence(table->relid) == RELPERSISTENCE_TEMP)
+		return;
+	foreach(lc, sub->targetList)
+	{
+		Expr *expr = lfirst_node(TargetEntry, lc)->expr;
+
+		if (!IsA(expr, Var) || ((Var *) expr)->varlevelsup || ((Var *) expr)->varattno <= 0)
+			return;
+	}
+	scan = linitial_node(SubqueryScanPath, rel->pathlist);
+	if (!IsA(scan->subpath, LimitPath))
+		return;
+	limit = (LimitPath *) scan->subpath;
+	if (!IsA(limit->subpath, IndexPath) || limit->subpath->pathtype != T_IndexScan)
+		return;
+	probe = (IndexPath *) limit->subpath;
+	index = probe->indexinfo;
+	if (index->relam != BTREE_AM_OID || index->indpred || index->indexprs ||
+		index->opfamily[0] != INTEGER_BTREE_FAM_OID || !probe->path.pathkeys ||
+		get_rel_relam(table->relid) != HEAP_TABLE_AM_OID ||
+		list_length(probe->path.parent->baserestrictinfo) != 1 ||
+		list_length(probe->indexclauses) != 1)
+		return;
+	clause = linitial_node(IndexClause, probe->indexclauses);
+	if (clause->lossy || clause->indexcol != 0 || !IsA(clause->rinfo->clause, OpExpr))
+		return;
+	op = (OpExpr *) clause->rinfo->clause;
+	if (op->opno != Int4EqualOperator || !IsA(linitial(op->args), Var) ||
+		!IsA(lsecond(op->args), Param))
+		return;
+	param = lsecond_node(Param, op->args);
+	item = linitial_node(PlannerParamItem, rel->subplan_params);
+	if (param->paramkind != PARAM_EXEC || param->paramid != item->paramId || !IsA(item->item, Var))
+		return;
+	key = (Var *) item->item;
+	if (key->varlevelsup || key->varattno <= 0 || key->vartype != INT4OID ||
+		!bms_is_member(key->varno, rel->lateral_relids) ||
+		bms_membership(rel->lateral_relids) != BMS_SINGLETON)
+		return;
+	outer = root->simple_rel_array[key->varno];
+	driver = planner_rt_fetch(key->varno, root);
+	if (!outer || !outer->consider_parallel || outer->reloptkind != RELOPT_BASEREL ||
+		driver->rtekind != RTE_RELATION || driver->relkind != RELKIND_RELATION ||
+		driver->inh || driver->tablesample || driver->securityQuals ||
+		get_rel_relam(driver->relid) != HEAP_TABLE_AM_OID ||
+		outer->lateral_relids || outer->rows < 2048 || outer->rel_parallel_workers == 0 ||
+		!unique_probe_key(outer, key->varattno))
+		return;
+
+	/* The outer heap alone may be well below min_parallel_table_scan_size.
+	 * Size the additional path by probes, then let core cost the join and
+	 * Gather against its serial plan. Respect explicit table worker counts. */
+	if (outer->partial_pathlist == NIL)
+	{
+		workers = Min(max_parallel_workers_per_gather, max_parallel_workers);
+		workers = Min(workers, (int) Min(outer->rows / 512, 8));
+		if (outer->rel_parallel_workers > 0)
+			workers = Min(workers, outer->rel_parallel_workers);
+		add_partial_path(outer, create_seqscan_path(root, outer, NULL, workers));
+	}
+	rel->consider_parallel = true;
+	scan->path.parallel_safe = true;
+	limit->path.parallel_safe = true;
+	probe->path.parallel_safe = true;
+}
+
 static void
 vexec_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
 {
 	VexecPlanState *ps = vexec_plan_state(root);
 
+	if (ps && (ps->mode == VEXEC_MODE_AUTO || ps->mode == VEXEC_MODE_FORCE) &&
+		rte->rtekind == RTE_SUBQUERY && rte->lateral)
+		parallel_lateral_probe(root, rel, rte);
 	if (ps != NULL && rte->rtekind == RTE_FUNCTION)
 	{
 		vexec_consider_ingest(root, rel, rte, ps);
