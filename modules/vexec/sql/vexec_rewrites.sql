@@ -198,3 +198,77 @@ BEGIN
   IF p::text NOT LIKE '%SubPlan%' THEN RAISE EXCEPTION 'inlined CTE was rewritten'; END IF;
 END $$;
 ROLLBACK;
+-- An identical selective join supplies a grouped SUM and an independent
+-- total in HAVING. Share the join but retain both aggregates and their ACLs.
+BEGIN;
+SET LOCAL vexec.mode=off;
+SET LOCAL work_mem='128MB';
+CREATE UNLOGGED TABLE shared_fact AS
+  SELECT i%50 item,i%100 a,1+(i/100)%10 b,
+    CASE WHEN i%17=0 OR i%50=0 THEN NULL ELSE i%31-5 END qty,
+    repeat('x',512) pad FROM generate_series(1,20000) i;
+CREATE UNLOGGED TABLE shared_supplier AS SELECT i id,i%10 rid FROM generate_series(0,99) i;
+ALTER TABLE shared_supplier ADD PRIMARY KEY(id);
+CREATE UNLOGGED TABLE shared_region AS SELECT i id FROM generate_series(0,9) i;
+ALTER TABLE shared_region ADD PRIMARY KEY(id);
+ANALYZE shared_fact;
+ANALYZE shared_supplier;
+ANALYZE shared_region;
+CREATE ROLE shared_input_reader;
+GRANT SELECT(item,a,b,qty) ON shared_fact TO shared_input_reader;
+GRANT SELECT(id,rid) ON shared_supplier TO shared_input_reader;
+GRANT SELECT(id) ON shared_region TO shared_input_reader;
+SET LOCAL ROLE shared_input_reader;
+DO $$
+DECLARE src text := 'shared_fact f,shared_supplier s,shared_region r
+  WHERE mod(f.a*f.b,100)=s.id AND s.rid=r.id AND r.id=1';
+  q text; p jsonb; part text; n int;
+BEGIN
+  FOREACH part IN ARRAY ARRAY[src,replace(src,'r.id=1','r.id=999')] LOOP
+    q := 'SELECT f.item,sum(f.qty) AS total FROM '||part||' GROUP BY f.item
+      HAVING sum(f.qty)>(SELECT sum(f.qty)*.005 FROM '||part||') ORDER BY total DESC';
+    SET LOCAL vexec.mode=off;
+    EXECUTE 'CREATE TEMP TABLE shared_ref AS '||q;
+    SET LOCAL vexec.mode=auto;
+    EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+    IF NOT jsonb_path_exists(p,'$.**."CTE Name" ? (@ == "vexec_shared_input")') OR
+       jsonb_array_length(jsonb_path_query_array(p,'strict $.**."Relation Name" ? (@ == "shared_fact")','{}',true))<>1 THEN
+      RAISE EXCEPTION 'identical input was not shared: %',p;
+    END IF;
+    EXECUTE 'CREATE TEMP TABLE shared_got AS '||q;
+    IF EXISTS (TABLE shared_got EXCEPT ALL TABLE shared_ref) OR
+       EXISTS (TABLE shared_ref EXCEPT ALL TABLE shared_got) THEN
+      RAISE EXCEPTION 'shared aggregate input changed the answer';
+    END IF;
+    SELECT count(*) INTO n FROM shared_ref;
+    IF (part=src AND n=0) OR (part<>src AND n<>0) THEN
+      RAISE EXCEPTION 'invalid test fixture';
+    END IF;
+    DROP TABLE shared_ref,shared_got;
+  END LOOP;
+  q := 'SELECT f.item,sum(f.qty) AS total FROM '||src||' GROUP BY f.item
+      HAVING sum(f.qty)>(SELECT sum(f.qty)*.005 FROM '||replace(src,'r.id=1','r.id=2')||')';
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF p::text LIKE '%vexec_shared_input%' THEN RAISE EXCEPTION 'different inputs were shared'; END IF;
+  part := src||' AND random()>=0';
+  q := 'SELECT f.item,sum(f.qty) AS total FROM '||part||' GROUP BY f.item
+      HAVING sum(f.qty)>(SELECT sum(f.qty)*.005 FROM '||part||')';
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF p::text LIKE '%vexec_shared_input%' THEN RAISE EXCEPTION 'volatile input was shared'; END IF;
+END $$;
+RESET ROLE;
+ALTER TABLE shared_fact ENABLE ROW LEVEL SECURITY;
+CREATE POLICY shared_policy ON shared_fact TO shared_input_reader USING (a>=0);
+SET LOCAL ROLE shared_input_reader;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT f.item,sum(f.qty) FROM shared_fact f,shared_supplier s,shared_region r
+    WHERE mod(f.a*f.b,100)=s.id AND s.rid=r.id AND r.id=1 GROUP BY f.item
+    HAVING sum(f.qty)>(SELECT sum(f.qty)*.005 FROM shared_fact f,shared_supplier s,shared_region r
+      WHERE mod(f.a*f.b,100)=s.id AND s.rid=r.id AND r.id=1)' INTO p;
+  IF p::text LIKE '%vexec_shared_input%' THEN RAISE EXCEPTION 'row-security input was shared'; END IF;
+END $$;
+RESET ROLE;
+ROLLBACK;

@@ -81,8 +81,8 @@ base_table(RangeTblEntry *rte)
  * heap scans. An ARRAY InitPlan lets the btree combine those TIDs before the
  * heap visit. Keep both the dimension query and the original equality.
  */
-static bool
-lookup_index(Oid relid, AttrNumber first, Oid equality, Oid coll,
+bool
+vexec_lookup_index(Oid relid, AttrNumber first, Oid equality, Oid coll,
 			 AttrNumber second, Oid range_op)
 {
 	Relation rel = table_open(relid, NoLock);
@@ -204,7 +204,7 @@ lookup_keys(Query *sub)
 	foreach(lc, array->elements)
 		if (!IsA(lfirst(lc), Const) || lfirst_node(Const, lc)->constisnull)
 			return 0;
-	if (!lookup_index(dim->relid, name->varattno, filter->opno, filter->inputcollid,
+	if (!vexec_lookup_index(dim->relid, name->varattno, filter->opno, filter->inputcollid,
 					  InvalidAttrNumber, InvalidOid))
 		return 0;
 	return n;
@@ -274,7 +274,7 @@ vexec_batch_membership(Query *q)
 	if (!keys || !many_probes(fact->relid, key->varattno, time->varattno, keys,
 							  DatumGetTimestampTz(lsecond_node(Const, lower->args)->constvalue),
 							  DatumGetTimestampTz(lsecond_node(Const, upper->args)->constvalue)) ||
-		!lookup_index(fact->relid, key->varattno, test->opno, InvalidOid, time->varattno, upper->opno))
+		!vexec_lookup_index(fact->relid, key->varattno, test->opno, InvalidOid, time->varattno, upper->opno))
 		return;
 
 	/* ANY and IN have the same duplicate, NULL and empty-set semantics. */

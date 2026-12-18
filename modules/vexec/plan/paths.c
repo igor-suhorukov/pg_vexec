@@ -518,6 +518,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 				vexec_route_window_udfs(parse, glob);
 			vexec_share_dimensions(parse);
 			vexec_share_fact_measures(parse);
+			vexec_share_aggregate_input(parse);
 			vexec_count_membership(parse);
 			vexec_cascade_rollups(parse);
 			vexec_filter_shared_cte(parse);

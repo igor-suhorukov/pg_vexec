@@ -47,6 +47,7 @@ extern void vexec_route_window_udfs(Query *, PlannerGlobal *);
 extern void vexec_adjacent_ranks(Query *q);
 extern void vexec_share_dimensions(Query *q);
 extern void vexec_share_fact_measures(Query *q);
+extern void vexec_share_aggregate_input(Query *q);
 extern void vexec_count_membership(Query *q);
 extern void vexec_cascade_rollups(Query *q);
 extern void vexec_filter_shared_cte(Query *q);
@@ -58,6 +59,8 @@ extern void vexec_split_fact_join(Query *root);
 extern void vexec_rewrite_correlated(Query *root);
 extern void vexec_rewrite_scalar_aggregates(Query *root);
 extern void vexec_batch_membership(Query *q);
+extern bool vexec_lookup_index(Oid relid, AttrNumber first, Oid equality, Oid coll,
+								   AttrNumber second, Oid range_op);
 extern void vexec_rewrite_membership(Query *root);
 extern void vexec_transfer_predicates(Query *query);
 extern void vexec_hoist_invariants(Query *query);

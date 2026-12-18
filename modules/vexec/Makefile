@@ -92,6 +92,7 @@ OBJS = \
 	plan/neighbors.o \
 	plan/factmeasures.o \
 	plan/sharedims.o \
+	plan/shareinput.o \
 	plan/setcounts.o \
 	plan/rollup.o \
 	plan/buckets.o \
