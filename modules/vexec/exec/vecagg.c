@@ -221,6 +221,16 @@ typedef struct VexecAggProbe
 	int16		scale;
 } VexecAggProbe;
 
+/* A bounded cache of groups of recurring fixed-width keys. */
+#define VEXEC_COUNT_CACHE_SLOTS 4096
+
+typedef struct VexecCountCacheEntry
+{
+	uint64		keys[3];
+	uint8		nulls;
+	char	   *group;
+} VexecCountCacheEntry;
+
 /* simplehash's entry: a group, found by its hash and its keys */
 typedef struct VexecAggEntry
 {
@@ -407,6 +417,12 @@ struct VexecAggState
 	int64		dict_group_hits;
 	int64		dict_group_probes;
 	char	   *probe_group;	/* stands for the probe in the table */
+
+	/* Fixed-width count(*) groups, cached in hashcxt until table_reset(). */
+	VexecCountCacheEntry *count_cache;
+	bool		count_cache_ok;
+	bool		count_cache_disabled;
+	int64		count_cache_hits;
 
 	/* the columns a group keeps from its first row */
 	int			nextra;
@@ -1907,6 +1923,8 @@ table_reset(VexecAggState *s)
 	MemoryContextReset(s->hashcxt);
 	s->dict_groups = NULL;
 	s->dict_group_id = 0;
+	s->count_cache = NULL;
+	s->count_cache_disabled = false;
 	s->table = NULL;
 	s->plaingroup = NULL;
 	s->made = NULL;
@@ -4206,6 +4224,112 @@ agg_sum_expr_targets(VexecNode *node, const uint64 *active, const uint64 *redo)
 	return s->sum_expr_taken;
 }
 
+/*
+ * Cached groups of two or three native 64-bit keys, one or more float8.
+ * Raw bits and NULL flags identify a cached group. A miss uses the usual
+ * SQL key hash and equality, so different representations of equal floats
+ * (such as signed zeros or NaNs) can cache the same group's pointer.
+ * The first batch uses the regular path to establish the cardinality.
+ */
+static pg_noinline bool
+count_key_cache(VexecAggState *s, int nlist)
+{
+	const char *values[3] = {NULL, NULL, NULL};
+	const uint64 *valid[3] = {NULL, NULL, NULL};
+	int64		hits = 0;
+	int64		done = 0;
+	Size		stateoff = s->stateoff + s->trans[0].stateoff;
+
+	if (s->count_cache_disabled || s->sorted || s->frozen || s->bypass ||
+		s->spilling || s->reading || !s->ngroups || nlist < 128)
+		return false;
+	if (s->count_cache == NULL && s->ngroups > Min(nlist / 4, 1024))
+		return false;
+	for (int i = 0; i < s->nkeys; i++)
+	{
+		const VexecVec *v = &s->node.in->cols[s->keys[i].col];
+
+		if (v->encoding != VEXEC_FLAT || v->shape.layout != VEXEC_FIXED ||
+			v->shape.arrow_values || v->shape.width != 8 || v->shape.stride != 8)
+			return false;
+		values[i] = v->values;
+		valid[i] = v->validity;
+	}
+	if (s->count_cache == NULL)
+	{
+		Size		bytes = VEXEC_COUNT_CACHE_SLOTS * sizeof(VexecCountCacheEntry);
+
+		if (table_memory(s) + bytes + BLCKSZ >= s->memlimit)
+			return false;
+		s->count_cache = MemoryContextAllocZero(s->hashcxt, bytes);
+		(void) table_memory(s);
+	}
+	for (int j = 0; j < nlist; j++)
+	{
+		int			row = s->rows[j];
+		uint8		nulls = (valid[0] && !vexec_bit(valid[0], row)) |
+			((valid[1] && !vexec_bit(valid[1], row)) << 1) |
+			((valid[2] && !vexec_bit(valid[2], row)) << 2);
+		uint64		a = 0,
+					b = 0,
+					c = 0;
+		uint64		h;
+		VexecCountCacheEntry *entry;
+		char	   *g;
+
+		if (!(nulls & 1))
+			memcpy(&a, values[0] + (Size) row * 8, sizeof(a));
+		if (!(nulls & 2))
+			memcpy(&b, values[1] + (Size) row * 8, sizeof(b));
+		if (values[2] && !(nulls & 4))
+			memcpy(&c, values[2] + (Size) row * 8, sizeof(c));
+		h = a ^ ((b << 21) | (b >> 43)) ^ ((c << 42) | (c >> 22)) ^
+			((uint64) nulls << 32);
+		entry = &s->count_cache[murmurhash64(h) & (VEXEC_COUNT_CACHE_SLOTS - 1)];
+
+		/* A miss can freeze the table or begin spilling during this batch. */
+		if (likely(!s->frozen && !s->spilling && entry->group &&
+				   entry->nulls == nulls && entry->keys[0] == a &&
+				   entry->keys[1] == b && entry->keys[2] == c))
+		{
+			g = entry->group;
+			hits++;
+		}
+		else
+		{
+			batch_keys(s, &row, 1);
+			s->probe = &s->rowkeys[row * s->nkeys];
+			g = row_group(s, NULL, row, s->rowhash[row]);
+			if (g == NULL)
+			{
+				spill_row(s, s->rowhash[row], NULL, row);
+				continue;
+			}
+			if (!s->frozen && !s->spilling)
+			{
+				entry->keys[0] = a;
+				entry->keys[1] = b;
+				entry->keys[2] = c;
+				entry->nulls = nulls;
+				entry->group = g;
+			}
+		}
+		vexec_aggtrans_count_run(g + stateoff, 1);
+		done++;
+	}
+	s->count_cache_hits += hits;
+	if (hits * 2 < nlist || s->frozen || s->spilling)
+	{
+		pfree(s->count_cache);
+		s->count_cache = NULL;
+		s->count_cache_disabled = true;
+	}
+	s->rows_batched += done;
+	CHECK_FOR_INTERRUPTS();
+	ResetExprContext(s->tmpcontext);
+	return true;
+}
+
 static void
 agg_batch(VexecAggState *s)
 {
@@ -4312,6 +4436,9 @@ agg_batch(VexecAggState *s)
 		return;
 	s->keys_vectored = false;
 	s->keys_runs = false;
+	if (s->count_cache_ok && vexec_enable_vector_keys && all_batched &&
+		!any_redo && count_key_cache(s, nlist))
+		return;
 
 	/*
 	 * F32: where every row only finds its group, the batch's rows cut into
@@ -10132,6 +10259,26 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 			s->any_lazy = true;
 			s->floats_ok = false;
 		}
+	/* A recurring tuple of fixed-width keys can go straight to its count. */
+	s->count_cache_ok = s->strategy == AGG_HASHED && !s->sorted_planned &&
+		!s->hashes_from_child && !s->topk_skip && !s->nextra && !s->any_lazy &&
+		!s->array_ok && (s->nkeys == 2 || s->nkeys == 3) &&
+		s->ntrans == 1 && s->trans[0].kind == VEXEC_AGG_COUNT_STAR &&
+		s->trans[0].filter < 0;
+	if (s->count_cache_ok)
+	{
+		bool		has_float = false;
+
+		for (i = 0; i < s->nkeys; i++)
+		{
+			VexecAggKeyCol *key = &s->keys[i];
+
+			s->count_cache_ok &= key->typlen == 8 &&
+				(key->kind == KEY_BITS || key->kind == KEY_FLOAT8);
+			has_float |= key->kind == KEY_FLOAT8;
+		}
+		s->count_cache_ok &= has_float;
+	}
 	s->batched = palloc0_array(bool, Max(s->ntrans, 1));
 	stats_setup(s, inputs);
 	s->argvals = palloc0_array(Datum, FUNC_MAX_ARGS);
@@ -10722,6 +10869,8 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 				ExplainPropertyInteger("Dictionary Group Probes", NULL, s->dict_group_probes, es);
 				ExplainPropertyInteger("Dictionary Group Cache Hits", NULL, s->dict_group_hits, es);
 			}
+			if (s->count_cache_hits > 0)
+				ExplainPropertyInteger("Count Group Cache Hits", NULL, s->count_cache_hits, es);
 			/* F31 */
 			if (s->one_key_batches > 0)
 				ExplainPropertyInteger("Batches of One Key", NULL, s->one_key_batches, es);

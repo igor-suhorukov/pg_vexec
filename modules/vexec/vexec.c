@@ -676,11 +676,12 @@ define_settings(void)
 							 &vexec_enable_final_record_groups, true,
 							 PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.enable_vector_keys",
-							 "Reads a grouping's integer keys from their columns, with no probe made a row.",
+							 "Reads grouping keys from their fixed-width columns.",
 							 "A hashed grouping's batch whose keys are integers with no NULL has their hashes "
 							 "made over the columns, a row's keys compared with the row before's by their "
 							 "values, and a probe made only for a row looked up (pg_vector_executor.md §3.38, "
-							 "F30).",
+							 "F30). An unfiltered count(*) can also cache recurring tuples of two or three "
+							 "64-bit keys including float8, with a probe made only on a cache miss.",
 							 &vexec_enable_vector_keys, true,
 							 PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.enable_count_under_quals",

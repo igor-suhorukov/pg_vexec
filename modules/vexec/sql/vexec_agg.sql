@@ -1660,3 +1660,59 @@ BEGIN
   END LOOP;
 END $$;
 ROLLBACK;
+-- Recurring raw keys can have the same SQL group (signed zeros and NaNs).
+-- Let a later part of the input grow the table after the cache is in use.
+BEGIN;
+CREATE TABLE count_cache_keys AS
+SELECT g::bigint AS id, nullif(g%7,0)::bigint AS a,
+  (ARRAY['-Infinity'::float8,'Infinity'::float8,'NaN'::float8,-'NaN'::float8,
+    '-0'::float8,'0'::float8,1.5::float8,-1.5::float8,NULL::float8])[1+g%9] AS b,
+  CASE WHEN g>=100000 AND g%3=0 THEN g::float8/3
+       ELSE (ARRAY[1::float8,-1::float8,'NaN'::float8,NULL::float8])[1+g%4] END AS c
+FROM generate_series(1,200000) g;
+ANALYZE count_cache_keys;
+DO $$
+DECLARE fmt text; q text; workers int; mem text; p jsonb; used bool := false;
+BEGIN
+  SET LOCAL parallel_setup_cost=0;
+  SET LOCAL parallel_tuple_cost=0;
+  SET LOCAL min_parallel_table_scan_size=0;
+  SET LOCAL enable_sort=off;
+  SET LOCAL vexec.partial_agg_limit=500;
+  FOREACH workers IN ARRAY ARRAY[0,2] LOOP
+    PERFORM set_config('max_parallel_workers_per_gather',workers::text,true);
+    FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+      PERFORM set_config('vexec.batch_format',fmt,true);
+      FOREACH mem IN ARRAY ARRAY['512kB','64MB'] LOOP
+        PERFORM set_config('work_mem',mem,true);
+        FOREACH q IN ARRAY ARRAY[
+          'SELECT a,b,count(*) n FROM count_cache_keys GROUP BY a,b',
+          'SELECT a,b,c,count(*) n FROM count_cache_keys GROUP BY a,b,c',
+          'SELECT b,c,count(*) n FROM count_cache_keys WHERE id%3<>0 GROUP BY b,c',
+          'SELECT a,b,c,count(*) FILTER (WHERE id%2=0) n FROM count_cache_keys GROUP BY a,b,c'
+        ] LOOP
+          SET LOCAL vexec.mode=off;
+          EXECUTE 'CREATE TEMP TABLE cache_ref AS '||q;
+          SET LOCAL vexec.mode=force;
+          EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,TIMING OFF,FORMAT JSON) '||q INTO p;
+          IF p::text LIKE '%Count Group Cache Hits%' THEN used:=true; END IF;
+          IF q LIKE '%FILTER%' AND p::text LIKE '%Count Group Cache Hits%' THEN
+            RAISE EXCEPTION 'cache took a filtered count';
+          END IF;
+          EXECUTE 'CREATE TEMP TABLE cache_got AS '||q;
+          SET LOCAL vexec.mode=off;
+          IF EXISTS ((TABLE cache_ref EXCEPT ALL TABLE cache_got)
+            UNION ALL (TABLE cache_got EXCEPT ALL TABLE cache_ref))
+          THEN RAISE EXCEPTION 'cached groups differ in %, % workers, %: %',fmt,workers,mem,q; END IF;
+          DROP TABLE cache_ref,cache_got;
+        END LOOP;
+      END LOOP;
+    END LOOP;
+  END LOOP;
+  IF NOT used THEN RAISE EXCEPTION 'group cache was not exercised'; END IF;
+  SET LOCAL vexec.mode=force;
+  SET LOCAL vexec.enable_vector_keys=off;
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT a,b,count(*) FROM count_cache_keys GROUP BY a,b' INTO p;
+  IF p::text LIKE '%Count Group Cache Hits%' THEN RAISE EXCEPTION 'group cache stayed enabled'; END IF;
+END $$;
+ROLLBACK;
