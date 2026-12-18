@@ -154,6 +154,7 @@
 #include "executor/nodeAgg.h"
 #include "lib/hyperloglog.h"
 #include "miscadmin.h"
+#include "nodes/bitmapset.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
@@ -8035,7 +8036,7 @@ agg_fill_packed(VexecAggState *s)
 /*
  * D2: whether the node can pack its groups: a first stage, hashed, whose
  * every key and extra has a length and every state is one without a
- * pointer (aggtrans.c), its output its scan tuple as it is
+ * pointer (aggtrans.c), its output its scan tuple or a permutation of it.
  */
 bool
 vexec_agg_pack_ok(VexecNode *node)
@@ -8152,6 +8153,46 @@ producer_col(VexecNode *rep, VexecAggState *p, int col)
 	if (v->varno != INDEX_VAR || v->varattno < 1 || v->varattno > p->noutcols)
 		return -1;
 	return v->varattno - 1;
+}
+
+/*
+ * Packing bypasses the projection of the partial aggregate. A permutation
+ * of its scan tuple is safe: producer_col() maps the receiving stage's
+ * keys, extras and transition states back to their original positions.
+ */
+static bool
+pack_projection(VexecAggState *s)
+{
+	PlanState  *ps = &s->node.css.ss.ps;
+	Bitmapset  *seen = NULL;
+	ListCell   *lc;
+	bool		ok = true;
+
+	if (ps->ps_ProjInfo == NULL)
+		return true;
+	if (list_length(ps->plan->targetlist) != s->noutcols)
+		return false;
+	foreach(lc, ps->plan->targetlist)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		Var		   *v;
+
+		if (!IsA(tle->expr, Var))
+		{
+			ok = false;
+			break;
+		}
+		v = (Var *) tle->expr;
+		if (v->varno != INDEX_VAR || v->varattno < 1 ||
+			v->varattno > s->noutcols || bms_is_member(v->varattno, seen))
+		{
+			ok = false;
+			break;
+		}
+		seen = bms_add_member(seen, v->varattno);
+	}
+	bms_free(seen);
+	return ok;
 }
 
 /*
@@ -10172,7 +10213,7 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 	 */
 	s->pack_ok = s->strategy == AGG_HASHED && DO_AGGSPLIT_SKIPFINAL(s->split) &&
 		s->nkeys > 0 && !s->sorted_planned && s->nstats < 0 &&
-		css->ss.ps.qual == NULL && css->ss.ps.ps_ProjInfo == NULL;
+		css->ss.ps.qual == NULL && pack_projection(s);
 	for (i = 0; i < s->nkeys && s->pack_ok; i++)
 		s->pack_ok = s->keys[i].typlen != -2;
 	for (i = 0; i < s->nextra && s->pack_ok; i++)

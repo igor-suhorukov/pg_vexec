@@ -1380,6 +1380,32 @@ SELECT agg_explain($$SELECT s.id, s.big, s.t, count(*), sum(a.k) FROM ap a JOIN 
                Partition Format: packed groups
 (2 rows)
 
+-- ORDER BY can put a grouping key first even when the output column
+-- is later. A partial aggregate's column permutation remains packable.
+DO $$
+DECLARE q text; p jsonb; budget text;
+BEGIN
+  FOREACH budget IN ARRAY ARRAY['64MB','0'] LOOP
+    PERFORM set_config('vexec.repartition_shared_memory',budget,true);
+    FOREACH q IN ARRAY ARRAY[
+      'SELECT k,d,count(*) n,sum(id) s,avg(id) a FROM ap GROUP BY k,d ORDER BY d,n DESC,k',
+      'SELECT k%10 AS k,t,sum(id) s,count(*) n FROM ap GROUP BY 1,t ORDER BY t,n DESC,1'
+    ] LOOP
+      SET LOCAL vexec.mode=off;
+      EXECUTE 'CREATE TEMP TABLE projection_ref AS '||q;
+      SET LOCAL vexec.mode=force;
+      EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, TIMING OFF, FORMAT JSON) '||q INTO p;
+      IF NOT jsonb_path_exists(p,'$.** ? (@."Partition Format" == "packed groups")')
+        THEN RAISE EXCEPTION 'missing packed projection: %',q; END IF;
+      EXECUTE 'CREATE TEMP TABLE projection_got AS '||q;
+      SET LOCAL vexec.mode=off;
+      IF EXISTS ((TABLE projection_got EXCEPT ALL TABLE projection_ref)
+        UNION ALL (TABLE projection_ref EXCEPT ALL TABLE projection_got))
+        THEN RAISE EXCEPTION 'packed projection differs: %',q; END IF;
+      DROP TABLE projection_ref,projection_got;
+    END LOOP;
+  END LOOP;
+END $$;
 CREATE FUNCTION agg_packed() RETURNS SETOF text LANGUAGE sql AS $f$
 SELECT agg_check($$SELECT k, count(*), count(t), sum(id), avg((id % 1000)::int2), sum(id::int8),
        avg(id::int8), min(id), max(d), bool_and(id > 5), bool_or(id % 1000 = 0) FROM ap GROUP BY k$$)
