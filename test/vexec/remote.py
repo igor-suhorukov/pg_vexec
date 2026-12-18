@@ -58,5 +58,11 @@ check("SELECT " + ",".join(["x"] * 96) + " FROM remote_values;", True)
 check("SELECT i,x::text FROM remote_values;", False)
 check("SELECT i,x FROM remote_values WHERE i <= 3;", False)
 check("SET max_parallel_workers_per_gather=0; SELECT i,v,x FROM remote_values;", False)
+# Exercise serial range reads with a lossy BRIN recheck.
+check("""CREATE INDEX ON remote_values USING brin(i) WITH (pages_per_range=4);
+         SET max_parallel_workers_per_gather=0;
+         SET enable_seqscan=off;
+         SET vexec.enable_bitmapscan=off;
+         SELECT i,ts,v,x FROM remote_values WHERE i>=2000 AND i<19000;""", True)
 check("DECLARE c CURSOR FOR SELECT i,v,x FROM remote_values; FETCH 3 FROM c;", False)
 print("Client result checks passed")

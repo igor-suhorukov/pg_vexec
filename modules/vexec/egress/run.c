@@ -23,8 +23,8 @@
  * only (VecAgg, a node with a lazy qual or target); a portal fetched a
  * count of rows at a time, or backward.  Hooks loaded after vexec's wrap
  * this one and run as usual; for the batches, those loaded before it are
- * passed over. Large text results from Gather can use a specialized
- * destination while standard_ExecutorRun still drives the statement.
+ * passed over. Large text results from Gather and bitmap scans can use a
+ * specialized destination while standard_ExecutorRun drives the statement.
  *
  *-------------------------------------------------------------------------
  */

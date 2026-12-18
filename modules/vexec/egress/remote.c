@@ -173,7 +173,8 @@ vexec_remote_receiver(QueryDesc *query)
 	 * can use a different portal's formats. Never guess the format of a
 	 * binary column or reach into printtup's private receiver structure. */
 	if (!vexec_enable_scan || query->operation != CMD_SELECT || query->already_executed ||
-		!query->planstate || !IsA(query->planstate, GatherState) ||
+		!query->planstate || (!IsA(query->planstate, GatherState) &&
+							 !IsA(query->planstate, BitmapHeapScanState)) ||
 		query->planstate->plan->plan_rows < vexec_min_rows ||
 		!ActivePortal || ActivePortal->queryDesc != query || ActivePortal->name[0] ||
 		ActivePortal->strategy != PORTAL_ONE_SELECT || !ActivePortal->formats ||
