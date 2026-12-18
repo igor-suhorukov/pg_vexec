@@ -557,12 +557,13 @@ runtime_filter_may_take(JoinType jointype)
  * through a B-tree. In a multiway scalar aggregate, a cheap-looking
  * full scan can displace an alternative selective join driver when
  * estimates miss cross-table correlations. Keep the credit for a probe
- * with selective restrictions of its own, or where there is no other
- * selective input. The ordinary hash cost and the executor's runtime
+ * with selective restrictions of its own, or where there is no selective
+ * input. The ordinary hash cost and the executor's runtime
  * filter remain available. */
 static bool
-indexed_join_probe(PlannerInfo *root, RelOptInfo *rel, OpExpr *op)
+indexed_join_probe(PlannerInfo *root, Path *outer, OpExpr *op)
 {
+	RelOptInfo *rel = outer->parent;
 	Var *key = linitial_node(Var, op->args);
 	ListCell *lc;
 	int relid = -1;
@@ -591,6 +592,28 @@ indexed_join_probe(PlannerInfo *root, RelOptInfo *rel, OpExpr *op)
 	}
 	if (!indexed)
 		return false;
+	/*
+	 * Partial probes already require stronger join selectivity. In a
+	 * star schema with independent keys, each worker can filter its own
+	 * share of the heap cheaply even when indexes exist. A key shared by
+	 * several relations can instead favor a different indexed join order.
+	 */
+	if (outer->parallel_aware)
+	{
+		bool shared_key = false;
+
+		foreach_node(EquivalenceClass, ec, root->eq_classes)
+		{
+			if (bms_is_member(rel->relid, ec->ec_relids) &&
+				bms_num_members(ec->ec_relids) >= 3)
+			{
+				shared_key = true;
+				break;
+			}
+		}
+		if (!shared_key)
+			return false;
+	}
 	while ((relid = bms_next_member(root->all_baserels, relid)) >= 0)
 	{
 		RelOptInfo *base = root->simple_rel_array[relid];
@@ -632,7 +655,7 @@ cost_heap_join_filter(PlannerInfo *root, Path *outer, Path *inner,
 	if ((op->opfuncid != F_INT2EQ && op->opfuncid != F_INT4EQ && op->opfuncid != F_INT8EQ) ||
 		!IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Var))
 		return false;
-	if (indexed_join_probe(root, rel, op))
+	if (indexed_join_probe(root, outer, op))
 		return false;
 	core = vexec_gp_core();
 	if ((core && !core->is_single_node()) ||

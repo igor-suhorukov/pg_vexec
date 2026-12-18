@@ -277,3 +277,41 @@ BEGIN
   END LOOP;
 END $$;
 ROLLBACK;
+-- Independent dimension keys let each parallel worker filter the heap.
+BEGIN;
+SET LOCAL vexec.mode=off;
+SET LOCAL work_mem='64MB';
+SET LOCAL max_parallel_workers_per_gather=2;
+CREATE UNLOGGED TABLE cost_star_fact AS
+  SELECT i%10000+1 AS k, (i/10000)%1000+1 AS d,
+         (i/100)%97+1 AS e, i AS amount
+  FROM generate_series(1,2000000) i;
+ALTER TABLE cost_star_fact SET (parallel_workers=2);
+CREATE INDEX ON cost_star_fact(k);
+CREATE INDEX ON cost_star_fact(d);
+CREATE INDEX ON cost_star_fact(e);
+CREATE UNLOGGED TABLE cost_star_key AS
+  SELECT i AS id, i%100 AS category FROM generate_series(1,10000) i;
+ALTER TABLE cost_star_key ADD PRIMARY KEY(id);
+CREATE UNLOGGED TABLE cost_star_date AS SELECT i AS id FROM generate_series(1,1000) i;
+ALTER TABLE cost_star_date ADD PRIMARY KEY(id);
+CREATE UNLOGGED TABLE cost_star_other AS SELECT i AS id FROM generate_series(1,97) i;
+ALTER TABLE cost_star_other ADD PRIMARY KEY(id);
+ANALYZE cost_star_fact,cost_star_key,cost_star_date,cost_star_other;
+DO $$
+DECLARE q text := 'SELECT sum(f.amount) FROM cost_star_fact f, cost_star_key k,cost_star_date d,cost_star_other e
+ WHERE f.k=k.id AND f.d=d.id AND f.e=e.id AND k.category=0';
+  p jsonb; native bigint; actual bigint;
+BEGIN
+  EXECUTE q INTO native;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF NOT jsonb_path_exists(p,'$.** ? (@."Custom Plan Provider" == "VecScan" && @."Alias" == "f" && @."Parallel Aware" == true)') THEN
+    RAISE EXCEPTION 'lost the partial filtered star probe: %',p;
+  END IF;
+  EXECUTE q INTO actual;
+  IF actual IS DISTINCT FROM native THEN
+    RAISE EXCEPTION 'wrong filtered star join answer';
+  END IF;
+END $$;
+ROLLBACK;
