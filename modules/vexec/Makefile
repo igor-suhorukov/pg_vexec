@@ -100,6 +100,7 @@ OBJS = \
 	plan/correlated.o \
 	plan/agg.o \
 	plan/groupcasts.o \
+	plan/filtercasts.o \
 	plan/build.o \
 	plan/check.o \
 	plan/cost.o \
@@ -153,6 +154,7 @@ REGRESS += vexec_agg_input
 REGRESS += vexec_length_reverse
 REGRESS += vexec_distinct_budget
 REGRESS += vexec_group_casts
+REGRESS += vexec_filter_casts
 REGRESS += vexec_text_metadata
 REGRESS += vexec_array_memory
 REGRESS += vexec_modulo_prefilter

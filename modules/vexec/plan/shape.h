@@ -17,6 +17,7 @@ extern RangeTblEntry *shape_subquery(Query *q, const char *alias);
 extern RangeTblRef *shape_ref(int index);
 extern Var *shape_var(Node *n);
 extern Var *shape_key_var(Node *n);
+extern Const *shape_integer_const(Oid type, int64 n);
 extern Const *shape_integer_equality(OpExpr *op, Var *v, Node *value);
 extern bool shape_key_equality(OpExpr *op, Var *v);
 extern CommonTableExpr *shape_cte(Query *root, RangeTblEntry *r, int levels);

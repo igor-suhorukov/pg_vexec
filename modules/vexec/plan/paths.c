@@ -511,6 +511,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			partial_group_projections(parse, glob);
 			vexec_infer_temporal_index_qual(parse, glob);
 			vexec_defer_group_casts(parse);
+			vexec_fold_filter_casts(parse, glob);
 			vexec_pivot_groups(parse);
 			vexec_adjacent_ranks(parse);
 			if (vexec_enable_window && vexec_enable_agg)

@@ -198,11 +198,17 @@ shape_integer_equality(OpExpr *op, Var *v, Node *value)
 	}
 	n = c->consttype == INT2OID ? DatumGetInt16(c->constvalue) :
 		c->consttype == INT4OID ? DatumGetInt32(c->constvalue) : DatumGetInt64(c->constvalue);
-	if (v->vartype == INT8OID)
+	return shape_integer_const(v->vartype, n);
+}
+
+Const *
+shape_integer_const(Oid type, int64 n)
+{
+	if (type == INT8OID)
 		return makeConst(INT8OID, -1, InvalidOid, sizeof(int64), Int64GetDatum(n), false, FLOAT8PASSBYVAL);
-	if (v->vartype == INT4OID && n >= PG_INT32_MIN && n <= PG_INT32_MAX)
+	if (type == INT4OID && n >= PG_INT32_MIN && n <= PG_INT32_MAX)
 		return makeConst(INT4OID, -1, InvalidOid, sizeof(int32), Int32GetDatum(n), false, true);
-	if (v->vartype == INT2OID && n >= PG_INT16_MIN && n <= PG_INT16_MAX)
+	if (type == INT2OID && n >= PG_INT16_MIN && n <= PG_INT16_MAX)
 		return makeConst(INT2OID, -1, InvalidOid, sizeof(int16), Int16GetDatum(n), false, true);
 	return NULL;
 }
