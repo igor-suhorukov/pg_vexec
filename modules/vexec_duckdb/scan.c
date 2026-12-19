@@ -164,6 +164,13 @@ vd_begin(Relation rel, Snapshot snap, int nkeys, ScanKey keys, ParallelTableScan
 	s->cleanup.func = cleanup_reader;
 	s->cleanup.arg = s;
 	MemoryContextRegisterResetCallback(ctx, &s->cleanup);
+	/* Exact TID and bounded TID-range scans acquire their logical locks
+	 * when the bounds are known. Whole-table and bitmap scans retain a
+	 * conservative relation predicate lock. The underlying manifest and
+	 * deletion heap scans also retain PostgreSQL's SSI conflict checks. */
+	if (snap && IsMVCCSnapshot(snap) && IsolationIsSerializable() &&
+		!(flags & (SO_TYPE_TIDSCAN | SO_TYPE_TIDRANGESCAN)))
+		PredicateLockRelation(rel, snap);
 	s->list = vd_list(rel, snap);
 	s->scan_end = s->list.rows;
 	s->index_next = -1;
@@ -171,8 +178,6 @@ vd_begin(Relation rel, Snapshot snap, int nkeys, ScanKey keys, ParallelTableScan
 	if (flags & SO_TYPE_SAMPLESCAN)
 		s->sample_blocks = Max((s->list.end + MaxHeapTuplesPerPage - 1) /
 							   MaxHeapTuplesPerPage, (int64) vd_reserved_blocks(rel));
-	if (snap && IsMVCCSnapshot(snap) && IsolationIsSerializable())
-		PredicateLockRelation(rel, snap);
 	if (flags & SO_TYPE_SEQSCAN)
 		pgstat_count_heap_scan(rel);
 	MemoryContextSwitchTo(old);
@@ -716,6 +721,29 @@ vd_set_tidrange(TableScanDesc scan, ItemPointer min, ItemPointer max)
 	int64 end = (int64) ItemPointerGetBlockNumberNoCheck(max) * MaxHeapTuplesPerPage +
 		Min((int) ItemPointerGetOffsetNumberNoCheck(max), MaxHeapTuplesPerPage);
 
+	if (scan->rs_snapshot && IsMVCCSnapshot(scan->rs_snapshot) && IsolationIsSerializable())
+	{
+		Relation rel = scan->rs_rd;
+		int64 last = Min(end, (int64) MaxBlockNumber * MaxHeapTuplesPerPage);
+		int limit = max_predicate_locks_per_relation;
+
+		if (limit < 0)
+			limit = max_predicate_locks_per_xact / -limit - 1;
+		if (last > first)
+		{
+			BlockNumber lo = first / MaxHeapTuplesPerPage;
+			BlockNumber hi = (last - 1) / MaxHeapTuplesPerPage;
+
+			/* Lock gaps and currently unallocated blocks too: future
+			 * appends can satisfy the TID range. Use core's promotion
+			 * threshold for large or open-ended ranges. */
+			if ((int64) hi - lo + 1 > limit)
+				PredicateLockRelation(rel, scan->rs_snapshot);
+			else
+				for (BlockNumber block = lo; block <= hi; block++)
+					PredicateLockPage(rel, block, scan->rs_snapshot);
+		}
+	}
 	vd_set_scan_range(scan, first, end);
 }
 
@@ -839,9 +867,20 @@ vd_list_contains(const VDList *list, ItemPointer tid)
 	return tid_position(list, tid) >= 0;
 }
 
+static void
+predicate_lock_tid(Relation rel, Snapshot snap, ItemPointer tid)
+{
+	if (snap && IsMVCCSnapshot(snap) && IsolationIsSerializable() &&
+		vd_rowid(tid) >= 0 && ItemPointerGetBlockNumberNoCheck(tid) < MaxBlockNumber)
+		PredicateLockTID(rel, tid, snap, InvalidTransactionId);
+}
+
 bool
 vd_tid_valid(TableScanDesc scan, ItemPointer tid)
 {
+	/* Core discards nonexistent TIDs here without calling the fetch
+	 * callback. Lock these logical coordinates before checking existence. */
+	predicate_lock_tid(scan->rs_rd, scan->rs_snapshot, tid);
 	return tid_position(&((VDScan *) scan)->list, tid) >= 0;
 }
 
@@ -887,6 +926,7 @@ fetch_row(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot,
 		snap->speculativeToken = 0;
 		snap = SnapshotSelf;
 	}
+	predicate_lock_tid(rel, snap, tid);
 	scan = vd_begin(rel, snap, 0, NULL, NULL, SO_TYPE_TIDSCAN);
 	s = (VDScan *) scan;
 	if (again)
@@ -906,6 +946,8 @@ fetch_row(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot,
 		{
 			row = vd_hot_latest(&s->list, row);
 			vd_tid(&target, row);
+			if (!ItemPointerEquals(tid, &target))
+				predicate_lock_tid(rel, snap, &target);
 		}
 	}
 	pos = tid_position(&s->list, &target);

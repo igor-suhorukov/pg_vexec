@@ -904,13 +904,25 @@ vd_reserve_blocks(Relation rel, BlockNumber blocks)
 static void
 reserve_rows(Relation rel, Writer *w, int64 n)
 {
-	int64 end = w->file.first + w->file.rows + n;
+	int64 first = w->file.first + w->file.rows;
+	int64 end = first + n;
 
 	if (end > (int64) MaxBlockNumber * MaxHeapTuplesPerPage)
 		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						errmsg("too many DuckDB rows")));
 	if (w->reserve)
 		vd_reserve_blocks(rel, (end + MaxHeapTuplesPerPage - 1) / MaxHeapTuplesPerPage);
+	/* A serializable TID lookup can lock an unallocated coordinate.
+	 * Check every new TID (and its logical page) before publishing rows,
+	 * for both ordinary and vectorized appends. */
+	if (IsolationIsSerializable())
+		for (int64 row = first; row < end; row++)
+		{
+			ItemPointerData tid;
+
+			vd_tid(&tid, row);
+			CheckForSerializableConflictIn(rel, &tid, ItemPointerGetBlockNumber(&tid));
+		}
 }
 
 void

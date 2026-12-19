@@ -543,7 +543,23 @@ check_modify(Relation rel, ItemPointer tid, Snapshot crosscheck, bool wait, bool
 							errmsg("could not serialize access due to concurrent update")));
 	}
 	if (result == TM_Ok)
-		CheckForSerializableConflictIn(rel, NULL, InvalidBlockNumber);
+	{
+		CheckForSerializableConflictIn(rel, tid, ItemPointerGetBlockNumber(tid));
+		if (IsolationIsSerializable())
+		{
+			VDList list = vd_list(rel, SnapshotSelf);
+			int64 row = vd_rowid(tid);
+			int64 root = vd_hot_root(&list, row);
+
+			if (root != row)
+			{
+				ItemPointerData root_tid;
+
+				vd_tid(&root_tid, root);
+				CheckForSerializableConflictIn(rel, &root_tid, ItemPointerGetBlockNumber(&root_tid));
+			}
+		}
+	}
 	return result;
 }
 
