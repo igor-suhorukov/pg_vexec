@@ -186,7 +186,14 @@ SELECT count(*), sum(n) FROM dst;
  260013 | 33803510091
 (1 row)
 
+-- A second file starts in the middle of a logical vector. Neither a worker
+-- nor a short batch may consume rows from another participant's range.
+INSERT INTO dst(n) SELECT -i FROM generate_series(1,4099) i;
+COPY (SELECT count(*), sum(n) FROM dst) TO STDOUT;
+264112	33795107141
 SET vexec.mode = off;
+COPY (SELECT count(*), sum(n) FROM dst) TO STDOUT;
+264112	33795107141
 SET max_parallel_maintenance_workers = 0;
 CREATE INDEX ON dst(n);
 ERROR:  CREATE INDEX is not supported on a vexec_duckdb table

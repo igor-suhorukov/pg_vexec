@@ -79,7 +79,12 @@ ALTER TABLE dst SET (parallel_workers = 2);
 SELECT count(*), sum(n) FROM dst;
 SET vexec.mode = force;
 SELECT count(*), sum(n) FROM dst;
+-- A second file starts in the middle of a logical vector. Neither a worker
+-- nor a short batch may consume rows from another participant's range.
+INSERT INTO dst(n) SELECT -i FROM generate_series(1,4099) i;
+COPY (SELECT count(*), sum(n) FROM dst) TO STDOUT;
 SET vexec.mode = off;
+COPY (SELECT count(*), sum(n) FROM dst) TO STDOUT;
 SET max_parallel_maintenance_workers = 0;
 CREATE INDEX ON dst(n);
 UPDATE dst SET n = 0 WHERE n = 1;

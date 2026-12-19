@@ -75,7 +75,8 @@ have names of the form `vd_<filenumber>_<id>.duckdb`.
 * Statement errors, savepoint rollback and transaction abort discard new
   files. TRUNCATE and DROP defer deletion of old files until commit.
   A process or machine crash can leave unreferenced files.
-* Workers claim ranges of 122,880 rows using PostgreSQL parallel scans.
+* Parallel scans with fewer than 32 row groups assign workers one
+  2,048-row vector at a time. Larger scans use 122,880-row groups.
   Each DuckDB reader runs single-threaded and projects just the requested
   columns. Later filter and output columns can skip entire vectors. Fixed
   values and validity masks are borrowed from DuckDB where possible. Strings

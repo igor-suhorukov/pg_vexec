@@ -1,0 +1,46 @@
+experiment,mode,query,storage,scan,samples,median_ms,measured_ms
+base,auto,q1,heap,Seq Scan,3,118.091,118.091 119.249 116.719
+base,auto,q1,duckdb,Seq Scan,3,273.403,275.453 273.403 272.879
+base,auto,q2,duckdb,Seq Scan,3,234.671,234.671 235.053 232.337
+base,auto,q2,heap,Seq Scan,3,91.466,87.597 91.466 96.526
+base,auto,q3,heap,Seq Scan,3,159.213,158.862 166.081 159.213
+base,auto,q3,duckdb,Seq Scan,3,324.389,324.097 324.389 327.448
+base,auto,q4,duckdb,VecScan,3,157.095,157.095 157.134 155.799
+base,auto,q4,heap,Seq Scan,3,176.449,176.449 175.273 184.761
+base,auto,q5,heap,Seq Scan,3,993.142,1033.248 977.218 993.142
+base,auto,q5,duckdb,VecScan,3,984.573,984.573 1076.328 940.248
+base,auto,q6,duckdb,Seq Scan,3,1133.510,1169.846 1112.373 1133.51
+base,auto,q6,heap,Seq Scan,3,144.601,145.581 144.601 135.099
+base,auto,q7,heap,Seq Scan,3,192.647,190.451 197.235 192.647
+base,auto,q7,duckdb,VecScan,3,166.466,174.212 166.355 166.466
+base,auto,q8,duckdb,Seq Scan,3,273.700,273.7 284.16 270.807
+base,auto,q8,heap,Seq Scan,3,38.554,38.554 34.039 39.768
+base,auto,q9,heap,Seq Scan,3,30.068,29.496 31.43 30.068
+base,auto,q9,duckdb,Seq Scan,3,145.476,145.915 145.314 145.476
+base,auto,q10,duckdb,Seq Scan,3,9099.610,9161.86 9064.137 9099.61
+base,auto,q10,heap,Seq Scan,3,1712.722,1763.638 1712.722 1674.221
+base,auto,q11,heap,Seq Scan/Seq Scan,3,3058.654,3058.654 3045.707 3061.395
+base,auto,q11,duckdb,Seq Scan/Seq Scan,3,18156.320,18156.32 18019.851 18331.865
+base,auto,q12,duckdb,Seq Scan,3,305.662,304.394 305.761 305.662
+base,auto,q12,heap,Seq Scan,3,177.414,177.414 173.782 179.382
+range1,auto,q6,duckdb,Seq Scan,3,353.368,353.368 347.759 376.448
+range1,auto,q8,duckdb,Seq Scan,3,53.884,61.791 53.871 53.884
+range1,auto,q9,duckdb,Seq Scan,3,54.091,54.091 58.52 52.84
+range1,auto,q10,duckdb,Seq Scan,3,1725.031,1720.022 1725.031 1779.196
+range2,auto,q6,duckdb,Seq Scan,3,360.125,366.199 353.376 360.125
+range2,auto,q8,duckdb,Seq Scan,3,80.652,89.918 80.652 79.158
+range2,auto,q9,duckdb,Seq Scan,3,66.051,66.689 64.454 66.051
+range2,auto,q10,duckdb,Seq Scan,3,1910.996,1900.895 1910.996 1968.573
+range4,auto,q6,duckdb,Seq Scan,3,365.020,366.779 365.02 360.212
+range4,auto,q8,duckdb,Seq Scan,3,137.817,140.607 137.817 118.007
+range4,auto,q9,duckdb,Seq Scan,3,95.148,96.957 93.452 95.148
+range4,auto,q10,duckdb,Seq Scan,3,2007.629,2043.634 1995.322 2007.629
+range8,auto,q6,duckdb,Seq Scan,3,370.220,403.07 370.22 351.839
+range8,auto,q8,duckdb,Seq Scan,3,227.991,237.258 227.861 227.991
+range8,auto,q9,duckdb,Seq Scan,3,121.883,121.07 121.883 122.072
+range8,auto,q10,duckdb,Seq Scan,3,2275.365,2252.605 2275.365 2275.832
+split,auto,q6,duckdb,Seq Scan,3,362.962,358.067 362.962 371.687
+split,auto,q8,duckdb,Seq Scan,3,55.817,65.663 54.466 55.817
+split,auto,q9,duckdb,Seq Scan,3,57.990,57.99 59.828 56.843
+split,auto,q10,duckdb,Seq Scan,3,1727.851,1727.851 1739.295 1717.275
+split,auto,q11,duckdb,Seq Scan/Seq Scan,3,3645.344,3560.458 3645.344 3681.613

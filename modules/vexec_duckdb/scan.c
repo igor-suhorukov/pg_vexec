@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * Both PostgreSQL and vexec scan the same manifest. Each participant claims
- * whole row groups, then reads only its projected columns in native vectors.
+ * Both PostgreSQL and vexec scan the same manifest. Parallel participants
+ * claim disjoint, vector-aligned ranges within each file.
  */
 #include "postgres.h"
 
@@ -40,6 +40,7 @@ typedef struct VDScan
 	MemoryContext row_context;
 	MemoryContextCallback cleanup;
 	VDList		list;
+	int			range_rows;
 	int64		next_unit;
 	int64		pos;
 	int64		stop;
@@ -80,6 +81,29 @@ cleanup_reader(void *arg)
 	s->reader = NULL;
 }
 
+/*
+ * On small inputs a single row group can monopolize an entire join's outer
+ * side. Allow each vector to be claimed independently until there are enough
+ * groups for two rounds on 16 workers. Keep long contiguous reads on larger
+ * scans. Use only snapshot data so every participant gets the same mapping.
+ * Serial scans and their aggregate estimates still use whole groups.
+ */
+static int
+parallel_ranges(VDList *list)
+{
+	if (list->units >= 32)
+		return VD_GROUP;
+	list->units = 0;
+	for (int i = 0; i < list->count; i++)
+	{
+		VDFile	   *file = &list->files[i];
+
+		file->unit = list->units;
+		list->units += (file->rows + VD_VECTOR - 1) / VD_VECTOR;
+	}
+	return VD_VECTOR;
+}
+
 TableScanDesc
 vd_begin(Relation rel, Snapshot snap, int nkeys, ScanKey keys, ParallelTableScanDesc parallel, uint32 flags)
 {
@@ -101,6 +125,7 @@ vd_begin(Relation rel, Snapshot snap, int nkeys, ScanKey keys, ParallelTableScan
 	s->cleanup.arg = s;
 	MemoryContextRegisterResetCallback(ctx, &s->cleanup);
 	s->list = vd_list(rel, snap);
+	s->range_rows = parallel ? parallel_ranges(&s->list) : VD_GROUP;
 	if (snap && IsMVCCSnapshot(snap) && IsolationIsSerializable())
 		PredicateLockRelation(rel, snap);
 	if (flags & SO_TYPE_SEQSCAN)
@@ -178,8 +203,8 @@ claim(VDScan *s)
 	if (unit >= s->list.units)
 		return false;
 	f = find_file(&s->list, unit, true);
-	s->pos = f->start + (unit - f->unit) * VD_GROUP;
-	s->stop = Min(s->pos + VD_GROUP, f->start + f->rows);
+	s->pos = f->start + (unit - f->unit) * s->range_rows;
+	s->stop = Min(s->pos + s->range_rows, f->start + f->rows);
 	return true;
 }
 
@@ -737,6 +762,7 @@ estimate(Relation rel, Snapshot snap, const VexecSourceSpec *spec, VexecSourceEs
 	if (est->size >= offsetof(VexecSourceEstimate, parallel_units) + sizeof(est->parallel_units))
 	{
 		est->raw = width * l.rows;
+		parallel_ranges(&l);
 		est->parallel_units = l.units;
 	}
 }
