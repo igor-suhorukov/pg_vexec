@@ -43,6 +43,7 @@
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
+#include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
@@ -89,6 +90,23 @@ typedef struct Writer
 static Pending *pending;
 static Writer *writers;
 static List *writer_locks;
+/* Relation-wide locks enforce concurrency. Remember the specific rows
+ * explicitly locked by this transaction for their SQL system attributes. */
+typedef struct VDRowLockKey
+{
+	RelFileLocator locator;
+	ProcNumber backend;
+	int64 row;
+} VDRowLockKey;
+
+typedef struct VDRowLock
+{
+	VDRowLockKey key;
+	TransactionId xid;
+	SubTransactionId subid;
+} VDRowLock;
+
+static HTAB *row_locks;
 static char *prepared_journal;
 static bool prepared_cleanup_checked;
 static ExecutorFinish_hook_type previous_finish;
@@ -712,8 +730,9 @@ read_manifest(Relation rel, Snapshot snap, bool drop)
 		f = &list.files[list.count++];
 		f->skip = NULL;
 		f->xmin = HeapTupleHeaderGetXmin(tuple->t_data);
+		f->raw_xmin = HeapTupleHeaderGetRawXmin(tuple->t_data);
 		f->cmin = TransactionIdIsCurrentTransactionId(f->xmin) ?
-			HeapTupleHeaderGetCmin(tuple->t_data) : InvalidCommandId;
+			HeapTupleHeaderGetCmin(tuple->t_data) : HeapTupleHeaderGetRawCommandId(tuple->t_data);
 		f->first = DatumGetInt64(values[2]);
 		f->rows = DatumGetInt64(values[3]);
 		f->bytes = DatumGetInt64(values[4]);
@@ -961,6 +980,72 @@ vd_lock_rows(Relation rel, LockTupleMode mode, bool wait)
 	return LockAcquire(&tag, modes[mode], false, !wait) != LOCKACQUIRE_NOT_AVAIL;
 }
 
+static VDRowLockKey
+row_lock_key(Relation rel, ItemPointer tid)
+{
+	VDRowLockKey key = {0};
+
+	key.locator = vd_metadata_locator(rel);
+	key.backend = rel->rd_backend;
+	key.row = vd_rowid(tid);
+	return key;
+}
+
+TransactionId
+vd_row_lock_owner(Relation rel, ItemPointer tid)
+{
+	VDRowLockKey key;
+	VDRowLock *entry;
+
+	if (!row_locks)
+		return InvalidTransactionId;
+	key = row_lock_key(rel, tid);
+	entry = hash_search(row_locks, &key, HASH_FIND, NULL);
+	return entry ? entry->xid : InvalidTransactionId;
+}
+
+void
+vd_remember_row_lock(Relation rel, ItemPointer tid)
+{
+	VDRowLockKey key = row_lock_key(rel, tid);
+	VDRowLock *entry;
+	bool found;
+
+	if (!row_locks)
+	{
+		HASHCTL ctl = {0};
+
+		ctl.keysize = sizeof(VDRowLockKey);
+		ctl.entrysize = sizeof(VDRowLock);
+		ctl.hcxt = TopTransactionContext;
+		row_locks = hash_create("vexec_duckdb row locks", 32, &ctl,
+							   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	entry = hash_search(row_locks, &key, HASH_ENTER, &found);
+	if (!found)
+	{
+		entry->xid = GetCurrentTransactionId();
+		entry->subid = GetCurrentSubTransactionId();
+	}
+}
+
+void
+vd_forget_row_locks(Relation rel)
+{
+	HASH_SEQ_STATUS seq;
+	VDRowLock *entry;
+	RelFileLocator locator;
+
+	if (!row_locks)
+		return;
+	locator = vd_metadata_locator(rel);
+	hash_seq_init(&seq, row_locks);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+		if (RelFileLocatorEquals(entry->key.locator, locator) &&
+			entry->key.backend == rel->rd_backend)
+			hash_search(row_locks, &entry->key, HASH_REMOVE, NULL);
+}
+
 static Writer *
 writer_for(Relation rel, CommandId cid)
 {
@@ -1077,6 +1162,7 @@ static void
 append_slot(Writer *w, TupleTableSlot *slot)
 {
 	int			row = w->buffered;
+	TransactionId xid;
 
 	slot_getallattrs(slot);
 	for (int i = 0; i < w->natts; i++)
@@ -1106,7 +1192,8 @@ append_slot(Writer *w, TupleTableSlot *slot)
 			((int32 *) col->data)[row + 1] = w->strings[i].len;
 	}
 	vd_tid(&slot->tts_tid, w->file.first + w->file.rows++);
-	vd_slot_writer(slot, GetCurrentTransactionId(), w->cid);
+	xid = GetCurrentTransactionId();
+	vd_slot_writer(slot, xid, xid, w->cid);
 	if (++w->buffered == VD_VECTOR)
 		write_chunk(w);
 }
@@ -1459,6 +1546,7 @@ on_xact(XactEvent event, void *arg)
 		pending = NULL;
 		prepared_journal = NULL;
 		writer_locks = NIL;
+		row_locks = NULL;
 		return;
 	}
 	if (event == XACT_EVENT_PRE_COMMIT)
@@ -1496,6 +1584,7 @@ on_xact(XactEvent event, void *arg)
 	}
 	pending = NULL;
 	writer_locks = NIL;
+	row_locks = NULL;
 	if (temporary_seen)
 	{
 		Oid temp_namespace;
@@ -1532,6 +1621,21 @@ on_subxact(SubXactEvent event, SubTransactionId id, SubTransactionId parent, voi
 	{
 		Pending   **link = &pending;
 
+		if (row_locks)
+		{
+			HASH_SEQ_STATUS seq;
+			VDRowLock *entry;
+
+			hash_seq_init(&seq, row_locks);
+			while ((entry = hash_seq_search(&seq)) != NULL)
+				if (entry->subid == id)
+				{
+					if (event == SUBXACT_EVENT_ABORT_SUB)
+						hash_search(row_locks, &entry->key, HASH_REMOVE, NULL);
+					else
+						entry->subid = parent;
+				}
+		}
 		while (*link)
 		{
 			Pending    *p = *link;

@@ -40,13 +40,15 @@ vd_copy_heap_tuple(TupleTableSlot *slot)
 }
 
 void
-vd_slot_writer(TupleTableSlot *slot, TransactionId xmin, CommandId cmin)
+vd_slot_writer(TupleTableSlot *slot, TransactionId xmin, TransactionId raw_xmin,
+			   CommandId cmin)
 {
 	if (slot->tts_ops == &vd_slot_ops)
 	{
 		VDSlot *vd = (VDSlot *) slot;
 
 		vd->xmin = xmin;
+		vd->raw_xmin = raw_xmin;
 		vd->cmin = cmin;
 	}
 }
@@ -54,7 +56,7 @@ vd_slot_writer(TupleTableSlot *slot, TransactionId xmin, CommandId cmin)
 static void
 slot_clear(TupleTableSlot *slot)
 {
-	vd_slot_writer(slot, InvalidTransactionId, InvalidCommandId);
+	vd_slot_writer(slot, InvalidTransactionId, InvalidTransactionId, InvalidCommandId);
 	TTSOpsVirtual.clear(slot);
 }
 
@@ -73,19 +75,20 @@ slot_sysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 	switch (attnum)
 	{
 		case MinTransactionIdAttributeNumber:
-			return TransactionIdGetDatum(vd->xmin);
+			return TransactionIdGetDatum(vd->raw_xmin);
 		case MinCommandIdAttributeNumber:
 			return CommandIdGetDatum(vd->cmin);
 		case MaxTransactionIdAttributeNumber:
 		case MaxCommandIdAttributeNumber:
 			{
 				TransactionId xmax = InvalidTransactionId;
-				CommandId cmax = InvalidCommandId;
+				CommandId cmax = vd->cmin;
 				Relation rel = RelationIdGetRelation(slot->tts_tableOid);
 
 				if (RelationIsValid(rel))
 				{
-					vd_deleted(rel, vd_rowid(&slot->tts_tid), SnapshotSelf, NULL, &xmax, &cmax);
+					if (!vd_deleted(rel, vd_rowid(&slot->tts_tid), SnapshotSelf, NULL, &xmax, &cmax))
+						xmax = vd_row_lock_owner(rel, &slot->tts_tid);
 					RelationClose(rel);
 				}
 				return attnum == MaxTransactionIdAttributeNumber ?
@@ -470,9 +473,12 @@ row_state(Relation rel, ItemPointer tid, TM_FailureData *failure)
 	if (successor >= 0)
 		vd_tid(&failure->ctid, successor);
 	failure->xmax = xid;
-	failure->cmax = cid;
+	failure->cmax = InvalidCommandId;
 	if (TransactionIdIsCurrentTransactionId(xid))
+	{
+		failure->cmax = cid;
 		return TM_SelfModified;
+	}
 	return successor >= 0 ? TM_Updated : TM_Deleted;
 }
 
@@ -529,8 +535,12 @@ update_tuple(Relation rel, ItemPointer tid, TupleTableSlot *slot, CommandId cid,
 	*indexes = TU_None;
 	if (result == TM_Ok)
 	{
+		bool locked = TransactionIdIsValid(vd_row_lock_owner(rel, tid));
+
 		vd_insert_replacement(rel, slot, cid);
 		vd_mark_deleted(rel, old, vd_rowid(&slot->tts_tid), cid);
+		if (locked)
+			vd_remember_row_lock(rel, &slot->tts_tid);
 		*indexes = TU_All;
 		pgstat_count_heap_update(rel, false, false);
 	}
@@ -560,6 +570,7 @@ lock_tuple(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot, C
 			if (slot->tts_ops == &vd_slot_ops && slot_current_xact(slot) &&
 				((VDSlot *) slot)->cmin >= cid)
 				return TM_Invisible;
+			vd_remember_row_lock(rel, tid);
 			return TM_Ok;
 		}
 		if (result != TM_Updated || !(flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION))
@@ -576,6 +587,7 @@ truncate_nontransactional(Relation rel)
 	 * a manifest tuple. Make those tuples visible to CatalogTupleDelete. */
 	vd_bulk_end(rel, 0);
 	CommandCounterIncrement();
+	vd_forget_row_locks(rel);
 	vd_truncate(rel);
 	RelationTruncate(rel, 0);
 }

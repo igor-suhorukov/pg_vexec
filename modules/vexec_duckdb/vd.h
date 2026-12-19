@@ -18,6 +18,7 @@ typedef struct VDFile
 	int64		id;
 	int64		unit;
 	TransactionId xmin;		/* manifest tuple creator */
+	TransactionId raw_xmin;	/* SQL-visible creator, including frozen tuples */
 	CommandId cmin;
 	bool	   *skip;			/* excluded physical groups for this scan */
 } VDFile;
@@ -54,6 +55,7 @@ typedef struct VDSlot
 	AttrNumber *attrs;
 	int nattrs;
 	TransactionId xmin;
+	TransactionId raw_xmin;
 	CommandId cmin;
 } VDSlot;
 
@@ -98,7 +100,8 @@ extern bool vd_deleted(Relation rel, int64 row, Snapshot snap, int64 *successor,
 extern void vd_mark_deleted(Relation rel, int64 row, int64 successor, CommandId cid);
 extern void vd_clear_deleted(Relation rel);
 extern void vd_read_removable(Relation rel, VDList *list);
-extern void vd_slot_writer(TupleTableSlot *slot, TransactionId xmin, CommandId cmin);
+extern void vd_slot_writer(TupleTableSlot *slot, TransactionId xmin, TransactionId raw_xmin,
+						   CommandId cmin);
 extern bool vd_list_contains(const VDList *list, ItemPointer tid);
 extern void vd_temp_cleanup_hook(void);
 extern void vd_check_unlogged(void);
@@ -118,6 +121,9 @@ extern void vd_check_write_context(void);
 extern bool vd_lock_writer(Relation rel, bool wait);
 extern void vd_unlock_writer(Relation rel);
 extern bool vd_lock_rows(Relation rel, LockTupleMode mode, bool wait);
+extern TransactionId vd_row_lock_owner(Relation rel, ItemPointer tid);
+extern void vd_remember_row_lock(Relation rel, ItemPointer tid);
+extern void vd_forget_row_locks(Relation rel);
 extern void vd_insert_replacement(Relation rel, TupleTableSlot *slot, CommandId cid);
 extern void vd_insert(Relation rel, TupleTableSlot *slot, CommandId cid, uint32 options,
 					  BulkInsertStateData *bistate);

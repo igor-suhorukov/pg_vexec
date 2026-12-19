@@ -154,6 +154,25 @@ SELECT count(*) FROM temporary_clear;
 DROP TABLE temporary_clear;
 SELECT count(*) AS temporary_files FROM vexec_duckdb.files WHERE backend <> -1;
 DROP TABLE changes;
+-- Preserve insertion command IDs after commit and distinguish a row
+-- explicitly locked by this transaction from other rows in the relation.
+CREATE TABLE tuple_metadata (id int PRIMARY KEY, v int) USING vexec_duckdb;
+BEGIN;
+INSERT INTO tuple_metadata VALUES (1, 1), (2, 2);
+SELECT cmin::text AS insert_cid FROM tuple_metadata WHERE id = 1 \gset
+COMMIT;
+SELECT cmin = :'insert_cid'::cid AS preserved, cmin = cmax AS same_command FROM tuple_metadata WHERE id = 1;
+BEGIN;
+SELECT id FROM tuple_metadata WHERE id = 1 FOR UPDATE;
+SAVEPOINT locking;
+SELECT id FROM tuple_metadata WHERE id = 2 FOR SHARE;
+SELECT id, xmax = pg_current_xact_id()::xid AS locked FROM tuple_metadata WHERE id = 1;
+ROLLBACK TO locking;
+SELECT id, xmax = 0 AS unlocked FROM tuple_metadata ORDER BY id;
+ROLLBACK;
+INSERT INTO tuple_metadata VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET v = excluded.v
+RETURNING xmin = pg_current_xact_id()::xid AS xmin_correct, xmax = pg_current_xact_id()::xid AS xmax_correct;
+DROP TABLE tuple_metadata;
 \pset format aligned
 TRUNCATE dst;
 SELECT count(*) FROM dst;

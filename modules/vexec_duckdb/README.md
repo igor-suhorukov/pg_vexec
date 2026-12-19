@@ -86,7 +86,10 @@ files also include the owning backend's number in their names.
   tables. Reservations survive transaction abort so stale index entries
   cannot point to later inserts. Row locking uses relation-wide lock modes
   separately from the writer lock, and mutations acquire the strongest
-  row-lock mode until transaction end.
+  row-lock mode until transaction end. System attributes preserve the
+  inserting transaction and command IDs. Explicit row locks acquired by
+  the current transaction are reflected in xmax, including replacements
+  created by an upsert and lock release on savepoint rollback.
 * Statement errors, savepoint rollback and transaction abort discard new
   files. TRUNCATE and DROP defer deletion of old files until commit.
   A process or machine crash can leave unreferenced files.

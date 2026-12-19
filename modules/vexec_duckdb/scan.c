@@ -557,7 +557,7 @@ store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 	ExecStoreVirtualTuple(slot);
 	vd_tid(&slot->tts_tid, s->file->first + (pos - s->file->start));
 	slot->tts_tableOid = RelationGetRelid(rel);
-	vd_slot_writer(slot, s->file->xmin, s->file->cmin);
+	vd_slot_writer(slot, s->file->xmin, s->file->raw_xmin, s->file->cmin);
 	MemoryContextSwitchTo(old);
 }
 

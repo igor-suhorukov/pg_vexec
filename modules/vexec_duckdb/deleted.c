@@ -149,7 +149,7 @@ vd_deleted(Relation rel, int64 row, Snapshot snap, int64 *successor,
 			*xid = xmin;
 		if (cid)
 			*cid = TransactionIdIsCurrentTransactionId(xmin) ?
-				HeapTupleHeaderGetCmin(tuple->t_data) : InvalidCommandId;
+				HeapTupleHeaderGetCmin(tuple->t_data) : HeapTupleHeaderGetRawCommandId(tuple->t_data);
 	}
 	systable_endscan(scan);
 	table_close(cat, AccessShareLock);
