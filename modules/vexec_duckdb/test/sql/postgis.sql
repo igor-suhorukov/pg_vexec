@@ -36,6 +36,15 @@ SET vexec.batch_format = arrow;
 SELECT id, ST_AsEWKT(c), ST_AsEWKT(b), ST_AsEWKT(a) FROM shapes ORDER BY id;
 SELECT id, ST_SRID(a), ST_X(c) FROM shapes WHERE c IS NOT NULL AND NOT ST_IsEmpty(c) ORDER BY id;
 
+-- Keep the receive function's behavior across changes of SRID and layout.
+CREATE TABLE mixed_points (id int, g geometry) USING vexec_duckdb;
+INSERT INTO mixed_points VALUES
+  (1,'SRID=4326;POINT(1 2)'), (2,'SRID=4326;POINT(-3 4)'),
+  (3,'SRID=3857;POINT(5 6)'), (4,'SRID=3857;POINT EMPTY'),
+  (5,'SRID=3857;POINT(7 -8)'), (6,'POINT(9 10)'),
+  (7,'SRID=3857;POINT Z(11 12 13)'), (8,'SRID=4326;POINT(14 15)');
+SELECT id, ST_AsEWKT(g) FROM mixed_points ORDER BY id;
+DROP TABLE mixed_points;
 -- Exercise multiple vectors, varying validity masks, parallel reads and TOAST.
 SET vexec.mode = off;
 CREATE TABLE source_geo USING heap AS

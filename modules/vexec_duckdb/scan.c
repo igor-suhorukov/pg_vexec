@@ -5,6 +5,8 @@
  */
 #include "postgres.h"
 
+#include <math.h>
+
 #include "access/xact.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
@@ -33,6 +35,15 @@ typedef struct VDBatch
 	int			refs;
 } VDBatch;
 
+/* Reuse only a header returned and validated by this column's receiver.
+ * For a PostGIS v2 XY point with no box the last two doubles are the
+ * coordinates. See vexec_postgis/src/reader.c for the serialized layout. */
+typedef struct VDPoint
+{
+	char		wire[9];		/* little-endian EWKB tag, type and SRID */
+	char		header[16];		/* varlena header through point count */
+} VDPoint;
+
 typedef struct VDScan
 {
 	TableScanDescData base;
@@ -50,6 +61,7 @@ typedef struct VDScan
 	VDType	   *types;
 	FmgrInfo   *receive;
 	Oid		   *ioparams;
+	VDPoint    *points;
 	VDColumn   *cols;
 	VDFile	   *file;
 	VDReader   *reader;
@@ -234,6 +246,7 @@ projection(VDScan *s, int n, const AttrNumber *attrs)
 			{
 				s->receive = palloc0_array(FmgrInfo, n);
 				s->ioparams = palloc_array(Oid, n);
+				s->points = palloc0_array(VDPoint, n);
 			}
 			getTypeBinaryInputInfo(a->atttypid, &receive, &s->ioparams[s->ncols]);
 			fmgr_info(receive, &s->receive[s->ncols]);
@@ -293,13 +306,36 @@ spatial_datum(VDScan *s, int i, int row, int32 typmod)
 {
 	const VDColumn *c = &s->cols[i];
 	const int32 *offsets = c->data;
+	const char *wire = c->bytes + offsets[row];
+	VDPoint    *point = NULL;
 	StringInfoData buf;
 	Datum		value;
 
 	buf.len = offsets[row + 1] - offsets[row];
+	/* Same column, typmod and SRID. Empty points use NaN and must go
+	 * through PostGIS, as must geography, Z/M and other WKB encodings. */
+	if (s->types[i] == VD_GEOMETRY && buf.len == 25 &&
+		memcmp(wire, "\001\001\000\000\040", 5) == 0)
+	{
+		double		xy[2];
+
+		memcpy(xy, wire + 9, sizeof(xy));
+		if (isfinite(xy[0]) && isfinite(xy[1]))
+		{
+			point = &s->points[i];
+			if (memcmp(point->wire, wire, sizeof(point->wire)) == 0)
+			{
+				char	   *result = palloc(32);
+
+				memcpy(result, point->header, sizeof(point->header));
+				memcpy(result + 16, xy, sizeof(xy));
+				return PointerGetDatum(result);
+			}
+		}
+	}
 	buf.maxlen = buf.len + 1;
 	buf.data = palloc(buf.maxlen);
-	memcpy(buf.data, c->bytes + offsets[row], buf.len);
+	memcpy(buf.data, wire, buf.len);
 	buf.data[buf.len] = '\0';
 	buf.cursor = 0;
 	value = ReceiveFunctionCall(&s->receive[i], &buf, s->ioparams[i], typmod);
@@ -307,6 +343,18 @@ spatial_datum(VDScan *s, int i, int row, int32 typmod)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
 						errmsg("incorrect binary data format for PostGIS column")));
 	pfree(buf.data);
+	if (point)
+	{
+		const char *p = DatumGetPointer(value);
+
+		if (VARATT_IS_4B_U(p) && VARSIZE(p) == 32 && p[7] == 0x40 &&
+			memcmp(p + 8, "\001\000\000\000\001\000\000\000", 8) == 0 &&
+			memcmp(p + 16, wire + 9, 16) == 0)
+		{
+			memcpy(point->header, p, sizeof(point->header));
+			memcpy(point->wire, wire, sizeof(point->wire));
+		}
+	}
 	return value;
 }
 

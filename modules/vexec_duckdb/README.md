@@ -133,7 +133,9 @@ to WKB, so `cN_srid` stores each row's SRID, including 0 for unknown.
 For shapes outside DuckDB's geometry model, such as circular strings,
 `cN` is NULL and `cN_ewkb` holds the original PostGIS EWKB. A SQL NULL
 has all three fields NULL. PostgreSQL reconstructs the geometry and
-applies the column's type modifier on read.
+applies the column's type modifier on read. For repeated finite 2D points
+with the same SRID, the reader reuses the validated PostGIS v2 header
+returned by the column's receiver and copies the two coordinates.
 
 DuckDB 2.0.1 has no separate geography type. A geography column uses a
 DuckDB `BLOB` containing PostGIS EWKB. PostgreSQL restores the geography

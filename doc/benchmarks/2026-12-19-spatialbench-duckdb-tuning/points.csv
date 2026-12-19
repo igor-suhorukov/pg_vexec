@@ -1,0 +1,32 @@
+experiment,mode,query,storage,scan,samples,median_ms,measured_ms
+base-trips,auto,q1,duckdb,Seq Scan,5,279.469,276.502 274.375 280.031 279.469 284.49
+base-trips,auto,q2,duckdb,Seq Scan,5,236.341,236.19 239.187 237.774 236.341 236.335
+base-trips,auto,q3,duckdb,Seq Scan,5,329.088,329.088 330.645 329.213 325.377 323.195
+base-trips,auto,q4,duckdb,VecScan,5,160.428,157.754 168.927 155.711 164.749 160.428
+base-trips,auto,q5,duckdb,VecScan,5,1021.141,1025.99 1010.059 1005.404 1023.382 1021.141
+base-trips,auto,q7,duckdb,VecScan,5,166.764,166.673 166.764 167.991 167.338 166.212
+base-trips,auto,q12,duckdb,Seq Scan,5,309.760,313.836 309.76 309.97 304.965 306.426
+points-trips,auto,q1,duckdb,Seq Scan,5,188.244,187.675 187.338 190.174 188.244 190.883
+points-trips,auto,q2,duckdb,Seq Scan,5,157.857,157.857 155.105 157.022 160.25 158.468
+points-trips,auto,q3,duckdb,Seq Scan,5,236.270,230.38 236.27 236.484 235.931 238.892
+points-trips,auto,q4,duckdb,VecScan,5,160.716,160.716 160.363 163.199 160.848 159.62
+points-trips,auto,q5,duckdb,VecScan,5,973.880,958.167 1065.802 992.657 936.294 973.88
+points-trips,auto,q7,duckdb,VecScan,5,94.572,96.667 94.321 94.645 94.572 92.896
+points-trips,auto,q12,duckdb,Seq Scan,5,230.956,232.084 230.558 230.956 231.15 230.461
+xy,auto,q1,duckdb,Seq Scan,5,191.699,190.185 191.958 190.835 194.82 191.699
+xy,auto,q2,duckdb,Seq Scan,5,157.460,157.46 154.806 156.87 160.841 158.703
+xy,auto,q3,duckdb,Seq Scan,5,237.060,243.222 237.06 239.432 234.812 232.954
+xy,auto,q4,duckdb,VecScan,5,159.872,159.872 160.716 157.456 163.86 153.101
+xy,auto,q5,duckdb,VecScan,5,985.714,978.735 1015.638 996.408 985.714 980.918
+xy,auto,q7,duckdb,VecScan,5,96.145,99.431 96.145 102.571 95.857 94.312
+xy,auto,q12,duckdb,Seq Scan,5,233.854,234.546 237.292 232.433 233.854 232.298
+base-force,force,q1,duckdb,VecScan,2,216.098,215.847 216.349
+base-force,force,q2,duckdb,VecScan,2,102.780,102.513 103.046
+base-force,force,q3,duckdb,VecScan,2,220.645,221.12 220.17
+base-force,force,q6,duckdb,VecScan,2,1202.656,1210.528 1194.784
+base-force,force,q12,duckdb,VecScan,2,243.882,238.787 248.978
+points-force,force,q1,duckdb,VecScan,2,178.019,176.854 179.183
+points-force,force,q2,duckdb,VecScan,2,65.637,64.883 66.392
+points-force,force,q3,duckdb,VecScan,2,185.971,186.693 185.25
+points-force,force,q6,duckdb,VecScan,2,1174.970,1147.759 1202.182
+points-force,force,q12,duckdb,VecScan,2,212.875,216.032 209.718

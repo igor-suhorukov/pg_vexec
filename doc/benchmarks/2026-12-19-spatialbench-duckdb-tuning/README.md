@@ -36,3 +36,17 @@ All eight workers and the leader scanned zones in the Q10 and Q11
 validation plans. See the [individual timings](ranges.csv). The two
 different files in the regression test check that a partial final
 vector does not change which worker owns the start of the next file.
+
+## Point decoding
+
+The [point experiment](points.csv) compared builds by restarting the
+server between sets of five runs. With the original scheduling in both
+builds, seven trip queries in auto mode took 2,503 ms with binary receive
+for every point and 2,042 ms with per-column header reuse. Q7 improved
+from 166.8 to 94.6 ms. Q4 stayed at 160 ms. The combined scheduling and
+point build (`xy`) took 2,062 ms on these queries.
+
+A valid header comes from the column's own PostGIS receiver. Only finite
+2D points with the same EWKB header qualify. Mixed SRIDs, changes of shape
+and empty points are covered by regression tests. Serial binary exports
+of all three SF1 tables matched heap byte for byte.
