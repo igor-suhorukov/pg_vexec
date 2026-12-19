@@ -1,0 +1,48 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#ifndef VEXEC_DUCKDB_ENGINE_H
+#define VEXEC_DUCKDB_ENGINE_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define VD_VECTOR 2048
+#define VD_GROUP (60 * VD_VECTOR)
+
+typedef enum VDType
+{
+	VD_BOOL, VD_INT2, VD_INT4, VD_INT8, VD_FLOAT4, VD_FLOAT8,
+	VD_DATE, VD_TIMESTAMP, VD_TIMESTAMPTZ, VD_TEXT, VD_BLOB
+} VDType;
+
+/* Fixed-width values or signed 32-bit offsets into bytes. Epochs are
+ * PostgreSQL's on the C side. The validity bitmap may be absent. */
+typedef struct VDColumn
+{
+	const void *data;
+	const uint64_t *valid;
+	const char *bytes;
+} VDColumn;
+
+typedef struct VDReader VDReader;
+typedef struct VDWriter VDWriter;
+
+/* A non-NULL return is an error owned by the engine. No PostgreSQL
+ * callbacks or longjmps while C++ objects are on the stack. */
+const char *vd_create(VDWriter **out, const char *path, int n, const VDType *types);
+const char *vd_append(VDWriter *writer, int nrows, const VDColumn *columns);
+const char *vd_finish(VDWriter *writer);
+void vd_destroy(VDWriter *writer);
+const char *vd_open(VDReader **out, const char *path, int64_t rows, int n,
+					const int16_t *attnums, const VDType *types);
+const char *vd_read(VDReader *reader, int64_t start, int nrows, VDColumn *out);
+const char *vd_point(VDReader *reader, int64_t row, VDColumn *out);
+void vd_close(VDReader *reader);
+void vd_forget(const char *path);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

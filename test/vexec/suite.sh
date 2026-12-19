@@ -17,13 +17,18 @@
 #   VEXEC_PRELOAD   the server's shared_preload_libraries:
 #                   vexec_testpack,vexec,vexec_test
 #   VEXEC_SETTINGS  more settings for it, one a line
+#   VEXEC_WITH_DUCKDB  preload and test the optional DuckDB table AM
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 "$here/build.sh" || exit 1
 . "$here/lib.sh"
 
 D="$(mktemp -d "${TMPDIR:-/tmp}/vexec-suite-XXXXXX")"
-settings=("shared_preload_libraries = '${VEXEC_PRELOAD:-vexec_testpack,vexec,vexec_test}'"
+preload="${VEXEC_PRELOAD:-vexec_testpack,vexec,vexec_test}"
+if [ "${VEXEC_WITH_DUCKDB:-0}" = 1 ] && [[ ,$preload, != *,vexec_duckdb,* ]]; then
+	preload+=,vexec_duckdb
+fi
+settings=("shared_preload_libraries = '$preload'"
 	"vexec.exchange_memory = 8")
 while IFS= read -r line; do [ -n "$line" ] && settings+=("$line"); done <<< "${VEXEC_SETTINGS:-}"
 server_init "$D" "${settings[@]}" || exit 1
@@ -52,6 +57,10 @@ fi
 if [ "$rc" -eq 0 ] && [ -n "${HDBSCAN_SRC:-}" ]; then
 	PGHOST="$D/sock" PGUSER=postgres make -s -C "$BUILD/modules/vexec_cluster" \
 		PG_CONFIG="$BINDIR/pg_config" REGRESS_OPTS="--inputdir=test --outputdir=test --dbname=vexec_cluster_regression" installcheck || rc=$?
+fi
+if [ "$rc" -eq 0 ] && [ "${VEXEC_WITH_DUCKDB:-0}" = 1 ]; then
+	PGHOST="$D/sock" PGUSER=postgres make -s -C "$BUILD/modules/vexec_duckdb" \
+		PG_CONFIG="$BINDIR/pg_config" REGRESS_OPTS="--inputdir=test --outputdir=test --dbname=vexec_duckdb_regression" installcheck || rc=$?
 fi
 server_stop "$D"
 exit $rc

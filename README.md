@@ -523,6 +523,7 @@ SELECT avg(temperature_c) FROM readings;
 | If you want to… | Guide |
 | --- | --- |
 | Query existing Parquet files or configure S3 storage | [Parquet tables](modules/vexec_parquet/README.md) |
+| Load append-only tables into native DuckDB columnar storage | [DuckDB tables and ClickBench comparison](modules/vexec_duckdb/README.md) (experimental, separate build) |
 | Send or receive Arrow data with a Flight SQL client | [Arrow Flight SQL setup](modules/vexec_flight/README.md#settings) |
 | Use batch execution for pgvector distance calculations | [Supported pgvector versions and functions](modules/vexec_pgvector/README.md) |
 | Cluster numeric arrays, pgvector or Lance columns | [HDBSCAN and local or distributed K-means](modules/vexec_cluster/README.md) are **experimental**. The SQL API may change in future releases. |

@@ -4,6 +4,7 @@
 # modules/, against vanilla PostgreSQL 19 or the Cloudberry port's server:
 #
 #   vexec            the vectorized planner and executor
+#   vexec_duckdb     optional DuckDB storage (modules/vexec_duckdb/README.md)
 #   vexec_pgvector   its kernel pack for pgvector (VK)
 #   vexec_postgis    its kernel pack for PostGIS (VK)
 #   vexec_cluster    vector clustering, with duckdb-hdbscan cloned on demand

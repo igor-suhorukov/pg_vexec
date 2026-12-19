@@ -1,0 +1,713 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * One checkpointed DuckDB database per append. Only the PostgreSQL manifest
+ * decides which files a snapshot sees. A single writer per relation reserves
+ * a contiguous range of row numbers, even with an older transaction snapshot.
+ */
+#include "postgres.h"
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "access/genam.h"
+#include "access/table.h"
+#include "access/xact.h"
+#include "catalog/index.h"
+#include "catalog/indexing.h"
+#include "catalog/namespace.h"
+#include "catalog/objectaccess.h"
+#include "common/relpath.h"
+#include "executor/executor.h"
+#include "mb/pg_wchar.h"
+#include "miscadmin.h"
+#include "pgstat.h"
+#include "storage/fd.h"
+#include "storage/lmgr.h"
+#include "storage/predicate.h"
+#include "tcop/utility.h"
+#include "utils/builtins.h"
+#include "utils/fmgroids.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/snapmgr.h"
+#include "varatt.h"
+
+#include "vd.h"
+
+typedef struct Pending
+{
+	struct Pending *next;
+	SubTransactionId subid;
+	bool		on_commit;
+	char	   *path;
+	char	   *wal;
+} Pending;
+
+typedef struct Writer
+{
+	struct Writer *next;
+	MemoryContext context;
+	Oid			relid;
+	RelFileLocator locator;
+	SubTransactionId subid;
+	CommandId	cid;
+	VDFile		file;
+	char	   *path;
+	VDWriter   *db;
+	int			natts;
+	int			buffered;
+	VDColumn   *cols;
+	int		   *widths;
+	StringInfoData *strings;
+} Writer;
+
+static Pending *pending;
+static Writer *writers;
+static ExecutorFinish_hook_type previous_finish;
+static ProcessUtility_hook_type previous_utility;
+static object_access_hook_type previous_access;
+static bool observing_ddl;
+
+VDType
+vd_type(Form_pg_attribute attr)
+{
+	if (attr->attisdropped)
+		return VD_BLOB;
+	switch (attr->atttypid)
+	{
+		case BOOLOID: return VD_BOOL;
+		case INT2OID: return VD_INT2;
+		case INT4OID: return VD_INT4;
+		case INT8OID: return VD_INT8;
+		case FLOAT4OID: return VD_FLOAT4;
+		case FLOAT8OID: return VD_FLOAT8;
+		case DATEOID: return VD_DATE;
+		case TIMESTAMPOID: return VD_TIMESTAMP;
+		case TIMESTAMPTZOID: return VD_TIMESTAMPTZ;
+		case TEXTOID:
+		case VARCHAROID:
+		case BPCHAROID:
+			return GetDatabaseEncoding() == PG_UTF8 ? VD_TEXT : VD_BLOB;
+		case BYTEAOID: return VD_BLOB;
+		default:
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("vexec_duckdb does not support type %s",
+								   format_type_be(attr->atttypid))));
+	}
+	pg_unreachable();
+}
+
+static char *
+file_path(RelFileLocator loc, int64 id)
+{
+	char	   *dir = GetDatabasePath(MyDatabaseId, loc.spcOid);
+	char	   *path = psprintf("%s/%s/vd_%u_" INT64_FORMAT ".duckdb",
+								DataDir, dir, loc.relNumber, id);
+
+	pfree(dir);
+	return path;
+}
+
+char *
+vd_path(Relation rel, int64 id)
+{
+	return file_path(rel->rd_locator, id);
+}
+
+static void
+schedule_delete(const char *path, bool on_commit)
+{
+	MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+	Pending    *p = palloc(sizeof(Pending));
+
+	p->next = pending;
+	p->subid = GetCurrentSubTransactionId();
+	p->on_commit = on_commit;
+	p->path = pstrdup(path);
+	p->wal = psprintf("%s.wal", path);
+	pending = p;
+	MemoryContextSwitchTo(old);
+}
+
+static void
+cleanup_file(Pending *p)
+{
+	vd_forget(p->path);
+	if (unlink(p->path) < 0 && errno != ENOENT)
+		elog(WARNING, "could not remove DuckDB file \"%s\": %m", p->path);
+	if (unlink(p->wal) < 0 && errno != ENOENT)
+		elog(WARNING, "could not remove DuckDB WAL \"%s\": %m", p->wal);
+}
+
+static Relation
+manifest(LOCKMODE lock)
+{
+	Oid			nsp = get_namespace_oid("vexec_duckdb", false);
+	Oid			oid = get_relname_relid("files", nsp);
+	Relation	cat = table_open(oid, lock);
+
+	if (RelationGetDescr(cat)->natts != 6 || !OidIsValid(RelationGetPrimaryKeyIndex(cat, false)))
+		elog(ERROR, "invalid vexec_duckdb manifest");
+	return cat;
+}
+
+static int
+by_start(const void *a, const void *b)
+{
+	const VDFile *x = a;
+	const VDFile *y = b;
+
+	return (x->first > y->first) - (x->first < y->first);
+}
+
+static VDList
+read_manifest(RelFileLocator loc, Snapshot snap, bool drop)
+{
+	LOCKMODE	lock = drop ? RowExclusiveLock : AccessShareLock;
+	Relation	cat = manifest(lock);
+	ScanKeyData keys[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	VDList		list = {0};
+	int			capacity = 0;
+
+	ScanKeyInit(&keys[0], 1, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(loc.spcOid));
+	ScanKeyInit(&keys[1], 2, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(loc.relNumber));
+	if (snap == NULL || snap == SnapshotAny)
+		snap = ActiveSnapshotSet() ? GetActiveSnapshot() : GetLatestSnapshot();
+	scan = systable_beginscan(cat, RelationGetPrimaryKeyIndex(cat, false), true, snap, 2, keys);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Datum		values[6];
+		bool		nulls[6];
+		VDFile	   *f;
+
+		heap_deform_tuple(tuple, RelationGetDescr(cat), values, nulls);
+		if (drop)
+		{
+			schedule_delete(file_path(loc, DatumGetInt64(values[5])), true);
+			CatalogTupleDelete(cat, &tuple->t_self);
+			continue;
+		}
+		if (list.count == capacity)
+		{
+			capacity = capacity ? capacity * 2 : 4;
+			list.files = list.files ? repalloc_array(list.files, VDFile, capacity) :
+				palloc_array(VDFile, capacity);
+		}
+		f = &list.files[list.count++];
+		f->first = DatumGetInt64(values[2]);
+		f->rows = DatumGetInt64(values[3]);
+		f->bytes = DatumGetInt64(values[4]);
+		f->id = DatumGetInt64(values[5]);
+		list.bytes += f->bytes;
+	}
+	systable_endscan(scan);
+	table_close(cat, lock);
+	if (list.count > 1)
+		qsort(list.files, list.count, sizeof(VDFile), by_start);
+	for (int i = 0; i < list.count; i++)
+	{
+		VDFile	   *f = &list.files[i];
+
+		f->start = list.rows;
+		list.rows += f->rows;
+		f->unit = list.units;
+		list.units += (f->rows + VD_GROUP - 1) / VD_GROUP;
+	}
+	return list;
+}
+
+static void flush_writer(Writer *w);
+
+VDList
+vd_list(Relation rel, Snapshot snap)
+{
+	for (Writer *w = writers; w; w = w->next)
+		if (w->relid == RelationGetRelid(rel) &&
+			w->subid == GetCurrentSubTransactionId() &&
+			(!snap || !IsMVCCSnapshot(snap) || snap->curcid > w->cid))
+		{
+			flush_writer(w);
+			break;
+		}
+	return read_manifest(rel->rd_locator, snap, false);
+}
+
+/* Flush may run under a later command id, e.g. in an AFTER trigger. */
+static void
+publish(Writer *w, int64 bytes)
+{
+	Relation	cat = manifest(RowExclusiveLock);
+	Relation	index = index_open(RelationGetPrimaryKeyIndex(cat, false), RowExclusiveLock);
+	Datum		values[6];
+	bool		nulls[6] = {false};
+	HeapTuple	tuple;
+
+	values[0] = ObjectIdGetDatum(w->locator.spcOid);
+	values[1] = ObjectIdGetDatum(w->locator.relNumber);
+	values[2] = Int64GetDatum(w->file.first);
+	values[3] = Int64GetDatum(w->file.rows);
+	values[4] = Int64GetDatum(bytes);
+	values[5] = Int64GetDatum(w->file.id);
+	tuple = heap_form_tuple(RelationGetDescr(cat), values, nulls);
+	heap_insert(cat, tuple, w->cid, 0, NULL);
+	(void) GetCurrentCommandId(true);
+	index_insert(index, values, nulls, &tuple->t_self, cat, UNIQUE_CHECK_YES, false,
+				 BuildIndexInfo(index));
+	index_close(index, RowExclusiveLock);
+	table_close(cat, RowExclusiveLock);
+}
+
+static void
+discard(Writer *w)
+{
+	Writer	  **link = &writers;
+
+	while (*link != w)
+		link = &(*link)->next;
+	*link = w->next;
+	vd_destroy(w->db);
+	MemoryContextDelete(w->context);
+}
+
+static void
+write_chunk(Writer *w)
+{
+	if (!w->buffered)
+		return;
+	for (int i = 0; i < w->natts; i++)
+		if (w->widths[i] < 0)
+			w->cols[i].bytes = w->strings[i].data;
+	vd_check(vd_append(w->db, w->buffered, w->cols));
+	for (int i = 0; i < w->natts; i++)
+	{
+		memset((void *) w->cols[i].valid, 0xff, VD_VECTOR / 8);
+		if (w->widths[i] < 0)
+			resetStringInfo(&w->strings[i]);
+	}
+	w->buffered = 0;
+}
+
+static void
+flush_writer(Writer *w)
+{
+	struct stat st;
+	char	   *dir;
+
+	write_chunk(w);
+	vd_check(vd_finish(w->db));
+	vd_destroy(w->db);
+	w->db = NULL;
+	if (stat(w->path, &st) != 0)
+		ereport(ERROR, (errcode_for_file_access(), errmsg("could not stat \"%s\": %m", w->path)));
+	fsync_fname(w->path, false);
+	dir = pstrdup(w->path);
+	get_parent_directory(dir);
+	fsync_fname(dir, true);
+	publish(w, st.st_size);
+	discard(w);
+}
+
+static Writer *
+writer_for(Relation rel, CommandId cid)
+{
+	MemoryContext context;
+	MemoryContext old;
+	Writer	   *w;
+	TupleDesc	desc = RelationGetDescr(rel);
+	VDType	   *types;
+	VDList		list;
+
+	for (w = writers; w; w = w->next)
+		if (w->relid == RelationGetRelid(rel))
+		{
+			if (w->subid != GetCurrentSubTransactionId())
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								errmsg("nested append to an active vexec_duckdb writer")));
+			if (w->cid == cid)
+				return w;
+			flush_writer(w);
+			break;
+		}
+	LockRelation(rel, ShareUpdateExclusiveLock);
+	CheckForSerializableConflictIn(rel, NULL, InvalidBlockNumber);
+	context = AllocSetContextCreate(TopTransactionContext, "vexec_duckdb writer",
+									ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(context);
+	list = read_manifest(rel->rd_locator, SnapshotSelf, false);
+	w = palloc0(sizeof(Writer));
+	w->context = context;
+	w->next = writers;
+	writers = w;
+	w->relid = RelationGetRelid(rel);
+	w->locator = rel->rd_locator;
+	w->cid = cid;
+	w->subid = GetCurrentSubTransactionId();
+	w->file.first = list.rows;
+	if (!pg_strong_random(&w->file.id, sizeof(w->file.id)))
+		elog(ERROR, "could not allocate DuckDB file id");
+	w->path = vd_path(rel, w->file.id);
+	if (access(w->path, F_OK) == 0 || errno != ENOENT)
+		elog(ERROR, "DuckDB file path is not available");
+	schedule_delete(w->path, false);
+	w->natts = desc->natts;
+	w->cols = palloc0_array(VDColumn, w->natts);
+	w->widths = palloc_array(int, w->natts);
+	w->strings = palloc0_array(StringInfoData, w->natts);
+	types = palloc_array(VDType, w->natts);
+	for (int i = 0; i < w->natts; i++)
+	{
+		Form_pg_attribute a = TupleDescAttr(desc, i);
+		int			width = a->attisdropped ? -1 : a->attlen;
+		VDColumn   *col = &w->cols[i];
+
+		types[i] = vd_type(a);
+		w->widths[i] = width;
+		col->valid = palloc(VD_VECTOR / 8);
+		memset((void *) col->valid, 0xff, VD_VECTOR / 8);
+		if (width < 0)
+		{
+			initStringInfo(&w->strings[i]);
+			col->data = palloc0_array(int32, VD_VECTOR + 1);
+		}
+		else
+			col->data = palloc0(width * VD_VECTOR);
+	}
+	vd_check(vd_create(&w->db, w->path, w->natts, types));
+	MemoryContextSwitchTo(old);
+	return w;
+}
+
+static void
+append_slot(Writer *w, TupleTableSlot *slot)
+{
+	int			row = w->buffered;
+
+	slot_getallattrs(slot);
+	for (int i = 0; i < w->natts; i++)
+	{
+		VDColumn   *col = &w->cols[i];
+		int			width = w->widths[i];
+		Datum		value = slot->tts_values[i];
+
+		if (slot->tts_isnull[i])
+			((uint64 *) col->valid)[row / 64] &= ~(UINT64CONST(1) << (row % 64));
+		else if (width < 0)
+		{
+			struct varlena *vl = PG_DETOAST_DATUM_PACKED(value);
+
+			appendBinaryStringInfo(&w->strings[i], VARDATA_ANY(vl), VARSIZE_ANY_EXHDR(vl));
+			if ((Pointer) vl != DatumGetPointer(value))
+				pfree(vl);
+		}
+		else
+			store_att_byval((char *) col->data + row * width, value, width);
+		if (width < 0)
+			((int32 *) col->data)[row + 1] = w->strings[i].len;
+	}
+	vd_tid(&slot->tts_tid, w->file.first + w->file.rows++);
+	if (++w->buffered == VD_VECTOR)
+		write_chunk(w);
+}
+
+void
+vd_multi_insert(Relation rel, TupleTableSlot **slots, int n, CommandId cid, uint32 options,
+				BulkInsertStateData *bistate)
+{
+	Writer	   *w;
+
+	if (n <= 0)
+		return;
+	w = writer_for(rel, cid);
+	if (w->file.first + w->file.rows + n > (int64) MaxBlockNumber * MaxHeapTuplesPerPage)
+		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("too many DuckDB rows")));
+	for (int i = 0; i < n; i++)
+		append_slot(w, slots[i]);
+	pgstat_count_heap_insert(rel, n);
+}
+
+void
+vd_insert(Relation rel, TupleTableSlot *slot, CommandId cid, uint32 options, BulkInsertStateData *bistate)
+{
+	vd_multi_insert(rel, &slot, 1, cid, options, bistate);
+}
+
+void
+vd_bulk_end(Relation rel, uint32 options)
+{
+	for (Writer *w = writers; w; w = w->next)
+		if (w->relid == RelationGetRelid(rel) && w->subid == GetCurrentSubTransactionId())
+		{
+			flush_writer(w);
+			break;
+		}
+}
+
+void
+vd_truncate(Relation rel)
+{
+	vd_bulk_end(rel, 0);
+	read_manifest(rel->rd_locator, SnapshotSelf, true);
+}
+
+static void
+on_access(ObjectAccessType access, Oid classid, Oid objid, int subid, void *arg)
+{
+	if (previous_access)
+		previous_access(access, classid, objid, subid, arg);
+	if (classid == RelationRelationId &&
+		((access == OAT_DROP && subid == 0) || (access == OAT_POST_CREATE && subid > 0)))
+	{
+		Relation	rel = RelationIdGetRelation(objid);
+
+		if (RelationIsValid(rel))
+		{
+			if (rel->rd_tableam == &vd_am && rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
+			{
+				if (access == OAT_POST_CREATE)
+					ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									errmsg("ADD COLUMN is not supported on a vexec_duckdb table")));
+				vd_truncate(rel);
+			}
+			RelationClose(rel);
+		}
+	}
+}
+
+/* Observe cascading drops and column additions only during DDL. A permanent
+ * object-access hook would disable vexec optimizations for unrelated tables.
+ * A nested utility or a plugin installed during DDL can wrap this hook. */
+static void
+on_utility(PlannedStmt *pstmt, const char *query, bool read_only,
+		   ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *env,
+		   DestReceiver *dest, QueryCompletion *qc)
+{
+	Node	   *stmt = pstmt->utilityStmt;
+	bool		install = !observing_ddl &&
+		(IsA(stmt, DropStmt) || IsA(stmt, DropOwnedStmt) ||
+		 IsA(stmt, AlterTableStmt) || IsA(stmt, RefreshMatViewStmt));
+
+	if (install)
+	{
+		previous_access = object_access_hook;
+		object_access_hook = on_access;
+		observing_ddl = true;
+	}
+	PG_TRY();
+	{
+		if (previous_utility)
+			previous_utility(pstmt, query, read_only, context, params, env, dest, qc);
+		else
+			standard_ProcessUtility(pstmt, query, read_only, context, params, env, dest, qc);
+	}
+	PG_FINALLY();
+	{
+		if (install && object_access_hook == on_access)
+		{
+			object_access_hook = previous_access;
+			observing_ddl = false;
+		}
+	}
+	PG_END_TRY();
+}
+
+static void
+flush_all(SubTransactionId subid)
+{
+	Writer	   *next;
+
+	for (Writer *w = writers; w; w = next)
+	{
+		next = w->next;
+		if (w->subid == subid)
+			flush_writer(w);
+	}
+}
+
+static void
+on_finish(QueryDesc *query)
+{
+	if (previous_finish)
+		previous_finish(query);
+	else
+		standard_ExecutorFinish(query);
+	if (writers)
+		flush_all(GetCurrentSubTransactionId());
+}
+
+static void
+on_xact(XactEvent event, void *arg)
+{
+	if (event == XACT_EVENT_PRE_PREPARE && (writers || pending))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot prepare a transaction changing vexec_duckdb files")));
+	if (event == XACT_EVENT_PRE_COMMIT && writers)
+		flush_all(GetCurrentSubTransactionId());
+	if (event != XACT_EVENT_COMMIT && event != XACT_EVENT_ABORT)
+		return;
+	while (writers)
+		discard(writers);
+	for (Pending *p = pending; p; p = p->next)
+		if (p->on_commit == (event == XACT_EVENT_COMMIT))
+			cleanup_file(p);
+	pending = NULL;
+}
+
+static void
+on_subxact(SubXactEvent event, SubTransactionId id, SubTransactionId parent, void *arg)
+{
+	if (event == SUBXACT_EVENT_PRE_COMMIT_SUB)
+		flush_all(id);
+	if (event == SUBXACT_EVENT_ABORT_SUB)
+	{
+		Writer	   *next;
+
+		for (Writer *w = writers; w; w = next)
+		{
+			next = w->next;
+			if (w->subid == id)
+				discard(w);
+		}
+	}
+	if (event == SUBXACT_EVENT_COMMIT_SUB || event == SUBXACT_EVENT_ABORT_SUB)
+	{
+		Pending   **link = &pending;
+
+		while (*link)
+		{
+			Pending    *p = *link;
+
+			if (p->subid == id)
+			{
+				if (event == SUBXACT_EVENT_ABORT_SUB)
+				{
+					if (!p->on_commit)
+						cleanup_file(p);
+					*link = p->next;
+					continue;
+				}
+				p->subid = parent;
+			}
+			link = &p->next;
+		}
+	}
+}
+
+/* VecInsert supplies the same layouts as vd_append. Slice at vector
+ * boundaries so validity words and string offsets need no repacking. */
+typedef struct VDSink
+{
+	Relation	rel;
+	CommandId	cid;
+	VDColumn   *cols;
+} VDSink;
+
+static bool
+sink_supports(Relation rel, AttrNumber att, VexecSinkLayout *layout)
+{
+	Form_pg_attribute a = TupleDescAttr(RelationGetDescr(rel), att - 1);
+
+	if (a->attisdropped)
+		return false;
+	memset(layout, 0, sizeof(*layout));
+	if (a->attlen < 0)
+		layout->layout = VEXEC_OFFSETS;
+	else
+	{
+		layout->layout = a->atttypid == BOOLOID ? VEXEC_BYTE_BOOL : VEXEC_FIXED;
+		layout->width = layout->stride = a->attlen;
+	}
+	return true;
+}
+
+static void *
+sink_begin(Relation rel, const VexecSinkSpec *spec)
+{
+	VDSink	   *sink = palloc(sizeof(VDSink));
+
+	sink->rel = rel;
+	sink->cid = spec->cid;
+	sink->cols = palloc0_array(VDColumn, spec->natts);
+	return sink;
+}
+
+static void
+sink_put(void *state, VexecSinkBatch *batch)
+{
+	VDSink	   *sink = state;
+	Writer	   *w;
+	int64		first;
+
+	if (!batch->nrows)
+		return;
+	w = writer_for(sink->rel, sink->cid);
+	first = w->file.first + w->file.rows;
+	if (first + batch->nrows > (int64) MaxBlockNumber * MaxHeapTuplesPerPage)
+		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("too many DuckDB rows")));
+	write_chunk(w);
+	for (int off = 0; off < batch->nrows; off += VD_VECTOR)
+	{
+		int			n = Min(VD_VECTOR, batch->nrows - off);
+
+		for (int i = 0; i < w->natts; i++)
+		{
+			const VexecColumn *src = &batch->columns[i];
+			VDColumn   *dst = &sink->cols[i];
+
+			dst->valid = src->validity ? src->validity + off / 64 : NULL;
+			if (TupleDescAttr(RelationGetDescr(sink->rel), i)->attisdropped)
+			{
+				static const uint64 empty[VD_VECTOR / 64] = {0};
+
+				dst->valid = empty;
+				dst->data = w->cols[i].data;
+				dst->bytes = "";
+			}
+			else if (w->widths[i] < 0)
+			{
+				dst->data = (const int32 *) src->values + off;
+				dst->bytes = src->buffers[0] ? src->buffers[0] : "";
+			}
+			else
+				dst->data = (const char *) src->values + off * w->widths[i];
+		}
+		vd_check(vd_append(w->db, n, sink->cols));
+	}
+	if (batch->tids)
+		for (int i = 0; i < batch->nrows; i++)
+			vd_tid(&batch->tids[i], first + i);
+	w->file.rows += batch->nrows;
+	pgstat_count_heap_insert(sink->rel, batch->nrows);
+}
+
+static void
+sink_end(void *state)
+{
+	VDSink	   *sink = state;
+
+	vd_bulk_end(sink->rel, 0);
+}
+
+void
+vd_storage_init(void)
+{
+	static const VexecSinkRoutine sink = {
+		.size = sizeof(VexecSinkRoutine),
+		.minor = VEXEC_SINK_MINOR,
+		.name = "vexec_duckdb",
+		.am = &vd_am,
+		.supports = sink_supports,
+		.begin = sink_begin,
+		.put = sink_put,
+		.end = sink_end
+	};
+
+	vexec_register_sink(&sink);
+	previous_utility = ProcessUtility_hook;
+	ProcessUtility_hook = on_utility;
+	previous_finish = ExecutorFinish_hook;
+	ExecutorFinish_hook = on_finish;
+	RegisterXactCallback(on_xact, NULL);
+	RegisterSubXactCallback(on_subxact, NULL);
+}

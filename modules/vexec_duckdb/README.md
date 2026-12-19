@@ -1,0 +1,154 @@
+# vexec_duckdb
+
+An experimental, append-only PostgreSQL 19 table access method for analytics.
+DuckDB stores and compresses the columns in native database files. PostgreSQL
+plans and executes the SQL, including joins, aggregates and sorts. The module
+works with ordinary PostgreSQL slots and with pg_vexec's batch source and sink.
+
+## Build and install
+
+Use the matching **DuckDB v2.0.1** source headers and shared library on
+64-bit Linux. The reader uses DuckDB's internal C++ storage API to seek
+directly to a row group or fetch a row by ID. This ABI is version-specific.
+Use a release build with the default 2,048-row vectors, exported C++ symbols
+and a C++17 compiler. Keep the library in a trusted directory readable by
+PostgreSQL. The module embeds that directory in its runtime library path.
+
+Build from the release tag and set `DUCKDB_EXPLICIT_VERSION` so the library
+reports the release version even in a shallow clone. The module checks the
+version on first use. Start in the pg_accel checkout with a separate DuckDB
+build directory writable by the build user.
+
+```sh
+export PG_CONFIG=/usr/local/pgsql/bin/pg_config
+export DUCKDB_SRC=/opt/duckdb-2.0.1
+git clone --depth 1 --branch v2.0.1 https://github.com/duckdb/duckdb.git "$DUCKDB_SRC"
+cmake -S "$DUCKDB_SRC" -B "$DUCKDB_SRC/build/release" \
+  -DDUCKDB_EXPLICIT_VERSION=v2.0.1 \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_UNITTESTS=OFF -DBUILD_SHELL=OFF
+cmake --build "$DUCKDB_SRC/build/release" --target duckdb -j4
+export DUCKDB_INCLUDE="$DUCKDB_SRC/src/include"
+export DUCKDB_LIBDIR="$DUCKDB_SRC/build/release/src"
+make -C modules/vexec_duckdb clean
+make EXTENSIONS="vexec vexec_duckdb"
+make EXTENSIONS="vexec vexec_duckdb" install
+```
+
+On first installation, add `vexec,vexec_duckdb` to `shared_preload_libraries`
+and preserve existing entries. For an upgrade, rebuild the module against
+the new headers and library. The extension SQL and manifest schema are
+unchanged. Restart PostgreSQL after either installation or upgrade.
+The preload registers the access method's batch interfaces and transaction
+callbacks. DuckDB starts in a backend on first use.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vexec;
+CREATE EXTENSION vexec_duckdb;
+CREATE TABLE readings (device bigint, at timestamptz, value double precision, tag text)
+  USING vexec_duckdb;
+
+INSERT INTO readings
+SELECT i % 100, timestamptz '2026-01-01 UTC' + i * interval '1 second',
+       i / 10.0, 'sample'
+FROM generate_series(1, 1000000) i;
+ANALYZE readings;
+
+SET vexec.mode = auto;
+EXPLAIN (ANALYZE, VERBOSE, TIMING OFF)
+SELECT device, avg(value) FROM readings GROUP BY device;
+```
+
+## Storage and transactions
+
+Prefer `COPY FROM`, `CREATE TABLE AS` or large `INSERT ... SELECT`
+statements. A writer creates a file for each flush, normally once per
+statement. Small inserts pay database creation and checkpoint costs. The
+file contains one native DuckDB table named `data` with columns named by
+attribute number (`c1`, `c2`, ...). Column renames keep their mapping.
+Files reside in the database's directory in the table's tablespace and
+have names of the form `vd_<filenumber>_<id>.duckdb`.
+
+* The writer checkpoints, closes and syncs the file and directory before
+  publishing a row in the private PostgreSQL heap `vexec_duckdb.files`.
+  PostgreSQL snapshots determine visibility. Writers on one table serialize
+  until transaction end. Readers can proceed during an append.
+* Statement errors, savepoint rollback and transaction abort discard new
+  files. TRUNCATE and DROP defer deletion of old files until commit.
+  A process or machine crash can leave unreferenced files.
+* Workers claim ranges of 122,880 rows using PostgreSQL parallel scans.
+  Each DuckDB reader runs single-threaded and projects just the requested
+  columns. Later filter and output columns can skip entire vectors. Fixed
+  values and validity masks are borrowed from DuckDB where possible. Strings
+  use offsets, and dates and timestamps are converted to PostgreSQL's epoch.
+  A bounded sort can fetch only the winning rows by TID. Unfiltered
+  `count(*)` can use the manifest.
+* Each backend caches the last read-only database handle. Its DuckDB buffer
+  limit is 128 MiB. Each active writer has a 1 GiB DuckDB buffer limit.
+  These allocations are separate from PostgreSQL's `work_mem`.
+
+**Use a standalone server and keep a reloadable source or logical dump.**
+PostgreSQL WAL covers the manifest only. The DuckDB files have no PostgreSQL
+WAL replay, streaming replication or point-in-time recovery support. Never
+modify the files or the manifest separately. PostgreSQL's physical fork size
+functions can report zero for these tables. Administrators can inspect
+`file_bytes` and `nrows` in the manifest.
+
+Supported column types are boolean, smallint, integer, bigint, real,
+double precision, date, timestamp, timestamptz, text, varchar, char(n)
+and bytea. Text uses VARCHAR in UTF-8 databases and BLOB in other encodings.
+Finite timestamps must fit DuckDB's microsecond range. Both infinities
+round-trip.
+
+Use permanent tables with a fixed schema. There is no support for UPDATE,
+DELETE, row locks, indexes, adding columns, TABLESAMPLE, VACUUM FULL,
+CLUSTER, tablespace moves or preparing file-changing transactions.
+Ordinary VACUUM refreshes statistics. To consolidate many files, load a
+fresh table with a single statement.
+
+## Tests
+
+Run `make -C modules/vexec_duckdb installcheck` with the build variables above
+and a dedicated PostgreSQL 19 test server. Use the usual `PGHOST`, `PGPORT`
+and `PGUSER` settings. Set `vexec.pool_workers = 0` for repeated installchecks
+so persistent workers do not hold open the test database. The regression
+and two-session isolation tests cover batch and slot paths, filtered scans,
+parallel reads, TIDs, constraints, savepoints, concurrent writers and DDL.
+The repository's container harness also accepts `VEXEC_WITH_DUCKDB=1`
+with the two DuckDB paths exported inside the build container.
+
+## ClickBench comparison
+
+On a dedicated server, also build and preload `vexec_parquet`. Use a fresh
+database and a server-readable copy of the
+[10-million-row fixture](../../doc/benchmarks/2026-12-14-clickbench-parquet/README.md#reproduction).
+The local comparison used the following server settings.
+
+```ini
+shared_preload_libraries = 'vexec,vexec_parquet,vexec_duckdb'
+max_worker_processes = 40
+max_parallel_workers = 16
+max_parallel_workers_per_gather = 16
+vexec.pool_workers = 16
+vexec.exchange_memory = '2176MB'
+shared_buffers = '512MB'
+```
+
+```sh
+python3 modules/vexec_duckdb/test/clickbench.py \
+  --setup /data/hits_10m.parquet --rounds 7 --output timings.csv
+```
+
+The script loads `cb_duckdb.hits` from `cb_parquet.hits` serially, requests
+16 parallel workers on both tables and runs ANALYZE. Omit `--setup` to reuse
+the tables. It reads the PostgreSQL SQL from the repository's measurement
+archive. A persistent psql session runs all 43 queries with
+`vexec.mode=auto`, Arrow batches and 64 MB work_mem. The two tables alternate
+first place each round. After one warmup, the script reports the median
+of full sweep times and per-query medians in milliseconds. Loading and
+analysis are excluded. It compares the returned rows and separately reruns
+queries with differing output using deterministic tie breakers.
+
+On the [local 10-million-row run](../../doc/benchmarks/2026-12-19-duckdb-table-am/README.md),
+the seven-sweep medians were 1.398 s for DuckDB 2.0.1 and 1.909 s for Parquet.
+DuckDB used 2.13 times the file space. These warm results depend on worker
+reuse and the data distribution.

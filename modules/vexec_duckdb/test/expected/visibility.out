@@ -1,0 +1,63 @@
+Parsed test spec with 2 sessions
+
+starting permutation: start_a read_a add_b add_a read_a fetch_a read_b end_a read_b
+step start_a: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step read_a: SELECT ctid, n FROM vis ORDER BY n;
+ctid |n
+-----+-
+(0,1)|1
+(1 row)
+
+step add_b: INSERT INTO vis VALUES (2);
+step add_a: INSERT INTO vis VALUES (3);
+step read_a: SELECT ctid, n FROM vis ORDER BY n;
+ctid |n
+-----+-
+(0,1)|1
+(0,3)|3
+(2 rows)
+
+step fetch_a: SELECT ctid, n FROM vis WHERE ctid IN ('(0,2)', '(0,3)');
+ctid |n
+-----+-
+(0,3)|3
+(1 row)
+
+step read_b: SELECT ctid, n FROM vis ORDER BY n;
+ctid |n
+-----+-
+(0,1)|1
+(0,2)|2
+(2 rows)
+
+step end_a: COMMIT;
+step read_b: SELECT ctid, n FROM vis ORDER BY n;
+ctid |n
+-----+-
+(0,1)|1
+(0,2)|2
+(0,3)|3
+(3 rows)
+
+
+starting permutation: start_a add_a add_b read_a end_a read_b
+step start_a: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step add_a: INSERT INTO vis VALUES (3);
+step add_b: INSERT INTO vis VALUES (2); <waiting ...>
+step read_a: SELECT ctid, n FROM vis ORDER BY n;
+ctid |n
+-----+-
+(0,1)|1
+(0,2)|3
+(2 rows)
+
+step end_a: COMMIT;
+step add_b: <... completed>
+step read_b: SELECT ctid, n FROM vis ORDER BY n;
+ctid |n
+-----+-
+(0,1)|1
+(0,3)|2
+(0,2)|3
+(3 rows)
+

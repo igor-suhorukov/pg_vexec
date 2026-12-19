@@ -1,0 +1,79 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#ifndef VEXEC_DUCKDB_H
+#define VEXEC_DUCKDB_H
+
+#include "access/heapam.h"
+#include "access/tableam.h"
+#include "storage/read_stream.h"
+#include "utils/rel.h"
+#include "engine.h"
+#include "vexec_sink.h"
+
+typedef struct VDFile
+{
+	int64		first;			/* first stable row id, used by TIDs */
+	int64		start;			/* first position in this snapshot */
+	int64		rows;
+	int64		bytes;
+	int64		id;
+	int64		unit;
+} VDFile;
+
+typedef struct VDList
+{
+	int			count;
+	VDFile	   *files;
+	int64		rows;
+	int64		bytes;
+	int64		units;
+} VDList;
+
+static inline void
+vd_check(const char *err)
+{
+	if (err)
+		ereport(ERROR, (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+						errmsg("vexec_duckdb: %s", err)));
+}
+
+static inline void
+vd_tid(ItemPointer tid, int64 row)
+{
+	ItemPointerSet(tid, row / MaxHeapTuplesPerPage, row % MaxHeapTuplesPerPage + 1);
+}
+
+typedef struct VDSlot
+{
+	VirtualTupleTableSlot base;
+	AttrNumber *attrs;
+	int nattrs;
+} VDSlot;
+
+extern TupleTableSlotOps vd_slot_ops;
+extern const TableAmRoutine vd_am;
+extern void vd_storage_init(void);
+extern void vd_scan_init(void);
+extern VDType vd_type(Form_pg_attribute attr);
+extern VDList vd_list(Relation rel, Snapshot snapshot);
+extern char *vd_path(Relation rel, int64 id);
+extern void vd_truncate(Relation rel);
+extern void vd_insert(Relation rel, TupleTableSlot *slot, CommandId cid, uint32 options,
+					  BulkInsertStateData *bistate);
+extern void vd_multi_insert(Relation rel, TupleTableSlot **slots, int n, CommandId cid, uint32 options,
+							BulkInsertStateData *bistate);
+extern void vd_bulk_end(Relation rel, uint32 options);
+
+extern TableScanDesc vd_begin(Relation rel, Snapshot snap, int nkeys, ScanKey key,
+							  ParallelTableScanDesc parallel, uint32 flags);
+extern void vd_end(TableScanDesc scan);
+extern void vd_rescan(TableScanDesc scan, ScanKey key, bool params, bool strat, bool sync, bool page);
+extern bool vd_next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot);
+extern Size vd_parallel_size(Relation rel);
+extern Size vd_parallel_init(Relation rel, ParallelTableScanDesc parallel);
+extern void vd_parallel_reset(Relation rel, ParallelTableScanDesc parallel);
+extern bool vd_analyze_block(TableScanDesc scan, ReadStream *stream);
+extern bool vd_analyze_tuple(TableScanDesc scan, double *live, double *dead, TupleTableSlot *slot);
+extern bool vd_fetch(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot);
+extern bool vd_tid_valid(TableScanDesc scan, ItemPointer tid);
+extern bool vd_visible(Relation rel, TupleTableSlot *slot, Snapshot snap);
+#endif

@@ -1,0 +1,207 @@
+-- SPDX-License-Identifier: Apache-2.0
+CREATE EXTENSION vexec;
+CREATE EXTENSION vexec_duckdb;
+SET timezone = 'UTC';
+SET datestyle = 'ISO, YMD';
+SET max_parallel_workers_per_gather = 0;
+SET vexec.mode = off;
+CREATE TABLE types (
+    a smallint, b integer, c bigint, d real, e double precision, f boolean,
+    g date, h timestamp, i timestamptz, j text, k varchar(5), l char(4), m bytea
+) USING vexec_duckdb;
+INSERT INTO types VALUES
+    (-32000, 10, 4294967296, 1.5, -2.25, true, '1960-01-01', '1970-01-01 00:00:00.000001',
+     '2000-01-01 02:00+02', 'hello', 'abc', 'ok', decode('00ff', 'hex')),
+    (NULL, 20, NULL, NULL, NULL, false, 'infinity', '-infinity', 'infinity', '', NULL, '', NULL),
+    (NULL, 30, NULL, NULL, NULL, NULL, '-infinity', 'infinity', NULL, NULL, '', NULL, ''::bytea);
+SELECT ctid, * FROM types ORDER BY b;
+ ctid  |   a    | b  |     c      |  d  |   e   | f |     g      |             h              |           i            |   j   |  k  |  l   |   m    
+-------+--------+----+------------+-----+-------+---+------------+----------------------------+------------------------+-------+-----+------+--------
+ (0,1) | -32000 | 10 | 4294967296 | 1.5 | -2.25 | t | 1960-01-01 | 1970-01-01 00:00:00.000001 | 2000-01-01 00:00:00+00 | hello | abc | ok   | \x00ff
+ (0,2) |        | 20 |            |     |       | f | infinity   | -infinity                  | infinity               |       |     |      | 
+ (0,3) |        | 30 |            |     |       |   | -infinity  | infinity                   |                        |       |     |      | \x
+(3 rows)
+
+SELECT b, g, h, m FROM types WHERE ctid = '(0,1)';
+ b  |     g      |             h              |   m    
+----+------------+----------------------------+--------
+ 10 | 1960-01-01 | 1970-01-01 00:00:00.000001 | \x00ff
+(1 row)
+
+COPY types (b, j) FROM STDIN;
+SELECT ctid, b, length(j) FROM types ORDER BY b;
+ ctid  | b  | length 
+-------+----+--------
+ (0,1) | 10 |      5
+ (0,2) | 20 |      0
+ (0,3) | 30 |       
+ (0,4) | 40 |     11
+ (0,5) | 50 |       
+(5 rows)
+
+BEGIN;
+INSERT INTO types (b) VALUES (60);
+SAVEPOINT later;
+INSERT INTO types (b) VALUES (70);
+SELECT count(*) FROM types;
+ count 
+-------
+     7
+(1 row)
+
+ROLLBACK TO later;
+SELECT count(*) FROM types;
+ count 
+-------
+     6
+(1 row)
+
+COMMIT;
+BEGIN;
+TRUNCATE types;
+SELECT count(*) FROM types;
+ count 
+-------
+     0
+(1 row)
+
+ROLLBACK;
+SELECT count(*) FROM types;
+ count 
+-------
+     6
+(1 row)
+
+BEGIN;
+DECLARE cur SCROLL CURSOR FOR SELECT b FROM types;
+FETCH FORWARD 2 FROM cur;
+ b  
+----
+ 10
+ 20
+(2 rows)
+
+FETCH BACKWARD 1 FROM cur;
+ b  
+----
+ 10
+(1 row)
+
+ROLLBACK;
+-- Abort with one full DuckDB vector already appended.
+CREATE TABLE guarded (k int CHECK (k < 3000)) USING vexec_duckdb;
+BEGIN;
+SAVEPOINT partial;
+INSERT INTO guarded SELECT i FROM generate_series(1,4000) i;
+ERROR:  new row for relation "guarded" violates check constraint "guarded_k_check"
+DETAIL:  Failing row contains (3000).
+ROLLBACK TO partial;
+INSERT INTO guarded VALUES (7);
+COMMIT;
+TABLE guarded;
+ k 
+---
+ 7
+(1 row)
+
+DROP TABLE guarded;
+CREATE TABLE ref USING heap AS
+SELECT n, CASE WHEN n % 5 <> 0 THEN repeat('xyz', n%15) END AS s,
+       DATE '1990-01-01' + (n%30000) AS d, n%7=0 AS flag
+FROM generate_series(1, 260013) n;
+CREATE TABLE dst (LIKE ref) USING vexec_duckdb;
+SET vexec.mode = force;
+SET vexec.batch_format = arrow;
+EXPLAIN (COSTS OFF) INSERT INTO dst SELECT * FROM ref;
+         QUERY PLAN         
+----------------------------
+ Vec Insert on dst
+   Write: sink vexec_duckdb
+   ->  Vec Seq Scan on ref
+(3 rows)
+
+INSERT INTO dst SELECT * FROM ref;
+EXPLAIN (COSTS OFF) SELECT sum(n) FROM dst;
+        QUERY PLAN         
+---------------------------
+ Vec Aggregate
+   ->  Vec Seq Scan on dst
+(2 rows)
+
+SELECT count(*), sum(n), count(s), sum(length(s)), min(d), max(d) FROM dst;
+ count  |     sum     | count  |   sum   |    min     |    max     
+--------+-------------+--------+---------+------------+------------
+ 260013 | 33803510091 | 208011 | 4680198 | 1990-01-01 | 2072-02-19
+(1 row)
+
+SET vexec.batch_rows = 1024;
+SELECT n, d, s FROM dst WHERE flag AND n > 200000 ORDER BY n LIMIT 3;
+   n    |     d      |              s              
+--------+------------+-----------------------------
+ 200004 | 2044-10-08 | xyzxyzxyzxyzxyzxyzxyzxyzxyz
+ 200011 | 2044-10-15 | xyz
+ 200018 | 2044-10-22 | xyzxyzxyzxyzxyzxyzxyzxyz
+(3 rows)
+
+SELECT b, g, h, i, length(j), k, l, m FROM types ORDER BY b;
+ b  |     g      |             h              |           i            | length |  k  |  l   |   m    
+----+------------+----------------------------+------------------------+--------+-----+------+--------
+ 10 | 1960-01-01 | 1970-01-01 00:00:00.000001 | 2000-01-01 00:00:00+00 |      5 | abc | ok   | \x00ff
+ 20 | infinity   | -infinity                  | infinity               |      0 |     |      | 
+ 30 | -infinity  | infinity                   |                        |        |     |      | \x
+ 40 |            |                            |                        |     11 |     |      | 
+ 50 |            |                            |                        |        |     |      | 
+ 60 |            |                            |                        |        |     |      | 
+(6 rows)
+
+SET vexec.mode = off;
+SELECT count(*) FROM ((TABLE ref EXCEPT ALL TABLE dst) UNION ALL
+                      (TABLE dst EXCEPT ALL TABLE ref)) AS diff;
+ count 
+-------
+     0
+(1 row)
+
+ANALYZE dst;
+VACUUM dst;
+SET min_parallel_table_scan_size = 0;
+SET max_parallel_workers_per_gather = 2;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+ALTER TABLE dst SET (parallel_workers = 2);
+SELECT count(*), sum(n) FROM dst;
+ count  |     sum     
+--------+-------------
+ 260013 | 33803510091
+(1 row)
+
+SET vexec.mode = force;
+SELECT count(*), sum(n) FROM dst;
+ count  |     sum     
+--------+-------------
+ 260013 | 33803510091
+(1 row)
+
+SET vexec.mode = off;
+SET max_parallel_maintenance_workers = 0;
+CREATE INDEX ON dst(n);
+ERROR:  CREATE INDEX is not supported on a vexec_duckdb table
+UPDATE dst SET n = 0 WHERE n = 1;
+ERROR:  UPDATE is not supported on a vexec_duckdb table
+DELETE FROM dst WHERE n = 1;
+ERROR:  DELETE is not supported on a vexec_duckdb table
+CREATE TABLE bad (a numeric) USING vexec_duckdb;
+ERROR:  vexec_duckdb does not support type numeric
+ALTER TABLE dst ADD COLUMN extra int;
+ERROR:  ADD COLUMN is not supported on a vexec_duckdb table
+TRUNCATE dst;
+SELECT count(*) FROM dst;
+ count 
+-------
+     0
+(1 row)
+
+DROP TABLE dst, ref;
+DROP EXTENSION vexec_duckdb CASCADE;
+NOTICE:  drop cascades to table types
+DROP EXTENSION vexec;

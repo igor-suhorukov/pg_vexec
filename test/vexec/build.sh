@@ -13,6 +13,7 @@
 #   PG_CONFIG     the server's: /usr/local/pgsql/bin/pg_config
 #   MAKE_JOBS     1
 #   VEXEC_WITH_PYTHON  build the optional direct PL/Python adapter (requires Python dev files)
+#   VEXEC_WITH_DUCKDB  build vexec_duckdb (DUCKDB_INCLUDE and DUCKDB_LIBDIR for DuckDB 2.0.1)
 #   HDBSCAN_SRC   optional duckdb-hdbscan checkout for vexec_cluster
 #   VEXEC_SKIP_MODULES  the modules left out: a leg of a pack or of
 #                 vexec_flight builds its module from its own mount
@@ -57,6 +58,7 @@ echo "building against $pg_version at $(cat "$("$PG_CONFIG" --bindir)/../.pg_ref
 modules="vexec vexec_test vexec_testpack vexec_pgvector vexec_postgis"
 if [ -n "${HDBSCAN_SRC:-}" ]; then modules="$modules vexec_cluster"; fi
 if [ "${VEXEC_WITH_PYTHON:-0}" = 1 ]; then modules="$modules vexec_python"; fi
+if [ "${VEXEC_WITH_DUCKDB:-0}" = 1 ]; then modules="$modules vexec_duckdb"; fi
 command -v protoc-c > /dev/null && modules="$modules vexec_flight"
 pkg-config --exists arrow parquet arrow-s3 2> /dev/null && modules="$modules vexec_parquet"
 for m in $modules; do

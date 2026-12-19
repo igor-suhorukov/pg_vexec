@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+MODULE_big = vexec_duckdb
+OBJS = am.o storage.o scan.o engine.o
+EXTENSION = vexec_duckdb
+DATA = vexec_duckdb--1.0.sql
+PGFILEDESC = "vexec_duckdb - DuckDB columnar storage for PostgreSQL and vexec"
+
+REGRESS = duckdb
+REGRESS_OPTS = --inputdir=test --outputdir=test
+ISOLATION = visibility
+ISOLATION_OPTS = --inputdir=test --outputdir=test/isolation --load-extension=vexec_duckdb
+EXTRA_CLEAN = test/isolation test/results test/regression.diffs test/regression.out
+
+VEXEC_INCLUDE ?= $(srcdir)/../../include
+DUCKDB_INCLUDE ?= /usr/local/include
+DUCKDB_LIBDIR ?= /usr/local/lib
+PG_CPPFLAGS = -I$(VEXEC_INCLUDE)
+SHLIB_LINK = -L$(DUCKDB_LIBDIR) -Wl,-rpath,$(DUCKDB_LIBDIR) -lduckdb -lstdc++
+
+PG_CONFIG ?= pg_config
+PGXS := $(shell $(PG_CONFIG) --pgxs)
+include $(PGXS)
+
+engine.o: CXXFLAGS += -std=c++17 -isystem $(DUCKDB_INCLUDE)
+engine.bc: BITCODE_CXXFLAGS += -std=c++17 -isystem $(DUCKDB_INCLUDE)
+$(OBJS): engine.h
+am.o storage.o scan.o: vd.h

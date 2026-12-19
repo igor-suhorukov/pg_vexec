@@ -1,0 +1,6 @@
+comment = 'Append-only DuckDB columnar tables with a pg_vexec batch source and sink'
+default_version = '1.0'
+module_pathname = '$libdir/vexec_duckdb'
+relocatable = false
+schema = vexec_duckdb
+superuser = true

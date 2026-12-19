@@ -1,0 +1,727 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Both PostgreSQL and vexec scan the same manifest. Each participant claims
+ * whole row groups, then reads only its projected columns in native vectors.
+ */
+#include "postgres.h"
+
+#include "access/xact.h"
+#include "executor/executor.h"
+#include "miscadmin.h"
+#include "optimizer/optimizer.h"
+#include "pgstat.h"
+#include "storage/predicate.h"
+#include "storage/ipc.h"
+#include "utils/builtins.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/snapmgr.h"
+
+#include "vd.h"
+
+typedef struct VDParallel
+{
+	ParallelTableScanDescData base;
+	pg_atomic_uint64 next;
+} VDParallel;
+
+typedef struct VDBatch
+{
+	MemoryContext context;
+	MemoryContextCallback cleanup;
+	VDReader   *pins[VEXEC_SRC_MAX_STEPS];
+	int			refs;
+} VDBatch;
+
+typedef struct VDScan
+{
+	TableScanDescData base;
+	MemoryContext context;
+	MemoryContext row_context;
+	MemoryContextCallback cleanup;
+	VDList		list;
+	int64		next_unit;
+	int64		pos;
+	int64		stop;
+	bool		positioned;
+	int			ncols;
+	AttrNumber *attrs;
+	VDType	   *types;
+	VDColumn   *cols;
+	VDFile	   *file;
+	VDReader   *reader;
+	int64		vector_start;
+	int			vector_rows;
+	int			nsteps;
+	struct VDScan *steps[VEXEC_SRC_MAX_STEPS];
+	int			first_col[VEXEC_SRC_MAX_STEPS];
+	int			total_cols;
+	VDBatch    *batch;
+	bool		tids;
+	int			max_rows;
+} VDScan;
+
+static bool exit_registered;
+
+static void
+close_files(int code, Datum arg)
+{
+	vd_forget(NULL);
+}
+
+static void
+cleanup_reader(void *arg)
+{
+	VDScan	   *s = arg;
+
+	vd_close(s->reader);
+	s->reader = NULL;
+}
+
+TableScanDesc
+vd_begin(Relation rel, Snapshot snap, int nkeys, ScanKey keys, ParallelTableScanDesc parallel, uint32 flags)
+{
+	MemoryContext ctx = AllocSetContextCreate(CurrentMemoryContext, "vexec_duckdb scan",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext old = MemoryContextSwitchTo(ctx);
+	VDScan	   *s = palloc0(sizeof(VDScan));
+
+	if (nkeys)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("vexec_duckdb does not support keyed table scans")));
+	s->base.rs_rd = rel;
+	s->base.rs_snapshot = snap;
+	s->base.rs_parallel = parallel;
+	s->base.rs_flags = flags;
+	s->context = ctx;
+	s->row_context = AllocSetContextCreate(ctx, "vexec_duckdb row", ALLOCSET_SMALL_SIZES);
+	s->cleanup.func = cleanup_reader;
+	s->cleanup.arg = s;
+	MemoryContextRegisterResetCallback(ctx, &s->cleanup);
+	s->list = vd_list(rel, snap);
+	if (snap && IsMVCCSnapshot(snap) && IsolationIsSerializable())
+		PredicateLockRelation(rel, snap);
+	if (flags & SO_TYPE_SEQSCAN)
+		pgstat_count_heap_scan(rel);
+	MemoryContextSwitchTo(old);
+	return &s->base;
+}
+
+void
+vd_end(TableScanDesc scan)
+{
+	if (scan->rs_flags & SO_TEMP_SNAPSHOT)
+		UnregisterSnapshot(scan->rs_snapshot);
+	MemoryContextDelete(((VDScan *) scan)->context);
+}
+
+void
+vd_rescan(TableScanDesc scan, ScanKey key, bool params, bool strat, bool sync, bool page)
+{
+	VDScan	   *s = (VDScan *) scan;
+
+	s->next_unit = s->pos = s->stop = 0;
+	s->positioned = false;
+	if (scan->rs_flags & SO_TYPE_SEQSCAN)
+		pgstat_count_heap_scan(scan->rs_rd);
+}
+
+Size
+vd_parallel_size(Relation rel)
+{
+	return MAXALIGN(sizeof(VDParallel));
+}
+
+Size
+vd_parallel_init(Relation rel, ParallelTableScanDesc parallel)
+{
+	parallel->phs_locator = rel->rd_locator;
+	parallel->phs_syncscan = false;
+	pg_atomic_init_u64(&((VDParallel *) parallel)->next, 0);
+	return vd_parallel_size(rel);
+}
+
+void
+vd_parallel_reset(Relation rel, ParallelTableScanDesc parallel)
+{
+	pg_atomic_write_u64(&((VDParallel *) parallel)->next, 0);
+}
+
+static VDFile *
+find_file(VDList *list, int64 key, bool by_unit)
+{
+	int			lo = 0;
+	int			hi = list->count;
+
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+		VDFile	   *f = &list->files[mid];
+
+		if ((by_unit ? f->unit : f->start) <= key)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo ? &list->files[lo - 1] : NULL;
+}
+
+static bool
+claim(VDScan *s)
+{
+	VDParallel *p = (VDParallel *) s->base.rs_parallel;
+	int64		unit = p ? pg_atomic_fetch_add_u64(&p->next, 1) : s->next_unit++;
+	VDFile	   *f;
+
+	if (unit >= s->list.units)
+		return false;
+	f = find_file(&s->list, unit, true);
+	s->pos = f->start + (unit - f->unit) * VD_GROUP;
+	s->stop = Min(s->pos + VD_GROUP, f->start + f->rows);
+	return true;
+}
+
+static void
+projection(VDScan *s, int n, const AttrNumber *attrs)
+{
+	TupleDesc	desc = RelationGetDescr(s->base.rs_rd);
+	MemoryContext old = MemoryContextSwitchTo(s->context);
+
+	s->attrs = palloc_array(AttrNumber, Max(n, 1));
+	s->cols = palloc0_array(VDColumn, n);
+	s->types = palloc_array(VDType, n);
+	for (int i = 0; i < n; i++)
+	{
+		AttrNumber	att = attrs ? attrs[i] : i + 1;
+		Form_pg_attribute a = TupleDescAttr(desc, att - 1);
+
+		if (a->attisdropped)
+			continue;
+		s->attrs[s->ncols] = att;
+		s->types[s->ncols++] = vd_type(a);
+	}
+	MemoryContextSwitchTo(old);
+}
+
+static void
+load_vector(VDScan *s, int64 pos, bool point)
+{
+	VDFile	   *f = s->file;
+	int64		offset;
+
+	if (pos >= s->vector_start && pos < s->vector_start + s->vector_rows)
+		return;
+	CHECK_FOR_INTERRUPTS();
+	if (!f || pos < f->start || pos >= f->start + f->rows)
+	{
+		char	   *path;
+
+		cleanup_reader(s);
+		f = s->file = find_file(&s->list, pos, false);
+		if (!f || pos >= f->start + f->rows)
+			elog(ERROR, "missing vexec_duckdb file for row " INT64_FORMAT, pos);
+		if (s->ncols)
+		{
+			if (!exit_registered)
+			{
+				on_proc_exit(close_files, (Datum) 0);
+				exit_registered = true;
+			}
+			path = vd_path(s->base.rs_rd, f->id);
+			vd_check(vd_open(&s->reader, path, f->rows, s->ncols, s->attrs, s->types));
+			pfree(path);
+		}
+	}
+	offset = pos - f->start;
+	if (!point)
+		offset -= offset % VD_VECTOR;
+	s->vector_start = f->start + offset;
+	s->vector_rows = point ? 1 : Min(VD_VECTOR, f->rows - offset);
+	if (s->ncols)
+	{
+		if (point)
+			vd_check(vd_point(s->reader, offset, s->cols));
+		else
+			vd_check(vd_read(s->reader, offset, s->vector_rows, s->cols));
+	}
+}
+
+static void
+store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
+{
+	Relation	rel = s->base.rs_rd;
+	TupleDesc	desc = RelationGetDescr(rel);
+	MemoryContext old;
+	int			row;
+
+	ExecClearTuple(slot);
+	MemoryContextReset(s->row_context);
+	old = MemoryContextSwitchTo(s->row_context);
+	if (!s->attrs)
+		projection(s, desc->natts, NULL);
+	load_vector(s, pos, point);
+	row = pos - s->vector_start;
+	memset(slot->tts_isnull, true, sizeof(bool) * slot->tts_tupleDescriptor->natts);
+	for (int i = 0; i < s->ncols; i++)
+	{
+		VDColumn   *c = &s->cols[i];
+		int			j = s->attrs[i] - 1;
+		int			width = TupleDescAttr(desc, j)->attlen;
+
+		if (c->valid && !(c->valid[row >> 6] & (UINT64CONST(1) << (row & 63))))
+			continue;
+		slot->tts_isnull[j] = false;
+		if (width < 0)
+		{
+			const int32 *offsets = c->data;
+
+			slot->tts_values[j] = PointerGetDatum(cstring_to_text_with_len(c->bytes + offsets[row],
+												offsets[row + 1] - offsets[row]));
+		}
+		else
+			slot->tts_values[j] = fetch_att((const char *) c->data + row * width, true, width);
+	}
+	ExecStoreVirtualTuple(slot);
+	vd_tid(&slot->tts_tid, s->file->first + (pos - s->file->start));
+	slot->tts_tableOid = RelationGetRelid(rel);
+	MemoryContextSwitchTo(old);
+}
+
+bool
+vd_next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot)
+{
+	VDScan	   *s = (VDScan *) scan;
+	int64		pos;
+
+	if (scan->rs_parallel)
+	{
+		if (!ScanDirectionIsForward(dir))
+			elog(ERROR, "backward parallel DuckDB scan");
+		if (s->pos >= s->stop && !claim(s))
+			return false;
+		pos = s->pos++;
+	}
+	else
+	{
+		bool		back = ScanDirectionIsBackward(dir);
+
+		if (!s->positioned)
+			s->pos = back ? s->list.rows : -1;
+		s->positioned = true;
+		pos = s->pos += back ? -1 : 1;
+		if (pos < 0 || pos >= s->list.rows)
+		{
+			s->pos = back ? -1 : s->list.rows;
+			ExecClearTuple(slot);
+			return false;
+		}
+	}
+	store_slot(s, pos, slot, false);
+	pgstat_count_heap_getnext(scan->rs_rd);
+	return true;
+}
+
+/* Divide the logical rows evenly over the blocks reported to ANALYZE. */
+bool
+vd_analyze_block(TableScanDesc scan, ReadStream *stream)
+{
+	VDScan	   *s = (VDScan *) scan;
+	BufferAccessStrategy strategy;
+	BlockNumber block = read_stream_next_block(stream, &strategy);
+	int64		pages = Max(1, (s->list.bytes + BLCKSZ - 1) / BLCKSZ);
+
+	if (!BlockNumberIsValid(block))
+		return false;
+	s->pos = (int64) ((double) block * s->list.rows / pages);
+	s->stop = Min((int64) ((double) (block + 1) * s->list.rows / pages), s->list.rows);
+	return true;
+}
+
+bool
+vd_analyze_tuple(TableScanDesc scan, double *live, double *dead, TupleTableSlot *slot)
+{
+	VDScan	   *s = (VDScan *) scan;
+
+	if (s->pos >= s->stop)
+	{
+		ExecClearTuple(slot);
+		return false;
+	}
+	store_slot(s, s->pos++, slot, false);
+	*live += 1;
+	return true;
+}
+
+static int64
+row_number(ItemPointer tid)
+{
+	OffsetNumber off = ItemPointerGetOffsetNumberNoCheck(tid);
+
+	if (!off || off > MaxHeapTuplesPerPage)
+		return -1;
+	return (int64) ItemPointerGetBlockNumberNoCheck(tid) * MaxHeapTuplesPerPage + off - 1;
+}
+
+/* A repeatable-read transaction can see its own append after a gap
+ * occupied by another writer's committed, snapshot-invisible rows. */
+static int64
+tid_position(const VDList *list, ItemPointer tid)
+{
+	int64		id = row_number(tid);
+	int			lo = 0;
+	int			hi = list->count;
+
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+		VDFile	   *f = &list->files[mid];
+
+		if (id < f->first)
+			hi = mid;
+		else if (id >= f->first + f->rows)
+			lo = mid + 1;
+		else
+			return f->start + id - f->first;
+	}
+	return -1;
+}
+
+bool
+vd_tid_valid(TableScanDesc scan, ItemPointer tid)
+{
+	return tid_position(&((VDScan *) scan)->list, tid) >= 0;
+}
+
+bool
+vd_visible(Relation rel, TupleTableSlot *slot, Snapshot snap)
+{
+	VDList		list = vd_list(rel, snap);
+
+	return tid_position(&list, &slot->tts_tid) >= 0;
+}
+
+static void
+fetch_columns(Relation rel, TupleTableSlot *slot, int n, const AttrNumber *attrs)
+{
+	VDSlot	   *vs = (VDSlot *) slot;
+
+	if (slot->tts_ops != &vd_slot_ops)
+		return;
+	vs->attrs = MemoryContextAlloc(slot->tts_mcxt, Max(1, n) * sizeof(AttrNumber));
+	vs->nattrs = n;
+	if (n > 0)
+		memcpy(vs->attrs, attrs, n * sizeof(AttrNumber));
+}
+
+bool
+vd_fetch(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot)
+{
+	TableScanDesc scan = vd_begin(rel, snap, 0, NULL, NULL, SO_TYPE_TIDSCAN);
+	VDScan	   *s = (VDScan *) scan;
+	int64		pos = tid_position(&s->list, tid);
+
+	if (pos >= 0)
+	{
+		VDSlot	   *vs = (VDSlot *) slot;
+
+		if (slot->tts_ops == &vd_slot_ops && vs->attrs)
+			projection(s, vs->nattrs, vs->attrs);
+		store_slot(s, pos, slot, true);
+		ExecMaterializeSlot(slot);
+	}
+	vd_end(scan);
+	return pos >= 0;
+}
+
+static bool
+supports(Relation rel, AttrNumber att)
+{
+	return att > 0 && att <= RelationGetDescr(rel)->natts &&
+		!TupleDescAttr(RelationGetDescr(rel), att - 1)->attisdropped;
+}
+
+static void *
+src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
+{
+	VDScan	   *s = (VDScan *) scan;
+
+	s->total_cols = spec->ncolumns;
+	s->nsteps = (spec->flags & VEXEC_SRC_STEPS) ? spec->nsteps : 1;
+	for (int i = 0; i < s->nsteps; i++)
+	{
+		VDScan	   *step = s;
+		int			first = i ? spec->step_ends[i - 1] : 0;
+		int			end = s->nsteps == 1 ? spec->ncolumns : spec->step_ends[i];
+
+		if (i)
+		{
+			step = MemoryContextAllocZero(s->context, sizeof(VDScan));
+			step->context = s->context;
+			step->base.rs_rd = scan->rs_rd;
+			step->list = s->list;
+			step->cleanup.func = cleanup_reader;
+			step->cleanup.arg = step;
+			MemoryContextRegisterResetCallback(s->context, &step->cleanup);
+		}
+		s->steps[i] = step;
+		s->first_col[i] = first;
+		projection(step, end - first, spec->attnums ? spec->attnums + first : NULL);
+	}
+	s->tids = (spec->flags & VEXEC_SRC_TIDS) != 0;
+	s->max_rows = spec->max_rows > 0 ? spec->max_rows : VD_VECTOR;
+	return s;
+}
+
+/* A retained batch can outlive the DuckDB chunk, including across rescans. */
+static void
+expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
+{
+	VDColumn   *in = &s->cols[i];
+	Form_pg_attribute a = TupleDescAttr(RelationGetDescr(s->base.rs_rd), s->attrs[i] - 1);
+
+	if (in->valid)
+	{
+		if (!(start & 63))
+			out->validity = in->valid + start / 64;
+		else
+		{
+			uint64	   *valid = palloc0_array(uint64, (n + 63) / 64);
+
+			for (int j = 0; j < n; j++)
+				if (in->valid[(j + start) >> 6] & (UINT64CONST(1) << ((j + start) & 63)))
+					valid[j >> 6] |= UINT64CONST(1) << (j & 63);
+			out->validity = valid;
+		}
+	}
+	if (a->attlen < 0)
+	{
+		const int32 *off = (const int32 *) in->data + start;
+		int64	   *size = palloc(sizeof(int64));
+		const void **buf = palloc(sizeof(void *));
+
+		*size = off[n];
+		*buf = in->bytes;
+		out->values = off;
+		out->buffers = buf;
+		out->buffer_sizes = size;
+		out->nbuffers = 1;
+		out->layout = VEXEC_OFFSETS;
+		if (a->atttypid != BYTEAOID)
+			out->flags = VEXEC_COL_TEXT_WHOLE;
+	}
+	else
+	{
+		out->layout = a->atttypid == BOOLOID ? VEXEC_BYTE_BOOL : VEXEC_FIXED;
+		out->width = out->stride = a->attlen;
+		out->values = (const char *) in->data + start * a->attlen;
+	}
+}
+
+static void
+release_pin(void *arg)
+{
+	VDBatch    *batch = arg;
+
+	for (int i = 0; i < VEXEC_SRC_MAX_STEPS; i++)
+		vd_close(batch->pins[i]);
+}
+
+static void
+count_rows(VDScan *s, int64 rows)
+{
+	Relation	rel = s->base.rs_rd;
+
+	if (pgstat_should_count_relation(rel))
+		rel->pgstat_info->counts.tuples_returned += rows;
+}
+
+static bool
+src_next(void *state, VexecSourceBatch *batch)
+{
+	VDScan	   *s = state;
+	MemoryContext ctx;
+	MemoryContext old;
+	VDBatch    *owner;
+	int			start;
+	int			n;
+
+	if (s->pos >= s->stop && !claim(s))
+		return false;
+	load_vector(s, s->pos, false);
+	start = s->pos - s->vector_start;
+	n = Min(s->vector_rows - start, s->max_rows);
+	if (s->batch)
+	{
+		ctx = s->batch->context;
+		MemoryContextReset(ctx);
+	}
+	else
+		ctx = AllocSetContextCreate(s->context, "vexec_duckdb batch", ALLOCSET_SMALL_SIZES);
+	old = MemoryContextSwitchTo(ctx);
+	s->batch = owner = palloc0(sizeof(VDBatch));
+	owner->context = ctx;
+	batch->owner = owner;
+	batch->nrows = n;
+	batch->visible = NULL;
+	batch->columns = palloc0_array(VexecColumn, s->total_cols);
+	for (int i = 0; i < s->ncols; i++)
+		expose_column(s, i, start, n, &batch->columns[i]);
+	if (s->tids)
+	{
+		ItemPointerData *tids = palloc_array(ItemPointerData, n);
+
+		for (int j = 0; j < n; j++)
+			vd_tid(&tids[j], s->file->first + (s->pos - s->file->start) + j);
+		batch->tids = tids;
+	}
+	MemoryContextSwitchTo(old);
+	s->pos += n;
+	count_rows(s, n);
+	return true;
+}
+
+/* Each step can seek directly to its vector. An empty selection never
+ * opens that step's reader, even for the first vector in a row group. */
+static void
+src_rest(void *state, VexecSourceBatch *batch, int index, const uint64 *selected)
+{
+	VDScan	   *s = state;
+	VDScan	   *step = s->steps[index];
+	VDBatch    *owner = batch->owner;
+	int64		pos = s->pos - batch->nrows;
+	MemoryContext old = MemoryContextSwitchTo(owner->context);
+
+	load_vector(step, pos, false);
+	for (int i = 0; i < step->ncols; i++)
+		expose_column(step, i, pos - step->vector_start, batch->nrows,
+					  &batch->columns[s->first_col[index] + i]);
+	MemoryContextSwitchTo(old);
+}
+
+static void
+src_retain(void *state, void *owner)
+{
+	VDScan	   *s = state;
+	VDBatch    *batch = owner;
+
+	if (batch->refs++ == 0)
+	{
+		for (int i = 0; i < s->nsteps; i++)
+		{
+			VDScan	   *step = s->steps[i];
+
+			batch->pins[i] = step->reader;
+			step->reader = NULL;
+			step->file = NULL;
+			step->vector_rows = 0;
+		}
+		batch->cleanup.func = release_pin;
+		batch->cleanup.arg = batch;
+		MemoryContextRegisterResetCallback(batch->context, &batch->cleanup);
+		s->batch = NULL;
+	}
+}
+
+static void
+src_release(void *state, void *owner)
+{
+	VDBatch    *batch = owner;
+
+	if (batch->refs && --batch->refs == 0)
+		MemoryContextDelete(batch->context);
+}
+
+static void
+src_rescan(void *state)
+{
+	vd_rescan((TableScanDesc) state, NULL, false, false, false, false);
+}
+
+static void
+src_end(void *state)
+{
+	/* table_endscan owns the reader and any outstanding batches. */
+}
+
+static bool
+aggregate(void *state, int n, const VexecSourceAgg *reqs, VexecSourceAggAnswer *answers, int64 *rows)
+{
+	VDScan	   *s = state;
+
+	for (int i = 0; i < n; i++)
+		if (reqs[i].kind != VEXEC_SRC_AGG_ROWS)
+			return false;
+	if (s->pos < s->stop || !claim(s))
+		return false;
+	*rows = s->stop - s->pos;
+	for (int i = 0; i < n; i++)
+	{
+		answers[i].isnull = false;
+		answers[i].value = Int64GetDatum(*rows);
+	}
+	s->pos = s->stop;
+	count_rows(s, *rows);
+	return true;
+}
+
+static void
+estimate(Relation rel, Snapshot snap, const VexecSourceSpec *spec, VexecSourceEstimate *est)
+{
+	VDList		l = vd_list(rel, snap);
+	double		width = 0;
+
+	for (int i = 0; i < spec->ncolumns; i++)
+	{
+		AttrNumber	att = spec->attnums[i];
+		Form_pg_attribute a = TupleDescAttr(RelationGetDescr(rel), att - 1);
+		int			w = a->attlen > 0 ? a->attlen : get_attavgwidth(RelationGetRelid(rel), att);
+
+		width += w > 0 ? w : 32;
+	}
+	est->rows = l.rows;
+	est->bytes = Min(width * l.rows, (double) l.bytes);
+	est->units = l.units;
+	est->flags = spec->ncolumns == 0 && !(spec->flags & VEXEC_SRC_TIDS) ? VEXEC_EST_AGG_EXACT : 0;
+	est->fetch = random_page_cost * Max(1, spec->ncolumns);
+	if (est->size >= offsetof(VexecSourceEstimate, parallel_units) + sizeof(est->parallel_units))
+	{
+		est->raw = width * l.rows;
+		est->parallel_units = l.units;
+	}
+}
+
+static void
+estimate_basic(Relation rel, Snapshot snap, const VexecSourceSpec *spec, double *rows, double *bytes)
+{
+	VexecSourceEstimate est = {.size = sizeof(est)};
+
+	estimate(rel, snap, spec, &est);
+	*rows = est.rows;
+	*bytes = est.bytes;
+}
+
+void
+vd_scan_init(void)
+{
+	static const VexecSourceRoutine source = {
+		.size = sizeof(VexecSourceRoutine),
+		.minor = VEXEC_SOURCE_MINOR,
+		.name = "vexec_duckdb",
+		.am = &vd_am,
+		.supports = supports,
+		.begin = src_begin,
+		.next = src_next,
+		.next_rest = src_rest,
+		.retain = src_retain,
+		.release = src_release,
+		.rescan = src_rescan,
+		.end = src_end,
+		.estimate = estimate_basic,
+		.estimate_ex = estimate,
+		.aggregate = aggregate,
+		.fetch_columns = fetch_columns,
+		.tid_fetch_locality = true
+	};
+
+	vexec_register_source(&source);
+}
