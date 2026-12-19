@@ -96,6 +96,9 @@ files also include the owning backend's number in their names.
   inserting transaction and command IDs. Explicit row locks acquired by
   the current transaction are reflected in xmax, including replacements
   created by an upsert and lock release on savepoint rollback.
+  These internal locks use the access method's private object-lock
+  namespace. Prepared transactions left by earlier releases retain their
+  advisory locks, and new writers honor those locks until they resolve.
 * Statement errors, savepoint rollback and transaction abort discard new
   files. TRUNCATE and DROP defer deletion of old files until commit.
   A process or machine crash can leave unreferenced files.

@@ -926,14 +926,61 @@ vd_check_write_context(void)
 						errdetail("An index operator may be executing with a buffer content lock held.")));
 }
 
-/* Serialize allocation and mutation of DuckDB row versions independently of
- * PostgreSQL's relation locks. CREATE INDEX CONCURRENTLY holds a session
- * ShareUpdateExclusiveLock, which must coexist with ordinary writers. Advisory
- * lock field4 values 1 and 2 are reserved for the SQL advisory-lock APIs. */
-static void
-writer_locktag(Oid dbid, Oid relid, LOCKTAG *tag)
+#define VD_WRITER_LOCK 3
+#define VD_ROW_LOCK 4
+#define VD_LEGACY_LOCK_MAGIC 0x5644434bU
+
+/* A server restart can leave prepared transactions with the old advisory
+ * lock tags. All new backends use the object namespace, so legacy holders
+ * can only disappear. Check their compatibility before acquiring a new
+ * lock, without retaining a legacy lock in the new transaction. */
+static bool
+legacy_lock_compatible(Relation rel, int kind, LOCKMODE mode, bool wait)
 {
-	SET_LOCKTAG_ADVISORY(*tag, dbid, relid, 0x5644434bU, 3);
+	static bool checked;
+	static bool legacy_prepared;
+	LOCKTAG tag;
+
+	if (!checked)
+	{
+		LockData *data = GetLockStatusData();
+
+		for (int i = 0; i < data->nelements; i++)
+		{
+			LockInstanceData *lock = &data->locks[i];
+			LOCKTAG *old = &lock->locktag;
+
+			if (lock->pid == 0 && lock->holdMask &&
+				old->locktag_type == LOCKTAG_ADVISORY &&
+				old->locktag_field1 == MyDatabaseId &&
+				old->locktag_field3 == VD_LEGACY_LOCK_MAGIC &&
+				(old->locktag_field4 == VD_WRITER_LOCK || old->locktag_field4 == VD_ROW_LOCK))
+			{
+				legacy_prepared = true;
+				break;
+			}
+		}
+		pfree(data->locks);
+		pfree(data);
+		checked = true;
+	}
+	if (!legacy_prepared)
+		return true;
+	SET_LOCKTAG_ADVISORY(tag, rel->rd_lockInfo.lockRelId.dbId, RelationGetRelid(rel),
+						 VD_LEGACY_LOCK_MAGIC, kind);
+	if (LockAcquire(&tag, mode, false, !wait) == LOCKACQUIRE_NOT_AVAIL)
+		return false;
+	LockRelease(&tag, mode, false);
+	return true;
+}
+
+/* The access method OID provides a database-local private object-lock
+ * namespace. Relation locks remain independent, allowing concurrent
+ * index builds to coexist with writers. */
+static void
+storage_locktag(Oid dbid, Oid amoid, Oid relid, int kind, LOCKTAG *tag)
+{
+	SET_LOCKTAG_OBJECT(*tag, dbid, amoid, relid, kind);
 }
 
 bool
@@ -942,7 +989,10 @@ vd_lock_writer(Relation rel, bool wait)
 	LOCKTAG tag;
 	Oid oid = RelationGetRelid(rel);
 
-	writer_locktag(rel->rd_lockInfo.lockRelId.dbId, oid, &tag);
+	if (!legacy_lock_compatible(rel, VD_WRITER_LOCK, ExclusiveLock, wait))
+		return false;
+	storage_locktag(rel->rd_lockInfo.lockRelId.dbId, rel->rd_rel->relam,
+					oid, VD_WRITER_LOCK, &tag);
 	if (LockAcquire(&tag, ExclusiveLock, false, !wait) == LOCKACQUIRE_NOT_AVAIL)
 		return false;
 	if (!list_member_oid(writer_locks, oid))
@@ -960,7 +1010,8 @@ vd_unlock_writer(Relation rel)
 {
 	LOCKTAG tag;
 
-	writer_locktag(rel->rd_lockInfo.lockRelId.dbId, RelationGetRelid(rel), &tag);
+	storage_locktag(rel->rd_lockInfo.lockRelId.dbId, rel->rd_rel->relam,
+					RelationGetRelid(rel), VD_WRITER_LOCK, &tag);
 	LockRelease(&tag, ExclusiveLock, false);
 }
 
@@ -1007,8 +1058,10 @@ vd_lock_rows(Relation rel, LockTupleMode mode, bool wait)
 		ExclusiveLock, AccessExclusiveLock};
 	LOCKTAG tag;
 
-	SET_LOCKTAG_ADVISORY(tag, rel->rd_lockInfo.lockRelId.dbId,
-						rel->rd_lockInfo.lockRelId.relId, 0x5644434bU, 4);
+	if (!legacy_lock_compatible(rel, VD_ROW_LOCK, modes[mode], wait))
+		return false;
+	storage_locktag(rel->rd_lockInfo.lockRelId.dbId, rel->rd_rel->relam,
+					RelationGetRelid(rel), VD_ROW_LOCK, &tag);
 	return LockAcquire(&tag, modes[mode], false, !wait) != LOCKACQUIRE_NOT_AVAIL;
 }
 
@@ -1532,6 +1585,10 @@ on_finish(QueryDesc *query)
 static void
 prepare_writer_locks(void)
 {
+	Oid amoid = get_table_am_oid("vexec_duckdb", true);
+
+	if (!OidIsValid(amoid))
+		return;
 	foreach_oid(oid, writer_locks)
 	{
 		Relation rel;
@@ -1540,7 +1597,7 @@ prepare_writer_locks(void)
 		/* Rolled-back or completed rewrites can leave obsolete relation
 		 * OIDs in the transaction's writer list. Check the lock and catalog
 		 * before reopening a relation that may no longer exist. */
-		writer_locktag(MyDatabaseId, oid, &tag);
+		storage_locktag(MyDatabaseId, amoid, oid, VD_WRITER_LOCK, &tag);
 		if (!LockHeldByMe(&tag, ExclusiveLock, false) ||
 			!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(oid)))
 			continue;

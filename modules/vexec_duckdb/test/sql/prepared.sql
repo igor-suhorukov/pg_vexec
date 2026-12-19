@@ -13,6 +13,9 @@ BEGIN;
 UPDATE prep_index SET val='TWO' WHERE id=2;
 DELETE FROM prep_index WHERE id=1;
 PREPARE TRANSACTION 'vd_index_abort';
+SELECT count(*) >= 2 AS internal_locks FROM pg_locks
+WHERE pid IS NULL AND locktype='object' AND objid='prep_index'::regclass
+  AND classid=(SELECT oid FROM pg_am WHERE amname='vexec_duckdb');
 SELECT * FROM prep_index ORDER BY id;
 ROLLBACK PREPARED 'vd_index_abort';
 SELECT * FROM prep_index ORDER BY id;
