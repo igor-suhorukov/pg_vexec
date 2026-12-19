@@ -364,12 +364,11 @@ build_index(Relation rel, Relation idx, IndexInfo *info, bool sync, bool visible
 		if (alive)
 			rows++;
 	}
-	if (own_scan)
-	{
-		table_endscan(scan);
-		if (snapshot != SnapshotAny)
-			UnregisterSnapshot(snapshot);
-	}
+	/* The index build owns the supplied parallel scan as well. Its end
+	 * callback releases the temporary snapshot registered by core. */
+	table_endscan(scan);
+	if (own_scan && snapshot != SnapshotAny)
+		UnregisterSnapshot(snapshot);
 	ExecDropSingleTupleTableSlot(slot);
 	FreeExecutorState(estate);
 	info->ii_ExpressionsState = NIL;

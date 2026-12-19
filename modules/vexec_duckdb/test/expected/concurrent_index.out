@@ -46,5 +46,20 @@ id
 5
 (3 rows)
 DROP TABLE concurrent_test;
+-- A parallel concurrent GIN build supplies its scan to the table AM.
+-- Ending that scan must also release the worker's registered snapshot.
+SET max_parallel_maintenance_workers = 2;
+SET min_parallel_table_scan_size = 0;
+SET min_parallel_index_scan_size = 0;
+CREATE TABLE concurrent_gin (j jsonb) USING vexec_duckdb WITH (parallel_workers = 2);
+INSERT INTO concurrent_gin SELECT jsonb_build_object('id', i) FROM generate_series(1,10000) i;
+CREATE INDEX CONCURRENTLY concurrent_gin_idx ON concurrent_gin USING gin (j jsonb_path_ops);
+SET enable_seqscan = off;
+SELECT count(*) FROM concurrent_gin WHERE j @> '{"id":5}';
+count
+1
+(1 row)
+RESET enable_seqscan;
+DROP TABLE concurrent_gin;
 DROP EXTENSION vexec_duckdb;
 DROP EXTENSION vexec;
