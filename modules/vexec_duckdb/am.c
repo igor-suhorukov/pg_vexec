@@ -17,6 +17,7 @@
 #include "pgstat.h"
 #include "utils/builtins.h"
 #include "utils/timestamp.h"
+#include "utils/tuplesort.h"
 
 #include "vd.h"
 
@@ -222,6 +223,7 @@ vacuum_table(Relation rel, const VacuumParams *params, BufferAccessStrategy stra
 	double		rows;
 	double		allvis;
 
+	vd_lock_writer(rel, true);
 	estimate_size(rel, NULL, &pages, &rows, &allvis);
 	if (rel->rd_rel->relhasindex)
 		vacuum_indexes(rel, params, strategy, rows);
@@ -307,22 +309,30 @@ build_index(Relation rel, Relation idx, IndexInfo *info, bool sync, bool visible
 	bool nulls[INDEX_MAX_KEYS];
 	double rows = 0;
 	bool own_scan = scan == NULL;
+	Snapshot snapshot = NULL;
 
 	if (!IsParallelWorker())
 	{
 		VDList list;
 
-		if (visible)
-			LockRelation(rel, ShareUpdateExclusiveLock);
+		vd_lock_writer(rel, true);
 
 		vd_bulk_end(rel, 0);
 		list = vd_list(rel, SnapshotSelf);
 		/* Ensure that even a rolled-back indexed insertion cannot cause
 		 * a future row to inherit the same index TID. */
 		vd_reserve_blocks(rel, (list.end + MaxHeapTuplesPerPage - 1) / MaxHeapTuplesPerPage);
+		/* A concurrent build reads its MVCC snapshot while writers append
+		 * newer row versions. Keep the lock during any-visible (BRIN)
+		 * summarization, where the callback consumes all current versions. */
+		if (!visible)
+			vd_unlock_writer(rel);
 	}
 	if (own_scan)
-		scan = table_beginscan(rel, SnapshotAny, 0, NULL, 0);
+	{
+		snapshot = info->ii_Concurrent ? RegisterSnapshot(GetTransactionSnapshot()) : SnapshotAny;
+		scan = table_beginscan(rel, snapshot, 0, NULL, 0);
+	}
 	econtext->ecxt_scantuple = slot;
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{
@@ -341,7 +351,11 @@ build_index(Relation rel, Relation idx, IndexInfo *info, bool sync, bool visible
 			rows++;
 	}
 	if (own_scan)
+	{
 		table_endscan(scan);
+		if (snapshot != SnapshotAny)
+			UnregisterSnapshot(snapshot);
+	}
 	ExecDropSingleTupleTableSlot(slot);
 	FreeExecutorState(estate);
 	info->ii_ExpressionsState = NIL;
@@ -352,7 +366,59 @@ build_index(Relation rel, Relation idx, IndexInfo *info, bool sync, bool visible
 static void
 vd_validate_index(Relation rel, Relation idx, IndexInfo *info, Snapshot snap, ValidateIndexState *state)
 {
-	unsupported("CREATE INDEX CONCURRENTLY");
+	EState *estate = CreateExecutorState();
+	ExprContext *econtext = GetPerTupleExprContext(estate);
+	TupleTableSlot *slot = table_slot_create(rel, NULL);
+	ExprState *predicate = ExecPrepareQual(info->ii_Predicate, estate);
+	Datum values[INDEX_MAX_KEYS];
+	bool nulls[INDEX_MAX_KEYS];
+	TableScanDesc scan = table_beginscan(rel, snap, 0, NULL, 0);
+	int64 indexed_tid = -1;
+	bool exhausted = false;
+
+	econtext->ecxt_scantuple = slot;
+	/* The manifest scan is in increasing logical TID order. All versions
+	 * have their own TID, so no heap HOT-root translation is needed. Merge
+	 * the visible row stream with the sorted index TIDs supplied by core. */
+	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		int64 tid = itemptr_encode(&slot->tts_tid);
+
+		CHECK_FOR_INTERRUPTS();
+		state->htups++;
+		while (!exhausted && indexed_tid < tid)
+		{
+			Datum value;
+			bool isnull;
+
+			exhausted = !tuplesort_getdatum(state->tuplesort, true, false,
+											  &value, &isnull, NULL);
+			if (!exhausted)
+			{
+				Assert(!isnull);
+				indexed_tid = DatumGetInt64(value);
+			}
+		}
+		if (!exhausted && indexed_tid == tid)
+			continue;
+		ResetExprContext(econtext);
+		if (predicate && !ExecQual(predicate, econtext))
+			continue;
+		FormIndexDatum(info, slot, estate, values, nulls);
+		/* Acquire before entering the index AM, which may fetch a row
+		 * using SnapshotDirty while holding an index page lock. */
+		vd_lock_writer(rel, true);
+		index_insert(idx, values, nulls, &slot->tts_tid, rel,
+					 info->ii_Unique ? UNIQUE_CHECK_YES : UNIQUE_CHECK_NO,
+					 false, info);
+		vd_unlock_writer(rel);
+		state->tups_inserted++;
+	}
+	table_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	FreeExecutorState(estate);
+	info->ii_ExpressionsState = NIL;
+	info->ii_PredicateState = NULL;
 }
 
 static void
@@ -371,17 +437,6 @@ speculative_end(Relation rel, TupleTableSlot *slot, uint32 token, bool succeeded
 
 /* Serialize mutations with appends. This is intentionally a table-level
  * writer lock: readers still retain their independent MVCC snapshots. */
-static bool
-lock_writer(Relation rel, bool wait)
-{
-	if (wait)
-	{
-		LockRelation(rel, ShareUpdateExclusiveLock);
-		return true;
-	}
-	return ConditionalLockRelation(rel, ShareUpdateExclusiveLock);
-}
-
 static TM_Result
 row_state(Relation rel, ItemPointer tid, TM_FailureData *failure)
 {
@@ -408,7 +463,7 @@ check_modify(Relation rel, ItemPointer tid, Snapshot crosscheck, bool wait,
 	TM_Result result;
 
 	vd_check_write_context();
-	if (!lock_writer(rel, wait))
+	if (!vd_lock_writer(rel, wait))
 		return TM_BeingModified;
 	result = row_state(rel, tid, failure);
 	if (result == TM_Ok && crosscheck)
@@ -465,7 +520,7 @@ lock_tuple(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot, C
 		   LockTupleMode mode, LockWaitPolicy policy, uint8 flags, TM_FailureData *failure)
 {
 	failure->traversed = false;
-	if (!lock_writer(rel, policy == LockWaitBlock))
+	if (!vd_lock_writer(rel, policy == LockWaitBlock))
 	{
 		if (policy == LockWaitError)
 			ereport(ERROR, (errcode(ERRCODE_LOCK_NOT_AVAILABLE),

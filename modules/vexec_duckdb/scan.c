@@ -696,7 +696,7 @@ vd_fetch(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot)
 	 * can be relevant once we acquire it. See the current command's rows. */
 	if (snap && snap->snapshot_type == SNAPSHOT_DIRTY)
 	{
-		LockRelation(rel, ShareUpdateExclusiveLock);
+		vd_lock_writer(rel, true);
 		snap->xmin = snap->xmax = InvalidTransactionId;
 		snap->speculativeToken = 0;
 		snap = SnapshotSelf;

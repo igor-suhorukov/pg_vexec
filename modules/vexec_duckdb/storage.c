@@ -30,6 +30,7 @@
 #include "pgstat.h"
 #include "storage/fd.h"
 #include "storage/lmgr.h"
+#include "storage/lock.h"
 #include "storage/predicate.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
@@ -525,6 +526,35 @@ vd_check_write_context(void)
 						errdetail("An index operator may be executing with a buffer content lock held.")));
 }
 
+/* Serialize allocation and mutation of DuckDB row versions independently of
+ * PostgreSQL's relation locks. CREATE INDEX CONCURRENTLY holds a session
+ * ShareUpdateExclusiveLock, which must coexist with ordinary writers. Advisory
+ * lock field4 values 1 and 2 are reserved for the SQL advisory-lock APIs. */
+static void
+writer_locktag(Relation rel, LOCKTAG *tag)
+{
+	SET_LOCKTAG_ADVISORY(*tag, rel->rd_lockInfo.lockRelId.dbId,
+						rel->rd_lockInfo.lockRelId.relId, 0x5644434bU, 3);
+}
+
+bool
+vd_lock_writer(Relation rel, bool wait)
+{
+	LOCKTAG tag;
+
+	writer_locktag(rel, &tag);
+	return LockAcquire(&tag, ExclusiveLock, false, !wait) != LOCKACQUIRE_NOT_AVAIL;
+}
+
+void
+vd_unlock_writer(Relation rel)
+{
+	LOCKTAG tag;
+
+	writer_locktag(rel, &tag);
+	LockRelease(&tag, ExclusiveLock, false);
+}
+
 static Writer *
 writer_for(Relation rel, CommandId cid)
 {
@@ -547,7 +577,7 @@ writer_for(Relation rel, CommandId cid)
 			flush_writer(w);
 			break;
 		}
-	LockRelation(rel, ShareUpdateExclusiveLock);
+	vd_lock_writer(rel, true);
 	CheckForSerializableConflictIn(rel, NULL, InvalidBlockNumber);
 	context = AllocSetContextCreate(TopTransactionContext, "vexec_duckdb writer",
 									ALLOCSET_DEFAULT_SIZES);

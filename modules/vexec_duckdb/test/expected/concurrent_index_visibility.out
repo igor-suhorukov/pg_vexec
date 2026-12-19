@@ -1,0 +1,21 @@
+Parsed test spec with 3 sessions
+
+starting permutation: hold build write release read valid
+step hold: BEGIN; DO $$ BEGIN PERFORM pg_advisory_xact_lock(280115); END$$;
+step build: CREATE UNIQUE INDEX CONCURRENTLY concurrent_build_idx ON concurrent_build (concurrent_key(id)); <waiting ...>
+step write: INSERT INTO concurrent_build VALUES (3,30); UPDATE concurrent_build SET id=4 WHERE id=2; DELETE FROM concurrent_build WHERE id=1;
+step release: COMMIT;
+step build: <... completed>
+step read: SET enable_seqscan=off; SELECT id,payload FROM concurrent_build WHERE concurrent_key(id) IN (1,2,3,4) ORDER BY id;
+id|payload
+--+-------
+ 3|     30
+ 4|     20
+(2 rows)
+
+step valid: SELECT (indisready AND indisvalid)::int AS ok FROM pg_index WHERE indexrelid='concurrent_build_idx'::regclass;
+ok
+--
+ 1
+(1 row)
+

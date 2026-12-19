@@ -134,7 +134,7 @@ databases and BLOB in other encodings.
 Finite timestamps must fit DuckDB's microsecond range. Both infinities
 round-trip.
 
-Permanent and temporary tables support INSERT, UPDATE, DELETE, ordinary
+Permanent and temporary tables support INSERT, UPDATE, DELETE, ordinary and concurrent
 index creation, row locking, adding and dropping columns, and TRUNCATE.
 Tables with zero columns store a hidden boolean column to retain row
 cardinality; columns added later receive their PostgreSQL missing values.
@@ -147,7 +147,7 @@ VACUUM cleans up index entries when all snapshots can discard the row
 versions. It retains the immutable files and deletion records. Reload into
 a fresh table with a single statement to reclaim their space.
 
-Unlogged tables, CREATE INDEX CONCURRENTLY, TABLESAMPLE, VACUUM FULL,
+Unlogged tables, TABLESAMPLE, VACUUM FULL,
 CLUSTER, tablespace moves and preparing file-changing transactions remain
 unsupported. Small indexed writes and updates can be expensive because
 each statement checkpoints a DuckDB file.

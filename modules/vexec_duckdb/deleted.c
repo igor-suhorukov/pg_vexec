@@ -3,7 +3,7 @@
  * Row versions remain in immutable DuckDB files. A PostgreSQL heap tuple
  * records the deletion or the TID of a replacement, with the modifying
  * command ID. Readers apply the same snapshot to files and deletions.
- * Writers serialize on the table's ShareUpdateExclusiveLock.
+ * Writers serialize on the table's DuckDB writer lock.
  */
 #include "postgres.h"
 

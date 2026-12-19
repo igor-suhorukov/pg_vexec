@@ -6,12 +6,12 @@ DATA = vexec_duckdb--1.0.sql vexec_duckdb--1.1.sql vexec_duckdb--1.0--1.1.sql
 PGFILEDESC = "vexec_duckdb - DuckDB columnar storage for PostgreSQL and vexec"
 
 PG_CONFIG ?= pg_config
-REGRESS = duckdb fixed_types variable_types user_types rewrite foreign_key_reentrant zero_columns
+REGRESS = duckdb fixed_types variable_types user_types rewrite foreign_key_reentrant zero_columns concurrent_index
 ifneq ($(wildcard $(shell $(PG_CONFIG) --sharedir)/extension/postgis.control),)
 REGRESS += postgis
 endif
 REGRESS_OPTS = --inputdir=test --outputdir=test
-ISOLATION = visibility mutation_visibility
+ISOLATION = visibility mutation_visibility concurrent_index_visibility
 ISOLATION_OPTS = --inputdir=test --outputdir=test/isolation --load-extension=vexec_duckdb
 EXTRA_CLEAN = test/isolation test/results test/regression.diffs test/regression.out
 
