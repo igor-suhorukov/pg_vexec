@@ -18,6 +18,7 @@
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "utils/builtins.h"
+#include "utils/datum.h"
 #include "utils/timestamp.h"
 #include "utils/tuplesort.h"
 
@@ -196,10 +197,18 @@ static bool
 vacuum_dead(ItemPointer tid, void *state)
 {
 	VDList *list = state;
+	ItemPointerData target = *tid;
+	int64 row = vd_rowid(tid);
 
 	/* No writer can run during this vacuum. Gaps arise from aborted or
-	 * unused TID reservations and never identify a future row. */
-	return !vd_list_contains(list, tid) || vd_dead(list, vd_rowid(tid));
+	 * unused TID reservations and never identify a future row. Follow only
+	 * HOT links old enough that no snapshot needs their predecessor. */
+	if (row >= 0)
+	{
+		row = vd_hot_latest(list, row);
+		vd_tid(&target, row);
+	}
+	return !vd_list_contains(list, &target) || vd_dead(list, row);
 }
 
 static void
@@ -272,14 +281,20 @@ unsupported(const char *op)
 					errmsg("%s is not supported on a vexec_duckdb table", op)));
 }
 
+typedef struct VDIndexFetch
+{
+	IndexFetchTableData base;
+	ItemPointerData next;
+} VDIndexFetch;
+
 static IndexFetchTableData *
 index_begin(Relation rel, uint32 flags)
 {
-	IndexFetchTableData *data = palloc0(sizeof(IndexFetchTableData));
+	VDIndexFetch *data = palloc0(sizeof(VDIndexFetch));
 
-	data->rel = rel;
-	data->flags = flags;
-	return data;
+	data->base.rel = rel;
+	data->base.flags = flags;
+	return &data->base;
 }
 
 static void
@@ -297,10 +312,16 @@ static bool
 index_fetch(IndexFetchTableData *data, ItemPointer tid, Snapshot snap, TupleTableSlot *slot,
 			bool *again, bool *dead)
 {
-	*again = false;
+	VDIndexFetch *fetch = (VDIndexFetch *) data;
+	ItemPointerData key = *again ? fetch->next : *tid;
+	bool found;
+
 	if (dead)
 		*dead = false;
-	return vd_fetch(data->rel, tid, snap, slot);
+	found = vd_fetch_index(data->rel, &key, snap, slot, &fetch->next, again);
+	if (found)
+		*tid = slot->tts_tid;
+	return found;
 }
 
 static TransactionId
@@ -327,6 +348,7 @@ build_index(Relation rel, Relation idx, IndexInfo *info, bool sync, bool visible
 	double rows = 0;
 	bool own_scan = scan == NULL;
 	Snapshot snapshot = NULL;
+	ItemPointerData root;
 
 	if (!IsParallelWorker())
 	{
@@ -360,8 +382,13 @@ build_index(Relation rel, Relation idx, IndexInfo *info, bool sync, bool visible
 		 * its first row instead of decoding every row in the relation. */
 		vd_set_scan_range(scan, start, end);
 	}
+	/* Older snapshots may see a different value of a column that was
+	 * not indexed at the time of a HOT update. Core handles index
+	 * visibility for such broken chains, including concurrent builds. */
+	if (vd_scan_has_hot(scan))
+		info->ii_BrokenHotChain = true;
 	econtext->ecxt_scantuple = slot;
-	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	while (vd_next_index_slot(scan, slot, &root))
 	{
 		bool alive = !vd_scan_row_dead(scan, &slot->tts_tid);
 
@@ -370,7 +397,7 @@ build_index(Relation rel, Relation idx, IndexInfo *info, bool sync, bool visible
 		if (predicate && !ExecQual(predicate, econtext))
 			continue;
 		FormIndexDatum(info, slot, estate, values, nulls);
-		callback(idx, &slot->tts_tid, values, nulls, alive, state);
+		callback(idx, &root, values, nulls, alive, state);
 		if (alive)
 			rows++;
 	}
@@ -398,14 +425,15 @@ vd_validate_index(Relation rel, Relation idx, IndexInfo *info, Snapshot snap, Va
 	TableScanDesc scan = table_beginscan(rel, snap, 0, NULL, 0);
 	int64 indexed_tid = -1;
 	bool exhausted = false;
+	ItemPointerData root;
 
 	econtext->ecxt_scantuple = slot;
-	/* The manifest scan is in increasing logical TID order. All versions
-	 * have their own TID, so no heap HOT-root translation is needed. Merge
-	 * the visible row stream with the sorted index TIDs supplied by core. */
-	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	/* Index scans visit roots in increasing logical TID order, even when
+	 * a HOT successor lies in a later file. Merge the visible root stream
+	 * with the sorted index TIDs supplied by core. */
+	while (vd_next_index_slot(scan, slot, &root))
 	{
-		int64 tid = itemptr_encode(&slot->tts_tid);
+		int64 tid = itemptr_encode(&root);
 
 		CHECK_FOR_INTERRUPTS();
 		state->htups++;
@@ -431,7 +459,7 @@ vd_validate_index(Relation rel, Relation idx, IndexInfo *info, Snapshot snap, Va
 		/* Acquire before entering the index AM, which may fetch a row
 		 * using SnapshotDirty while holding an index page lock. */
 		vd_lock_writer(rel, true);
-		index_insert(idx, values, nulls, &slot->tts_tid, rel,
+		index_insert(idx, values, nulls, &root, rel,
 					 info->ii_Unique ? UNIQUE_CHECK_YES : UNIQUE_CHECK_NO,
 					 false, info);
 		vd_unlock_writer(rel);
@@ -455,7 +483,7 @@ static void
 speculative_end(Relation rel, TupleTableSlot *slot, uint32 token, bool succeeded)
 {
 		if (!succeeded)
-		vd_mark_deleted(rel, vd_rowid(&slot->tts_tid), -1, GetCurrentCommandId(true));
+		vd_mark_deleted(rel, vd_rowid(&slot->tts_tid), -1, GetCurrentCommandId(true), false);
 }
 
 /* Serialize mutations with appends. This is intentionally a table-level
@@ -483,16 +511,22 @@ row_state(Relation rel, ItemPointer tid, TM_FailureData *failure)
 }
 
 static TM_Result
-check_modify(Relation rel, ItemPointer tid, Snapshot crosscheck, bool wait,
+check_modify(Relation rel, ItemPointer tid, Snapshot crosscheck, bool wait, bool reentrant,
 			 TM_FailureData *failure)
 {
 	TM_Result result;
 
-	vd_check_write_context();
-	if (!vd_lock_rows(rel, LockTupleExclusive, wait))
+	if (!reentrant)
+		vd_check_write_context();
+	/* Never wait for a writer while the caller holds an index page lock. */
+	if (!vd_lock_rows(rel, LockTupleExclusive, wait && !reentrant) ||
+		!vd_lock_writer(rel, wait && !reentrant))
+	{
+		if (reentrant)
+			ereport(ERROR, (errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+							errmsg("could not acquire DuckDB writer locks during an index operator")));
 		return TM_BeingModified;
-	if (!vd_lock_writer(rel, wait))
-		return TM_BeingModified;
+	}
 	result = row_state(rel, tid, failure);
 	if (result == TM_Ok && crosscheck)
 	{
@@ -513,14 +547,54 @@ static TM_Result
 delete_tuple(Relation rel, ItemPointer tid, CommandId cid, uint32 options, Snapshot snap,
 			 Snapshot crosscheck, bool wait, TM_FailureData *failure)
 {
-	TM_Result result = check_modify(rel, tid, crosscheck, wait, failure);
+	TM_Result result = check_modify(rel, tid, crosscheck, wait, false, failure);
 
 	if (result == TM_Ok)
 	{
-		vd_mark_deleted(rel, vd_rowid(tid), -1, cid);
+		vd_mark_deleted(rel, vd_rowid(tid), -1, cid, false);
 		pgstat_count_heap_delete(rel);
 	}
 	return result;
+}
+
+/* Compare every index attribute, expression dependency and predicate
+ * dependency without invoking user-defined equality functions. Include
+ * summarizing indexes because DuckDB HOT links can cross logical blocks. */
+static bool
+indexed_unchanged(Relation rel, ItemPointer tid, TupleTableSlot *slot)
+{
+	Bitmapset *attrs = bms_join(RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_HOT_BLOCKING),
+							   RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_SUMMARIZED));
+	TupleTableSlot *oldslot = table_slot_create(rel, NULL);
+	bool same = vd_fetch(rel, tid, SnapshotSelf, oldslot);
+	int member = -1;
+
+	while (same && (member = bms_next_member(attrs, member)) >= 0)
+	{
+		AttrNumber attnum = member + FirstLowInvalidHeapAttributeNumber;
+		Form_pg_attribute attr;
+		Datum oldvalue, newvalue;
+		bool oldnull, newnull;
+
+		if (attnum <= 0)
+		{
+			same = false;
+			break;
+		}
+		attr = TupleDescAttr(slot->tts_tupleDescriptor, attnum - 1);
+		if (!vd_stored_attribute(attr))
+		{
+			same = false;
+			break;
+		}
+		oldvalue = slot_getattr(oldslot, attnum, &oldnull);
+		newvalue = slot_getattr(slot, attnum, &newnull);
+		same = oldnull == newnull &&
+			(oldnull || datum_image_eq(oldvalue, newvalue, attr->attbyval, attr->attlen));
+	}
+	ExecDropSingleTupleTableSlot(oldslot);
+	bms_free(attrs);
+	return same;
 }
 
 static TM_Result
@@ -529,20 +603,25 @@ update_tuple(Relation rel, ItemPointer tid, TupleTableSlot *slot, CommandId cid,
 			 LockTupleMode *mode, TU_UpdateIndexes *indexes)
 {
 	int64 old = vd_rowid(tid);
-	TM_Result result = check_modify(rel, tid, crosscheck, wait, failure);
+	bool reentrant = InterruptHoldoffCount != 0;
+	TM_Result result = check_modify(rel, tid, crosscheck, wait, reentrant, failure);
 
 	*mode = LockTupleExclusive;
 	*indexes = TU_None;
 	if (result == TM_Ok)
 	{
 		bool locked = TransactionIdIsValid(vd_row_lock_owner(rel, tid));
+		bool hot = rel->rd_rel->relhasindex && vd_hot_supported(rel) &&
+			indexed_unchanged(rel, tid, slot);
 
-		vd_insert_replacement(rel, slot, cid);
-		vd_mark_deleted(rel, old, vd_rowid(&slot->tts_tid), cid);
+		if (reentrant && !hot)
+			vd_check_write_context();
+		vd_insert_replacement(rel, slot, cid, hot);
+		vd_mark_deleted(rel, old, vd_rowid(&slot->tts_tid), cid, hot);
 		if (locked)
 			vd_remember_row_lock(rel, &slot->tts_tid);
-		*indexes = TU_All;
-		pgstat_count_heap_update(rel, false, false);
+		*indexes = hot ? TU_None : TU_All;
+		pgstat_count_heap_update(rel, hot, false);
 	}
 	return result;
 }

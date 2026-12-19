@@ -917,10 +917,9 @@ void
 vd_check_write_context(void)
 {
 	/* Index operators can invoke SQL while their index AM holds a buffer
-	 * content lock (which holds off interrupts). Unlike a heap HOT update,
-	 * appending a replacement row needs to insert new index entries. Doing
-	 * so from such an operator can try to lock the same buffer recursively.
-	 * Reject the nested write before reserving or publishing any rows. */
+	 * content lock (which holds off interrupts). Only HOT replacements
+	 * can proceed without inserting index entries and potentially locking
+	 * that buffer recursively. */
 	if (InterruptHoldoffCount != 0)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("cannot modify a vexec_duckdb table while interrupts are held"),
@@ -1047,7 +1046,7 @@ vd_forget_row_locks(Relation rel)
 }
 
 static Writer *
-writer_for(Relation rel, CommandId cid)
+writer_for(Relation rel, CommandId cid, bool hot)
 {
 	MemoryContext context;
 	MemoryContext old;
@@ -1056,7 +1055,8 @@ writer_for(Relation rel, CommandId cid)
 	VDType	   *types;
 	VDList		list;
 
-	vd_check_write_context();
+	if (!hot)
+		vd_check_write_context();
 	for (w = writers; w; w = w->next)
 		if (w->relid == RelationGetRelid(rel))
 		{
@@ -1206,7 +1206,7 @@ vd_multi_insert(Relation rel, TupleTableSlot **slots, int n, CommandId cid, uint
 
 	if (n <= 0)
 		return;
-	w = writer_for(rel, cid);
+	w = writer_for(rel, cid, false);
 	reserve_rows(rel, w, n);
 	for (int i = 0; i < n; i++)
 		append_slot(w, slots[i]);
@@ -1214,9 +1214,9 @@ vd_multi_insert(Relation rel, TupleTableSlot **slots, int n, CommandId cid, uint
 }
 
 void
-vd_insert_replacement(Relation rel, TupleTableSlot *slot, CommandId cid)
+vd_insert_replacement(Relation rel, TupleTableSlot *slot, CommandId cid, bool hot)
 {
-	Writer *w = writer_for(rel, cid);
+	Writer *w = writer_for(rel, cid, hot);
 
 	reserve_rows(rel, w, 1);
 	append_slot(w, slot);
@@ -1707,7 +1707,7 @@ sink_put(void *state, VexecSinkBatch *batch)
 
 	if (!batch->nrows)
 		return;
-	w = writer_for(sink->rel, sink->cid);
+	w = writer_for(sink->rel, sink->cid, false);
 	first = w->file.first + w->file.rows;
 	reserve_rows(sink->rel, w, batch->nrows);
 	write_chunk(w);

@@ -42,6 +42,8 @@ Version 1.1 adds row-version metadata and a backend identifier to the
 manifest. Existing permanent DuckDB files retain their format and names.
 Version 1.2 adds separate unlogged manifests for unlogged tables.
 Version 1.3 adds the location catalog for tablespace moves.
+Version 1.4 adds HOT links to the deletion catalogs. Earlier files and
+row versions remain readable. Upgrade the extension to enable HOT updates.
 The preload registers the access method's batch interfaces and transaction
 callbacks. DuckDB starts in a backend on first use.
 
@@ -80,7 +82,9 @@ files also include the owning backend's number in their names.
 * UPDATE appends a replacement row. UPDATE and DELETE insert a row into
   the private heap `vexec_duckdb.deleted`. Both ordinary and vectorized
   scans apply PostgreSQL's snapshot to these records. Each replacement
-  has a new TID, and indexes are maintained for all new versions.
+  has a new TID. When all referenced index attributes are unchanged,
+  a HOT link retains the index entries at the chain root, including for
+  bitmap scans, concurrent index validation and index vacuuming.
 * PostgreSQL B-tree, GiST, SP-GiST and BRIN indexes can use these TIDs.
   A small PostgreSQL storage fork reserves logical TID blocks for indexed
   tables. Reservations survive transaction abort so stale index entries
@@ -184,9 +188,11 @@ lock. Indexed prepared writers retain the allocator lock until resolution.
 
 Concurrent REPACK remains unsupported. Small indexed writes and updates can
 be expensive because each statement checkpoints a DuckDB file.
-Writes issued recursively by index operator functions while a backend lock
-holds off interrupts are rejected. Appending an updated row would otherwise
-try to insert into an index whose page is already locked by the caller.
+Recursive updates issued by index operator functions while a backend holds
+off interrupts can use HOT when all indexed attributes are unchanged.
+Such updates acquire writer locks without waiting. Recursive writes that
+require new index entries remain unsupported because the caller may already
+hold an index page lock.
 
 ## PostGIS columns
 

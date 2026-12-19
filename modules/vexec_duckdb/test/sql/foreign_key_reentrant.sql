@@ -4,7 +4,7 @@ CREATE EXTENSION vexec;
 CREATE EXTENSION vexec_duckdb;
 SET vexec.mode = auto;
 -- The FK fast path calls the equality function under a B-tree page lock.
--- An update of the referenced row requires a new index entry in DuckDB.
+-- A HOT update of an unindexed column retains the existing index entry.
 BEGIN;
 CREATE TABLE fp_pk_cid (id int, v int DEFAULT 0) USING vexec_duckdb;
 CREATE FUNCTION fp_cid_eq(int, int) RETURNS bool LANGUAGE plpgsql AS $$
@@ -26,6 +26,12 @@ ROLLBACK TO SAVEPOINT fp_cid;
 SELECT * FROM fp_pk_cid;
 SELECT count(*) FROM fp_fk_cid;
 UPDATE fp_pk_cid SET v = 2 WHERE id = 1;
+SELECT * FROM fp_pk_cid;
+-- Changing an indexed column would recursively insert an index entry.
+CREATE INDEX fp_pk_cid_v ON fp_pk_cid (v);
+SAVEPOINT indexed_update;
+INSERT INTO fp_fk_cid VALUES (1);
+ROLLBACK TO SAVEPOINT indexed_update;
 SELECT * FROM fp_pk_cid;
 ROLLBACK;
 -- Ordinary FK checks still work, including the deferred trigger path.

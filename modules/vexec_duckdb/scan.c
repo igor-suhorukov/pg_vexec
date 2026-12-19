@@ -92,6 +92,7 @@ typedef struct VDScan
 } VDScan;
 
 static bool exit_registered;
+static int64 tid_position(const VDList *list, ItemPointer tid);
 
 static void
 close_files(int code, Datum arg)
@@ -561,8 +562,8 @@ store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 	MemoryContextSwitchTo(old);
 }
 
-bool
-vd_next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot)
+static bool
+next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot, ItemPointer root)
 {
 	VDScan	   *s = (VDScan *) scan;
 	int64		pos;
@@ -594,14 +595,53 @@ vd_next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot)
 		}
 		{
 			VDFile *f = find_file(&s->list, pos, false);
+			int64 row = f->first + pos - f->start;
 
-			if (scan->rs_snapshot != SnapshotAny && vd_dead(&s->list, f->first + pos - f->start))
+			if (root)
+			{
+				ItemPointerData target;
+				int64 latest;
+
+				/* Index entries refer to the chain root, even when the
+				 * replacement lies in a different logical block. */
+				if (vd_hot_child(&s->list, row))
+					continue;
+				vd_tid(root, row);
+				latest = vd_hot_latest(&s->list, row);
+				if (latest != row)
+				{
+					vd_tid(&target, latest);
+					pos = tid_position(&s->list, &target);
+					if (pos < 0)
+						elog(ERROR, "missing DuckDB HOT successor");
+					row = latest;
+				}
+			}
+			if (scan->rs_snapshot != SnapshotAny && vd_dead(&s->list, row))
 				continue;
 		}
 		store_slot(s, pos, slot, false);
 		pgstat_count_heap_getnext(scan->rs_rd);
 		return true;
 	}
+}
+
+bool
+vd_next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot)
+{
+	return next_slot(scan, dir, slot, NULL);
+}
+
+bool
+vd_next_index_slot(TableScanDesc scan, TupleTableSlot *slot, ItemPointer root)
+{
+	return next_slot(scan, ForwardScanDirection, slot, root);
+}
+
+bool
+vd_scan_has_hot(TableScanDesc scan)
+{
+	return ((VDScan *) scan)->list.nhot > 0;
 }
 
 /* Translate a logical row-ID boundary to a position in the visible
@@ -799,12 +839,15 @@ fetch_columns(Relation rel, TupleTableSlot *slot, int n, const AttrNumber *attrs
 		memcpy(vs->attrs, attrs, n * sizeof(AttrNumber));
 }
 
-bool
-vd_fetch(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot)
+static bool
+fetch_row(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot,
+		  ItemPointer next, bool *again)
 {
 	TableScanDesc scan;
 	VDScan *s;
 	int64 pos;
+	int64 row = vd_rowid(tid);
+	ItemPointerData target = *tid;
 
 	/* Unique and exclusion probes use a dirty snapshot. Writers hold the
 	 * relation writer lock until commit, so no other uncommitted version
@@ -818,8 +861,27 @@ vd_fetch(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot)
 	}
 	scan = vd_begin(rel, snap, 0, NULL, NULL, SO_TYPE_TIDSCAN);
 	s = (VDScan *) scan;
-	pos = tid_position(&s->list, tid);
-	if (pos >= 0 && snap != SnapshotAny && vd_dead(&s->list, vd_rowid(tid)))
+	if (again)
+	{
+		*again = false;
+		if (snap == SnapshotAny)
+		{
+			int64 successor = vd_hot_next(&s->list, row);
+
+			if (successor >= 0)
+			{
+				vd_tid(next, successor);
+				*again = true;
+			}
+		}
+		else if (row >= 0)
+		{
+			row = vd_hot_latest(&s->list, row);
+			vd_tid(&target, row);
+		}
+	}
+	pos = tid_position(&s->list, &target);
+	if (pos >= 0 && snap != SnapshotAny && vd_dead(&s->list, row))
 		pos = -1;
 
 	if (pos >= 0)
@@ -833,6 +895,19 @@ vd_fetch(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot)
 	}
 	vd_end(scan);
 	return pos >= 0;
+}
+
+bool
+vd_fetch(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot)
+{
+	return fetch_row(rel, tid, snap, slot, NULL, NULL);
+}
+
+bool
+vd_fetch_index(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot,
+			   ItemPointer next, bool *again)
+{
+	return fetch_row(rel, tid, snap, slot, next, again);
 }
 
 bool
@@ -851,6 +926,7 @@ vd_bitmap_next(TableScanDesc scan, TupleTableSlot *slot, bool *recheck,
 	{
 		ItemPointerData tid;
 		int64 pos;
+		int64 row;
 
 		while (s->bitmap_next >= s->bitmap_count)
 		{
@@ -877,8 +953,15 @@ vd_bitmap_next(TableScanDesc scan, TupleTableSlot *slot, bool *recheck,
 			}
 		}
 		ItemPointerSet(&tid, s->bitmap_block, s->bitmap_offsets[s->bitmap_next++]);
+		row = vd_rowid(&tid);
+		/* Lossy bitmaps enumerate every offset in a block, including
+		 * HOT children. Only the root can produce the visible row. */
+		if (row < 0 || vd_hot_child(&s->list, row))
+			continue;
+		row = vd_hot_latest(&s->list, row);
+		vd_tid(&tid, row);
 		pos = tid_position(&s->list, &tid);
-		if (pos < 0 || vd_dead(&s->list, vd_rowid(&tid)))
+		if (pos < 0 || vd_dead(&s->list, row))
 			continue;
 		store_slot(s, pos, slot, false);
 		*recheck = s->bitmap_recheck;

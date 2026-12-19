@@ -24,7 +24,7 @@ session builder
 step build { CREATE UNIQUE INDEX CONCURRENTLY concurrent_build_idx ON concurrent_build (concurrent_key(id)); }
 
 session writer
-step write { INSERT INTO concurrent_build VALUES (3,30); UPDATE concurrent_build SET id=4 WHERE id=2; DELETE FROM concurrent_build WHERE id=1; }
+step write { INSERT INTO concurrent_build VALUES (3,30); UPDATE concurrent_build SET payload=31 WHERE id=3; UPDATE concurrent_build SET id=4 WHERE id=2; DELETE FROM concurrent_build WHERE id=1; }
 step read { SET enable_seqscan=off; SELECT id,payload FROM concurrent_build WHERE concurrent_key(id) IN (1,2,3,4) ORDER BY id; }
 step valid { SELECT (indisready AND indisvalid)::int AS ok FROM pg_index WHERE indexrelid='concurrent_build_idx'::regclass; }
 
