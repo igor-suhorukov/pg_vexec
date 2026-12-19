@@ -584,7 +584,9 @@ writer_for(Relation rel, CommandId cid)
 		int			width = a->attisdropped ? -1 : a->attlen;
 		VDColumn   *col = &w->cols[i];
 
-		types[i] = vd_type(a);
+		/* Keep attribute-number positions stable, even for attributes that
+		 * have no physical datum. The placeholder is always NULL. */
+		types[i] = vd_stored_attribute(a) ? vd_type(a) : VD_BLOB;
 		if (types[i] == VD_BLOB)
 			width = -1;
 		if (vd_binary(types[i]))
@@ -647,7 +649,7 @@ append_slot(Writer *w, TupleTableSlot *slot)
 		int			width = w->widths[i];
 		Datum		value = slot->tts_values[i];
 
-		if (slot->tts_isnull[i])
+		if (!vd_stored_attribute(a) || slot->tts_isnull[i])
 			((uint64 *) col->valid)[row / 64] &= ~(UINT64CONST(1) << (row % 64));
 		else if (OidIsValid(w->send[i].fn_oid))
 			append_binary(w, i, value);
@@ -1027,7 +1029,7 @@ sink_put(void *state, VexecSinkBatch *batch)
 			Form_pg_attribute a = TupleDescAttr(RelationGetDescr(sink->rel), i);
 
 			dst->valid = src->validity ? src->validity + off / 64 : NULL;
-			if (a->attisdropped)
+			if (!vd_stored_attribute(a))
 			{
 				static const uint64 empty[VD_VECTOR / 64] = {0};
 

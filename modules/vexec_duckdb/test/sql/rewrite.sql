@@ -63,6 +63,26 @@ FROM pg_ls_dir('base/' || (SELECT oid FROM pg_database WHERE datname = current_d
 WHERE left(f, 3) = 'vd_' AND split_part(f, '_', 2) <> pg_relation_filenode('rewrite_test')::text;
 DROP TABLE rewrite_test;
 SELECT count(*) AS remaining_files FROM vexec_duckdb.files;
+-- Virtual columns are never materialized. Changing their type in-place
+-- must not make a file written under the earlier type unreadable.
+SET vexec.mode = off;
+CREATE TABLE fast_rewrite (id int, base int, fast int DEFAULT 42,
+    v int GENERATED ALWAYS AS (id * 2) VIRTUAL) USING vexec_duckdb;
+INSERT INTO fast_rewrite (id,base) VALUES (1,3), (2,NULL);
+SELECT did_rewrite('fast_rewrite', $$ALTER TABLE fast_rewrite ALTER COLUMN v TYPE float8$$);
+SELECT did_rewrite('fast_rewrite', $$ALTER TABLE fast_rewrite ALTER COLUMN v TYPE numeric$$);
+SELECT id, v FROM fast_rewrite ORDER BY id;
+-- The original fast_default crash followed a type rewrite of a different
+-- column and then a rewrite adding a stored generated column.
+ALTER TABLE fast_rewrite ALTER COLUMN base TYPE float8,
+    ADD COLUMN v2 float8 GENERATED ALWAYS AS (base * 4) VIRTUAL;
+ALTER TABLE fast_rewrite ADD COLUMN s int GENERATED ALWAYS AS (55) STORED;
+SET vexec.mode = force;
+INSERT INTO fast_rewrite (id,base) SELECT i, i::float8 FROM generate_series(3,4) i;
+SELECT id, base, fast, v, v2, s FROM fast_rewrite ORDER BY id;
+SET vexec.mode = off;
+SELECT id, base, fast, v, v2, s FROM fast_rewrite ORDER BY id;
+DROP TABLE fast_rewrite;
 DROP FUNCTION did_rewrite(regclass, text);
 DROP EXTENSION vexec_duckdb;
 DROP EXTENSION vexec;

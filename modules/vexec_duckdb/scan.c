@@ -265,7 +265,9 @@ projection(VDScan *s, TupleDesc desc, int n, const AttrNumber *attrs)
 		if (att <= 0 || att > desc->natts)
 			elog(ERROR, "vexec_duckdb projection attribute %d is outside the tuple descriptor", att);
 		a = TupleDescAttr(desc, att - 1);
-		if (a->attisdropped)
+		/* Virtual generated columns have no stored datum. Their declared
+		 * type can change without rewriting any of the existing files. */
+		if (!vd_stored_attribute(a))
 			continue;
 		s->attrs[s->ncols] = att;
 		s->types[s->ncols] = vd_type(a);
@@ -774,7 +776,7 @@ static bool
 supports(Relation rel, AttrNumber att)
 {
 	return att > 0 && att <= RelationGetDescr(rel)->natts &&
-		!TupleDescAttr(RelationGetDescr(rel), att - 1)->attisdropped;
+		vd_stored_attribute(TupleDescAttr(RelationGetDescr(rel), att - 1));
 }
 
 /* A single, immutable spatial restriction on a declared geometry. The
@@ -823,7 +825,7 @@ spatial_box(Relation rel, List *quals, double box[4])
 		c->constisnull || c->consttype != var->vartype || var->vartype < FirstNormalObjectId)
 		return 0;
 	a = TupleDescAttr(RelationGetDescr(rel), var->varattno - 1);
-	if (a->attisdropped || a->atttypid != var->vartype || vd_type(a) != VD_GEOMETRY ||
+	if (!vd_stored_attribute(a) || a->atttypid != var->vartype || vd_type(a) != VD_GEOMETRY ||
 		check_enable_rls(RelationGetRelid(rel), InvalidOid, true) != RLS_NONE)
 		return 0;
 	if (list_length(args) == 3)

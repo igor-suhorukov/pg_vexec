@@ -136,8 +136,11 @@ round-trip.
 
 Permanent and temporary tables support INSERT, UPDATE, DELETE, ordinary
 index creation, row locking, adding and dropping columns, and TRUNCATE.
-PostgreSQL evaluates defaults and generated columns. Existing files
-supply the catalog's missing value for columns added without a rewrite.
+PostgreSQL evaluates defaults and generated columns. Virtual generated
+columns occupy a NULL placeholder in DuckDB files and are evaluated by
+PostgreSQL, including after changing a virtual column's declared type.
+Existing files supply the catalog's missing value for columns added without
+a rewrite.
 VACUUM cleans up index entries when all snapshots can discard the row
 versions. It retains the immutable files and deletion records. Reload into
 a fresh table with a single statement to reclaim their space.

@@ -64,6 +64,12 @@ extern void vd_scan_init(void);
 extern void vd_brin_init(void);
 extern VDType vd_type(Form_pg_attribute attr);
 static inline bool
+vd_stored_attribute(Form_pg_attribute attr)
+{
+	return !attr->attisdropped && attr->attgenerated != ATTRIBUTE_GENERATED_VIRTUAL;
+}
+
+static inline bool
 vd_spatial(VDType type)
 {
 	return type == VD_GEOMETRY || type == VD_GEOGRAPHY;
