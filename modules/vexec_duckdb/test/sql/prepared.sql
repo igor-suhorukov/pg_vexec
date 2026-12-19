@@ -75,6 +75,24 @@ INSERT INTO prep_index VALUES (11,'eleven');
 PREPARE TRANSACTION 'vd_truncate_commit';
 COMMIT PREPARED 'vd_truncate_commit';
 SELECT * FROM prep_index;
+-- Rewrites can leave obsolete relation OIDs in the writer list, including
+-- those created by a rolled-back subtransaction.
+CREATE TABLE prep_rewrite (a int) USING vexec_duckdb;
+INSERT INTO prep_rewrite VALUES (1);
+BEGIN;
+SAVEPOINT a;
+INSERT INTO prep_rewrite VALUES (1), (2);
+ALTER TABLE prep_rewrite ALTER COLUMN a TYPE bigint;
+SAVEPOINT b;
+INSERT INTO prep_rewrite VALUES (3);
+ALTER TABLE prep_rewrite ALTER COLUMN a TYPE int;
+SAVEPOINT c;
+INSERT INTO prep_rewrite VALUES (4), (5);
+ROLLBACK TO SAVEPOINT b;
+PREPARE TRANSACTION 'vd_rewrite_commit';
+COMMIT PREPARED 'vd_rewrite_commit';
+SELECT pg_typeof(a), array_agg(a ORDER BY a) FROM prep_rewrite GROUP BY pg_typeof(a);
+DROP TABLE prep_rewrite;
 BEGIN;
 CREATE TABLE prepared_create (i int) USING vexec_duckdb;
 INSERT INTO prepared_create VALUES (17);

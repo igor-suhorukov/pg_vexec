@@ -913,10 +913,9 @@ vd_check_write_context(void)
  * ShareUpdateExclusiveLock, which must coexist with ordinary writers. Advisory
  * lock field4 values 1 and 2 are reserved for the SQL advisory-lock APIs. */
 static void
-writer_locktag(Relation rel, LOCKTAG *tag)
+writer_locktag(Oid dbid, Oid relid, LOCKTAG *tag)
 {
-	SET_LOCKTAG_ADVISORY(*tag, rel->rd_lockInfo.lockRelId.dbId,
-						rel->rd_lockInfo.lockRelId.relId, 0x5644434bU, 3);
+	SET_LOCKTAG_ADVISORY(*tag, dbid, relid, 0x5644434bU, 3);
 }
 
 bool
@@ -925,7 +924,7 @@ vd_lock_writer(Relation rel, bool wait)
 	LOCKTAG tag;
 	Oid oid = RelationGetRelid(rel);
 
-	writer_locktag(rel, &tag);
+	writer_locktag(rel->rd_lockInfo.lockRelId.dbId, oid, &tag);
 	if (LockAcquire(&tag, ExclusiveLock, false, !wait) == LOCKACQUIRE_NOT_AVAIL)
 		return false;
 	if (!list_member_oid(writer_locks, oid))
@@ -943,7 +942,7 @@ vd_unlock_writer(Relation rel)
 {
 	LOCKTAG tag;
 
-	writer_locktag(rel, &tag);
+	writer_locktag(rel->rd_lockInfo.lockRelId.dbId, RelationGetRelid(rel), &tag);
 	LockRelease(&tag, ExclusiveLock, false);
 }
 
@@ -1415,14 +1414,20 @@ prepare_writer_locks(void)
 {
 	foreach_oid(oid, writer_locks)
 	{
-		Relation rel = RelationIdGetRelation(oid);
+		Relation rel;
 		LOCKTAG tag;
 
+		/* Rolled-back or completed rewrites can leave obsolete relation
+		 * OIDs in the transaction's writer list. Check the lock and catalog
+		 * before reopening a relation that may no longer exist. */
+		writer_locktag(MyDatabaseId, oid, &tag);
+		if (!LockHeldByMe(&tag, ExclusiveLock, false) ||
+			!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(oid)))
+			continue;
+		rel = RelationIdGetRelation(oid);
 		if (!RelationIsValid(rel))
 			continue;
-		writer_locktag(rel, &tag);
-		if (rel->rd_tableam == &vd_am && !rel->rd_rel->relhasindex &&
-			LockHeldByMe(&tag, ExclusiveLock, false))
+		if (rel->rd_tableam == &vd_am && !rel->rd_rel->relhasindex)
 		{
 			VDList list = read_manifest(rel, SnapshotSelf, false);
 
