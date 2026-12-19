@@ -157,7 +157,11 @@ after crash recovery. As with other DuckDB files, crashes can leave
 unreferenced files on disk. ALTER TABLE SET LOGGED and SET UNLOGGED rewrite
 the data into the corresponding manifest.
 
-TABLESAMPLE, concurrent REPACK,
+TABLESAMPLE uses PostgreSQL sampling methods over logical TID blocks and
+offsets, including SYSTEM, BERNOULLI and REPEATABLE seeds. Gaps and deleted
+row versions are skipped under the scan snapshot.
+
+Concurrent REPACK,
 tablespace moves and preparing file-changing transactions remain
 unsupported. Small indexed writes and updates can be expensive because
 each statement checkpoints a DuckDB file.

@@ -653,18 +653,6 @@ copy_cluster(Relation old, Relation newrel, Relation idx, bool sort, Transaction
 	pgstat_progress_update_param(PROGRESS_REPACK_HEAP_TUPLES_INSERTED, (int64) *tuples);
 }
 
-static bool
-sample_block(TableScanDesc scan, SampleScanState *state)
-{
-	unsupported("TABLESAMPLE");
-}
-
-static bool
-sample_tuple(TableScanDesc scan, SampleScanState *state, TupleTableSlot *slot)
-{
-	unsupported("TABLESAMPLE");
-}
-
 const TableAmRoutine vd_am = {
 	.type = T_TableAmRoutine,
 	.slot_callbacks = slot_callbacks,
@@ -705,6 +693,6 @@ const TableAmRoutine vd_am = {
 	.relation_needs_toast_table = needs_toast,
 	.relation_estimate_size = estimate_size,
 	.scan_bitmap_next_tuple = vd_bitmap_next,
-	.scan_sample_next_block = sample_block,
-	.scan_sample_next_tuple = sample_tuple
+	.scan_sample_next_block = vd_sample_block,
+	.scan_sample_next_tuple = vd_sample_tuple
 };

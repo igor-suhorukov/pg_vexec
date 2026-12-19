@@ -8,6 +8,7 @@
 #include <math.h>
 
 #include "access/xact.h"
+#include "access/tsmapi.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "optimizer/optimizer.h"
@@ -84,6 +85,8 @@ typedef struct VDScan
 	int			bitmap_count;
 	OffsetNumber bitmap_offsets[TBM_MAX_TUPLES_PER_PAGE];
 	bool		bitmap_recheck;
+	BlockNumber sample_block;
+	BlockNumber sample_blocks;
 } VDScan;
 
 static bool exit_registered;
@@ -158,6 +161,9 @@ vd_begin(Relation rel, Snapshot snap, int nkeys, ScanKey keys, ParallelTableScan
 	MemoryContextRegisterResetCallback(ctx, &s->cleanup);
 	s->list = vd_list(rel, snap);
 	s->range_rows = parallel ? parallel_ranges(&s->list) : VD_GROUP;
+	if (flags & SO_TYPE_SAMPLESCAN)
+		s->sample_blocks = Max((s->list.end + MaxHeapTuplesPerPage - 1) /
+							   MaxHeapTuplesPerPage, (int64) vd_reserved_blocks(rel));
 	if (snap && IsMVCCSnapshot(snap) && IsolationIsSerializable())
 		PredicateLockRelation(rel, snap);
 	if (flags & SO_TYPE_SEQSCAN)
@@ -648,6 +654,56 @@ tid_position(const VDList *list, ItemPointer tid)
 			return f->start + id - f->first;
 	}
 	return -1;
+}
+
+bool
+vd_sample_block(TableScanDesc scan, SampleScanState *state)
+{
+	VDScan *s = (VDScan *) scan;
+	TsmRoutine *tsm = state->tsmroutine;
+
+	if (!s->sample_blocks)
+		return false;
+	/* The sampler operates on the same logical blocks as index TIDs.
+	 * Reserve gaps and deleted versions retain their original offsets. */
+	if (tsm->NextSampleBlock)
+		s->sample_block = tsm->NextSampleBlock(state, s->sample_blocks);
+	else if (s->next_unit < s->sample_blocks)
+		s->sample_block = s->next_unit++;
+	else
+		s->sample_block = InvalidBlockNumber;
+	CHECK_FOR_INTERRUPTS();
+	return BlockNumberIsValid(s->sample_block);
+}
+
+bool
+vd_sample_tuple(TableScanDesc scan, SampleScanState *state, TupleTableSlot *slot)
+{
+	VDScan *s = (VDScan *) scan;
+	TsmRoutine *tsm = state->tsmroutine;
+	int64 first = (int64) s->sample_block * MaxHeapTuplesPerPage;
+	OffsetNumber maxoff = Min((int64) MaxHeapTuplesPerPage, Max(s->list.end - first, 0));
+
+	for (;;)
+	{
+		ItemPointerData tid;
+		OffsetNumber off;
+		int64 pos;
+
+		CHECK_FOR_INTERRUPTS();
+		off = tsm->NextSampleTuple(state, s->sample_block, maxoff);
+		if (!OffsetNumberIsValid(off))
+			break;
+		ItemPointerSet(&tid, s->sample_block, off);
+		pos = tid_position(&s->list, &tid);
+		if (pos < 0 || vd_dead(&s->list, vd_rowid(&tid)))
+			continue;
+		store_slot(s, pos, slot, false);
+		pgstat_count_heap_getnext(scan->rs_rd);
+		return true;
+	}
+	ExecClearTuple(slot);
+	return false;
 }
 
 bool
