@@ -1,15 +1,8 @@
-The differences of PostGIS's core regression tests that test/corpus.sh keeps,
-reviewed (2026-10-06, PostGIS 3.7.0rc2 at e2ea03ad0bf, vexec on pg_accel's
-vk branch), one file a session and test: exactly the difference the run
-compares, between off's answer -- every core test passes against PostGIS's
-expected output with vexec.mode = off -- and the session's.
+Reviewed differences of PostGIS's core regression tests that test/corpus.sh
+keeps, one file per session and test. Each file contains exactly the diff
+between the off session's answer and the other session's answer.
 
-Every one is a plan's node name, and nothing else: PostGIS's index tests
-(regress_index, regress_brin_index, regress_brin_index_3d,
-regress_brin_index_geography, regress_gist_index_nd, regress_spgist_index_2d,
-regress_spgist_index_3d, regress_spgist_index_nd, temporal_knn) print the
-node type of each query's plan beside its count of rows, and in force mode
-vexec's vector scans stand where PostgreSQL's scans stood: "Seq Scan" is
-"Vec Seq Scan", "Bitmap Heap Scan" is "Vec Bitmap Heap Scan".  The counts on
-the same lines are off's.  They are the same with the pack preloaded and
-without it, in both batch formats.
+The 36 former scan-label exceptions have been replaced by normalization
+in the qnodes helpers of the temporary regression SQL copy.
+normalize_plans.py maps Vec Seq Scan to Seq Scan and Vec Bitmap Heap Scan
+to Bitmap Heap Scan. Every other node name and query result is compared.

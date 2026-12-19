@@ -20,16 +20,19 @@
 # answers are compared with off's, test by test; a difference fails the run
 # unless test/corpus-kept/<session>/<test>.diff holds it, reviewed.  Each
 # session's tests are dealt out among PACK_SHARDS servers, each run_test.pl
-# making its own database.
+# making its own database.  The qnodes helpers in a temporary copy of the
+# regression SQL canonicalize equivalent scalar and vector scan names.
 set -u
 . /src/test/vexec/lib.sh
 export PATH="$BINDIR:$PATH"
 
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TREE="${POSTGIS_BUILD_TREE:-/postgis}"
 [ -f "$TREE/regress/run_test.pl" ] && [ -f "$TREE/regress/port-regress.txt" ] \
 	|| { echo "no PostGIS build tree at $TREE"; exit 1; }
+TREE="$(cd "$TREE" && pwd)"
 SHARDS="${PACK_SHARDS:-4}"
-KEPT="/pack/test/corpus-kept"
+KEPT="$here/corpus-kept"
 W="$(mktemp -d "${TMPDIR:-/tmp}/pack-corpus-XXXXXX")"
 SOCK="$(mktemp -d /tmp/vpg-XXXXXX)"
 PORT=$((7700 + RANDOM % 200))
@@ -42,6 +45,13 @@ cleanup() {
 	rm -rf "$W" "$SOCK"
 }
 trap cleanup EXIT
+
+# Keep the configured build tree and its expected outputs intact.  The
+# runner uses the copied regress directory for SQL, hooks and fixtures,
+# and the original build tree for binaries and generated build files.
+mkdir -p "$W/postgis"
+cp -RL "$TREE/regress" "$W/postgis/" || exit 1
+python3 "$here/normalize_plans.py" "$W/postgis/regress/core" || exit 1
 
 # the core tests, and the flags and hooks that are theirs
 { read -r FLAGS; read -r HOOKS; read -r TESTS; } < "$TREE/regress/port-regress.txt"
@@ -80,9 +90,10 @@ session() {					# session <name> <options>: run, and keep its answers
 	mkdir -p "$W/$name" "$W/answers/$name"
 	for k in $(seq 1 "$SHARDS"); do
 		# shellcheck disable=SC2086 -- the flags, hooks and tests are lists
-		( cd "$TREE" &&
+		( cd "$W/postgis" &&
 		  PGHOST="$SOCK/$k" PGPORT="$PORT" PGUSER=postgres PGOPTIONS="$options" \
-		  POSTGIS_TOP_BUILD_DIR="$TREE" PGIS_REG_TMPDIR="$W/$name/tmp$k" POSTGIS_REGRESS_DB="postgis_reg" \
+		  POSTGIS_TOP_BUILD_DIR="$TREE" POSTGIS_REGRESS_DIR="$W/postgis/regress" \
+		  PGIS_REG_TMPDIR="$W/$name/tmp$k" POSTGIS_REGRESS_DB="postgis_reg" \
 			perl regress/run_test.pl $FLAGS $HOOKS ${shard[$k]} ) > "$W/$name/run_test.$k.out" 2>&1 &
 	done
 	wait

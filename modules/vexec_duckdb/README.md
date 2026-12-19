@@ -208,7 +208,11 @@ to the PostGIS source tree. It checks that summarization processes new
 ranges and is complete on a second call. It also expects all qualifying
 empty geometries regardless of the table layout. With `vexec.mode=auto`,
 the suite can report `Vec Seq Scan` in place of `Seq Scan` in plan
-output.
+output. The PostGIS corpus harness applies
+[`normalize_plans.py`](../vexec_postgis/test/normalize_plans.py) to a
+temporary copy of the core tests before running them. For standalone
+PostGIS runs, run the same script with Python 3 and the copied
+`regress/core` directory.
 
 ## Tests
 

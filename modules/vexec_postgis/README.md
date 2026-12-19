@@ -327,8 +327,12 @@ The legs run in containers of pg_accel's port image, which carries PostGIS
   `ALTER EXTENSION postgis UPDATE` to a version the pack does not name, in
   another session, unbinding them in this one.
 
-`test/corpus-kept` holds the differences of PostGIS's own tests the corpus
-keeps, reviewed: plans' node names, `Seq Scan` against `Vec Seq Scan`.
+The PostGIS corpus harness normalizes scan names in the `qnodes` helpers
+of a temporary copy of the core regression SQL. It maps `Vec Seq Scan`
+to `Seq Scan` and `Vec Bitmap Heap Scan` to `Bitmap Heap Scan` before
+PostGIS compares the results with its expected output. The remaining
+scan names, node sequence, counts and query results are compared as before.
+`test/corpus-kept` holds explicitly reviewed differences between sessions.
 
 ## Licence
 
