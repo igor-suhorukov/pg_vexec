@@ -42,12 +42,13 @@ deleted_catalog(Relation rel, LOCKMODE mode, bool required)
 static SysScanDesc
 scan_deleted(Relation cat, Relation rel, Snapshot snap, int64 row)
 {
+	RelFileLocator loc = vd_metadata_locator(rel);
 	ScanKeyData keys[4];
 
 	ScanKeyInit(&keys[0], 1, BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(rel->rd_locator.spcOid));
+				ObjectIdGetDatum(loc.spcOid));
 	ScanKeyInit(&keys[1], 2, BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(rel->rd_locator.relNumber));
+				ObjectIdGetDatum(loc.relNumber));
 	ScanKeyInit(&keys[2], 5, BTEqualStrategyNumber, F_INT4EQ, Int32GetDatum(rel->rd_backend));
 	if (row >= 0)
 		ScanKeyInit(&keys[3], 3, BTEqualStrategyNumber, F_INT8EQ, Int64GetDatum(row));
@@ -158,10 +159,11 @@ vd_deleted(Relation rel, int64 row, Snapshot snap, int64 *successor,
 void
 vd_mark_deleted(Relation rel, int64 row, int64 successor, CommandId cid)
 {
+	RelFileLocator loc = vd_metadata_locator(rel);
 	Relation cat = deleted_catalog(rel, RowExclusiveLock, true);
 	Relation index = index_open(RelationGetPrimaryKeyIndex(cat, false), RowExclusiveLock);
-	Datum values[5] = {ObjectIdGetDatum(rel->rd_locator.spcOid),
-		ObjectIdGetDatum(rel->rd_locator.relNumber), Int64GetDatum(row),
+	Datum values[5] = {ObjectIdGetDatum(loc.spcOid),
+		ObjectIdGetDatum(loc.relNumber), Int64GetDatum(row),
 		Int64GetDatum(successor), Int32GetDatum(rel->rd_backend)};
 	Datum index_values[4] = {values[0], values[1], values[4], values[2]};
 	bool nulls[5] = {false};

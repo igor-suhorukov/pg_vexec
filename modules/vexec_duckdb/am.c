@@ -148,7 +148,11 @@ new_locator(Relation rel, const RelFileLocator *loc, char persistence,
 	*frozen = InvalidTransactionId;
 	*multi = InvalidMultiXactId;
 	if (rel->rd_locator.relNumber != loc->relNumber)
+	{
 		vd_truncate(rel);
+		vd_forget_location(rel);
+	}
+	vd_new_location(rel, loc);
 	/* PostgreSQL owns the reservation fork's lifecycle. DuckDB owns data. */
 	smgr = RelationCreateStorage(*loc, persistence, true);
 	if (persistence == RELPERSISTENCE_UNLOGGED)
@@ -565,12 +569,6 @@ truncate_nontransactional(Relation rel)
 }
 
 static void
-copy_data(Relation rel, const RelFileLocator *loc)
-{
-	unsupported("SET TABLESPACE");
-}
-
-static void
 copy_cluster(Relation old, Relation newrel, Relation idx, bool sort, TransactionId oldest,
 			 Snapshot snap, TransactionId *cutoff, MultiXactId *multi, double *tuples,
 			 double *vacuumed, double *recent)
@@ -682,7 +680,7 @@ const TableAmRoutine vd_am = {
 	.finish_bulk_insert = vd_bulk_end,
 	.relation_set_new_filelocator = new_locator,
 	.relation_nontransactional_truncate = truncate_nontransactional,
-	.relation_copy_data = copy_data,
+	.relation_copy_data = vd_copy_data,
 	.relation_copy_for_cluster = copy_cluster,
 	.relation_vacuum = vacuum_table,
 	.scan_analyze_next_block = vd_analyze_block,

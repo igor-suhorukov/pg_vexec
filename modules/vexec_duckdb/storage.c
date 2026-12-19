@@ -11,6 +11,7 @@
 
 #include "access/genam.h"
 #include "access/table.h"
+#include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/dependency.h"
 #include "catalog/index.h"
@@ -20,6 +21,7 @@
 #include "catalog/pg_type.h"
 #include "catalog/pg_am.h"
 #include "catalog/storage.h"
+#include "catalog/storage_xlog.h"
 #include "storage/smgr.h"
 #include "commands/extension.h"
 #include "commands/defrem.h"
@@ -31,6 +33,7 @@
 #include "storage/ipc.h"
 #include "pgstat.h"
 #include "storage/fd.h"
+#include "storage/copydir.h"
 #include "storage/lmgr.h"
 #include "storage/lock.h"
 #include "storage/predicate.h"
@@ -88,6 +91,12 @@ static bool temporary_seen;
 static bool temp_exit_pending;
 static bool temp_exit_registered;
 
+typedef struct VDLocation
+{
+	RelFileLocator physical;
+	RelFileLocator key;
+} VDLocation;
+
 /* Extension upgrades can create catalogs after the AM. Explicit
  * dependencies ensure cascading extension drops visit all DuckDB tables
  * before deleting their metadata, regardless of catalog creation order. */
@@ -111,6 +120,23 @@ vexec_duckdb_manifest_dependencies(PG_FUNCTION_ARGS)
 		ObjectAddressSet(catalog, RelationRelationId, oid);
 		recordDependencyOn(&am, &catalog, DEPENDENCY_NORMAL);
 	}
+	PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(vexec_duckdb_location_dependency);
+
+Datum
+vexec_duckdb_location_dependency(PG_FUNCTION_ARGS)
+{
+	ObjectAddress am;
+	ObjectAddress catalog;
+	Oid nsp = get_namespace_oid("vexec_duckdb", false);
+
+	ObjectAddressSet(am, AccessMethodRelationId, get_table_am_oid("vexec_duckdb", false));
+	ObjectAddressSet(catalog, RelationRelationId, get_relname_relid("locations", nsp));
+	if (!OidIsValid(catalog.objectId))
+		elog(ERROR, "missing vexec_duckdb locations catalog");
+	recordDependencyOn(&am, &catalog, DEPENDENCY_NORMAL);
 	PG_RETURN_VOID();
 }
 
@@ -259,6 +285,141 @@ file_path(RelFileLocator loc, ProcNumber backend, int64 id)
 	return path;
 }
 
+static Relation
+location_catalog(LOCKMODE mode, bool required)
+{
+	Oid nsp = get_namespace_oid("vexec_duckdb", false);
+	Oid oid = get_relname_relid("locations", nsp);
+
+	if (!OidIsValid(oid))
+	{
+		if (required)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("vexec_duckdb tablespace moves require extension version 1.3"),
+							errhint("Run ALTER EXTENSION vexec_duckdb UPDATE.")));
+		return NULL;
+	}
+	return table_open(oid, mode);
+}
+
+static HeapTuple
+find_location(Relation cat, RelFileLocator loc, ProcNumber backend, bool by_key)
+{
+	ScanKeyData keys[3];
+	Oid index = by_key ? get_relname_relid("locations_key", RelationGetNamespace(cat)) :
+		RelationGetPrimaryKeyIndex(cat, false);
+	SysScanDesc scan;
+	HeapTuple tuple;
+
+	ScanKeyInit(&keys[0], by_key ? 4 : 1, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(loc.spcOid));
+	ScanKeyInit(&keys[1], by_key ? 5 : 2, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(loc.relNumber));
+	ScanKeyInit(&keys[2], 3, BTEqualStrategyNumber, F_INT4EQ, Int32GetDatum(backend));
+	scan = systable_beginscan(cat, index, true, SnapshotSelf, 3, keys);
+	tuple = systable_getnext(scan);
+	if (HeapTupleIsValid(tuple))
+		tuple = heap_copytuple(tuple);
+	systable_endscan(scan);
+	return tuple;
+}
+
+/* The physical locator changes on a tablespace move. Its manifest key
+ * stays stable so metadata retains its original MVCC visibility. The
+ * mapping itself is read using current visibility, like the relcache. */
+RelFileLocator
+vd_metadata_locator(Relation rel)
+{
+	VDLocation *cache = rel->rd_amcache;
+	RelFileLocator key = rel->rd_locator;
+	Relation cat;
+
+	if (cache && RelFileLocatorEquals(cache->physical, key))
+		return cache->key;
+	cat = location_catalog(AccessShareLock, false);
+	if (cat)
+	{
+		HeapTuple tuple = find_location(cat, key, rel->rd_backend, false);
+
+		if (HeapTupleIsValid(tuple))
+		{
+			bool isnull;
+
+			key.spcOid = DatumGetObjectId(heap_getattr(tuple, 4, RelationGetDescr(cat), &isnull));
+			key.relNumber = DatumGetObjectId(heap_getattr(tuple, 5, RelationGetDescr(cat), &isnull));
+			heap_freetuple(tuple);
+		}
+		table_close(cat, AccessShareLock);
+	}
+	if (rel->rd_amcache == NULL)
+		rel->rd_amcache = MemoryContextAlloc(CacheMemoryContext, sizeof(VDLocation));
+	cache = rel->rd_amcache;
+	cache->physical = rel->rd_locator;
+	cache->key = key;
+	return key;
+}
+
+static void
+insert_location(Relation cat, RelFileLocator physical, ProcNumber backend, RelFileLocator key)
+{
+	Datum values[5] = {ObjectIdGetDatum(physical.spcOid), ObjectIdGetDatum(physical.relNumber),
+		Int32GetDatum(backend), ObjectIdGetDatum(key.spcOid), ObjectIdGetDatum(key.relNumber)};
+	bool nulls[5] = {false};
+	HeapTuple tuple = heap_form_tuple(RelationGetDescr(cat), values, nulls);
+
+	CatalogTupleInsert(cat, tuple);
+	heap_freetuple(tuple);
+}
+
+/* A moved table may still own the key of a retired physical locator.
+ * If a later relation reuses that locator, give it a private key in the
+ * invalid-tablespace namespace instead of sharing the moved table's rows. */
+void
+vd_new_location(Relation rel, const RelFileLocator *loc)
+{
+	Relation cat = location_catalog(RowExclusiveLock, false);
+	HeapTuple tuple;
+
+	if (!cat)
+		return;
+	tuple = find_location(cat, *loc, rel->rd_backend, true);
+	if (HeapTupleIsValid(tuple))
+	{
+		RelFileLocator key = *loc;
+
+		key.spcOid = InvalidOid;
+		do
+		{
+			heap_freetuple(tuple);
+			key.relNumber = GetNewObjectId();
+			tuple = find_location(cat, key, rel->rd_backend, true);
+		} while (HeapTupleIsValid(tuple));
+		insert_location(cat, *loc, rel->rd_backend, key);
+		if (rel->rd_amcache)
+			pfree(rel->rd_amcache);
+		rel->rd_amcache = NULL;
+	}
+	table_close(cat, RowExclusiveLock);
+}
+
+void
+vd_forget_location(Relation rel)
+{
+	Relation cat = location_catalog(RowExclusiveLock, false);
+	HeapTuple tuple;
+
+	if (!cat)
+		return;
+	tuple = find_location(cat, rel->rd_locator, rel->rd_backend, false);
+	if (HeapTupleIsValid(tuple))
+	{
+		CatalogTupleDelete(cat, &tuple->t_self);
+		heap_freetuple(tuple);
+	}
+	table_close(cat, RowExclusiveLock);
+	if (rel->rd_amcache)
+		pfree(rel->rd_amcache);
+	rel->rd_amcache = NULL;
+}
+
 char *
 vd_path(Relation rel, int64 id)
 {
@@ -318,10 +479,12 @@ by_start(const void *a, const void *b)
 }
 
 static VDList
-read_manifest(RelFileLocator loc, ProcNumber backend, char persistence, Snapshot snap, bool drop)
+read_manifest(Relation rel, Snapshot snap, bool drop)
 {
+	RelFileLocator loc = vd_metadata_locator(rel);
+	ProcNumber backend = rel->rd_backend;
 	LOCKMODE	lock = drop ? RowExclusiveLock : AccessShareLock;
-	Relation	cat = manifest(persistence, lock);
+	Relation	cat = manifest(rel->rd_rel->relpersistence, lock);
 	ScanKeyData keys[3];
 	int nkeys = 2;
 	SysScanDesc scan;
@@ -353,7 +516,7 @@ read_manifest(RelFileLocator loc, ProcNumber backend, char persistence, Snapshot
 		heap_deform_tuple(tuple, RelationGetDescr(cat), values, nulls);
 		if (drop)
 		{
-			schedule_delete(file_path(loc, backend, DatumGetInt64(values[5])), true);
+			schedule_delete(vd_path(rel, DatumGetInt64(values[5])), true);
 			CatalogTupleDelete(cat, &tuple->t_self);
 			continue;
 		}
@@ -409,8 +572,7 @@ vd_list(Relation rel, Snapshot snap)
 	else if (!snap)
 		snap = ActiveSnapshotSet() ? GetActiveSnapshot() : GetLatestSnapshot();
 	{
-		VDList list = read_manifest(rel->rd_locator, rel->rd_backend,
-									rel->rd_rel->relpersistence, snap, false);
+		VDList list = read_manifest(rel, snap, false);
 
 		vd_read_deleted(rel, snap, &list);
 		return list;
@@ -619,14 +781,13 @@ writer_for(Relation rel, CommandId cid)
 	context = AllocSetContextCreate(TopTransactionContext, "vexec_duckdb writer",
 									ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(context);
-	list = read_manifest(rel->rd_locator, rel->rd_backend,
-						 rel->rd_rel->relpersistence, SnapshotSelf, false);
+	list = read_manifest(rel, SnapshotSelf, false);
 	w = palloc0(sizeof(Writer));
 	w->context = context;
 	w->next = writers;
 	writers = w;
 	w->relid = RelationGetRelid(rel);
-	w->locator = rel->rd_locator;
+	w->locator = vd_metadata_locator(rel);
 	w->backend = rel->rd_backend;
 	w->persistence = rel->rd_rel->relpersistence;
 	w->cid = cid;
@@ -788,9 +949,63 @@ void
 vd_truncate(Relation rel)
 {
 	vd_bulk_end(rel, 0);
-	read_manifest(rel->rd_locator, rel->rd_backend,
-				  rel->rd_rel->relpersistence, SnapshotSelf, true);
+	read_manifest(rel, SnapshotSelf, true);
 	vd_clear_deleted(rel);
+}
+
+/* Core holds AccessExclusiveLock and will publish the new pg_class
+ * locator after this callback. Preserve all versions, file IDs, and TIDs,
+ * including versions that are visible only to an older snapshot. */
+void
+vd_copy_data(Relation rel, const RelFileLocator *loc)
+{
+	Relation cat = location_catalog(RowExclusiveLock, true);
+	RelFileLocator key = vd_metadata_locator(rel);
+	ProcNumber backend = rel->rd_backend;
+	char persistence = rel->rd_rel->relpersistence;
+	HeapTuple old_location;
+	SMgrRelation dest;
+	VDList list;
+	char *dir;
+
+	vd_bulk_end(rel, 0);
+	list = read_manifest(rel, SnapshotSelf, false);
+	dest = RelationCreateStorage(*loc, persistence, true);
+	if (smgrexists(RelationGetSmgr(rel), MAIN_FORKNUM))
+		RelationCopyStorage(RelationGetSmgr(rel), dest, MAIN_FORKNUM, persistence);
+	if (persistence == RELPERSISTENCE_UNLOGGED)
+	{
+		smgrcreate(dest, INIT_FORKNUM, false);
+		log_smgrcreate(loc, INIT_FORKNUM);
+	}
+	smgrclose(dest);
+	for (int i = 0; i < list.count; i++)
+	{
+		char *source = vd_path(rel, list.files[i].id);
+		char *target = file_path(*loc, backend, list.files[i].id);
+
+		CHECK_FOR_INTERRUPTS();
+		if (access(target, F_OK) == 0 || errno != ENOENT)
+			elog(ERROR, "DuckDB file path is not available: %s", target);
+		schedule_delete(target, false);
+		copy_file(source, target);
+		fsync_fname(target, false);
+		schedule_delete(source, true);
+		pfree(source);
+		pfree(target);
+	}
+	dir = GetDatabasePath(MyDatabaseId, loc->spcOid);
+	fsync_fname(dir, true);
+	pfree(dir);
+	old_location = find_location(cat, rel->rd_locator, backend, false);
+	if (HeapTupleIsValid(old_location))
+	{
+		CatalogTupleDelete(cat, &old_location->t_self);
+		heap_freetuple(old_location);
+	}
+	insert_location(cat, *loc, backend, key);
+	table_close(cat, RowExclusiveLock);
+	RelationDropStorage(rel);
 }
 
 static void
@@ -808,6 +1023,7 @@ on_access(ObjectAccessType access, Oid classid, Oid objid, int subid, void *arg)
 			if (rel->rd_tableam == &vd_am && rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
 			{
 				vd_truncate(rel);
+				vd_forget_location(rel);
 			}
 			RelationClose(rel);
 		}

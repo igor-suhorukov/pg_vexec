@@ -41,6 +41,7 @@ run `ALTER EXTENSION vexec_duckdb UPDATE` in each database that uses it.
 Version 1.1 adds row-version metadata and a backend identifier to the
 manifest. Existing permanent DuckDB files retain their format and names.
 Version 1.2 adds separate unlogged manifests for unlogged tables.
+Version 1.3 adds the location catalog for tablespace moves.
 The preload registers the access method's batch interfaces and transaction
 callbacks. DuckDB starts in a backend on first use.
 
@@ -161,8 +162,13 @@ TABLESAMPLE uses PostgreSQL sampling methods over logical TID blocks and
 offsets, including SYSTEM, BERNOULLI and REPEATABLE seeds. Gaps and deleted
 row versions are skipped under the scan snapshot.
 
-Concurrent REPACK,
-tablespace moves and preparing file-changing transactions remain
+ALTER TABLE SET TABLESPACE copies the immutable files and reservation fork
+to the target tablespace while retaining logical TIDs, deletion records,
+and MVCC visibility. Old files are removed at commit, and a rolled-back
+move removes the destination files. The location catalog records the
+physical locator and its stable manifest key for moved tables.
+
+Concurrent REPACK and preparing file-changing transactions remain
 unsupported. Small indexed writes and updates can be expensive because
 each statement checkpoints a DuckDB file.
 Writes issued recursively by index operator functions while a backend lock

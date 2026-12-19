@@ -109,6 +109,10 @@ extern bool vd_bitmap_next(TableScanDesc scan, TupleTableSlot *slot, bool *reche
 extern bool vd_scan_row_dead(TableScanDesc scan, ItemPointer tid);
 extern VDList vd_list(Relation rel, Snapshot snapshot);
 extern char *vd_path(Relation rel, int64 id);
+extern RelFileLocator vd_metadata_locator(Relation rel);
+extern void vd_new_location(Relation rel, const RelFileLocator *loc);
+extern void vd_forget_location(Relation rel);
+extern void vd_copy_data(Relation rel, const RelFileLocator *loc);
 extern void vd_truncate(Relation rel);
 extern void vd_check_write_context(void);
 extern bool vd_lock_writer(Relation rel, bool wait);

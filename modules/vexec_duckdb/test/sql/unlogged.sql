@@ -4,7 +4,7 @@ CREATE EXTENSION vexec;
 CREATE EXTENSION vexec_duckdb VERSION '1.1';
 SET vexec.mode = off;
 CREATE UNLOGGED TABLE needs_upgrade (a int) USING vexec_duckdb;
-ALTER EXTENSION vexec_duckdb UPDATE;
+ALTER EXTENSION vexec_duckdb UPDATE TO '1.2';
 SELECT extversion FROM pg_extension WHERE extname = 'vexec_duckdb';
 CREATE UNLOGGED TABLE transient_rows (id int PRIMARY KEY, val text) USING vexec_duckdb;
 INSERT INTO transient_rows VALUES (1,'a'), (2,'b'), (3,'c');

@@ -1,0 +1,29 @@
+Parsed test spec with 2 sessions
+
+starting permutation: snapshot change move return read_old finish read_new drop_space
+step snapshot: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 FROM pg_class LIMIT 1;
+?column?
+--------
+       1
+(1 row)
+
+step change: UPDATE moved_snapshot SET val=21 WHERE id=2; INSERT INTO moved_snapshot VALUES (3,30);
+step move: ALTER TABLE moved_snapshot SET TABLESPACE vd_isolation_space;
+step return: ALTER TABLE moved_snapshot SET TABLESPACE pg_default;
+step read_old: SELECT * FROM moved_snapshot ORDER BY id;
+id|val
+--+---
+ 1| 10
+ 2| 20
+(2 rows)
+
+step finish: COMMIT;
+step read_new: SELECT * FROM moved_snapshot ORDER BY id;
+id|val
+--+---
+ 1| 10
+ 2| 21
+ 3| 30
+(3 rows)
+
+step drop_space: DROP TABLESPACE vd_isolation_space;

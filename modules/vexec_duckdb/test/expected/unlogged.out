@@ -6,7 +6,7 @@ SET vexec.mode = off;
 CREATE UNLOGGED TABLE needs_upgrade (a int) USING vexec_duckdb;
 ERROR:  unlogged vexec_duckdb tables require extension version 1.2
 HINT:  Run ALTER EXTENSION vexec_duckdb UPDATE.
-ALTER EXTENSION vexec_duckdb UPDATE;
+ALTER EXTENSION vexec_duckdb UPDATE TO '1.2';
 SELECT extversion FROM pg_extension WHERE extname = 'vexec_duckdb';
 extversion
 1.2
