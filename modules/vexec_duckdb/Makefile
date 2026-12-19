@@ -6,7 +6,7 @@ DATA = vexec_duckdb--1.0.sql vexec_duckdb--1.1.sql vexec_duckdb--1.0--1.1.sql
 PGFILEDESC = "vexec_duckdb - DuckDB columnar storage for PostgreSQL and vexec"
 
 PG_CONFIG ?= pg_config
-REGRESS = duckdb fixed_types
+REGRESS = duckdb fixed_types variable_types
 ifneq ($(wildcard $(shell $(PG_CONFIG) --sharedir)/extension/postgis.control),)
 REGRESS += postgis
 endif

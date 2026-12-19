@@ -902,6 +902,13 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 	return s;
 }
 
+static bool
+text_payload(Oid type)
+{
+	return type == TEXTOID || type == VARCHAROID || type == BPCHAROID ||
+		type == JSONOID || type == XMLOID;
+}
+
 /* A retained batch can outlive the DuckDB chunk, including across rescans. */
 static void
 expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
@@ -951,7 +958,7 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 			out->buffers = buf;
 			out->buffer_sizes = size;
 			out->nbuffers = 1;
-			if (a->atttypid != BYTEAOID)
+			if (text_payload(a->atttypid))
 				out->flags = VEXEC_COL_TEXT_WHOLE;
 		}
 		else
@@ -1024,7 +1031,7 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 		out->buffer_sizes = size;
 		out->nbuffers = 1;
 		out->layout = VEXEC_OFFSETS;
-		if (a->atttypid != BYTEAOID)
+		if (text_payload(a->atttypid))
 			out->flags = VEXEC_COL_TEXT_WHOLE;
 	}
 	else

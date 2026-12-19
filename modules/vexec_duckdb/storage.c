@@ -167,10 +167,31 @@ vd_type(Form_pg_attribute attr)
 		case MACADDR8OID:
 		case INTERVALOID:
 		case TIMETZOID:
+		/* These types carry PostgreSQL-specific metadata inside the varlena
+		 * payload (for example network masks and bit lengths). */
+		case BITOID:
+		case VARBITOID:
+		case INETOID:
+		case CIDROID:
+		case PATHOID:
+		case POLYGONOID:
+		case TSVECTOROID:
+		case TSQUERYOID:
+		case OIDVECTOROID:
+		case INT2VECTOROID:
+		case PG_SNAPSHOTOID:
+		case TXID_SNAPSHOTOID:
 		case BYTEAOID: return VD_BLOB;
 		case NUMERICOID: return VD_NUMERIC;
 		case JSONBOID: return VD_JSONB;
-		default: return postgis_type(attr->atttypid);
+		default:
+			/* Arrays and ranges already have a self-contained PostgreSQL
+			 * representation, including dimensions, bounds and nulls. */
+			if (OidIsValid(get_element_type(attr->atttypid)) ||
+				get_typtype(attr->atttypid) == TYPTYPE_RANGE ||
+				get_typtype(attr->atttypid) == TYPTYPE_MULTIRANGE)
+				return VD_BLOB;
+			return postgis_type(attr->atttypid);
 	}
 	pg_unreachable();
 }

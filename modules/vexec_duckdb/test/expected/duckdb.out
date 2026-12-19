@@ -260,9 +260,14 @@ count
 3
 (1 row)
 SET vexec.mode = off;
--- Refuse unsupported added types at DDL time.
-ALTER TABLE changes ADD COLUMN unsupported int[];
-ERROR:  vexec_duckdb does not support type integer[]
+-- Existing files also supply a missing array value after a column addition.
+ALTER TABLE changes ADD COLUMN extra_array int[] DEFAULT ARRAY[1, NULL, 3];
+SELECT id, extra_array FROM changes ORDER BY id;
+id|extra_array
+1|{1,NULL,3}
+3|{1,NULL,3}
+5|{1,NULL,3}
+(3 rows)
 BEGIN;
 CREATE TEMP TABLE temporary_changes (n numeric, j jsonb) USING vexec_duckdb ON COMMIT DROP;
 INSERT INTO temporary_changes VALUES (1.25, '{"a":2}');
