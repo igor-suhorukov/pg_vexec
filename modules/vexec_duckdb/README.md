@@ -146,6 +146,9 @@ Unlogged tables, CREATE INDEX CONCURRENTLY, TABLESAMPLE, VACUUM FULL,
 CLUSTER, tablespace moves and preparing file-changing transactions remain
 unsupported. Small indexed writes and updates can be expensive because
 each statement checkpoints a DuckDB file.
+Writes issued recursively by index operator functions while a backend lock
+holds off interrupts are rejected. Appending an updated row would otherwise
+try to insert into an index whose page is already locked by the caller.
 
 ## PostGIS columns
 

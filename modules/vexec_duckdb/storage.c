@@ -511,6 +511,20 @@ reserve_rows(Relation rel, Writer *w, int64 n)
 		vd_reserve_blocks(rel, (end + MaxHeapTuplesPerPage - 1) / MaxHeapTuplesPerPage);
 }
 
+void
+vd_check_write_context(void)
+{
+	/* Index operators can invoke SQL while their index AM holds a buffer
+	 * content lock (which holds off interrupts). Unlike a heap HOT update,
+	 * appending a replacement row needs to insert new index entries. Doing
+	 * so from such an operator can try to lock the same buffer recursively.
+	 * Reject the nested write before reserving or publishing any rows. */
+	if (InterruptHoldoffCount != 0)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot modify a vexec_duckdb table while interrupts are held"),
+						errdetail("An index operator may be executing with a buffer content lock held.")));
+}
+
 static Writer *
 writer_for(Relation rel, CommandId cid)
 {
@@ -521,6 +535,7 @@ writer_for(Relation rel, CommandId cid)
 	VDType	   *types;
 	VDList		list;
 
+	vd_check_write_context();
 	for (w = writers; w; w = w->next)
 		if (w->relid == RelationGetRelid(rel))
 		{

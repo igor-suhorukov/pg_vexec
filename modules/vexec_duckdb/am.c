@@ -410,6 +410,7 @@ check_modify(Relation rel, ItemPointer tid, Snapshot crosscheck, bool wait,
 {
 	TM_Result result;
 
+	vd_check_write_context();
 	if (!lock_writer(rel, wait))
 		return TM_BeingModified;
 	result = row_state(rel, tid, failure);

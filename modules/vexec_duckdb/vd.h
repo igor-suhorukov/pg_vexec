@@ -103,6 +103,7 @@ extern bool vd_scan_row_dead(TableScanDesc scan, ItemPointer tid);
 extern VDList vd_list(Relation rel, Snapshot snapshot);
 extern char *vd_path(Relation rel, int64 id);
 extern void vd_truncate(Relation rel);
+extern void vd_check_write_context(void);
 extern void vd_insert_replacement(Relation rel, TupleTableSlot *slot, CommandId cid);
 extern void vd_insert(Relation rel, TupleTableSlot *slot, CommandId cid, uint32 options,
 					  BulkInsertStateData *bistate);
