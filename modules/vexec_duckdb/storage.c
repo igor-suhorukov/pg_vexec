@@ -13,6 +13,7 @@
 #include "access/table.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "access/xlog.h"
 #include "catalog/dependency.h"
 #include "catalog/index.h"
 #include "catalog/indexing.h"
@@ -26,6 +27,7 @@
 #include "commands/extension.h"
 #include "commands/defrem.h"
 #include "common/relpath.h"
+#include "common/file_perm.h"
 #include "executor/executor.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
@@ -40,10 +42,12 @@
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
+#include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/xid8.h"
 #include "varatt.h"
 
 #include "vd.h"
@@ -53,6 +57,9 @@ typedef struct Pending
 	struct Pending *next;
 	SubTransactionId subid;
 	bool		on_commit;
+	RelFileLocator locator;
+	ProcNumber backend;
+	int64		id;
 	char	   *path;
 	char	   *wal;
 } Pending;
@@ -81,6 +88,9 @@ typedef struct Writer
 
 static Pending *pending;
 static Writer *writers;
+static List *writer_locks;
+static char *prepared_journal;
+static bool prepared_cleanup_checked;
 static ExecutorFinish_hook_type previous_finish;
 static planner_hook_type previous_planner;
 static ProcessUtility_hook_type previous_utility;
@@ -427,7 +437,7 @@ vd_path(Relation rel, int64 id)
 }
 
 static void
-schedule_delete(const char *path, bool on_commit)
+schedule_delete(RelFileLocator loc, ProcNumber backend, int64 id, bool on_commit)
 {
 	MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
 	Pending    *p = palloc(sizeof(Pending));
@@ -435,20 +445,193 @@ schedule_delete(const char *path, bool on_commit)
 	p->next = pending;
 	p->subid = GetCurrentSubTransactionId();
 	p->on_commit = on_commit;
-	p->path = pstrdup(path);
-	p->wal = psprintf("%s.wal", path);
+	p->locator = loc;
+	p->backend = backend;
+	p->id = id;
+	p->path = file_path(loc, backend, id);
+	p->wal = psprintf("%s.wal", p->path);
 	pending = p;
 	MemoryContextSwitchTo(old);
 }
 
-static void
+static bool
 cleanup_file(Pending *p)
 {
+	bool clean = true;
+
 	vd_forget(p->path);
 	if (unlink(p->path) < 0 && errno != ENOENT)
+	{
 		elog(WARNING, "could not remove DuckDB file \"%s\": %m", p->path);
+		clean = false;
+	}
 	if (unlink(p->wal) < 0 && errno != ENOENT)
+	{
 		elog(WARNING, "could not remove DuckDB WAL \"%s\": %m", p->wal);
+		clean = false;
+	}
+	return clean;
+}
+
+/* PostgreSQL has no extension two-phase resource-manager API. Persist the
+ * external-file cleanup list before PREPARE, and use PostgreSQL's durable
+ * transaction status to decide which files can be removed after resolution. */
+#define VD_JOURNAL_DIR "pg_vexec_duckdb"
+
+static void
+write_prepared_journal(void)
+{
+	MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+	char *temporary;
+	FILE *file;
+
+	if (mkdir(VD_JOURNAL_DIR, pg_dir_create_mode) < 0 && errno != EEXIST)
+		ereport(ERROR, (errcode_for_file_access(), errmsg("could not create directory \"%s\": %m", VD_JOURNAL_DIR)));
+	prepared_journal = psprintf(VD_JOURNAL_DIR "/%u_" UINT64_FORMAT ".pending",
+								MyDatabaseId, U64FromFullTransactionId(GetTopFullTransactionId()));
+	temporary = psprintf("%s.tmp", prepared_journal);
+	MemoryContextSwitchTo(old);
+	file = AllocateFile(temporary, "w");
+	if (!file)
+		ereport(ERROR, (errcode_for_file_access(), errmsg("could not create DuckDB prepare journal \"%s\": %m", temporary)));
+	for (Pending *p = pending; p; p = p->next)
+	{
+		if (fprintf(file, "%c %u %u %d " INT64_FORMAT "\n", p->on_commit ? 'C' : 'A',
+					p->locator.spcOid, p->locator.relNumber, p->backend, p->id) < 0)
+			ereport(ERROR, (errcode_for_file_access(), errmsg("could not write DuckDB prepare journal \"%s\": %m", temporary)));
+	}
+	if (FreeFile(file) != 0)
+		ereport(ERROR, (errcode_for_file_access(), errmsg("could not close DuckDB prepare journal \"%s\": %m", temporary)));
+	durable_rename(temporary, prepared_journal, ERROR);
+	fsync_fname(DataDir, true);
+	pfree(temporary);
+}
+
+static bool
+cleanup_prepared_file(Pending *p)
+{
+	char *dir;
+	bool clean;
+
+	if (!cleanup_file(p))
+		return false;
+	dir = pstrdup(p->path);
+	get_parent_directory(dir);
+	clean = (access(dir, F_OK) < 0 && errno == ENOENT) ||
+		fsync_fname_ext(dir, true, false, WARNING) == 0;
+	pfree(dir);
+	return clean;
+}
+
+static void
+remove_prepared_journal(const char *path)
+{
+	if (unlink(path) < 0 && errno != ENOENT)
+		elog(WARNING, "could not remove DuckDB prepare journal \"%s\": %m", path);
+	else
+		(void) fsync_fname_ext(VD_JOURNAL_DIR, true, false, WARNING);
+}
+
+static void
+finish_prepared_journal(const char *path, bool committed)
+{
+	FILE *file = AllocateFile(path, "r");
+	char line[128];
+	bool clean = true;
+
+	if (!file)
+	{
+		if (errno != ENOENT)
+			elog(WARNING, "could not read DuckDB prepare journal \"%s\": %m", path);
+		return;
+	}
+	while (fgets(line, sizeof(line), file))
+	{
+		Pending p = {0};
+		char action;
+		int used = 0;
+
+		if (sscanf(line, "%c %u %u %d " INT64_FORMAT "%n", &action,
+				   &p.locator.spcOid, &p.locator.relNumber, &p.backend, &p.id, &used) != 5 ||
+			(action != 'C' && action != 'A') || line[used] != '\n' || line[used + 1] != '\0' ||
+			!OidIsValid(p.locator.spcOid) || !RelFileNumberIsValid(p.locator.relNumber))
+		{
+			elog(WARNING, "invalid DuckDB prepare journal \"%s\"", path);
+			clean = false;
+			break;
+		}
+		if ((action == 'C') != committed)
+			continue;
+		p.locator.dbOid = MyDatabaseId;
+		p.path = file_path(p.locator, p.backend, p.id);
+		p.wal = psprintf("%s.wal", p.path);
+		if (!cleanup_prepared_file(&p))
+			clean = false;
+		pfree(p.path);
+		pfree(p.wal);
+	}
+	if (ferror(file))
+	{
+		elog(WARNING, "could not read DuckDB prepare journal \"%s\": %m", path);
+		clean = false;
+	}
+	FreeFile(file);
+	if (clean)
+		remove_prepared_journal(path);
+}
+
+static void
+cleanup_prepared_journals(void)
+{
+	DIR *dir;
+	struct dirent *entry;
+
+	if (!OidIsValid(MyDatabaseId) || RecoveryInProgress())
+		return;
+	prepared_cleanup_checked = true;
+	dir = AllocateDir(VD_JOURNAL_DIR);
+	if (!dir)
+	{
+		if (errno != ENOENT)
+			elog(WARNING, "could not read DuckDB prepare journal directory: %m");
+		return;
+	}
+	while ((entry = ReadDirExtended(dir, VD_JOURNAL_DIR, WARNING)) != NULL)
+	{
+		LOCAL_FCINFO(fcinfo, 1);
+		Oid db;
+		uint64 xid;
+		int used = 0;
+		FullTransactionId fxid;
+		Datum result;
+		char *status;
+
+		if (sscanf(entry->d_name, "%u_" UINT64_FORMAT ".pending%n", &db, &xid, &used) != 2 ||
+			!used || entry->d_name[used] != '\0' || db != MyDatabaseId)
+			continue;
+		fxid = FullTransactionIdFromU64(xid);
+		if (!FullTransactionIdPrecedes(fxid, ReadNextFullTransactionId()))
+			continue;
+		/* The SQL function checks the full XID against CLOG truncation and
+		 * the proc array, including recovered prepared transactions. */
+		InitFunctionCallInfoData(*fcinfo, NULL, 1, InvalidOid, NULL, NULL);
+		fcinfo->args[0].value = FullTransactionIdGetDatum(fxid);
+		fcinfo->args[0].isnull = false;
+		result = pg_xact_status(fcinfo);
+		if (fcinfo->isnull)
+			continue;
+		status = TextDatumGetCString(result);
+		if (strcmp(status, "in progress") != 0)
+		{
+			char *path = psprintf(VD_JOURNAL_DIR "/%s", entry->d_name);
+
+			finish_prepared_journal(path, strcmp(status, "committed") == 0);
+			pfree(path);
+		}
+		pfree(status);
+		pfree(DatumGetPointer(result));
+	}
+	FreeDir(dir);
 }
 
 static Relation
@@ -516,7 +699,7 @@ read_manifest(Relation rel, Snapshot snap, bool drop)
 		heap_deform_tuple(tuple, RelationGetDescr(cat), values, nulls);
 		if (drop)
 		{
-			schedule_delete(vd_path(rel, DatumGetInt64(values[5])), true);
+			schedule_delete(rel->rd_locator, backend, DatumGetInt64(values[5]), true);
 			CatalogTupleDelete(cat, &tuple->t_self);
 			continue;
 		}
@@ -740,9 +923,19 @@ bool
 vd_lock_writer(Relation rel, bool wait)
 {
 	LOCKTAG tag;
+	Oid oid = RelationGetRelid(rel);
 
 	writer_locktag(rel, &tag);
-	return LockAcquire(&tag, ExclusiveLock, false, !wait) != LOCKACQUIRE_NOT_AVAIL;
+	if (LockAcquire(&tag, ExclusiveLock, false, !wait) == LOCKACQUIRE_NOT_AVAIL)
+		return false;
+	if (!list_member_oid(writer_locks, oid))
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+
+		writer_locks = lappend_oid(writer_locks, oid);
+		MemoryContextSwitchTo(old);
+	}
+	return true;
 }
 
 void
@@ -752,6 +945,21 @@ vd_unlock_writer(Relation rel)
 
 	writer_locktag(rel, &tag);
 	LockRelease(&tag, ExclusiveLock, false);
+}
+
+/* Keep mutation and row-lock conflicts separate from allocation of new
+ * TIDs. This is still a coarse, relation-wide lock, but compatible row
+ * locks (including prepared transactions) can coexist. */
+bool
+vd_lock_rows(Relation rel, LockTupleMode mode, bool wait)
+{
+	static const LOCKMODE modes[] = {AccessShareLock, RowShareLock,
+		ExclusiveLock, AccessExclusiveLock};
+	LOCKTAG tag;
+
+	SET_LOCKTAG_ADVISORY(tag, rel->rd_lockInfo.lockRelId.dbId,
+						rel->rd_lockInfo.lockRelId.relId, 0x5644434bU, 4);
+	return LockAcquire(&tag, modes[mode], false, !wait) != LOCKACQUIRE_NOT_AVAIL;
 }
 
 static Writer *
@@ -801,7 +1009,7 @@ writer_for(Relation rel, CommandId cid)
 	w->path = vd_path(rel, w->file.id);
 	if (access(w->path, F_OK) == 0 || errno != ENOENT)
 		elog(ERROR, "DuckDB file path is not available");
-	schedule_delete(w->path, false);
+	schedule_delete(rel->rd_locator, rel->rd_backend, w->file.id, false);
 	w->natts = desc->natts;
 	w->cols = palloc0_array(VDColumn, w->natts);
 	w->widths = palloc_array(int, w->natts);
@@ -987,10 +1195,10 @@ vd_copy_data(Relation rel, const RelFileLocator *loc)
 		CHECK_FOR_INTERRUPTS();
 		if (access(target, F_OK) == 0 || errno != ENOENT)
 			elog(ERROR, "DuckDB file path is not available: %s", target);
-		schedule_delete(target, false);
+		schedule_delete(*loc, backend, list.files[i].id, false);
 		copy_file(source, target);
 		fsync_fname(target, false);
-		schedule_delete(source, true);
+		schedule_delete(rel->rd_locator, backend, list.files[i].id, true);
 		pfree(source);
 		pfree(target);
 	}
@@ -1080,6 +1288,8 @@ on_plan(Query *parse, const char *query, int options, ParamListInfo params,
 		ExplainState *es)
 {
 	register_temp_exit();
+	if (!prepared_cleanup_checked)
+		cleanup_prepared_journals();
 	if (previous_planner)
 		return previous_planner(parse, query, options, params, es);
 	return standard_planner(parse, query, options, params, es);
@@ -1118,6 +1328,8 @@ on_utility(PlannedStmt *pstmt, const char *query, bool read_only,
 	bool		previous_observing_utility = observing_utility;
 
 	register_temp_exit();
+	if (!prepared_cleanup_checked)
+		cleanup_prepared_journals();
 	observing_utility = previous_observing_utility ||
 		(IsA(stmt, DropStmt) || IsA(stmt, DropOwnedStmt) ||
 		 IsA(stmt, AlterTableStmt) || IsA(stmt, RefreshMatViewStmt) ||
@@ -1135,6 +1347,13 @@ on_utility(PlannedStmt *pstmt, const char *query, bool read_only,
 			previous_utility(pstmt, query, read_only, context, params, env, dest, qc);
 		else
 			standard_ProcessUtility(pstmt, query, read_only, context, params, env, dest, qc);
+		if (IsA(stmt, TransactionStmt))
+		{
+			TransactionStmtKind kind = ((TransactionStmt *) stmt)->kind;
+
+			if (kind == TRANS_STMT_COMMIT_PREPARED || kind == TRANS_STMT_ROLLBACK_PREPARED)
+				cleanup_prepared_journals();
+		}
 		if (IsA(stmt, AlterTableStmt))
 		{
 			Oid oid = RangeVarGetRelid(((AlterTableStmt *) stmt)->relation, NoLock, true);
@@ -1186,12 +1405,57 @@ on_finish(QueryDesc *query)
 		flush_all(GetCurrentSubTransactionId());
 }
 
+/* A prepared append must not allow another writer to reuse its invisible
+ * row IDs. Persist the reservation before releasing the allocator lock
+ * on an unindexed table. Mutations retain their separate row lock.
+ * Indexed tables retain the allocator lock until resolution because
+ * uniqueness probes currently require a serialized, live manifest. */
+static void
+prepare_writer_locks(void)
+{
+	foreach_oid(oid, writer_locks)
+	{
+		Relation rel = RelationIdGetRelation(oid);
+		LOCKTAG tag;
+
+		if (!RelationIsValid(rel))
+			continue;
+		writer_locktag(rel, &tag);
+		if (rel->rd_tableam == &vd_am && !rel->rd_rel->relhasindex &&
+			LockHeldByMe(&tag, ExclusiveLock, false))
+		{
+			VDList list = read_manifest(rel, SnapshotSelf, false);
+
+			vd_reserve_blocks(rel, (list.end + MaxHeapTuplesPerPage - 1) / MaxHeapTuplesPerPage);
+			while (LockHeldByMe(&tag, ExclusiveLock, false))
+				vd_unlock_writer(rel);
+		}
+		RelationClose(rel);
+	}
+}
+
 static void
 on_xact(XactEvent event, void *arg)
 {
-	if (event == XACT_EVENT_PRE_PREPARE && (writers || pending))
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("cannot prepare a transaction changing vexec_duckdb files")));
+	bool clean = true;
+
+	if (event == XACT_EVENT_PRE_PREPARE)
+	{
+		if (writers)
+			flush_all(GetCurrentSubTransactionId());
+		if (pending)
+			write_prepared_journal();
+		prepare_writer_locks();
+	}
+	if (event == XACT_EVENT_PREPARE)
+	{
+		/* The new transaction owner (possibly another backend after a
+		 * restart) will finish cleanup using the durable journal. */
+		pending = NULL;
+		prepared_journal = NULL;
+		writer_locks = NIL;
+		return;
+	}
 	if (event == XACT_EVENT_PRE_COMMIT)
 	{
 		if (writers)
@@ -1205,8 +1469,28 @@ on_xact(XactEvent event, void *arg)
 		discard(writers);
 	for (Pending *p = pending; p; p = p->next)
 		if (p->on_commit == (event == XACT_EVENT_COMMIT))
-			cleanup_file(p);
+		{
+			if (prepared_journal)
+			{
+				if (!cleanup_prepared_file(p))
+					clean = false;
+			}
+			else
+				cleanup_file(p);
+		}
+	if (prepared_journal)
+	{
+		char *temporary = psprintf("%s.tmp", prepared_journal);
+
+		if (unlink(temporary) < 0 && errno != ENOENT)
+			elog(WARNING, "could not remove DuckDB prepare journal \"%s\": %m", temporary);
+		pfree(temporary);
+		if (clean)
+			remove_prepared_journal(prepared_journal);
+		prepared_journal = NULL;
+	}
 	pending = NULL;
+	writer_locks = NIL;
 	if (temporary_seen)
 	{
 		Oid temp_namespace;

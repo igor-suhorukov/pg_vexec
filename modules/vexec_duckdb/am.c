@@ -477,6 +477,8 @@ check_modify(Relation rel, ItemPointer tid, Snapshot crosscheck, bool wait,
 	TM_Result result;
 
 	vd_check_write_context();
+	if (!vd_lock_rows(rel, LockTupleExclusive, wait))
+		return TM_BeingModified;
 	if (!vd_lock_writer(rel, wait))
 		return TM_BeingModified;
 	result = row_state(rel, tid, failure);
@@ -534,11 +536,11 @@ lock_tuple(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot, C
 		   LockTupleMode mode, LockWaitPolicy policy, uint8 flags, TM_FailureData *failure)
 {
 	failure->traversed = false;
-	if (!vd_lock_writer(rel, policy == LockWaitBlock))
+	if (!vd_lock_rows(rel, mode, policy == LockWaitBlock))
 	{
 		if (policy == LockWaitError)
 			ereport(ERROR, (errcode(ERRCODE_LOCK_NOT_AVAILABLE),
-							errmsg("could not obtain lock on relation \"%s\"", RelationGetRelationName(rel))));
+							errmsg("could not obtain lock on row in relation \"%s\"", RelationGetRelationName(rel))));
 		return TM_WouldBlock;
 	}
 	for (;;)

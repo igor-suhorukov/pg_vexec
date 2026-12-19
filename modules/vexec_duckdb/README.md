@@ -84,8 +84,9 @@ files also include the owning backend's number in their names.
 * PostgreSQL B-tree, GiST, SP-GiST and BRIN indexes can use these TIDs.
   A small PostgreSQL storage fork reserves logical TID blocks for indexed
   tables. Reservations survive transaction abort so stale index entries
-  cannot point to later inserts. Row locking and writes on the same table
-  serialize until transaction end, including the lock used by an upsert.
+  cannot point to later inserts. Row locking uses relation-wide lock modes
+  separately from the writer lock, and mutations acquire the strongest
+  row-lock mode until transaction end.
 * Statement errors, savepoint rollback and transaction abort discard new
   files. TRUNCATE and DROP defer deletion of old files until commit.
   A process or machine crash can leave unreferenced files.
@@ -168,9 +169,15 @@ and MVCC visibility. Old files are removed at commit, and a rolled-back
 move removes the destination files. The location catalog records the
 physical locator and its stable manifest key for moved tables.
 
-Concurrent REPACK and preparing file-changing transactions remain
-unsupported. Small indexed writes and updates can be expensive because
-each statement checkpoints a DuckDB file.
+Prepared transactions retain files and metadata until PostgreSQL resolves
+the prepared transaction. A synced journal in `pg_vexec_duckdb` records
+which files should be removed on commit or rollback, including after
+restart. Compatible relation-wide row locks can coexist, and prepared
+writes to unindexed tables reserve their TIDs before releasing the allocator
+lock. Indexed prepared writers retain the allocator lock until resolution.
+
+Concurrent REPACK remains unsupported. Small indexed writes and updates can
+be expensive because each statement checkpoints a DuckDB file.
 Writes issued recursively by index operator functions while a backend lock
 holds off interrupts are rejected. Appending an updated row would otherwise
 try to insert into an index whose page is already locked by the caller.

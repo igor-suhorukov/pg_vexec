@@ -117,6 +117,7 @@ extern void vd_truncate(Relation rel);
 extern void vd_check_write_context(void);
 extern bool vd_lock_writer(Relation rel, bool wait);
 extern void vd_unlock_writer(Relation rel);
+extern bool vd_lock_rows(Relation rel, LockTupleMode mode, bool wait);
 extern void vd_insert_replacement(Relation rel, TupleTableSlot *slot, CommandId cid);
 extern void vd_insert(Relation rel, TupleTableSlot *slot, CommandId cid, uint32 options,
 					  BulkInsertStateData *bistate);
