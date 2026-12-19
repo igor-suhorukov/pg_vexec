@@ -95,7 +95,8 @@ files also include the owning backend's number in their names.
   Each DuckDB reader runs single-threaded and projects just the requested
   columns. Later filter and output columns can skip entire vectors. Fixed
   values and validity masks are borrowed from DuckDB where possible. Strings
-  use offsets, and dates and timestamps are converted to PostgreSQL's epoch.
+  use offsets, dates are converted to PostgreSQL's epoch, and timestamps
+  retain PostgreSQL's microseconds.
   A bounded sort can fetch only the winning rows by TID. Unfiltered
   `count(*)` can use the manifest where no visible deletion records exist.
 * Each backend caches the last read-only database handle. Its DuckDB buffer
@@ -134,8 +135,9 @@ Numeric and JSONB use DuckDB BLOB columns containing the
 PostgreSQL binary send representation, preserving arbitrary numeric
 precision, special values and JSONB semantics. Text uses VARCHAR in UTF-8
 databases and BLOB in other encodings.
-Finite timestamps must fit DuckDB's microsecond range. Both infinities
-round-trip.
+New timestamp and timestamptz columns in DuckDB files use BIGINT with
+PostgreSQL's epoch and infinity sentinels, preserving the full PostgreSQL
+range. Existing files with native DuckDB timestamps remain readable.
 
 Permanent, unlogged and temporary tables support INSERT, UPDATE, DELETE, ordinary and concurrent
 index creation, row locking, adding and dropping columns, and TRUNCATE.

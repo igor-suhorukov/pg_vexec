@@ -57,6 +57,16 @@ LogicalType logical(VDType type) {
 	throw std::runtime_error("unknown column type");
 }
 
+// PostgreSQL's finite upper timestamp range extends past the maximum
+// DuckDB microsecond timestamp after shifting to the Unix epoch. Keep the
+// original signed microseconds (including infinity sentinels) in new files.
+LogicalType stored_type(VDType type) {
+	if (type == VD_TIMESTAMP || type == VD_TIMESTAMPTZ) {
+		return LogicalType::BIGINT;
+	}
+	return logical(type);
+}
+
 // DuckDB normalizes EWKB to little-endian ISO WKB, without a per-value SRID.
 // Keep the SRID separately. Shapes outside DuckDB's model (e.g. curves) have
 // an EWKB value instead of a geometry. A NULL SRID denotes a SQL NULL.
@@ -222,7 +232,7 @@ struct VDWriter {
 			cols.push_back(LogicalType::BOOLEAN);
 		}
 		for (int i = 0; i < n; i++) {
-			cols.push_back(logical(types[i]));
+			cols.push_back(stored_type(types[i]));
 			sql += (i ? ", c" : "c") + std::to_string(i + 1) + " " + cols.back().ToString();
 		}
 		// Append metadata after the original columns so physical attribute
@@ -276,7 +286,9 @@ const char *vd_append(VDWriter *w, int nrows, const VDColumn *columns) {
 						                                           offsets[j + 1] - offsets[j]);
 					}
 				}
-			} else if (!temporal(w->kinds[i], input.data, dst, input.valid, nrows, 1)) {
+			} else if (w->kinds[i] == VD_DATE) {
+				temporal(VD_DATE, input.data, dst, input.valid, nrows, 1);
+			} else {
 				memcpy(dst, input.data, nrows * GetTypeIdSize(v.GetType().InternalType()));
 			}
 		}
@@ -323,7 +335,7 @@ struct VDReader {
 			if (col >= file->natts) {
 				continue;
 			}
-			if (file->types[col] != logical(types[i])) {
+			if (file->types[col] != stored_type(types[i]) && file->types[col] != logical(types[i])) {
 				throw std::runtime_error("DuckDB column type differs from table definition");
 			}
 			physical[i] = cols.size();
@@ -421,7 +433,9 @@ struct VDReader {
 				}
 				col.data = buf.offsets.data();
 				col.bytes = buf.bytes.data();
-			} else if (kinds[i] == VD_DATE || kinds[i] == VD_TIMESTAMP || kinds[i] == VD_TIMESTAMPTZ) {
+			} else if (kinds[i] == VD_DATE ||
+			           ((kinds[i] == VD_TIMESTAMP || kinds[i] == VD_TIMESTAMPTZ) &&
+			            v.GetType() != LogicalType::BIGINT)) {
 				// Flat vectors may reference the file's buffer pool directly.
 				auto &dates = scratch[i].dates;
 				dates.resize(chunk.size());

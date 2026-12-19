@@ -53,5 +53,29 @@ SELECT id, o FROM fixed_duck WHERE id = 1;
 ALTER TABLE fixed_duck ALTER COLUMN o TYPE oid;
 SELECT id, o FROM fixed_duck WHERE id = 1;
 DROP TABLE fixed_duck, fixed_ref;
+-- The PostgreSQL timestamp upper bound overflows after a Unix-epoch shift.
+-- Exercise ordinary and vectorized inserts, scans and point fetches.
+CREATE TABLE temporal_ref (id int, ts timestamp, tz timestamptz) USING heap;
+INSERT INTO temporal_ref VALUES
+    (1, '294276-12-31 23:59:59.999999', '294276-12-31 23:59:59.999999+00'),
+    (2, '4713-01-01 BC', '4713-01-01 00:00:00+00 BC'),
+    (3, 'infinity', '-infinity'),
+    (4, '-infinity', 'infinity'),
+    (5, NULL, NULL),
+    (6, '2000-01-01', '1970-01-01 00:00:00+00');
+CREATE TABLE temporal_duck (LIKE temporal_ref) USING vexec_duckdb;
+INSERT INTO temporal_duck SELECT * FROM temporal_ref WHERE id = 1;
+SET vexec.mode = force;
+INSERT INTO temporal_duck SELECT * FROM temporal_ref WHERE id > 1;
+SELECT count(*) FROM ((SELECT * FROM temporal_ref EXCEPT ALL SELECT * FROM temporal_duck)
+                     UNION ALL (SELECT * FROM temporal_duck EXCEPT ALL SELECT * FROM temporal_ref)) diff;
+SET vexec.mode = off;
+SELECT count(*) FROM ((SELECT * FROM temporal_ref EXCEPT ALL SELECT * FROM temporal_duck)
+                     UNION ALL (SELECT * FROM temporal_duck EXCEPT ALL SELECT * FROM temporal_ref)) diff;
+CREATE INDEX ON temporal_duck (ts);
+SET enable_seqscan = off;
+SELECT id FROM temporal_duck WHERE ts = '294276-12-31 23:59:59.999999';
+RESET enable_seqscan;
+DROP TABLE temporal_duck, temporal_ref;
 DROP EXTENSION vexec_duckdb;
 DROP EXTENSION vexec;
