@@ -144,11 +144,14 @@ PostgreSQL, including after changing a virtual column's declared type.
 Existing files supply the catalog's missing value for columns added without
 a rewrite.
 VACUUM cleans up index entries when all snapshots can discard the row
-versions. It retains the immutable files and deletion records. Reload into
-a fresh table with a single statement to reclaim their space.
+versions. It retains the immutable files and deletion records. VACUUM FULL,
+CLUSTER and non-concurrent REPACK rewrite the live rows, rebuild indexes and
+reclaim the old files at commit. CLUSTER arranges the rows in index order.
+Like a table-rewriting ALTER TABLE, these rewrites are not MVCC-safe for
+transactions with snapshots taken before the rewrite commits.
 
-Unlogged tables, TABLESAMPLE, VACUUM FULL,
-CLUSTER, tablespace moves and preparing file-changing transactions remain
+Unlogged tables, TABLESAMPLE, concurrent REPACK,
+tablespace moves and preparing file-changing transactions remain
 unsupported. Small indexed writes and updates can be expensive because
 each statement checkpoints a DuckDB file.
 Writes issued recursively by index operator functions while a backend lock

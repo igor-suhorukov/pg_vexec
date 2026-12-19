@@ -855,7 +855,7 @@ on_utility(PlannedStmt *pstmt, const char *query, bool read_only,
 	install = !observing_ddl &&
 		(IsA(stmt, DropStmt) || IsA(stmt, DropOwnedStmt) ||
 		 IsA(stmt, AlterTableStmt) || IsA(stmt, RefreshMatViewStmt) ||
-		 IsA(stmt, DiscardStmt) ||
+		 IsA(stmt, DiscardStmt) || IsA(stmt, RepackStmt) || IsA(stmt, VacuumStmt) ||
 		 (IsA(stmt, CreateStmt) &&
 		  ((CreateStmt *) stmt)->relation->relpersistence == RELPERSISTENCE_TEMP) ||
 		 (IsA(stmt, CreateTableAsStmt) &&

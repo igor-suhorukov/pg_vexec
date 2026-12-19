@@ -13,6 +13,7 @@
 #include "utils/snapmgr.h"
 #include "catalog/index.h"
 #include "commands/vacuum.h"
+#include "commands/progress.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "utils/builtins.h"
@@ -565,7 +566,82 @@ copy_cluster(Relation old, Relation newrel, Relation idx, bool sort, Transaction
 			 Snapshot snap, TransactionId *cutoff, MultiXactId *multi, double *tuples,
 			 double *vacuumed, double *recent)
 {
-	unsupported("CLUSTER or VACUUM FULL");
+	TableScanDesc scan = NULL;
+	IndexScanDesc indexscan = NULL;
+	Tuplesortstate *sorting = NULL;
+	TupleTableSlot *slot = table_slot_create(old, NULL);
+	CommandId cid = GetCurrentCommandId(true);
+	VDList list;
+
+	if (snap)
+		unsupported("REPACK CONCURRENTLY");
+
+	/* Core holds AccessExclusiveLock and swaps the locators and indexes
+	 * after we finish. Use current visibility even in a transaction with
+	 * an earlier transaction snapshot, as for other table rewrites. */
+	snap = RegisterSnapshot(GetLatestSnapshot());
+	list = vd_list(old, snap);
+	*tuples = 0;
+	*vacuumed = list.ndead;
+	*recent = 0;
+	*cutoff = InvalidTransactionId;
+	*multi = InvalidMultiXactId;
+	if (sort)
+		sorting = tuplesort_begin_cluster(RelationGetDescr(old), idx,
+										 maintenance_work_mem, NULL, TUPLESORT_NONE);
+	if (idx && !sort)
+	{
+		pgstat_progress_update_param(PROGRESS_REPACK_PHASE, PROGRESS_REPACK_PHASE_INDEX_SCAN_HEAP);
+		indexscan = index_beginscan(old, idx, snap, NULL, 0, 0, SO_NONE);
+		index_rescan(indexscan, NULL, 0, NULL, 0);
+	}
+	else
+	{
+		pgstat_progress_update_param(PROGRESS_REPACK_PHASE, PROGRESS_REPACK_PHASE_SEQ_SCAN_HEAP);
+		scan = table_beginscan(old, snap, 0, NULL, SO_NONE);
+	}
+	while (indexscan ? index_getnext_slot(indexscan, ForwardScanDirection, slot) :
+		   table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (sorting)
+		{
+			HeapTuple tuple = ExecCopySlotHeapTuple(slot);
+
+			tuplesort_putheaptuple(sorting, tuple);
+			heap_freetuple(tuple);
+		}
+		else
+			vd_insert(newrel, slot, cid, 0, NULL);
+		(*tuples)++;
+	}
+	if (indexscan)
+		index_endscan(indexscan);
+	else
+		table_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	UnregisterSnapshot(snap);
+	if (sorting)
+	{
+		HeapTuple tuple;
+
+		pgstat_progress_update_param(PROGRESS_REPACK_PHASE, PROGRESS_REPACK_PHASE_SORT_TUPLES);
+		tuplesort_performsort(sorting);
+		pgstat_progress_update_param(PROGRESS_REPACK_PHASE, PROGRESS_REPACK_PHASE_WRITE_NEW_HEAP);
+		slot = MakeSingleTupleTableSlot(RelationGetDescr(newrel), &TTSOpsHeapTuple);
+		while ((tuple = tuplesort_getheaptuple(sorting, true)) != NULL)
+		{
+			CHECK_FOR_INTERRUPTS();
+			ExecStoreHeapTuple(tuple, slot, false);
+			vd_insert(newrel, slot, cid, 0, NULL);
+			ExecClearTuple(slot);
+		}
+		ExecDropSingleTupleTableSlot(slot);
+		tuplesort_end(sorting);
+	}
+	vd_bulk_end(newrel, 0);
+	pgstat_progress_update_param(PROGRESS_REPACK_HEAP_TUPLES_SCANNED, (int64) *tuples);
+	pgstat_progress_update_param(PROGRESS_REPACK_HEAP_TUPLES_INSERTED, (int64) *tuples);
 }
 
 static bool
