@@ -61,6 +61,7 @@ extern TupleTableSlotOps vd_slot_ops;
 extern const TableAmRoutine vd_am;
 extern void vd_storage_init(void);
 extern void vd_scan_init(void);
+extern void vd_brin_init(void);
 extern VDType vd_type(Form_pg_attribute attr);
 static inline bool
 vd_spatial(VDType type)

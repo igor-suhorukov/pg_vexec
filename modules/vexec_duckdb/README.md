@@ -181,6 +181,35 @@ The [SpatialBench SF1 comparison](../../doc/benchmarks/2026-12-19-spatialbench-d
 measures all 12 queries on typed DuckDB and heap tables, with the same
 indexed heap inputs. It includes an earlier run using bytea and EWKB views.
 
+### PostGIS 3.7.0 BRIN indexes
+
+PostGIS 3.7.0's 2D BRIN inclusion summaries can omit matching empty
+geometries and lose nonempty bounds when a range starts with an empty
+geometry. For DuckDB tables, the planner detects the affected PostGIS
+operator family, omits its unsafe spatial index conditions and preserves
+the original row-level predicates. Bitmap scans can still use other
+index conditions, but the affected spatial conditions cannot prune
+ranges. This also protects existing indexes built with stock PostGIS.
+
+To enable selective 2D BRIN range pruning with correct empty-geometry
+handling, apply [the PostGIS source patch](patches/postgis-3.7.0-brin-empty.patch)
+to a clean PostGIS 3.7.0 source tree before building and installing
+PostGIS. Create the extension in a fresh database using the rebuilt
+extension SQL so its 2D BRIN family registers the corrected consistency
+function. Rebuild any BRIN indexes carried over from the old
+implementation. Existing databases with the original operator family
+continue to use the planner safeguard.
+
+The number returned by `brin_summarize_new_values` depends on logical
+block allocation and `pages_per_range`. When running the upstream core
+suite with DuckDB storage or with the corrected PostGIS implementation,
+apply [the regression patch](patches/postgis-3.7.0-brin-regression.patch)
+to the PostGIS source tree. It checks that summarization processes new
+ranges and is complete on a second call. It also expects all qualifying
+empty geometries regardless of the table layout. With `vexec.mode=auto`,
+the suite can report `Vec Seq Scan` in place of `Seq Scan` in plan
+output.
+
 ## Tests
 
 Run `make -C modules/vexec_duckdb installcheck` with the build variables above
@@ -192,7 +221,8 @@ parallel reads, TIDs, constraints, indexed updates and deletes, upserts,
 savepoints, concurrent writers, temporary tables and DDL.
 When PostgreSQL provides `postgis.control`, installcheck also tests
 mixed SRIDs, Z/M coordinates, empty geometries, curves, geography and
-comparison with a heap table.
+comparison with a heap table, including forced BRIN scans over mixed
+empty and nonempty ranges and complete summarization of appended rows.
 The repository's container harness also accepts `VEXEC_WITH_DUCKDB=1`
 with the two DuckDB paths exported inside the build container.
 

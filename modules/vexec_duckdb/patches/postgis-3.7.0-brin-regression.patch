@@ -1,0 +1,188 @@
+--- a/regress/core/regress_brin_index.sql
++++ b/regress/core/regress_brin_index.sql
+@@ -116,7 +116,8 @@
+ SELECT 'scan_idx', qnodes('select count(*) from test where the_geom && ''BOX(900.1 900.1, 920.1 920.1)''::box2d');
+  select '2d', count(*) from test where the_geom && 'BOX(900.1 900.1, 920.1 920.1)'::box2d;
+ 
+-SELECT 'summarize 2d', brin_summarize_new_values('brin_2d');
++SELECT 'summarize 2d', brin_summarize_new_values('brin_2d') > 0;
++SELECT 'summarize 2d complete', brin_summarize_new_values('brin_2d') = 0;
+ 
+ SELECT 'scan_idx', qnodes('select count(*) from test where the_geom && ''BOX(900.1 900.1, 920.1 920.1)''::box2d');
+  select '2d', count(*) from test where the_geom && 'BOX(900.1 900.1, 920.1 920.1)'::box2d;
+@@ -140,7 +141,8 @@
+ SELECT 'scan_idx', qnodes('select count(*) from test where the_geom &&& ''BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)''::box3d');
+  select '3d', count(*) from test where the_geom &&& 'BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)'::box3d;
+ 
+-SELECT 'summarize 3d', brin_summarize_new_values('brin_3d');
++SELECT 'summarize 3d', brin_summarize_new_values('brin_3d') > 0;
++SELECT 'summarize 3d complete', brin_summarize_new_values('brin_3d') = 0;
+ 
+ SELECT 'scan_idx', qnodes('select count(*) from test where the_geom &&& ''BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)''::box3d');
+  select '3d', count(*) from test where the_geom &&& 'BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)'::box3d;
+@@ -164,7 +166,8 @@
+ SELECT 'scan_idx', qnodes('select count(*) from test where the_geom &&& ''BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)''::box3d');
+  select '4d', count(*) from test where the_geom &&& 'BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)'::box3d;
+ 
+-SELECT 'summarize 4d', brin_summarize_new_values('brin_4d');
++SELECT 'summarize 4d', brin_summarize_new_values('brin_4d') > 0;
++SELECT 'summarize 4d complete', brin_summarize_new_values('brin_4d') = 0;
+ 
+ SELECT 'scan_idx', qnodes('select count(*) from test where the_geom &&& ''BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)''::box3d');
+  select '4d', count(*) from test where the_geom &&& 'BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)'::box3d;
+--- a/regress/core/regress_brin_index_expected
++++ b/regress/core/regress_brin_index_expected
+@@ -62,20 +62,23 @@
+ 2d|1
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 2d|20
+-summarize 2d|8
++summarize 2d|t
++summarize 2d complete|t
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 2d|20
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 3d|1
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 3d|20
+-summarize 3d|8
++summarize 3d|t
++summarize 3d complete|t
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 3d|20
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 4d|1
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 4d|20
+-summarize 4d|8
++summarize 4d|t
++summarize 4d complete|t
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 4d|20
+--- a/regress/core/regress_brin_index_3d.sql
++++ b/regress/core/regress_brin_index_3d.sql
+@@ -145,7 +145,8 @@
+ SELECT 'scan_idx', qnodes('select count(*) from test where the_geom && ''BOX(900.1 900.1, 920.1 920.1)''::box2d');
+  select '2d', count(*) from test where the_geom && 'BOX(900.1 900.1, 920.1 920.1)'::box2d;
+ 
+-SELECT 'summarize 2d', brin_summarize_new_values('brin_2d');
++SELECT 'summarize 2d', brin_summarize_new_values('brin_2d') > 0;
++SELECT 'summarize 2d complete', brin_summarize_new_values('brin_2d') = 0;
+ 
+ SELECT 'scan_idx', qnodes('select count(*) from test where the_geom && ''BOX(900.1 900.1, 920.1 920.1)''::box2d');
+  select '2d', count(*) from test where the_geom && 'BOX(900.1 900.1, 920.1 920.1)'::box2d;
+@@ -169,7 +170,8 @@
+ SELECT 'scan_idx', qnodes('select count(*) from test where the_geom &&& ''BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)''::box3d');
+  select '3d', count(*) from test where the_geom &&& 'BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)'::box3d;
+ 
+-SELECT 'summarize 3d', brin_summarize_new_values('brin_3d');
++SELECT 'summarize 3d', brin_summarize_new_values('brin_3d') > 0;
++SELECT 'summarize 3d complete', brin_summarize_new_values('brin_3d') = 0;
+ 
+ SELECT 'scan_idx', qnodes('select count(*) from test where the_geom &&& ''BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)''::box3d');
+  select '3d', count(*) from test where the_geom &&& 'BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)'::box3d;
+@@ -193,7 +195,8 @@
+ SELECT 'scan_idx', qnodes('select count(*) from test where the_geom &&& ''BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)''::box3d');
+  select '4d', count(*) from test where the_geom &&& 'BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)'::box3d;
+ 
+-SELECT 'summarize 4d', brin_summarize_new_values('brin_4d');
++SELECT 'summarize 4d', brin_summarize_new_values('brin_4d') > 0;
++SELECT 'summarize 4d complete', brin_summarize_new_values('brin_4d') = 0;
+ 
+ SELECT 'scan_idx', qnodes('select count(*) from test where the_geom &&& ''BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)''::box3d');
+  select '4d', count(*) from test where the_geom &&& 'BOX3D(900.1 900.1 900.1, 920.1 920.1 920.1)'::box3d;
+--- a/regress/core/regress_brin_index_3d_expected
++++ b/regress/core/regress_brin_index_3d_expected
+@@ -97,19 +97,51 @@
+ 1258|POINT Z (125.8 125.8 125.8)
+ 1259|POINT Z (125.9 125.9 125.9)
+ 1260|POINT Z (126 126 126)
+-scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+-1100|POINT Z EMPTY
+-1250|POINT Z (125 125 125)
+-1251|POINT Z (125.1 125.1 125.1)
+-1252|POINT Z (125.2 125.2 125.2)
+-1253|POINT Z (125.3 125.3 125.3)
+-1254|POINT Z (125.4 125.4 125.4)
+-1255|POINT Z (125.5 125.5 125.5)
+-1256|POINT Z (125.6 125.6 125.6)
+-1257|POINT Z (125.7 125.7 125.7)
+-1258|POINT Z (125.8 125.8 125.8)
+-1259|POINT Z (125.9 125.9 125.9)
+-1260|POINT Z (126 126 126)
++2200|POINT Z EMPTY
++3300|POINT Z EMPTY
++4400|POINT Z EMPTY
++5500|POINT Z EMPTY
++6600|POINT Z EMPTY
++7700|POINT Z EMPTY
++8800|POINT Z EMPTY
++9900|POINT Z EMPTY
++12100|POINT Z EMPTY
++13200|POINT Z EMPTY
++14300|POINT Z EMPTY
++15400|POINT Z EMPTY
++16500|POINT Z EMPTY
++17600|POINT Z EMPTY
++18700|POINT Z EMPTY
++19800|POINT Z EMPTY
++scan_idx|Bitmap Heap Scan,Bitmap Index Scan
++1100|POINT Z EMPTY
++1250|POINT Z (125 125 125)
++1251|POINT Z (125.1 125.1 125.1)
++1252|POINT Z (125.2 125.2 125.2)
++1253|POINT Z (125.3 125.3 125.3)
++1254|POINT Z (125.4 125.4 125.4)
++1255|POINT Z (125.5 125.5 125.5)
++1256|POINT Z (125.6 125.6 125.6)
++1257|POINT Z (125.7 125.7 125.7)
++1258|POINT Z (125.8 125.8 125.8)
++1259|POINT Z (125.9 125.9 125.9)
++1260|POINT Z (126 126 126)
++2200|POINT Z EMPTY
++3300|POINT Z EMPTY
++4400|POINT Z EMPTY
++5500|POINT Z EMPTY
++6600|POINT Z EMPTY
++7700|POINT Z EMPTY
++8800|POINT Z EMPTY
++9900|POINT Z EMPTY
++12100|POINT Z EMPTY
++13200|POINT Z EMPTY
++14300|POINT Z EMPTY
++15400|POINT Z EMPTY
++16500|POINT Z EMPTY
++17600|POINT Z EMPTY
++18700|POINT Z EMPTY
++19800|POINT Z EMPTY
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 20
+ scan_seq|Seq Scan
+@@ -172,21 +204,24 @@
+ 2d|1
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 2d|20
+-summarize 2d|8
++summarize 2d|t
++summarize 2d complete|t
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 2d|20
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 3d|1
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 3d|20
+-summarize 3d|8
++summarize 3d|t
++summarize 3d complete|t
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 3d|20
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 4d|1
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 4d|20
+-summarize 4d|8
++summarize 4d|t
++summarize 4d complete|t
+ scan_idx|Bitmap Heap Scan,Bitmap Index Scan
+ 4d|20
+ scan_seq|Seq Scan

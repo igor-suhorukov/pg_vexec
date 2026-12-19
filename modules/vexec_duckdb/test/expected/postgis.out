@@ -196,6 +196,87 @@ id|st_isvalid
 (1 row)
 SET vexec.mode = off;
 DROP TABLE invalid_shapes;
+-- Stock PostGIS can omit empty geometry matches from BRIN candidate ranges.
+-- Include an empty-first range, an entirely empty range, and appended rows.
+CREATE TABLE brin_geo (id int, g geometry) USING vexec_duckdb;
+INSERT INTO brin_geo SELECT i, CASE
+    WHEN i = 1 OR i BETWEEN 292 AND 582 OR i % 377 = 0 THEN 'POINT EMPTY'::geometry
+    WHEN i % 199 = 0 THEN NULL
+    ELSE ST_MakePoint(i,i) END
+FROM generate_series(1,1200) i;
+CREATE INDEX brin_geo_g ON brin_geo USING brin(g) WITH (pages_per_range=1);
+INSERT INTO brin_geo SELECT i, CASE WHEN i % 77 = 0 THEN 'POINT EMPTY'::geometry
+    ELSE ST_MakePoint(i,i) END FROM generate_series(1201,1800) i;
+-- The count depends on the table AM's block layout. Check progress and completion.
+SELECT brin_summarize_new_values('brin_geo_g') > 0 AS summarized;
+summarized
+t
+(1 row)
+SELECT brin_summarize_new_values('brin_geo_g') = 0 AS complete;
+complete
+t
+(1 row)
+CREATE TABLE brin_ref USING heap AS TABLE brin_geo;
+CREATE INDEX brin_geo_id ON brin_geo(id);
+CREATE FUNCTION has_bitmap_index(q text) RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE line text;
+BEGIN
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+        IF line LIKE '%Bitmap Index Scan%' THEN RETURN true; END IF;
+    END LOOP;
+    RETURN false;
+END $$;
+SET enable_seqscan = off;
+SET enable_indexscan = off;
+SET enable_bitmapscan = on;
+SELECT has_bitmap_index('SELECT id FROM brin_geo WHERE g @ ST_MakeEnvelope(700,700,710,710)');
+has_bitmap_index
+t
+(1 row)
+SELECT 'within', (SELECT array_agg(id ORDER BY id) FROM brin_geo WHERE g @ ST_MakeEnvelope(700,700,710,710))
+    IS NOT DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM brin_ref WHERE g @ ST_MakeEnvelope(700,700,710,710));
+?column?|?column?
+within|t
+(1 row)
+SELECT 'contains', (SELECT array_agg(id ORDER BY id) FROM brin_geo WHERE g ~ ST_MakeEnvelope(700,700,710,710))
+    IS NOT DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM brin_ref WHERE g ~ ST_MakeEnvelope(700,700,710,710));
+?column?|?column?
+contains|t
+(1 row)
+SELECT 'overlap', (SELECT array_agg(id ORDER BY id) FROM brin_geo WHERE g && ST_MakeEnvelope(2,2,5,5))
+    IS NOT DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM brin_ref WHERE g && ST_MakeEnvelope(2,2,5,5));
+?column?|?column?
+overlap|t
+(1 row)
+SELECT 'empty query', (SELECT count(*) FROM brin_geo WHERE g @ 'POINT EMPTY'::geometry)
+    = (SELECT count(*) FROM brin_ref WHERE g @ 'POINT EMPTY'::geometry);
+?column?|?column?
+empty query|t
+(1 row)
+SET vexec.mode = force;
+SELECT 'bitmap or', (SELECT array_agg(id ORDER BY id) FROM brin_geo WHERE g @ ST_MakeEnvelope(700,700,710,710) OR id=1799)
+    IS NOT DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM brin_ref WHERE g @ ST_MakeEnvelope(700,700,710,710) OR id=1799);
+?column?|?column?
+bitmap or|t
+(1 row)
+SELECT 'bitmap and', (SELECT array_agg(id ORDER BY id) FROM brin_geo WHERE g @ ST_MakeEnvelope(700,700,710,710) AND id>600)
+    IS NOT DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM brin_ref WHERE g @ ST_MakeEnvelope(700,700,710,710) AND id>600);
+?column?|?column?
+bitmap and|t
+(1 row)
+SET vexec.mode = off;
+DROP INDEX brin_geo_g;
+CREATE INDEX brin_geo_expr ON brin_geo USING brin(ST_Force2D(g)) WITH (pages_per_range=1);
+SELECT 'expression', (SELECT array_agg(id ORDER BY id) FROM brin_geo WHERE ST_Force2D(g) @ ST_MakeEnvelope(700,700,710,710))
+    IS NOT DISTINCT FROM (SELECT array_agg(id ORDER BY id) FROM brin_ref WHERE ST_Force2D(g) @ ST_MakeEnvelope(700,700,710,710));
+?column?|?column?
+expression|t
+(1 row)
+RESET enable_seqscan;
+RESET enable_indexscan;
+RESET enable_bitmapscan;
+DROP FUNCTION has_bitmap_index(text);
+DROP TABLE brin_geo, brin_ref;
 DROP TABLE source_geo, target_geo, shapes;
 DROP EXTENSION vexec_duckdb;
 DROP EXTENSION vexec;

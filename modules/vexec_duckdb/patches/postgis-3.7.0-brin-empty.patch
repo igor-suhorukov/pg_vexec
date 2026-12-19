@@ -1,0 +1,159 @@
+--- a/postgis/brin_2d.c
++++ b/postgis/brin_2d.c
+@@ -1,4 +1,7 @@
+ #include "postgis_brin.h"
++#include "access/brin_internal.h"
++#include "access/stratnum.h"
++#include "utils/fmgrprotos.h"
+ 
+ /*
+  * As we index geometries but store either a BOX2DF or GIDX according to the
+@@ -33,46 +36,40 @@
+ 		PG_RETURN_BOOL(true);
+ 	}
+ 
+-	/*
+-	 * check other cases where it is not possible to retrieve a box
+-	 */
++	/* Empty geometries get a successful extraction with a NaN box. */
+ 	if (gserialized_datum_get_box2df_p(newval, &box_geom) == LW_FAILURE)
+ 	{
+-		/*
+-		 * Empty entries have to be supported in the opclass: test the passed
+-		 * new value for emptiness; if it returns true, we need to set the
+-		 * "contains empty" flag in the element (unless already set).
+-		 */
+-		if (is_gserialized_from_datum_empty(newval)) {
+-			if (!DatumGetBool(column->bv_values[INCLUSION_CONTAINS_EMPTY]))
+-			{
+-				column->bv_values[INCLUSION_CONTAINS_EMPTY] = BoolGetDatum(true);
+-				PG_RETURN_BOOL(true);
+-			}
+-
+-			PG_RETURN_BOOL(false);
+-		} else
+-		{
+-			/*
+-			 * in case the entry is not empty and it is not possible to
+-			 * retrieve a box, raise an error
+-			 */
++		if (!is_gserialized_from_datum_empty(newval))
+ 			elog(ERROR, "Error while extracting the box2df from the geom");
+-		}
++		box2df_set_empty(&box_geom);
+ 	}
+ 
+-	/* if the recorded value is null, we just need to store the box2df */
++	/* A range containing only empty values is non-NULL and has an empty
++	 * union. Remember emptiness separately from its bounding box. */
+ 	if (column->bv_allnulls)
+ 	{
+ 		column->bv_values[INCLUSION_UNION] = datumCopy((Datum) &box_geom, false,
+-				sizeof(BOX2DF));
++			sizeof(BOX2DF));
+ 		column->bv_values[INCLUSION_UNMERGEABLE] = BoolGetDatum(false);
+-		column->bv_values[INCLUSION_CONTAINS_EMPTY] = BoolGetDatum(false);
++		column->bv_values[INCLUSION_CONTAINS_EMPTY] = BoolGetDatum(box2df_is_empty(&box_geom));
+ 		column->bv_allnulls = false;
++		PG_RETURN_BOOL(true);
++	}
++	if (box2df_is_empty(&box_geom))
++	{
++		if (DatumGetBool(column->bv_values[INCLUSION_CONTAINS_EMPTY]))
++			PG_RETURN_BOOL(false);
++		column->bv_values[INCLUSION_CONTAINS_EMPTY] = BoolGetDatum(true);
+ 		PG_RETURN_BOOL(true);
+ 	}
+ 
+ 	box_key = (BOX2DF *) column->bv_values[INCLUSION_UNION];
++	/* A NaN box must never mask a later nonempty geometry. */
++	if (box2df_is_empty(box_key))
++	{
++		*box_key = box_geom;
++		PG_RETURN_BOOL(true);
++	}
+ 
+ 	/* Check if the stored bounding box already contains the geometry's one */
+ 	if (box2df_contains(box_key, &box_geom))
+@@ -98,21 +95,46 @@
+ 	BOX2DF *box_key = (BOX2DF *) PG_GETARG_POINTER(0);
+ 	BOX2DF *box_geom = (BOX2DF *) PG_GETARG_POINTER(1);
+ 
+-	/*
+-	 * Check if the stored bounding box already contains the geometry's one.
+-	 *
+-	 * If not, enlarge the stored box2df to make it contains the current
+-	 * geometry.
+-	 */
+-	if (!box2df_contains(box_key, box_geom))
+-	{
+-	    box_key->xmin = Min(box_key->xmin, box_geom->xmin);
+-	    box_key->xmax = Max(box_key->xmax, box_geom->xmax);
+-	    box_key->ymin = Min(box_key->ymin, box_geom->ymin);
+-	    box_key->ymax = Max(box_key->ymax, box_geom->ymax);
+-	}
++	/* The inclusion union function merges the emptiness flags separately. */
++	if (box2df_is_empty(box_key))
++		*box_key = *box_geom;
++	else if (!box2df_is_empty(box_geom))
++		box2df_merge(box_key, box_geom);
+ 
+ 	PG_RETURN_POINTER(box_key);
+ }
+ 
+ 
++
++
++/*
++ * Preserve PostGIS's existing scalar box-operator semantics for empty
++ * operands. A range with an empty element may satisfy either containment
++ * direction. An empty search object can also match nonempty values.
++ * The executor rechecks all candidates against the original operator.
++ */
++PG_FUNCTION_INFO_V1(geom2d_brin_inclusion_consistent);
++Datum
++geom2d_brin_inclusion_consistent(PG_FUNCTION_ARGS)
++{
++	BrinDesc *bdesc = (BrinDesc *) PG_GETARG_POINTER(0);
++	BrinValues *column = (BrinValues *) PG_GETARG_POINTER(1);
++	ScanKey key = (ScanKey) PG_GETARG_POINTER(2);
++
++	if (key->sk_strategy == RTContainsStrategyNumber ||
++		key->sk_strategy == RTContainedByStrategyNumber)
++	{
++		BOX2DF query_box;
++		Oid storage_type = TupleDescAttr(bdesc->bd_tupdesc, key->sk_attno - 1)->atttypid;
++
++		if (DatumGetBool(column->bv_values[INCLUSION_CONTAINS_EMPTY]))
++			PG_RETURN_BOOL(true);
++		if (key->sk_subtype == storage_type)
++			query_box = *((BOX2DF *) DatumGetPointer(key->sk_argument));
++		else if (gserialized_datum_get_box2df_p(key->sk_argument, &query_box) == LW_FAILURE)
++			PG_RETURN_BOOL(true);
++		if (box2df_is_empty(&query_box))
++			PG_RETURN_BOOL(true);
++	}
++	return brin_inclusion_consistent(fcinfo);
++}
+--- a/postgis/postgis_brin.sql.in
++++ b/postgis/postgis_brin.sql.in
+@@ -234,13 +234,18 @@
+ AS 'MODULE_PATHNAME','geom4d_brin_inclusion_mergeable'
+ LANGUAGE 'c' PARALLEL SAFE _COST_DEFAULT;
+ 
++CREATE OR REPLACE FUNCTION geom2d_brin_inclusion_consistent(internal, internal, internal)
++RETURNS boolean
++AS 'MODULE_PATHNAME','geom2d_brin_inclusion_consistent'
++LANGUAGE 'c' PARALLEL SAFE _COST_DEFAULT;
++
+ -- Availability: 2.3.0
+ CREATE OPERATOR CLASS brin_geometry_inclusion_ops_2d
+   DEFAULT FOR TYPE geometry
+   USING brin AS
+     FUNCTION      1        brin_inclusion_opcinfo(internal),
+     FUNCTION      2        geom2d_brin_inclusion_add_value(internal, internal, internal, internal),
+-    FUNCTION      3        brin_inclusion_consistent(internal, internal, internal),
++    FUNCTION      3        geom2d_brin_inclusion_consistent(internal, internal, internal),
+     FUNCTION      4        brin_inclusion_union(internal, internal, internal),
+     FUNCTION      11       geom2d_brin_inclusion_merge(internal, internal),
+     OPERATOR      3         &&(box2df, box2df),

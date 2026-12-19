@@ -107,6 +107,7 @@ _PG_init(void)
 		vd_slot_ops.is_current_xact_tuple = slot_current_xact;
 		vd_storage_init();
 		vd_scan_init();
+		vd_brin_init();
 		preloaded = true;
 	}
 }

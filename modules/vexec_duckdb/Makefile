@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 MODULE_big = vexec_duckdb
-OBJS = am.o storage.o scan.o deleted.o engine.o
+OBJS = am.o storage.o scan.o deleted.o brin.o engine.o
 EXTENSION = vexec_duckdb
 DATA = vexec_duckdb--1.0.sql vexec_duckdb--1.1.sql vexec_duckdb--1.0--1.1.sql
 PGFILEDESC = "vexec_duckdb - DuckDB columnar storage for PostgreSQL and vexec"
@@ -27,5 +27,5 @@ include $(PGXS)
 engine.o: CXXFLAGS += -std=c++17 -isystem $(DUCKDB_INCLUDE)
 engine.bc: BITCODE_CXXFLAGS += -std=c++17 -isystem $(DUCKDB_INCLUDE)
 $(OBJS): engine.h
-am.o storage.o scan.o deleted.o: vd.h
+am.o storage.o scan.o deleted.o brin.o: vd.h
 scan.o: $(VEXEC_INCLUDE)/vexec_geo_bounds.h
