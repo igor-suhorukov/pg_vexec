@@ -45,5 +45,19 @@ VACUUM FULL compact_empty;
 SELECT count(*) FROM compact_empty;
 DROP TABLE compact_empty;
 SELECT count(*) FROM vexec_duckdb.files;
+-- A utility can commit between its tables. A session that previously
+-- created a temporary table must keep observing the transient heap drops.
+CREATE TEMP TABLE compact_temp (i int) USING vexec_duckdb;
+CREATE TABLE compact_a (i int) USING vexec_duckdb;
+CREATE TABLE compact_b (i int) USING vexec_duckdb;
+INSERT INTO compact_a VALUES (1);
+INSERT INTO compact_b VALUES (2);
+VACUUM FULL compact_a, compact_b;
+SELECT count(*) FROM vexec_duckdb.files;
+DROP TABLE compact_temp, compact_a, compact_b;
+SELECT count(*) FROM vexec_duckdb.files;
+SELECT count(*) AS remaining_physical_files
+FROM pg_ls_dir('base/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f
+WHERE left(f, 3) = 'vd_';
 DROP EXTENSION vexec_duckdb;
 DROP EXTENSION vexec;

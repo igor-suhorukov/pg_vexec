@@ -83,6 +83,7 @@ static planner_hook_type previous_planner;
 static ProcessUtility_hook_type previous_utility;
 static object_access_hook_type previous_access;
 static bool observing_ddl;
+static bool observing_utility;
 static bool temporary_seen;
 static bool temp_exit_pending;
 static bool temp_exit_registered;
@@ -854,7 +855,8 @@ register_temp_exit(void)
 	before_shmem_exit(prepare_temp_exit, (Datum) 0);
 	temp_exit_registered = true;
 	temp_exit_pending = false;
-	stop_observing_drops();
+	if (!observing_utility)
+		stop_observing_drops();
 }
 
 static PlannedStmt *
@@ -897,9 +899,10 @@ on_utility(PlannedStmt *pstmt, const char *query, bool read_only,
 {
 	Node	   *stmt = pstmt->utilityStmt;
 	bool		install;
+	bool		previous_observing_utility = observing_utility;
 
 	register_temp_exit();
-	install = !observing_ddl &&
+	observing_utility = previous_observing_utility ||
 		(IsA(stmt, DropStmt) || IsA(stmt, DropOwnedStmt) ||
 		 IsA(stmt, AlterTableStmt) || IsA(stmt, RefreshMatViewStmt) ||
 		 IsA(stmt, DiscardStmt) || IsA(stmt, RepackStmt) || IsA(stmt, VacuumStmt) ||
@@ -907,6 +910,7 @@ on_utility(PlannedStmt *pstmt, const char *query, bool read_only,
 		  ((CreateStmt *) stmt)->relation->relpersistence == RELPERSISTENCE_TEMP) ||
 		 (IsA(stmt, CreateTableAsStmt) &&
 		  ((CreateTableAsStmt *) stmt)->into->rel->relpersistence == RELPERSISTENCE_TEMP));
+	install = observing_utility && !observing_ddl;
 	if (install)
 		observe_drops();
 	PG_TRY();
@@ -935,7 +939,8 @@ on_utility(PlannedStmt *pstmt, const char *query, bool read_only,
 	}
 	PG_FINALLY();
 	{
-		if (install)
+		observing_utility = previous_observing_utility;
+		if (install && !temp_exit_pending)
 			stop_observing_drops();
 	}
 	PG_END_TRY();
@@ -995,7 +1000,9 @@ on_xact(XactEvent event, void *arg)
 		if (event == XACT_EVENT_COMMIT && !temp_exit_registered &&
 			OidIsValid(temp_namespace))
 			temp_exit_pending = true;
-		if (!temp_exit_pending)
+		/* VACUUM FULL and CLUSTER may commit between individual tables.
+		 * Keep the drop observer until the enclosing utility returns. */
+		if (!temp_exit_pending && !observing_utility)
 			stop_observing_drops();
 	}
 }
