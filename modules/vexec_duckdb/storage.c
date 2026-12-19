@@ -119,8 +119,28 @@ vd_type(Form_pg_attribute attr)
 	{
 		case BOOLOID: return VD_BOOL;
 		case INT2OID: return VD_INT2;
-		case INT4OID: return VD_INT4;
-		case INT8OID: return VD_INT8;
+		case INT4OID:
+		case OIDOID:
+		case REGPROCOID:
+		case REGPROCEDUREOID:
+		case REGOPEROID:
+		case REGOPERATOROID:
+		case REGCLASSOID:
+		case REGTYPEOID:
+		case REGCOLLATIONOID:
+		case REGCONFIGOID:
+		case REGDICTIONARYOID:
+		case REGROLEOID:
+		case REGNAMESPACEOID:
+		case REGDATABASEOID:
+		case XIDOID:
+		case CIDOID: return VD_INT4;
+		case INT8OID:
+		case OID8OID:
+		case XID8OID:
+		case PG_LSNOID:
+		case CASHOID:
+		case TIMEOID: return VD_INT8;
 		case FLOAT4OID: return VD_FLOAT4;
 		case FLOAT8OID: return VD_FLOAT8;
 		case DATEOID: return VD_DATE;
@@ -129,7 +149,24 @@ vd_type(Form_pg_attribute attr)
 		case TEXTOID:
 		case VARCHAROID:
 		case BPCHAROID:
+		case JSONOID:
+		case XMLOID:
 			return GetDatabaseEncoding() == PG_UTF8 ? VD_TEXT : VD_BLOB;
+		/* Preserve the PostgreSQL representation of fixed-width types that
+		 * have no matching native DuckDB layout. */
+		case CHAROID:
+		case NAMEOID:
+		case TIDOID:
+		case UUIDOID:
+		case POINTOID:
+		case LSEGOID:
+		case LINEOID:
+		case BOXOID:
+		case CIRCLEOID:
+		case MACADDROID:
+		case MACADDR8OID:
+		case INTERVALOID:
+		case TIMETZOID:
 		case BYTEAOID: return VD_BLOB;
 		case NUMERICOID: return VD_NUMERIC;
 		case JSONBOID: return VD_JSONB;
@@ -492,6 +529,8 @@ writer_for(Relation rel, CommandId cid)
 		VDColumn   *col = &w->cols[i];
 
 		types[i] = vd_type(a);
+		if (types[i] == VD_BLOB)
+			width = -1;
 		if (vd_binary(types[i]))
 		{
 			Oid			send;
@@ -526,6 +565,20 @@ append_binary(Writer *w, int i, Datum value)
 }
 
 static void
+append_fixed_blob(StringInfo buf, Form_pg_attribute a, Datum value)
+{
+	if (a->attbyval)
+	{
+		Datum bytes;
+
+		store_att_byval(&bytes, value, a->attlen);
+		appendBinaryStringInfo(buf, (char *) &bytes, a->attlen);
+	}
+	else
+		appendBinaryStringInfo(buf, DatumGetPointer(value), a->attlen);
+}
+
+static void
 append_slot(Writer *w, TupleTableSlot *slot)
 {
 	int			row = w->buffered;
@@ -534,6 +587,7 @@ append_slot(Writer *w, TupleTableSlot *slot)
 	for (int i = 0; i < w->natts; i++)
 	{
 		VDColumn   *col = &w->cols[i];
+		Form_pg_attribute a = TupleDescAttr(slot->tts_tupleDescriptor, i);
 		int			width = w->widths[i];
 		Datum		value = slot->tts_values[i];
 
@@ -541,6 +595,8 @@ append_slot(Writer *w, TupleTableSlot *slot)
 			((uint64 *) col->valid)[row / 64] &= ~(UINT64CONST(1) << (row % 64));
 		else if (OidIsValid(w->send[i].fn_oid))
 			append_binary(w, i, value);
+		else if (width < 0 && a->attlen > 0)
+			append_fixed_blob(&w->strings[i], a, value);
 		else if (width < 0)
 		{
 			struct varlena *vl = PG_DETOAST_DATUM_PACKED(value);
@@ -910,9 +966,10 @@ sink_put(void *state, VexecSinkBatch *batch)
 		{
 			const VexecColumn *src = &batch->columns[i];
 			VDColumn   *dst = &sink->cols[i];
+			Form_pg_attribute a = TupleDescAttr(RelationGetDescr(sink->rel), i);
 
 			dst->valid = src->validity ? src->validity + off / 64 : NULL;
-			if (TupleDescAttr(RelationGetDescr(sink->rel), i)->attisdropped)
+			if (a->attisdropped)
 			{
 				static const uint64 empty[VD_VECTOR / 64] = {0};
 
@@ -920,16 +977,21 @@ sink_put(void *state, VexecSinkBatch *batch)
 				dst->data = w->cols[i].data;
 				dst->bytes = "";
 			}
-			else if (OidIsValid(w->send[i].fn_oid))
+			else if (OidIsValid(w->send[i].fn_oid) || (w->widths[i] < 0 && a->attlen > 0))
 			{
-				const Datum *datums = (const Datum *) src->values + off;
 				int32	   *offsets = (int32 *) w->cols[i].data;
 
 				resetStringInfo(&w->strings[i]);
 				for (int j = 0; j < n; j++)
 				{
 					if (!dst->valid || (dst->valid[j / 64] & (UINT64CONST(1) << (j % 64))))
-						append_binary(w, i, datums[j]);
+					{
+						if (OidIsValid(w->send[i].fn_oid))
+							append_binary(w, i, ((const Datum *) src->values)[off + j]);
+						else
+							appendBinaryStringInfo(&w->strings[i], (const char *) src->values +
+												   (Size) (off + j) * src->stride, a->attlen);
+					}
 					offsets[j + 1] = w->strings[i].len;
 				}
 				dst->data = offsets;
@@ -945,7 +1007,7 @@ sink_put(void *state, VexecSinkBatch *batch)
 		}
 		vd_check(vd_append(w->db, n, sink->cols));
 		for (int i = 0; i < w->natts; i++)
-			if (OidIsValid(w->send[i].fn_oid))
+			if (w->widths[i] < 0)
 				resetStringInfo(&w->strings[i]);
 	}
 	if (batch->tids)

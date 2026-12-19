@@ -109,8 +109,14 @@ logical TID blocks for BRIN and ANALYZE. Administrators can inspect
 
 Supported column types are boolean, smallint, integer, bigint, real,
 double precision, date, timestamp, timestamptz, text, varchar, char(n),
-bytea, numeric and jsonb, plus PostGIS geometry and geography when PostGIS
-is installed. Numeric and JSONB use DuckDB BLOB columns containing the
+bytea, numeric, json, jsonb, xml, OID and its aliases, xid, cid, xid8,
+oid8, pg_lsn, money, time, timetz, interval, name, internal `"char"`, tid,
+uuid, macaddr, macaddr8, point, lseg, line, box and circle, plus PostGIS
+geometry and geography when PostGIS is installed. OID and its aliases
+use the same 32-bit integer storage as PostgreSQL integer; oid8, xid8,
+pg_lsn, money and time use 64-bit integer storage. The remaining fixed-width
+types use DuckDB BLOB columns containing their PostgreSQL datum bytes.
+Numeric and JSONB use DuckDB BLOB columns containing the
 PostgreSQL binary send representation, preserving arbitrary numeric
 precision, special values and JSONB semantics. Text uses VARCHAR in UTF-8
 databases and BLOB in other encodings.

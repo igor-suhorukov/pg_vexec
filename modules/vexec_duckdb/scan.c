@@ -440,6 +440,36 @@ binary_datum(VDScan *s, int i, int row, int32 typmod)
 }
 
 static void
+copy_fixed_blob(const VDColumn *c, int row, int width, void *dest)
+{
+	const int32 *offsets = c->data;
+
+	if (offsets[row + 1] - offsets[row] != width)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+						errmsg("incorrect fixed-width data length for DuckDB column")));
+	memcpy(dest, c->bytes + offsets[row], width);
+}
+
+static Datum
+fixed_blob_datum(const VDColumn *c, int row, Form_pg_attribute a)
+{
+	if (a->attbyval)
+	{
+		Datum bytes;
+
+		copy_fixed_blob(c, row, a->attlen, &bytes);
+		return fetch_att(&bytes, true, a->attlen);
+	}
+	else
+	{
+		void *data = palloc(a->attlen);
+
+		copy_fixed_blob(c, row, a->attlen, data);
+		return PointerGetDatum(data);
+	}
+}
+
+static void
 store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 {
 	Relation	rel = s->base.rs_rd;
@@ -459,7 +489,8 @@ store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 	{
 		VDColumn   *c = &s->cols[i];
 		int			j = s->attrs[i] - 1;
-		int			width = TupleDescAttr(desc, j)->attlen;
+		Form_pg_attribute a = TupleDescAttr(desc, j);
+		int			width = a->attlen;
 
 		if (c->missing)
 		{
@@ -470,7 +501,9 @@ store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 			continue;
 		slot->tts_isnull[j] = false;
 		if (vd_binary(s->types[i]))
-			slot->tts_values[j] = binary_datum(s, i, row, TupleDescAttr(desc, j)->atttypmod);
+			slot->tts_values[j] = binary_datum(s, i, row, a->atttypmod);
+		else if (s->types[i] == VD_BLOB && width > 0)
+			slot->tts_values[j] = fixed_blob_datum(c, row, a);
 		else if (width < 0)
 		{
 			const int32 *offsets = c->data;
@@ -923,13 +956,20 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 		}
 		else
 		{
-			char *values = palloc0(n * a->attlen);
+			int stride = att_align_nominal(a->attlen, a->attalign);
+			char *values = palloc0((Size) n * stride);
 
 			if (!isnull)
 				for (int j = 0; j < n; j++)
-					store_att_byval(values + j * a->attlen, value, a->attlen);
+				{
+					if (a->attbyval)
+						store_att_byval(values + j * stride, value, a->attlen);
+					else
+						memcpy(values + j * stride, DatumGetPointer(value), a->attlen);
+				}
 			out->layout = a->atttypid == BOOLOID ? VEXEC_BYTE_BOOL : VEXEC_FIXED;
-			out->width = out->stride = a->attlen;
+			out->width = a->attlen;
+			out->stride = stride;
 			out->values = values;
 		}
 		return;
@@ -956,6 +996,19 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 			if (!out->validity || (out->validity[j / 64] & (UINT64CONST(1) << (j % 64))))
 				values[j] = binary_datum(s, i, start + j, a->atttypmod);
 		out->layout = VEXEC_DATUM;
+		out->values = values;
+	}
+	else if (s->types[i] == VD_BLOB && a->attlen > 0)
+	{
+		int stride = att_align_nominal(a->attlen, a->attalign);
+		char *values = palloc0((Size) n * stride);
+
+		for (int j = 0; j < n; j++)
+			if (!out->validity || (out->validity[j / 64] & (UINT64CONST(1) << (j % 64))))
+				copy_fixed_blob(in, start + j, a->attlen, values + j * stride);
+		out->layout = VEXEC_FIXED;
+		out->width = a->attlen;
+		out->stride = stride;
 		out->values = values;
 	}
 	else if (a->attlen < 0)
