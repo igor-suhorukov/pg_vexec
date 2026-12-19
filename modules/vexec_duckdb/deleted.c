@@ -179,6 +179,21 @@ vd_dead(const VDList *list, int64 row)
 		bsearch(&row, list->dead, list->ndead, sizeof(int64), compare_row) != NULL;
 }
 
+bool
+vd_file_all_dead(const VDList *list, const VDFile *file)
+{
+	const int64 *first;
+
+	if (!file->rows)
+		return true;
+	if (file->rows > list->ndead)
+		return false;
+	first = bsearch(&file->first, list->dead, list->ndead, sizeof(int64), compare_row);
+	/* The deletion catalog has unique row IDs, sorted in ascending order. */
+	return first && list->ndead - (first - list->dead) >= file->rows &&
+		first[file->rows - 1] == file->first + file->rows - 1;
+}
+
 int64
 vd_hot_next(const VDList *list, int64 row)
 {
@@ -300,6 +315,29 @@ vd_clear_deleted(Relation rel)
 	scan = scan_deleted(cat, rel, SnapshotSelf, -1);
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
 		CatalogTupleDelete(cat, &tuple->t_self);
+	systable_endscan(scan);
+	table_close(cat, RowExclusiveLock);
+}
+
+void
+vd_clear_reclaimed_deleted(Relation rel, const VDList *list, const bool *reclaim)
+{
+	Relation cat = deleted_catalog(rel, RowExclusiveLock, false);
+	SysScanDesc scan;
+	HeapTuple tuple;
+
+	if (!cat)
+		return;
+	scan = scan_deleted(cat, rel, SnapshotSelf, -1);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool isnull;
+		int64 row = DatumGetInt64(heap_getattr(tuple, 3, RelationGetDescr(cat), &isnull));
+		int file = vd_file_index(list, row);
+
+		if (file >= 0 && reclaim[file])
+			CatalogTupleDelete(cat, &tuple->t_self);
+	}
 	systable_endscan(scan);
 	table_close(cat, RowExclusiveLock);
 }

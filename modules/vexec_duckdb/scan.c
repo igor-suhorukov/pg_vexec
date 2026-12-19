@@ -260,7 +260,7 @@ claim(VDScan *s)
 			return false;
 		f = find_file(&s->list, unit, true);
 		offset = (unit - f->unit) * s->range_rows;
-		if (f->skip && f->skip[offset / VD_GROUP])
+		if (f->all_dead || (f->skip && f->skip[offset / VD_GROUP]))
 			continue;
 		s->pos = f->start + offset;
 		s->stop = Min(s->pos + s->range_rows, f->start + f->rows);
@@ -787,12 +787,9 @@ vd_analyze_tuple(TableScanDesc scan, double *live, double *dead, TupleTableSlot 
 	return false;
 }
 
-/* A repeatable-read transaction can see its own append after a gap
- * occupied by another writer's committed, snapshot-invisible rows. */
-static int64
-tid_position(const VDList *list, ItemPointer tid)
+int
+vd_file_index(const VDList *list, int64 id)
 {
-	int64		id = vd_rowid(tid);
 	int			lo = 0;
 	int			hi = list->count;
 
@@ -806,9 +803,20 @@ tid_position(const VDList *list, ItemPointer tid)
 		else if (id >= f->first + f->rows)
 			lo = mid + 1;
 		else
-			return f->start + id - f->first;
+			return mid;
 	}
 	return -1;
+}
+
+/* A repeatable-read transaction can see its own append after a gap
+ * occupied by another writer's committed, snapshot-invisible rows. */
+static int64
+tid_position(const VDList *list, ItemPointer tid)
+{
+	int64 row = vd_rowid(tid);
+	int file = vd_file_index(list, row);
+
+	return file < 0 ? -1 : list->files[file].start + row - list->files[file].first;
 }
 
 bool
@@ -1134,9 +1142,13 @@ prune_groups(Relation rel, VDList *list, List *quals)
 	{
 		VDFile	   *f = &list->files[i];
 		int64		n = (f->rows + VD_GROUP - 1) / VD_GROUP;
-		VDExtent   *extents = palloc0_array(VDExtent, n);
-		char	   *path = vd_path(rel, f->id);
+		VDExtent   *extents;
+		char	   *path;
 
+		if (vd_file_all_dead(list, f))
+			continue;
+		extents = palloc0_array(VDExtent, n);
+		path = vd_path(rel, f->id);
 		vd_check(vd_extents(path, f->rows, att, extents));
 		f->skip = palloc0_array(bool, n);
 		for (int64 j = 0; j < n; j++)
@@ -1163,6 +1175,10 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 	VDScan	   *s = (VDScan *) scan;
 	MemoryContext old = MemoryContextSwitchTo(s->context);
 
+	/* An old snapshot may still see a reclaimed manifest entry. Its
+	 * deletion records hide all rows, so never open the corresponding file. */
+	for (int i = 0; i < s->list.count; i++)
+		s->list.files[i].all_dead = vd_file_all_dead(&s->list, &s->list.files[i]);
 	prune_groups(scan->rs_rd, &s->list, spec->quals);
 	MemoryContextSwitchTo(old);
 	s->total_cols = spec->ncolumns;

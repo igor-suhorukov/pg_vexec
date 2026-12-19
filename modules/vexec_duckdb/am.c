@@ -254,6 +254,8 @@ vacuum_table(Relation rel, const VacuumParams *params, BufferAccessStrategy stra
 	estimate_size(rel, NULL, &pages, &rows, &allvis);
 	if (rel->rd_rel->relhasindex)
 		vacuum_indexes(rel, params, strategy, rows);
+	if (params->truncate != VACOPTVALUE_DISABLED)
+		vd_reclaim_dead_files(rel);
 	vac_update_relstats(rel, pages, rows, 0, 0, rel->rd_rel->relhasindex, InvalidTransactionId,
 						InvalidMultiXactId, NULL, NULL, false);
 	pgstat_report_vacuum(rel, rows, 0, start);

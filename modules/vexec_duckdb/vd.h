@@ -20,6 +20,7 @@ typedef struct VDFile
 	TransactionId xmin;		/* manifest tuple creator */
 	TransactionId raw_xmin;	/* SQL-visible creator, including frozen tuples */
 	CommandId cmin;
+	bool		all_dead;		/* every row invisible in this scan */
 	bool	   *skip;			/* excluded physical groups for this scan */
 } VDFile;
 
@@ -103,6 +104,8 @@ vd_rowid(ItemPointer tid)
 }
 
 extern bool vd_dead(const VDList *list, int64 id);
+extern bool vd_file_all_dead(const VDList *list, const VDFile *file);
+extern int vd_file_index(const VDList *list, int64 row);
 extern int64 vd_hot_next(const VDList *list, int64 id);
 extern int64 vd_hot_latest(const VDList *list, int64 id);
 extern int64 vd_hot_root(const VDList *list, int64 id);
@@ -113,6 +116,8 @@ extern bool vd_deleted(Relation rel, int64 row, Snapshot snap, int64 *successor,
 					   TransactionId *xid, CommandId *cid);
 extern void vd_mark_deleted(Relation rel, int64 row, int64 successor, CommandId cid, bool hot);
 extern void vd_clear_deleted(Relation rel);
+extern void vd_clear_reclaimed_deleted(Relation rel, const VDList *list,
+									  const bool *reclaim);
 extern void vd_read_removable(Relation rel, VDList *list);
 extern void vd_slot_writer(TupleTableSlot *slot, TransactionId xmin, TransactionId raw_xmin,
 						   CommandId cmin);
@@ -131,6 +136,7 @@ extern void vd_new_location(Relation rel, const RelFileLocator *loc);
 extern void vd_forget_location(Relation rel);
 extern void vd_copy_data(Relation rel, const RelFileLocator *loc);
 extern void vd_truncate(Relation rel);
+extern void vd_reclaim_dead_files(Relation rel);
 extern void vd_check_write_context(void);
 extern bool vd_lock_writer(Relation rel, bool wait);
 extern void vd_unlock_writer(Relation rel);

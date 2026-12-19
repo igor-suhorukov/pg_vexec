@@ -162,7 +162,10 @@ PostgreSQL, including after changing a virtual column's declared type.
 Existing files supply the catalog's missing value for columns added without
 a rewrite.
 VACUUM cleans up index entries when all snapshots can discard the row
-versions. It retains the immutable files and deletion records. VACUUM FULL,
+versions. It also removes wholly dead files and their deletion records
+at commit, provided no retained HOT chain depends on those files and an
+exclusive table lock is immediately available. VACUUM (TRUNCATE OFF) skips
+file reclamation. Logical TID reservations survive reclamation. VACUUM FULL,
 CLUSTER and non-concurrent REPACK rewrite the live rows, rebuild indexes and
 reclaim the old files at commit. CLUSTER arranges the rows in index order.
 Like a table-rewriting ALTER TABLE, these rewrites are not MVCC-safe for

@@ -679,19 +679,13 @@ by_start(const void *a, const void *b)
 	return (x->first > y->first) - (x->first < y->first);
 }
 
-static VDList
-read_manifest(Relation rel, Snapshot snap, bool drop)
+static SysScanDesc
+scan_manifest(Relation cat, Relation rel, Snapshot snap)
 {
 	RelFileLocator loc = vd_metadata_locator(rel);
 	ProcNumber backend = rel->rd_backend;
-	LOCKMODE	lock = drop ? RowExclusiveLock : AccessShareLock;
-	Relation	cat = manifest(rel->rd_rel->relpersistence, lock);
 	ScanKeyData keys[3];
 	int nkeys = 2;
-	SysScanDesc scan;
-	HeapTuple	tuple;
-	VDList		list = {0};
-	int			capacity = 0;
 
 	ScanKeyInit(&keys[0], 1, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(loc.spcOid));
 	ScanKeyInit(&keys[1], 2, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(loc.relNumber));
@@ -707,7 +701,19 @@ read_manifest(Relation rel, Snapshot snap, bool drop)
 		snap = SnapshotSelf;
 	else if (snap == NULL)
 		snap = ActiveSnapshotSet() ? GetActiveSnapshot() : GetLatestSnapshot();
-	scan = systable_beginscan(cat, RelationGetPrimaryKeyIndex(cat, false), true, snap, nkeys, keys);
+	return systable_beginscan(cat, RelationGetPrimaryKeyIndex(cat, false), true, snap, nkeys, keys);
+}
+
+static VDList
+read_manifest(Relation rel, Snapshot snap, bool drop)
+{
+	LOCKMODE	lock = drop ? RowExclusiveLock : AccessShareLock;
+	Relation	cat = manifest(rel->rd_rel->relpersistence, lock);
+	SysScanDesc scan = scan_manifest(cat, rel, snap);
+	HeapTuple	tuple;
+	VDList		list = {0};
+	int			capacity = 0;
+
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
 	{
 		Datum		values[7];
@@ -717,7 +723,7 @@ read_manifest(Relation rel, Snapshot snap, bool drop)
 		heap_deform_tuple(tuple, RelationGetDescr(cat), values, nulls);
 		if (drop)
 		{
-			schedule_delete(rel->rd_locator, backend, DatumGetInt64(values[5]), true);
+			schedule_delete(rel->rd_locator, rel->rd_backend, DatumGetInt64(values[5]), true);
 			CatalogTupleDelete(cat, &tuple->t_self);
 			continue;
 		}
@@ -728,6 +734,7 @@ read_manifest(Relation rel, Snapshot snap, bool drop)
 				palloc_array(VDFile, capacity);
 		}
 		f = &list.files[list.count++];
+		f->all_dead = false;
 		f->skip = NULL;
 		f->xmin = HeapTupleHeaderGetXmin(tuple->t_data);
 		f->raw_xmin = HeapTupleHeaderGetRawXmin(tuple->t_data);
@@ -779,6 +786,96 @@ vd_list(Relation rel, Snapshot snap)
 		vd_read_deleted(rel, snap, &list);
 		return list;
 	}
+}
+
+static int
+file_component(int *parent, int file)
+{
+	while (parent[file] != file)
+	{
+		parent[file] = parent[parent[file]];
+		file = parent[file];
+	}
+	return file;
+}
+
+void
+vd_reclaim_dead_files(Relation rel)
+{
+	VDList list = vd_list(rel, SnapshotSelf);
+	VDList removable = {0};
+	int *parent;
+	bool *reclaim;
+	bool *component_dead;
+	bool any = false;
+	Relation cat;
+	SysScanDesc scan;
+	HeapTuple tuple;
+
+	if (!list.count || !list.ndead)
+		return;
+	vd_read_removable(rel, &removable);
+	parent = palloc_array(int, list.count);
+	reclaim = palloc_array(bool, list.count);
+	component_dead = palloc_array(bool, list.count);
+	for (int i = 0; i < list.count; i++)
+	{
+		parent[i] = i;
+		reclaim[i] = vd_file_all_dead(&removable, &list.files[i]);
+		component_dead[i] = true;
+	}
+
+	/* Retain an entire connected component of files if any member still
+	 * contains a potentially visible row. Index entries refer to HOT
+	 * roots and need every link through to the visible successor. */
+	for (int i = 0; i < list.nhot; i++)
+	{
+		int from = vd_file_index(&list, list.hot[i].row);
+		int to = vd_file_index(&list, list.hot[i].successor);
+
+		if (from < 0 || to < 0)
+			elog(ERROR, "missing file in DuckDB HOT chain");
+		parent[file_component(parent, from)] = file_component(parent, to);
+	}
+	for (int i = 0; i < list.count; i++)
+		if (!reclaim[i])
+			component_dead[file_component(parent, i)] = false;
+	for (int i = 0; i < list.count; i++)
+	{
+		reclaim[i] = component_dead[file_component(parent, i)];
+		any |= reclaim[i];
+	}
+
+	/* The writer lock and vacuum horizon protect row visibility. Exclude
+	 * active table users during metadata removal and commit-time unlink,
+	 * without waiting for readers to finish. Older snapshots that have
+	 * yet to open the table can see these files only as wholly dead. */
+	if (!any || !ConditionalLockRelation(rel, AccessExclusiveLock))
+		return;
+
+	/* Preserve the TID high-water mark if the tail of an unindexed
+	 * table is removed. Indexed tables already reserve this space. */
+	if (reclaim[list.count - 1])
+		vd_reserve_blocks(rel, (list.end + MaxHeapTuplesPerPage - 1) / MaxHeapTuplesPerPage);
+
+	cat = manifest(rel->rd_rel->relpersistence, RowExclusiveLock);
+	scan = scan_manifest(cat, rel, SnapshotSelf);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool isnull;
+		int64 first = DatumGetInt64(heap_getattr(tuple, 3, RelationGetDescr(cat), &isnull));
+		int file = vd_file_index(&list, first);
+
+		CHECK_FOR_INTERRUPTS();
+		if (file >= 0 && reclaim[file])
+		{
+			schedule_delete(rel->rd_locator, rel->rd_backend, list.files[file].id, true);
+			CatalogTupleDelete(cat, &tuple->t_self);
+		}
+	}
+	systable_endscan(scan);
+	table_close(cat, RowExclusiveLock);
+	vd_clear_reclaimed_deleted(rel, &list, reclaim);
 }
 
 /* Flush may run under a later command id, e.g. in an AFTER trigger. */
