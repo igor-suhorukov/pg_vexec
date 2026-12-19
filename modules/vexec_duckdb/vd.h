@@ -130,6 +130,8 @@ extern TableScanDesc vd_begin(Relation rel, Snapshot snap, int nkeys, ScanKey ke
 extern void vd_end(TableScanDesc scan);
 extern void vd_rescan(TableScanDesc scan, ScanKey key, bool params, bool strat, bool sync, bool page);
 extern bool vd_next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot);
+extern void vd_set_scan_range(TableScanDesc scan, int64 first, int64 end);
+extern void vd_set_tidrange(TableScanDesc scan, ItemPointer min, ItemPointer max);
 extern bool vd_sample_block(TableScanDesc scan, SampleScanState *state);
 extern bool vd_sample_tuple(TableScanDesc scan, SampleScanState *state, TupleTableSlot *slot);
 extern Size vd_parallel_size(Relation rel);

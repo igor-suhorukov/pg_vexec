@@ -56,6 +56,8 @@ typedef struct VDScan
 	MemoryContextCallback cleanup;
 	VDList		list;
 	int			range_rows;
+	int64		scan_first;
+	int64		scan_end;
 	int64		next_unit;
 	int64		pos;
 	int64		stop;
@@ -160,6 +162,7 @@ vd_begin(Relation rel, Snapshot snap, int nkeys, ScanKey keys, ParallelTableScan
 	s->cleanup.arg = s;
 	MemoryContextRegisterResetCallback(ctx, &s->cleanup);
 	s->list = vd_list(rel, snap);
+	s->scan_end = s->list.rows;
 	s->range_rows = parallel ? parallel_ranges(&s->list) : VD_GROUP;
 	if (flags & SO_TYPE_SAMPLESCAN)
 		s->sample_blocks = Max((s->list.end + MaxHeapTuplesPerPage - 1) /
@@ -251,6 +254,15 @@ claim(VDScan *s)
 			continue;
 		s->pos = f->start + offset;
 		s->stop = Min(s->pos + s->range_rows, f->start + f->rows);
+		if (s->pos >= s->scan_end)
+		{
+			s->pos = s->stop = s->scan_end;
+			return false;
+		}
+		s->pos = Max(s->pos, s->scan_first);
+		s->stop = Min(s->stop, s->scan_end);
+		if (s->pos >= s->stop)
+			continue;
 		return true;
 	}
 }
@@ -570,12 +582,12 @@ vd_next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot)
 			bool		back = ScanDirectionIsBackward(dir);
 
 			if (!s->positioned)
-				s->pos = back ? s->list.rows : -1;
+				s->pos = back ? s->scan_end : s->scan_first - 1;
 			s->positioned = true;
 			pos = s->pos += back ? -1 : 1;
-			if (pos < 0 || pos >= s->list.rows)
+			if (pos < s->scan_first || pos >= s->scan_end)
 			{
-				s->pos = back ? -1 : s->list.rows;
+				s->pos = back ? s->scan_first - 1 : s->scan_end;
 				ExecClearTuple(slot);
 				return false;
 			}
@@ -590,6 +602,53 @@ vd_next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot)
 		pgstat_count_heap_getnext(scan->rs_rd);
 		return true;
 	}
+}
+
+/* Translate a logical row-ID boundary to a position in the visible
+ * manifest. Gaps from aborted writes or TID reservations contain no rows. */
+static int64
+position_at_or_after(VDList *list, int64 row)
+{
+	int lo = 0;
+	int hi = list->count;
+
+	while (lo < hi)
+	{
+		int mid = lo + (hi - lo) / 2;
+		VDFile *f = &list->files[mid];
+
+		if (f->first + f->rows <= row)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo == list->count)
+		return list->rows;
+	return list->files[lo].start + Max(row - list->files[lo].first, 0);
+}
+
+void
+vd_set_scan_range(TableScanDesc scan, int64 first, int64 end)
+{
+	VDScan *s = (VDScan *) scan;
+
+	s->scan_first = position_at_or_after(&s->list, first);
+	s->scan_end = Max(s->scan_first, position_at_or_after(&s->list, end));
+	s->positioned = false;
+	s->pos = s->stop = 0;
+}
+
+/* The SQL TID bounds are inclusive. Offset zero and offsets past the
+ * maximum are valid comparison operands, even though no row has them. */
+void
+vd_set_tidrange(TableScanDesc scan, ItemPointer min, ItemPointer max)
+{
+	int64 first = (int64) ItemPointerGetBlockNumberNoCheck(min) * MaxHeapTuplesPerPage +
+		Min(Max((int) ItemPointerGetOffsetNumberNoCheck(min) - 1, 0), MaxHeapTuplesPerPage);
+	int64 end = (int64) ItemPointerGetBlockNumberNoCheck(max) * MaxHeapTuplesPerPage +
+		Min((int) ItemPointerGetOffsetNumberNoCheck(max), MaxHeapTuplesPerPage);
+
+	vd_set_scan_range(scan, first, end);
 }
 
 /* Divide the logical rows evenly over the blocks reported to ANALYZE. */

@@ -1,0 +1,37 @@
+-- SPDX-License-Identifier: Apache-2.0
+\pset format unaligned
+CREATE EXTENSION vexec;
+CREATE EXTENSION vexec_duckdb;
+SET vexec.mode = off;
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE tid_data (id int PRIMARY KEY) USING vexec_duckdb;
+INSERT INTO tid_data VALUES (1), (2), (3), (4);
+DELETE FROM tid_data WHERE id = 2;
+BEGIN;
+INSERT INTO tid_data VALUES (5);
+ROLLBACK;
+INSERT INTO tid_data VALUES (6), (7);
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT id FROM tid_data WHERE ctid >= '(0,2)' AND ctid <= '(2,1)';
+SELECT array_agg(id ORDER BY id) FROM tid_data WHERE ctid >= '(0,2)' AND ctid <= '(2,1)';
+SELECT array_agg(id ORDER BY id) FROM tid_data WHERE ctid > '(0,65535)' AND ctid <= '(4294967295,65535)';
+SELECT count(*) FROM tid_data WHERE ctid >= '(1,0)' AND ctid <= '(1,65535)';
+SELECT count(*) FROM tid_data WHERE ctid <= '(0,0)';
+SELECT count(*) FROM tid_data WHERE ctid >= '(2,2)' AND ctid <= '(0,1)';
+SELECT count(*) FROM tid_data WHERE ctid >= '(4294967295,1)';
+BEGIN;
+DECLARE tid_cursor SCROLL CURSOR FOR SELECT id FROM tid_data WHERE ctid >= '(0,1)' AND ctid <= '(2,2)';
+FETCH 3 FROM tid_cursor;
+FETCH BACKWARD 2 FROM tid_cursor;
+FETCH ALL FROM tid_cursor;
+COMMIT;
+SET max_parallel_workers_per_gather = 2;
+SET min_parallel_table_scan_size = 0;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+ALTER TABLE tid_data SET (parallel_workers = 2);
+SELECT array_agg(id ORDER BY id) FROM tid_data WHERE ctid >= '(0,2)' AND ctid <= '(2,1)';
+RESET enable_seqscan;
+DROP TABLE tid_data;
+DROP EXTENSION vexec_duckdb;
+DROP EXTENSION vexec;
