@@ -2,6 +2,15 @@
 #include "postgres.h"
 
 #include "access/multixact.h"
+#include "access/sysattr.h"
+#include "access/genam.h"
+#include "access/xact.h"
+#include "catalog/storage.h"
+#include "executor/executor.h"
+#include "storage/lmgr.h"
+#include "storage/predicate.h"
+#include "storage/smgr.h"
+#include "utils/snapmgr.h"
 #include "catalog/index.h"
 #include "commands/vacuum.h"
 #include "miscadmin.h"
@@ -28,6 +37,64 @@ vd_copy_heap_tuple(TupleTableSlot *slot)
 }
 
 void
+vd_slot_writer(TupleTableSlot *slot, TransactionId xmin, CommandId cmin)
+{
+	if (slot->tts_ops == &vd_slot_ops)
+	{
+		VDSlot *vd = (VDSlot *) slot;
+
+		vd->xmin = xmin;
+		vd->cmin = cmin;
+	}
+}
+
+static void
+slot_clear(TupleTableSlot *slot)
+{
+	vd_slot_writer(slot, InvalidTransactionId, InvalidCommandId);
+	TTSOpsVirtual.clear(slot);
+}
+
+static bool
+slot_current_xact(TupleTableSlot *slot)
+{
+	return TransactionIdIsCurrentTransactionId(((VDSlot *) slot)->xmin);
+}
+
+static Datum
+slot_sysattr(TupleTableSlot *slot, int attnum, bool *isnull)
+{
+	VDSlot *vd = (VDSlot *) slot;
+
+	*isnull = false;
+	switch (attnum)
+	{
+		case MinTransactionIdAttributeNumber:
+			return TransactionIdGetDatum(vd->xmin);
+		case MinCommandIdAttributeNumber:
+			return CommandIdGetDatum(vd->cmin);
+		case MaxTransactionIdAttributeNumber:
+		case MaxCommandIdAttributeNumber:
+			{
+				TransactionId xmax = InvalidTransactionId;
+				CommandId cmax = InvalidCommandId;
+				Relation rel = RelationIdGetRelation(slot->tts_tableOid);
+
+				if (RelationIsValid(rel))
+				{
+					vd_deleted(rel, vd_rowid(&slot->tts_tid), SnapshotSelf, NULL, &xmax, &cmax);
+					RelationClose(rel);
+				}
+				return attnum == MaxTransactionIdAttributeNumber ?
+					TransactionIdGetDatum(xmax) : CommandIdGetDatum(cmax);
+			}
+		default:
+			elog(ERROR, "unknown vexec_duckdb system attribute %d", attnum);
+	}
+	pg_unreachable();
+}
+
+void
 _PG_init(void)
 {
 	if (process_shared_preload_libraries_in_progress)
@@ -35,6 +102,9 @@ _PG_init(void)
 		vd_slot_ops = TTSOpsVirtual;
 		vd_slot_ops.base_slot_size = sizeof(VDSlot);
 		vd_slot_ops.copy_heap_tuple = vd_copy_heap_tuple;
+		vd_slot_ops.clear = slot_clear;
+		vd_slot_ops.getsysattr = slot_sysattr;
+		vd_slot_ops.is_current_xact_tuple = slot_current_xact;
 		vd_storage_init();
 		vd_scan_init();
 		preloaded = true;
@@ -64,9 +134,11 @@ new_locator(Relation rel, const RelFileLocator *loc, char persistence,
 {
 	TupleDesc	desc = RelationGetDescr(rel);
 
-	if (persistence != RELPERSISTENCE_PERMANENT)
+	if (persistence == RELPERSISTENCE_UNLOGGED)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("vexec_duckdb requires a permanent table")));
+						errmsg("vexec_duckdb does not support unlogged tables")));
+	if (persistence == RELPERSISTENCE_TEMP)
+		vd_temp_cleanup_hook();
 	if (!desc->natts)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("vexec_duckdb requires at least one column")));
@@ -76,6 +148,8 @@ new_locator(Relation rel, const RelFileLocator *loc, char persistence,
 	*multi = InvalidMultiXactId;
 	if (rel->rd_locator.relNumber != loc->relNumber)
 		vd_truncate(rel);
+	/* PostgreSQL owns the reservation fork's lifecycle. DuckDB owns data. */
+	smgrclose(RelationCreateStorage(*loc, persistence, true));
 }
 
 static uint64
@@ -83,7 +157,12 @@ relation_size(Relation rel, ForkNumber fork)
 {
 	if (fork != MAIN_FORKNUM && fork != InvalidForkNumber)
 		return 0;
-	return vd_list(rel, NULL).bytes;
+	{
+		VDList list = vd_list(rel, NULL);
+		int64 blocks = (list.end + MaxHeapTuplesPerPage - 1) / MaxHeapTuplesPerPage;
+
+		return fork == MAIN_FORKNUM ? Max(blocks, (int64) vd_reserved_blocks(rel)) * BLCKSZ : list.bytes;
+	}
 }
 
 static void
@@ -91,9 +170,50 @@ estimate_size(Relation rel, int32 *widths, BlockNumber *pages, double *tuples, d
 {
 	VDList		l = vd_list(rel, NULL);
 
-	*pages = Min((l.bytes + BLCKSZ - 1) / BLCKSZ, (int64) MaxBlockNumber);
-	*tuples = l.rows;
+	*pages = Min(Max((l.end + MaxHeapTuplesPerPage - 1) / MaxHeapTuplesPerPage,
+					 (int64) vd_reserved_blocks(rel)), (int64) MaxBlockNumber);
+	*tuples = Max(l.rows - l.ndead, 0);
 	*allvis = 0;
+}
+
+static bool
+vacuum_dead(ItemPointer tid, void *state)
+{
+	VDList *list = state;
+
+	/* No writer can run during this vacuum. Gaps arise from aborted or
+	 * unused TID reservations and never identify a future row. */
+	return !vd_list_contains(list, tid) || vd_dead(list, vd_rowid(tid));
+}
+
+static void
+vacuum_indexes(Relation rel, const VacuumParams *params, BufferAccessStrategy strategy,
+			   double rows)
+{
+	Relation *indexes;
+	int nindexes;
+	VDList list = vd_list(rel, SnapshotSelf);
+
+	vd_read_removable(rel, &list);
+	vac_open_indexes(rel, RowExclusiveLock, &nindexes, &indexes);
+	for (int i = 0; i < nindexes; i++)
+	{
+		IndexVacuumInfo info = {0};
+		IndexBulkDeleteResult *stats = NULL;
+
+		info.index = indexes[i];
+		info.heaprel = rel;
+		info.estimated_count = true;
+		info.message_level = DEBUG2;
+		info.num_heap_tuples = rows;
+		info.strategy = strategy;
+		if (params->index_cleanup != VACOPTVALUE_DISABLED)
+			stats = index_bulk_delete(&info, NULL, vacuum_dead, &list);
+		stats = index_vacuum_cleanup(&info, stats);
+		if (stats)
+			pfree(stats);
+	}
+	vac_close_indexes(nindexes, indexes, NoLock);
 }
 
 static void
@@ -105,7 +225,9 @@ vacuum_table(Relation rel, const VacuumParams *params, BufferAccessStrategy stra
 	double		allvis;
 
 	estimate_size(rel, NULL, &pages, &rows, &allvis);
-	vac_update_relstats(rel, pages, rows, 0, 0, false, InvalidTransactionId,
+	if (rel->rd_rel->relhasindex)
+		vacuum_indexes(rel, params, strategy, rows);
+	vac_update_relstats(rel, pages, rows, 0, 0, rel->rd_rel->relhasindex, InvalidTransactionId,
 						InvalidMultiXactId, NULL, NULL, false);
 	pgstat_report_vacuum(rel, rows, 0, start);
 }
@@ -119,7 +241,11 @@ needs_toast(Relation rel)
 static void
 latest_tid(TableScanDesc scan, ItemPointer tid)
 {
-	/* Immutable rows have no successor. */
+	int64 next;
+
+	while (vd_deleted(scan->rs_rd, vd_rowid(tid), scan->rs_snapshot,
+					  &next, NULL, NULL) && next >= 0)
+		vd_tid(tid, next);
 }
 
 pg_noreturn static void
@@ -132,26 +258,42 @@ unsupported(const char *op)
 static IndexFetchTableData *
 index_begin(Relation rel, uint32 flags)
 {
-	unsupported("index scan");
+	IndexFetchTableData *data = palloc0(sizeof(IndexFetchTableData));
+
+	data->rel = rel;
+	data->flags = flags;
+	return data;
+}
+
+static void
+index_reset(IndexFetchTableData *data)
+{
 }
 
 static void
 index_end(IndexFetchTableData *data)
 {
-	unsupported("index scan");
+	pfree(data);
 }
 
 static bool
 index_fetch(IndexFetchTableData *data, ItemPointer tid, Snapshot snap, TupleTableSlot *slot,
 			bool *again, bool *dead)
 {
-	unsupported("index scan");
+	*again = false;
+	if (dead)
+		*dead = false;
+	return vd_fetch(data->rel, tid, snap, slot);
 }
 
 static TransactionId
 index_delete(Relation rel, TM_IndexDeleteOp *op)
 {
-	unsupported("index deletion");
+	/* No speculative deletion: immutable old versions remain available
+	 * until a later VACUUM can determine that no snapshot needs them. */
+	if (op->bottomup)
+		op->ndeltids = 0;
+	return InvalidTransactionId;
 }
 
 static double
@@ -159,7 +301,54 @@ build_index(Relation rel, Relation idx, IndexInfo *info, bool sync, bool visible
 			BlockNumber first, BlockNumber count, IndexBuildCallback callback, void *state,
 			TableScanDesc scan)
 {
-	unsupported("CREATE INDEX");
+	EState *estate = CreateExecutorState();
+	ExprContext *econtext = GetPerTupleExprContext(estate);
+	TupleTableSlot *slot = table_slot_create(rel, NULL);
+	ExprState *predicate = ExecPrepareQual(info->ii_Predicate, estate);
+	Datum values[INDEX_MAX_KEYS];
+	bool nulls[INDEX_MAX_KEYS];
+	double rows = 0;
+	bool own_scan = scan == NULL;
+
+	if (!IsParallelWorker())
+	{
+		VDList list;
+
+		if (visible)
+			LockRelation(rel, ShareUpdateExclusiveLock);
+
+		vd_bulk_end(rel, 0);
+		list = vd_list(rel, SnapshotSelf);
+		/* Ensure that even a rolled-back indexed insertion cannot cause
+		 * a future row to inherit the same index TID. */
+		vd_reserve_blocks(rel, (list.end + MaxHeapTuplesPerPage - 1) / MaxHeapTuplesPerPage);
+	}
+	if (own_scan)
+		scan = table_beginscan(rel, SnapshotAny, 0, NULL, 0);
+	econtext->ecxt_scantuple = slot;
+	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		BlockNumber block = ItemPointerGetBlockNumber(&slot->tts_tid);
+		bool alive = !vd_scan_row_dead(scan, &slot->tts_tid);
+
+		CHECK_FOR_INTERRUPTS();
+		if (block < first || (count != InvalidBlockNumber && block - first >= count))
+			continue;
+		ResetExprContext(econtext);
+		if (predicate && !ExecQual(predicate, econtext))
+			continue;
+		FormIndexDatum(info, slot, estate, values, nulls);
+		callback(idx, &slot->tts_tid, values, nulls, alive, state);
+		if (alive)
+			rows++;
+	}
+	if (own_scan)
+		table_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	FreeExecutorState(estate);
+	info->ii_ExpressionsState = NIL;
+	info->ii_PredicateState = NULL;
+	return rows;
 }
 
 static void
@@ -172,20 +361,84 @@ static void
 speculative_insert(Relation rel, TupleTableSlot *slot, CommandId cid, uint32 options,
 				   BulkInsertStateData *bistate, uint32 token)
 {
-	unsupported("speculative insertion");
+	vd_insert(rel, slot, cid, options, bistate);
 }
 
 static void
 speculative_end(Relation rel, TupleTableSlot *slot, uint32 token, bool succeeded)
 {
-	unsupported("speculative insertion");
+		if (!succeeded)
+		vd_mark_deleted(rel, vd_rowid(&slot->tts_tid), -1, GetCurrentCommandId(true));
+}
+
+/* Serialize mutations with appends. This is intentionally a table-level
+ * writer lock: readers still retain their independent MVCC snapshots. */
+static bool
+lock_writer(Relation rel, bool wait)
+{
+	if (wait)
+	{
+		LockRelation(rel, ShareUpdateExclusiveLock);
+		return true;
+	}
+	return ConditionalLockRelation(rel, ShareUpdateExclusiveLock);
+}
+
+static TM_Result
+row_state(Relation rel, ItemPointer tid, TM_FailureData *failure)
+{
+	int64 successor;
+	TransactionId xid;
+	CommandId cid;
+
+	if (!vd_deleted(rel, vd_rowid(tid), SnapshotSelf, &successor, &xid, &cid))
+		return TM_Ok;
+	failure->ctid = *tid;
+	if (successor >= 0)
+		vd_tid(&failure->ctid, successor);
+	failure->xmax = xid;
+	failure->cmax = cid;
+	if (TransactionIdIsCurrentTransactionId(xid))
+		return TM_SelfModified;
+	return successor >= 0 ? TM_Updated : TM_Deleted;
+}
+
+static TM_Result
+check_modify(Relation rel, ItemPointer tid, Snapshot crosscheck, bool wait,
+			 TM_FailureData *failure)
+{
+	TM_Result result;
+
+	if (!lock_writer(rel, wait))
+		return TM_BeingModified;
+	result = row_state(rel, tid, failure);
+	if (result == TM_Ok && crosscheck)
+	{
+		TupleTableSlot *slot = table_slot_create(rel, NULL);
+		bool visible = vd_fetch(rel, tid, crosscheck, slot);
+
+		ExecDropSingleTupleTableSlot(slot);
+		if (!visible)
+			ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+							errmsg("could not serialize access due to concurrent update")));
+	}
+	if (result == TM_Ok)
+		CheckForSerializableConflictIn(rel, NULL, InvalidBlockNumber);
+	return result;
 }
 
 static TM_Result
 delete_tuple(Relation rel, ItemPointer tid, CommandId cid, uint32 options, Snapshot snap,
 			 Snapshot crosscheck, bool wait, TM_FailureData *failure)
 {
-	unsupported("DELETE");
+	TM_Result result = check_modify(rel, tid, crosscheck, wait, failure);
+
+	if (result == TM_Ok)
+	{
+		vd_mark_deleted(rel, vd_rowid(tid), -1, cid);
+		pgstat_count_heap_delete(rel);
+	}
+	return result;
 }
 
 static TM_Result
@@ -193,14 +446,58 @@ update_tuple(Relation rel, ItemPointer tid, TupleTableSlot *slot, CommandId cid,
 			 Snapshot snap, Snapshot crosscheck, bool wait, TM_FailureData *failure,
 			 LockTupleMode *mode, TU_UpdateIndexes *indexes)
 {
-	unsupported("UPDATE");
+	int64 old = vd_rowid(tid);
+	TM_Result result = check_modify(rel, tid, crosscheck, wait, failure);
+
+	*mode = LockTupleExclusive;
+	*indexes = TU_None;
+	if (result == TM_Ok)
+	{
+		vd_insert_replacement(rel, slot, cid);
+		vd_mark_deleted(rel, old, vd_rowid(&slot->tts_tid), cid);
+		*indexes = TU_All;
+		pgstat_count_heap_update(rel, false, false);
+	}
+	return result;
 }
 
 static TM_Result
 lock_tuple(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot, CommandId cid,
 		   LockTupleMode mode, LockWaitPolicy policy, uint8 flags, TM_FailureData *failure)
 {
-	unsupported("row locking");
+	failure->traversed = false;
+	if (!lock_writer(rel, policy == LockWaitBlock))
+	{
+		if (policy == LockWaitError)
+			ereport(ERROR, (errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+							errmsg("could not obtain lock on relation \"%s\"", RelationGetRelationName(rel))));
+		return TM_WouldBlock;
+	}
+	for (;;)
+	{
+		TM_Result result = row_state(rel, tid, failure);
+
+		if (result == TM_Ok)
+		{
+			if (!vd_fetch(rel, tid, SnapshotSelf, slot))
+				return TM_Deleted;
+			if (slot->tts_ops == &vd_slot_ops && slot_current_xact(slot) &&
+				((VDSlot *) slot)->cmin >= cid)
+				return TM_Invisible;
+			return TM_Ok;
+		}
+		if (result != TM_Updated || !(flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION))
+			return result;
+		*tid = failure->ctid;
+		failure->traversed = true;
+	}
+}
+
+static void
+truncate_nontransactional(Relation rel)
+{
+	vd_truncate(rel);
+	RelationTruncate(rel, 0);
 }
 
 static void
@@ -240,7 +537,7 @@ const TableAmRoutine vd_am = {
 	.parallelscan_initialize = vd_parallel_init,
 	.parallelscan_reinitialize = vd_parallel_reset,
 	.index_fetch_begin = index_begin,
-	.index_fetch_reset = index_end,
+	.index_fetch_reset = index_reset,
 	.index_fetch_end = index_end,
 	.index_fetch_tuple = index_fetch,
 	.tuple_fetch_row_version = vd_fetch,
@@ -257,7 +554,7 @@ const TableAmRoutine vd_am = {
 	.tuple_lock = lock_tuple,
 	.finish_bulk_insert = vd_bulk_end,
 	.relation_set_new_filelocator = new_locator,
-	.relation_nontransactional_truncate = vd_truncate,
+	.relation_nontransactional_truncate = truncate_nontransactional,
 	.relation_copy_data = copy_data,
 	.relation_copy_for_cluster = copy_cluster,
 	.relation_vacuum = vacuum_table,
@@ -268,6 +565,7 @@ const TableAmRoutine vd_am = {
 	.relation_size = relation_size,
 	.relation_needs_toast_table = needs_toast,
 	.relation_estimate_size = estimate_size,
+	.scan_bitmap_next_tuple = vd_bitmap_next,
 	.scan_sample_next_block = sample_block,
 	.scan_sample_next_tuple = sample_tuple
 };

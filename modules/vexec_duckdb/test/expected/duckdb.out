@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 CREATE EXTENSION vexec;
-CREATE EXTENSION vexec_duckdb;
+CREATE EXTENSION vexec_duckdb VERSION '1.0';
 SET timezone = 'UTC';
 SET datestyle = 'ISO, YMD';
 SET max_parallel_workers_per_gather = 0;
@@ -14,6 +14,7 @@ INSERT INTO types VALUES
      '2000-01-01 02:00+02', 'hello', 'abc', 'ok', decode('00ff', 'hex')),
     (NULL, 20, NULL, NULL, NULL, false, 'infinity', '-infinity', 'infinity', '', NULL, '', NULL),
     (NULL, 30, NULL, NULL, NULL, NULL, '-infinity', 'infinity', NULL, NULL, '', NULL, ''::bytea);
+ALTER EXTENSION vexec_duckdb UPDATE;
 SELECT ctid, * FROM types ORDER BY b;
  ctid  |   a    | b  |     c      |  d  |   e   | f |     g      |             h              |           i            |   j   |  k  |  l   |   m    
 -------+--------+----+------------+-----+-------+---+------------+----------------------------+------------------------+-------+-----+------+--------
@@ -196,15 +197,91 @@ COPY (SELECT count(*), sum(n) FROM dst) TO STDOUT;
 264112	33795107141
 SET max_parallel_maintenance_workers = 0;
 CREATE INDEX ON dst(n);
-ERROR:  CREATE INDEX is not supported on a vexec_duckdb table
 UPDATE dst SET n = 0 WHERE n = 1;
-ERROR:  UPDATE is not supported on a vexec_duckdb table
 DELETE FROM dst WHERE n = 1;
-ERROR:  DELETE is not supported on a vexec_duckdb table
-CREATE TABLE bad (a numeric) USING vexec_duckdb;
-ERROR:  vexec_duckdb does not support type numeric
-ALTER TABLE dst ADD COLUMN extra int;
-ERROR:  ADD COLUMN is not supported on a vexec_duckdb table
+\pset format unaligned
+ALTER TABLE dst ADD COLUMN extra int DEFAULT 7;
+SET enable_seqscan = off;
+SELECT n, extra FROM dst WHERE n IN (0, 1, 2) ORDER BY n;
+n|extra
+0|7
+2|7
+(2 rows)
+SET enable_seqscan = on;
+SET vexec.mode = force;
+SELECT count(*), sum(n), min(extra), max(extra) FROM dst;
+count|sum|min|max
+264112|33795107140|7|7
+(1 row)
+SET vexec.mode = off;
+VACUUM dst;
+-- Transactional row versions, exact numeric/JSONB values, and schema evolution.
+CREATE TABLE changes (id int PRIMARY KEY, amount numeric, payload jsonb) USING vexec_duckdb;
+INSERT INTO changes VALUES (1, 12345678901234567890.0123456789, '{"x":1}'), (2, 'NaN', NULL);
+ALTER TABLE changes ADD COLUMN note text DEFAULT 'old';
+ALTER TABLE changes ADD COLUMN nullable int;
+INSERT INTO changes (id, amount, payload, note) VALUES (3, 'Infinity', '[1,2]', 'new');
+BEGIN;
+UPDATE changes SET amount = -1 WHERE id = 1;
+DELETE FROM changes WHERE id = 2;
+ROLLBACK;
+SET enable_seqscan = off;
+SELECT id, amount, note FROM changes WHERE id IN (1,2,3) ORDER BY id;
+id|amount|note
+1|12345678901234567890.0123456789|old
+2|NaN|old
+3|Infinity|new
+(3 rows)
+BEGIN;
+INSERT INTO changes VALUES (4, 4, '{}', 'abort', NULL);
+ROLLBACK;
+INSERT INTO changes VALUES (5, 5, '{}', 'commit', NULL);
+SELECT id FROM changes WHERE id = 4;
+id
+(0 rows)
+SELECT id FROM changes WHERE id = 5;
+id
+5
+(1 row)
+INSERT INTO changes (id, amount) VALUES (5, 6) ON CONFLICT (id) DO UPDATE SET amount = excluded.amount;
+INSERT INTO changes (id, amount) VALUES (5, 7) ON CONFLICT DO NOTHING;
+DELETE FROM changes WHERE id = 2;
+VACUUM changes;
+SET enable_seqscan = on;
+SET vexec.mode = force;
+SELECT id, amount, payload, note, nullable FROM changes ORDER BY id;
+id|amount|payload|note|nullable
+1|12345678901234567890.0123456789|{"x": 1}|old|
+3|Infinity|[1, 2]|new|
+5|6|{}|commit|
+(3 rows)
+SELECT count(*) FROM changes;
+count
+3
+(1 row)
+SET vexec.mode = off;
+-- Refuse unsupported added types at DDL time.
+ALTER TABLE changes ADD COLUMN unsupported int[];
+ERROR:  vexec_duckdb does not support type integer[]
+BEGIN;
+CREATE TEMP TABLE temporary_changes (n numeric, j jsonb) USING vexec_duckdb ON COMMIT DROP;
+INSERT INTO temporary_changes VALUES (1.25, '{"a":2}');
+UPDATE temporary_changes SET n = n + 1;
+TABLE temporary_changes;
+n|j
+2.25|{"a": 2}
+(1 row)
+COMMIT;
+SELECT to_regclass('temporary_changes') IS NULL AS dropped;
+dropped
+t
+(1 row)
+SELECT count(*) AS temporary_files FROM vexec_duckdb.files WHERE backend <> -1;
+temporary_files
+0
+(1 row)
+DROP TABLE changes;
+\pset format aligned
 TRUNCATE dst;
 SELECT count(*) FROM dst;
  count 

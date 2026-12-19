@@ -17,6 +17,8 @@ typedef struct VDFile
 	int64		bytes;
 	int64		id;
 	int64		unit;
+	TransactionId xmin;		/* manifest tuple creator */
+	CommandId cmin;
 	bool	   *skip;			/* excluded physical groups for this scan */
 } VDFile;
 
@@ -27,6 +29,9 @@ typedef struct VDList
 	int64		rows;
 	int64		bytes;
 	int64		units;
+	int64		end;		/* exclusive highest stable row id */
+	int			ndead;
+	int64	   *dead;
 } VDList;
 
 static inline void
@@ -48,6 +53,8 @@ typedef struct VDSlot
 	VirtualTupleTableSlot base;
 	AttrNumber *attrs;
 	int nattrs;
+	TransactionId xmin;
+	CommandId cmin;
 } VDSlot;
 
 extern TupleTableSlotOps vd_slot_ops;
@@ -61,9 +68,41 @@ vd_spatial(VDType type)
 	return type == VD_GEOMETRY || type == VD_GEOGRAPHY;
 }
 
+static inline bool
+vd_binary(VDType type)
+{
+	return vd_spatial(type) || type == VD_NUMERIC || type == VD_JSONB;
+}
+
+static inline int64
+vd_rowid(ItemPointer tid)
+{
+	OffsetNumber off = ItemPointerGetOffsetNumberNoCheck(tid);
+
+	if (!ItemPointerIsValid(tid) || off > MaxHeapTuplesPerPage)
+		return -1;
+	return (int64) ItemPointerGetBlockNumberNoCheck(tid) * MaxHeapTuplesPerPage + off - 1;
+}
+
+extern bool vd_dead(const VDList *list, int64 id);
+extern void vd_read_deleted(Relation rel, Snapshot snap, VDList *list);
+extern bool vd_deleted(Relation rel, int64 row, Snapshot snap, int64 *successor,
+					   TransactionId *xid, CommandId *cid);
+extern void vd_mark_deleted(Relation rel, int64 row, int64 successor, CommandId cid);
+extern void vd_clear_deleted(Relation rel);
+extern void vd_read_removable(Relation rel, VDList *list);
+extern void vd_slot_writer(TupleTableSlot *slot, TransactionId xmin, CommandId cmin);
+extern bool vd_list_contains(const VDList *list, ItemPointer tid);
+extern void vd_temp_cleanup_hook(void);
+extern BlockNumber vd_reserved_blocks(Relation rel);
+extern void vd_reserve_blocks(Relation rel, BlockNumber blocks);
+extern bool vd_bitmap_next(TableScanDesc scan, TupleTableSlot *slot, bool *recheck,
+						   uint64 *lossy, uint64 *exact);
+extern bool vd_scan_row_dead(TableScanDesc scan, ItemPointer tid);
 extern VDList vd_list(Relation rel, Snapshot snapshot);
 extern char *vd_path(Relation rel, int64 id);
 extern void vd_truncate(Relation rel);
+extern void vd_insert_replacement(Relation rel, TupleTableSlot *slot, CommandId cid);
 extern void vd_insert(Relation rel, TupleTableSlot *slot, CommandId cid, uint32 options,
 					  BulkInsertStateData *bistate);
 extern void vd_multi_insert(Relation rel, TupleTableSlot **slots, int n, CommandId cid, uint32 options,

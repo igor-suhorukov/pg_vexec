@@ -1,6 +1,6 @@
 # vexec_duckdb
 
-An experimental, append-only PostgreSQL 19 table access method for analytics.
+An experimental PostgreSQL 19 table access method for analytics with immutable columnar files and transactional row versions.
 DuckDB stores and compresses the columns in native database files. PostgreSQL
 plans and executes the SQL, including joins, aggregates and sorts. The module
 works with ordinary PostgreSQL slots and with pg_vexec's batch source and sink.
@@ -35,9 +35,11 @@ make EXTENSIONS="vexec vexec_duckdb" install
 ```
 
 On first installation, add `vexec,vexec_duckdb` to `shared_preload_libraries`
-and preserve existing entries. For an upgrade, rebuild the module against
-the new headers and library. The extension SQL and manifest schema are
-unchanged. Restart PostgreSQL after either installation or upgrade.
+and preserve existing entries. For an upgrade, rebuild and install the
+module against the matching headers and library, restart PostgreSQL, and
+run `ALTER EXTENSION vexec_duckdb UPDATE` in each database that uses it.
+Version 1.1 adds row-version metadata and a backend identifier to the
+manifest. Existing permanent DuckDB files retain their format and names.
 The preload registers the access method's batch interfaces and transaction
 callbacks. DuckDB starts in a backend on first use.
 
@@ -66,12 +68,22 @@ statement. Small inserts pay database creation and checkpoint costs. The
 file contains one native DuckDB table named `data` with columns named by
 attribute number (`c1`, `c2`, ...). Column renames keep their mapping.
 Files reside in the database's directory in the table's tablespace and
-have names of the form `vd_<filenumber>_<id>.duckdb`.
+have names of the form `vd_<filenumber>_<id>.duckdb`. Temporary table
+files also include the owning backend's number in their names.
 
 * The writer checkpoints, closes and syncs the file and directory before
   publishing a row in the private PostgreSQL heap `vexec_duckdb.files`.
   PostgreSQL snapshots determine visibility. Writers on one table serialize
-  until transaction end. Readers can proceed during an append.
+  until transaction end. Readers can proceed while another transaction writes.
+* UPDATE appends a replacement row. UPDATE and DELETE insert a row into
+  the private heap `vexec_duckdb.deleted`. Both ordinary and vectorized
+  scans apply PostgreSQL's snapshot to these records. Each replacement
+  has a new TID, and indexes are maintained for all new versions.
+* PostgreSQL B-tree, GiST, SP-GiST and BRIN indexes can use these TIDs.
+  A small PostgreSQL storage fork reserves logical TID blocks for indexed
+  tables. Reservations survive transaction abort so stale index entries
+  cannot point to later inserts. Row locking and writes on the same table
+  serialize until transaction end, including the lock used by an upsert.
 * Statement errors, savepoint rollback and transaction abort discard new
   files. TRUNCATE and DROP defer deletion of old files until commit.
   A process or machine crash can leave unreferenced files.
@@ -82,7 +94,7 @@ have names of the form `vd_<filenumber>_<id>.duckdb`.
   values and validity masks are borrowed from DuckDB where possible. Strings
   use offsets, and dates and timestamps are converted to PostgreSQL's epoch.
   A bounded sort can fetch only the winning rows by TID. Unfiltered
-  `count(*)` can use the manifest.
+  `count(*)` can use the manifest where no visible deletion records exist.
 * Each backend caches the last read-only database handle. Its DuckDB buffer
   limit is 128 MiB. Each active writer has a 1 GiB DuckDB buffer limit.
   These allocations are separate from PostgreSQL's `work_mem`.
@@ -90,28 +102,41 @@ have names of the form `vd_<filenumber>_<id>.duckdb`.
 **Use a standalone server and keep a reloadable source or logical dump.**
 PostgreSQL WAL covers the manifest only. The DuckDB files have no PostgreSQL
 WAL replay, streaming replication or point-in-time recovery support. Never
-modify the files or the manifest separately. PostgreSQL's physical fork size
-functions can report zero for these tables. Administrators can inspect
-`file_bytes` and `nrows` in the manifest.
+modify the files, reservation fork or metadata tables separately.
+The main fork size reported through the table access method describes its
+logical TID blocks for BRIN and ANALYZE. Administrators can inspect
+`file_bytes` and `nrows` in the manifest for the physical DuckDB files.
 
 Supported column types are boolean, smallint, integer, bigint, real,
-double precision, date, timestamp, timestamptz, text, varchar, char(n)
-and bytea, plus PostGIS geometry and geography when PostGIS is installed.
-Text uses VARCHAR in UTF-8 databases and BLOB in other encodings.
+double precision, date, timestamp, timestamptz, text, varchar, char(n),
+bytea, numeric and jsonb, plus PostGIS geometry and geography when PostGIS
+is installed. Numeric and JSONB use DuckDB BLOB columns containing the
+PostgreSQL binary send representation, preserving arbitrary numeric
+precision, special values and JSONB semantics. Text uses VARCHAR in UTF-8
+databases and BLOB in other encodings.
 Finite timestamps must fit DuckDB's microsecond range. Both infinities
 round-trip.
 
-Use permanent tables with a fixed schema. There is no support for UPDATE,
-DELETE, row locks, indexes, adding columns, TABLESAMPLE, VACUUM FULL,
-CLUSTER, tablespace moves or preparing file-changing transactions.
-Ordinary VACUUM refreshes statistics. To consolidate many files, load a
-fresh table with a single statement.
+Permanent and temporary tables support INSERT, UPDATE, DELETE, ordinary
+index creation, row locking, adding and dropping columns, and TRUNCATE.
+PostgreSQL evaluates defaults and generated columns. Existing files
+supply the catalog's missing value for columns added without a rewrite.
+VACUUM cleans up index entries when all snapshots can discard the row
+versions. It retains the immutable files and deletion records. Reload into
+a fresh table with a single statement to reclaim their space.
+
+Unlogged tables, CREATE INDEX CONCURRENTLY, TABLESAMPLE, VACUUM FULL,
+CLUSTER, tablespace moves and preparing file-changing transactions remain
+unsupported. Small indexed writes and updates can be expensive because
+each statement checkpoints a DuckDB file.
 
 ## PostGIS columns
 
 Install PostGIS before declaring spatial columns. The module resolves the
 extension's types through PostgreSQL's catalogs and uses their binary send
-and receive functions. PostGIS can be outside `public`. DuckDB's spatial
+and receive functions. Non-point geometry reads use PostGIS's hexadecimal
+EWKB input path so malformed rings and one-point lines accepted by PostGIS
+remain readable. PostGIS can be outside `public`. DuckDB's spatial
 extension is optional. Preload and install `vexec_postgis` to use its
 vectorized kernels.
 
@@ -149,8 +174,8 @@ DuckDB 2.0.1 has no separate geography type. A geography column uses a
 DuckDB `BLOB` containing PostGIS EWKB. PostgreSQL restores the geography
 type for geodetic operations. Existing bytea columns are unchanged.
 To migrate EWKB from bytea, load a new table with `ST_GeomFromEWKB` or
-`ST_GeogFromWKB` in the loading query. Use heap for indexed inputs when
-a spatial join requires GiST.
+`ST_GeogFromWKB` in the loading query. PostgreSQL spatial indexes can be
+created directly on stored PostGIS columns.
 
 The [SpatialBench SF1 comparison](../../doc/benchmarks/2026-12-19-spatialbench-duckdb/README.md)
 measures all 12 queries on typed DuckDB and heap tables, with the same
@@ -163,7 +188,8 @@ and a dedicated PostgreSQL 19 test server. Use the usual `PGHOST`, `PGPORT`
 and `PGUSER` settings. Set `vexec.pool_workers = 0` for repeated installchecks
 so persistent workers do not hold open the test database. The regression
 and two-session isolation tests cover batch and slot paths, filtered scans,
-parallel reads, TIDs, constraints, savepoints, concurrent writers and DDL.
+parallel reads, TIDs, constraints, indexed updates and deletes, upserts,
+savepoints, concurrent writers, temporary tables and DDL.
 When PostgreSQL provides `postgis.control`, installcheck also tests
 mixed SRIDs, Z/M coordinates, empty geometries, curves, geography and
 comparison with a heap table.

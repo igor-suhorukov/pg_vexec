@@ -100,6 +100,19 @@ ALTER TABLE shapes DROP COLUMN a;
 ALTER TABLE shapes RENAME COLUMN c TO renamed;
 INSERT INTO shapes (id,renamed) VALUES (8,'POINT(8 9)');
 SELECT id, ST_AsEWKT(renamed) FROM shapes ORDER BY id;
+-- PostGIS accepts an unchecked polygon and a one-point line via hex EWKB.
+CREATE TABLE invalid_shapes (id int, g geometry) USING vexec_duckdb;
+INSERT INTO invalid_shapes VALUES
+ (1, '010200000001000000000000000000F03F0000000000000040'),
+ (2, '0103000000010000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F');
+SELECT id, ST_AsText(g), ST_AsText(ST_MakeValid(g)) FROM invalid_shapes ORDER BY id;
+CREATE INDEX invalid_id ON invalid_shapes(id);
+UPDATE invalid_shapes SET g = ST_MakeValid(g) WHERE id = 2;
+DELETE FROM invalid_shapes WHERE id = 1;
+SET vexec.mode = force;
+SELECT id, ST_IsValid(g) FROM invalid_shapes;
+SET vexec.mode = off;
+DROP TABLE invalid_shapes;
 DROP TABLE source_geo, target_geo, shapes;
 DROP EXTENSION vexec_duckdb;
 DROP EXTENSION vexec;

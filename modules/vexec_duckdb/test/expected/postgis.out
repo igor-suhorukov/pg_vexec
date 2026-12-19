@@ -176,6 +176,26 @@ id|st_asewkt
 7|
 8|SRID=4326;POINT(8 9)
 (8 rows)
+-- PostGIS accepts an unchecked polygon and a one-point line via hex EWKB.
+CREATE TABLE invalid_shapes (id int, g geometry) USING vexec_duckdb;
+INSERT INTO invalid_shapes VALUES
+ (1, '010200000001000000000000000000F03F0000000000000040'),
+ (2, '0103000000010000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F');
+SELECT id, ST_AsText(g), ST_AsText(ST_MakeValid(g)) FROM invalid_shapes ORDER BY id;
+id|st_astext|st_astext
+1|LINESTRING(1 2)|POINT(1 2)
+2|POLYGON((0 0,1 0,1 1,0 1))|POLYGON((0 0,1 0,1 1,0 1,0 0))
+(2 rows)
+CREATE INDEX invalid_id ON invalid_shapes(id);
+UPDATE invalid_shapes SET g = ST_MakeValid(g) WHERE id = 2;
+DELETE FROM invalid_shapes WHERE id = 1;
+SET vexec.mode = force;
+SELECT id, ST_IsValid(g) FROM invalid_shapes;
+id|st_isvalid
+2|t
+(1 row)
+SET vexec.mode = off;
+DROP TABLE invalid_shapes;
 DROP TABLE source_geo, target_geo, shapes;
 DROP EXTENSION vexec_duckdb;
 DROP EXTENSION vexec;

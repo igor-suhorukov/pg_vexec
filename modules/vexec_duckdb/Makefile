@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 MODULE_big = vexec_duckdb
-OBJS = am.o storage.o scan.o engine.o
+OBJS = am.o storage.o scan.o deleted.o engine.o
 EXTENSION = vexec_duckdb
-DATA = vexec_duckdb--1.0.sql
+DATA = vexec_duckdb--1.0.sql vexec_duckdb--1.1.sql vexec_duckdb--1.0--1.1.sql
 PGFILEDESC = "vexec_duckdb - DuckDB columnar storage for PostgreSQL and vexec"
 
 PG_CONFIG ?= pg_config
@@ -11,7 +11,7 @@ ifneq ($(wildcard $(shell $(PG_CONFIG) --sharedir)/extension/postgis.control),)
 REGRESS += postgis
 endif
 REGRESS_OPTS = --inputdir=test --outputdir=test
-ISOLATION = visibility
+ISOLATION = visibility mutation_visibility
 ISOLATION_OPTS = --inputdir=test --outputdir=test/isolation --load-extension=vexec_duckdb
 EXTRA_CLEAN = test/isolation test/results test/regression.diffs test/regression.out
 
@@ -27,5 +27,5 @@ include $(PGXS)
 engine.o: CXXFLAGS += -std=c++17 -isystem $(DUCKDB_INCLUDE)
 engine.bc: BITCODE_CXXFLAGS += -std=c++17 -isystem $(DUCKDB_INCLUDE)
 $(OBJS): engine.h
-am.o storage.o scan.o: vd.h
+am.o storage.o scan.o deleted.o: vd.h
 scan.o: $(VEXEC_INCLUDE)/vexec_geo_bounds.h

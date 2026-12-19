@@ -1,0 +1,50 @@
+Parsed test spec with 2 sessions
+
+starting permutation: snapshot_a read_a change_b vacuum_b read_a end_a read_b vacuum_b read_b
+step snapshot_a: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step read_a: SET enable_seqscan=off; SELECT id,n FROM versions ORDER BY id;
+id| n
+--+--
+ 1|10
+ 2|20
+(2 rows)
+
+step change_b: BEGIN; UPDATE versions SET n=11 WHERE id=1; DELETE FROM versions WHERE id=2; INSERT INTO versions VALUES (3,30); COMMIT;
+step vacuum_b: VACUUM versions;
+step read_a: SET enable_seqscan=off; SELECT id,n FROM versions ORDER BY id;
+id| n
+--+--
+ 1|10
+ 2|20
+(2 rows)
+
+step end_a: COMMIT;
+step read_b: SET enable_seqscan=off; SELECT id,n FROM versions ORDER BY id;
+id| n
+--+--
+ 1|11
+ 3|30
+(2 rows)
+
+step vacuum_b: VACUUM versions;
+step read_b: SET enable_seqscan=off; SELECT id,n FROM versions ORDER BY id;
+id| n
+--+--
+ 1|11
+ 3|30
+(2 rows)
+
+
+starting permutation: start_a change_a update_b end_a read_b
+step start_a: BEGIN;
+step change_a: UPDATE versions SET n=n+1 WHERE id=1;
+step update_b: UPDATE versions SET n=n+2 WHERE id=1; <waiting ...>
+step end_a: COMMIT;
+step update_b: <... completed>
+step read_b: SET enable_seqscan=off; SELECT id,n FROM versions ORDER BY id;
+id| n
+--+--
+ 1|13
+ 2|20
+(2 rows)
+

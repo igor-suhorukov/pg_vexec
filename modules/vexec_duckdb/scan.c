@@ -14,6 +14,7 @@
 #include "pgstat.h"
 #include "storage/predicate.h"
 #include "storage/ipc.h"
+#include "storage/lmgr.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -62,6 +63,7 @@ typedef struct VDScan
 	AttrNumber *attrs;
 	VDType	   *types;
 	FmgrInfo   *receive;
+	FmgrInfo   *input;
 	Oid		   *ioparams;
 	VDPoint    *points;
 	VDColumn   *cols;
@@ -76,6 +78,11 @@ typedef struct VDScan
 	VDBatch    *batch;
 	bool		tids;
 	int			max_rows;
+	BlockNumber bitmap_block;
+	int			bitmap_next;
+	int			bitmap_count;
+	OffsetNumber bitmap_offsets[TBM_MAX_TUPLES_PER_PAGE];
+	bool		bitmap_recheck;
 } VDScan;
 
 static bool exit_registered;
@@ -173,6 +180,7 @@ vd_rescan(TableScanDesc scan, ScanKey key, bool params, bool strat, bool sync, b
 
 	s->next_unit = s->pos = s->stop = 0;
 	s->positioned = false;
+	s->bitmap_next = s->bitmap_count = 0;
 	if (scan->rs_flags & SO_TYPE_SEQSCAN)
 		pgstat_count_heap_scan(scan->rs_rd);
 }
@@ -258,18 +266,27 @@ projection(VDScan *s, int n, const AttrNumber *attrs)
 			continue;
 		s->attrs[s->ncols] = att;
 		s->types[s->ncols] = vd_type(a);
-		if (vd_spatial(s->types[s->ncols]))
+		if (vd_binary(s->types[s->ncols]))
 		{
 			Oid			receive;
 
 			if (!s->receive)
 			{
 				s->receive = palloc0_array(FmgrInfo, n);
+				s->input = palloc0_array(FmgrInfo, n);
 				s->ioparams = palloc_array(Oid, n);
 				s->points = palloc0_array(VDPoint, n);
 			}
 			getTypeBinaryInputInfo(a->atttypid, &receive, &s->ioparams[s->ncols]);
 			fmgr_info(receive, &s->receive[s->ncols]);
+			if (s->types[s->ncols] == VD_GEOMETRY)
+			{
+				Oid input;
+				Oid ioparam;
+
+				getTypeInputInfo(a->atttypid, &input, &ioparam);
+				fmgr_info(input, &s->input[s->ncols]);
+			}
 		}
 		s->ncols++;
 	}
@@ -318,7 +335,7 @@ load_vector(VDScan *s, int64 pos, bool point)
 /* As for COPY BINARY, pass a writable, zero-terminated field and the
  * declared typmod. Never expose WKB as a PostGIS in-memory datum. */
 static Datum
-spatial_datum(VDScan *s, int i, int row, int32 typmod)
+binary_datum(VDScan *s, int i, int row, int32 typmod)
 {
 	const VDColumn *c = &s->cols[i];
 	const char *wire;
@@ -379,10 +396,33 @@ spatial_datum(VDScan *s, int i, int row, int32 typmod)
 		memcpy(buf.data, wire, len);
 	buf.data[buf.len] = '\0';
 	buf.cursor = 0;
-	value = ReceiveFunctionCall(&s->receive[i], &buf, s->ioparams[i], typmod);
-	if (buf.cursor != buf.len)
-		ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-						errmsg("incorrect binary data format for PostGIS column")));
+	/*
+	 * PostGIS accepts hex EWKB with unchecked ring closure and point counts.
+	 * Its binary receive function validates those shapes. Preserve accepted
+	 * geometry values too, using the same hex input path that created them.
+	 * Ordinary XY points keep the fast receive/header path.
+	 */
+	if (s->types[i] == VD_GEOMETRY &&
+		!(len == 21 && memcmp(wire, "\001\001\000\000\000", 5) == 0))
+	{
+		char *hex;
+
+		if (buf.len > (MaxAllocSize - 1) / 2)
+			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							errmsg("DuckDB geometry too large to decode")));
+		hex = palloc((Size) buf.len * 2 + 1);
+		hex_encode(buf.data, buf.len, hex);
+		hex[buf.len * 2] = '\0';
+		value = InputFunctionCall(&s->input[i], hex, s->ioparams[i], typmod);
+		pfree(hex);
+	}
+	else
+	{
+		value = ReceiveFunctionCall(&s->receive[i], &buf, s->ioparams[i], typmod);
+		if (buf.cursor != buf.len)
+			ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+							errmsg("incorrect binary data format for DuckDB column")));
+	}
 	pfree(buf.data);
 	if (point)
 	{
@@ -421,11 +461,16 @@ store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 		int			j = s->attrs[i] - 1;
 		int			width = TupleDescAttr(desc, j)->attlen;
 
+		if (c->missing)
+		{
+			slot->tts_values[j] = getmissingattr(desc, j + 1, &slot->tts_isnull[j]);
+			continue;
+		}
 		if (c->valid && !(c->valid[row >> 6] & (UINT64CONST(1) << (row & 63))))
 			continue;
 		slot->tts_isnull[j] = false;
-		if (vd_spatial(s->types[i]))
-			slot->tts_values[j] = spatial_datum(s, i, row, TupleDescAttr(desc, j)->atttypmod);
+		if (vd_binary(s->types[i]))
+			slot->tts_values[j] = binary_datum(s, i, row, TupleDescAttr(desc, j)->atttypmod);
 		else if (width < 0)
 		{
 			const int32 *offsets = c->data;
@@ -439,6 +484,7 @@ store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 	ExecStoreVirtualTuple(slot);
 	vd_tid(&slot->tts_tid, s->file->first + (pos - s->file->start));
 	slot->tts_tableOid = RelationGetRelid(rel);
+	vd_slot_writer(slot, s->file->xmin, s->file->cmin);
 	MemoryContextSwitchTo(old);
 }
 
@@ -448,32 +494,41 @@ vd_next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot)
 	VDScan	   *s = (VDScan *) scan;
 	int64		pos;
 
-	if (scan->rs_parallel)
+	for (;;)
 	{
-		if (!ScanDirectionIsForward(dir))
-			elog(ERROR, "backward parallel DuckDB scan");
-		if (s->pos >= s->stop && !claim(s))
-			return false;
-		pos = s->pos++;
-	}
-	else
-	{
-		bool		back = ScanDirectionIsBackward(dir);
-
-		if (!s->positioned)
-			s->pos = back ? s->list.rows : -1;
-		s->positioned = true;
-		pos = s->pos += back ? -1 : 1;
-		if (pos < 0 || pos >= s->list.rows)
+		if (scan->rs_parallel)
 		{
-			s->pos = back ? -1 : s->list.rows;
-			ExecClearTuple(slot);
-			return false;
+			if (!ScanDirectionIsForward(dir))
+				elog(ERROR, "backward parallel DuckDB scan");
+			if (s->pos >= s->stop && !claim(s))
+				return false;
+			pos = s->pos++;
 		}
+		else
+		{
+			bool		back = ScanDirectionIsBackward(dir);
+
+			if (!s->positioned)
+				s->pos = back ? s->list.rows : -1;
+			s->positioned = true;
+			pos = s->pos += back ? -1 : 1;
+			if (pos < 0 || pos >= s->list.rows)
+			{
+				s->pos = back ? -1 : s->list.rows;
+				ExecClearTuple(slot);
+				return false;
+			}
+		}
+		{
+			VDFile *f = find_file(&s->list, pos, false);
+
+			if (scan->rs_snapshot != SnapshotAny && vd_dead(&s->list, f->first + pos - f->start))
+				continue;
+		}
+		store_slot(s, pos, slot, false);
+		pgstat_count_heap_getnext(scan->rs_rd);
+		return true;
 	}
-	store_slot(s, pos, slot, false);
-	pgstat_count_heap_getnext(scan->rs_rd);
-	return true;
 }
 
 /* Divide the logical rows evenly over the blocks reported to ANALYZE. */
@@ -483,7 +538,8 @@ vd_analyze_block(TableScanDesc scan, ReadStream *stream)
 	VDScan	   *s = (VDScan *) scan;
 	BufferAccessStrategy strategy;
 	BlockNumber block = read_stream_next_block(stream, &strategy);
-	int64		pages = Max(1, (s->list.bytes + BLCKSZ - 1) / BLCKSZ);
+	int64		pages = Max(1, Max((s->list.end + MaxHeapTuplesPerPage - 1) /
+							MaxHeapTuplesPerPage, (int64) vd_reserved_blocks(scan->rs_rd)));
 
 	if (!BlockNumberIsValid(block))
 		return false;
@@ -497,24 +553,22 @@ vd_analyze_tuple(TableScanDesc scan, double *live, double *dead, TupleTableSlot 
 {
 	VDScan	   *s = (VDScan *) scan;
 
-	if (s->pos >= s->stop)
+	while (s->pos < s->stop)
 	{
-		ExecClearTuple(slot);
-		return false;
+		int64 pos = s->pos++;
+		VDFile *f = find_file(&s->list, pos, false);
+
+		if (vd_dead(&s->list, f->first + pos - f->start))
+		{
+			*dead += 1;
+			continue;
+		}
+		store_slot(s, pos, slot, false);
+		*live += 1;
+		return true;
 	}
-	store_slot(s, s->pos++, slot, false);
-	*live += 1;
-	return true;
-}
-
-static int64
-row_number(ItemPointer tid)
-{
-	OffsetNumber off = ItemPointerGetOffsetNumberNoCheck(tid);
-
-	if (!off || off > MaxHeapTuplesPerPage)
-		return -1;
-	return (int64) ItemPointerGetBlockNumberNoCheck(tid) * MaxHeapTuplesPerPage + off - 1;
+	ExecClearTuple(slot);
+	return false;
 }
 
 /* A repeatable-read transaction can see its own append after a gap
@@ -522,7 +576,7 @@ row_number(ItemPointer tid)
 static int64
 tid_position(const VDList *list, ItemPointer tid)
 {
-	int64		id = row_number(tid);
+	int64		id = vd_rowid(tid);
 	int			lo = 0;
 	int			hi = list->count;
 
@@ -542,6 +596,12 @@ tid_position(const VDList *list, ItemPointer tid)
 }
 
 bool
+vd_list_contains(const VDList *list, ItemPointer tid)
+{
+	return tid_position(list, tid) >= 0;
+}
+
+bool
 vd_tid_valid(TableScanDesc scan, ItemPointer tid)
 {
 	return tid_position(&((VDScan *) scan)->list, tid) >= 0;
@@ -552,7 +612,8 @@ vd_visible(Relation rel, TupleTableSlot *slot, Snapshot snap)
 {
 	VDList		list = vd_list(rel, snap);
 
-	return tid_position(&list, &slot->tts_tid) >= 0;
+	return tid_position(&list, &slot->tts_tid) >= 0 &&
+		(snap == SnapshotAny || !vd_dead(&list, vd_rowid(&slot->tts_tid)));
 }
 
 static void
@@ -571,9 +632,25 @@ fetch_columns(Relation rel, TupleTableSlot *slot, int n, const AttrNumber *attrs
 bool
 vd_fetch(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot)
 {
-	TableScanDesc scan = vd_begin(rel, snap, 0, NULL, NULL, SO_TYPE_TIDSCAN);
-	VDScan	   *s = (VDScan *) scan;
-	int64		pos = tid_position(&s->list, tid);
+	TableScanDesc scan;
+	VDScan *s;
+	int64 pos;
+
+	/* Unique and exclusion probes use a dirty snapshot. Writers hold the
+	 * relation writer lock until commit, so no other uncommitted version
+	 * can be relevant once we acquire it. See the current command's rows. */
+	if (snap && snap->snapshot_type == SNAPSHOT_DIRTY)
+	{
+		LockRelation(rel, ShareUpdateExclusiveLock);
+		snap->xmin = snap->xmax = InvalidTransactionId;
+		snap->speculativeToken = 0;
+		snap = SnapshotSelf;
+	}
+	scan = vd_begin(rel, snap, 0, NULL, NULL, SO_TYPE_TIDSCAN);
+	s = (VDScan *) scan;
+	pos = tid_position(&s->list, tid);
+	if (pos >= 0 && snap != SnapshotAny && vd_dead(&s->list, vd_rowid(tid)))
+		pos = -1;
 
 	if (pos >= 0)
 	{
@@ -586,6 +663,58 @@ vd_fetch(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot)
 	}
 	vd_end(scan);
 	return pos >= 0;
+}
+
+bool
+vd_scan_row_dead(TableScanDesc scan, ItemPointer tid)
+{
+	return vd_dead(&((VDScan *) scan)->list, vd_rowid(tid));
+}
+
+bool
+vd_bitmap_next(TableScanDesc scan, TupleTableSlot *slot, bool *recheck,
+			   uint64 *lossy, uint64 *exact)
+{
+	VDScan *s = (VDScan *) scan;
+
+	for (;;)
+	{
+		ItemPointerData tid;
+		int64 pos;
+
+		while (s->bitmap_next >= s->bitmap_count)
+		{
+			TBMIterateResult result;
+
+			CHECK_FOR_INTERRUPTS();
+			if (!tbm_iterate(&scan->st.rs_tbmiterator, &result))
+				return false;
+			s->bitmap_block = result.blockno;
+			s->bitmap_next = 0;
+			s->bitmap_recheck = result.lossy || result.recheck;
+			if (result.lossy)
+			{
+				s->bitmap_count = MaxHeapTuplesPerPage;
+				for (int i = 0; i < s->bitmap_count; i++)
+					s->bitmap_offsets[i] = i + 1;
+				(*lossy)++;
+			}
+			else
+			{
+				s->bitmap_count = tbm_extract_page_tuple(&result, s->bitmap_offsets,
+														TBM_MAX_TUPLES_PER_PAGE);
+				(*exact)++;
+			}
+		}
+		ItemPointerSet(&tid, s->bitmap_block, s->bitmap_offsets[s->bitmap_next++]);
+		pos = tid_position(&s->list, &tid);
+		if (pos < 0 || vd_dead(&s->list, vd_rowid(&tid)))
+			continue;
+		store_slot(s, pos, slot, false);
+		*recheck = s->bitmap_recheck;
+		pgstat_count_heap_fetch(scan->rs_rd);
+		return true;
+	}
 }
 
 static bool
@@ -747,6 +876,64 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 	VDColumn   *in = &s->cols[i];
 	Form_pg_attribute a = TupleDescAttr(RelationGetDescr(s->base.rs_rd), s->attrs[i] - 1);
 
+	if (in->missing)
+	{
+		bool isnull;
+		Datum value = getmissingattr(RelationGetDescr(s->base.rs_rd), s->attrs[i], &isnull);
+
+		if (isnull)
+			out->validity = palloc0_array(uint64, (n + 63) / 64);
+		if (vd_binary(s->types[i]))
+		{
+			Datum *values = palloc_array(Datum, n);
+
+			for (int j = 0; j < n; j++)
+				values[j] = value;
+			out->layout = VEXEC_DATUM;
+			out->values = values;
+		}
+		else if (a->attlen < 0)
+		{
+			struct varlena *vl = isnull ? NULL : PG_DETOAST_DATUM_PACKED(value);
+			int len = vl ? VARSIZE_ANY_EXHDR(vl) : 0;
+			int32 *offsets = palloc0_array(int32, n + 1);
+			char *bytes;
+			int64 *size = palloc(sizeof(int64));
+			const void **buf = palloc(sizeof(void *));
+
+			if (len > INT_MAX / n)
+				ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+								errmsg("DuckDB missing column vector exceeds 2 GB")));
+			bytes = palloc(Max(1, len * n));
+			for (int j = 0; j < n; j++)
+			{
+				if (len)
+					memcpy(bytes + j * len, VARDATA_ANY(vl), len);
+				offsets[j + 1] = (j + 1) * len;
+			}
+			*size = len * n;
+			*buf = bytes;
+			out->layout = VEXEC_OFFSETS;
+			out->values = offsets;
+			out->buffers = buf;
+			out->buffer_sizes = size;
+			out->nbuffers = 1;
+			if (a->atttypid != BYTEAOID)
+				out->flags = VEXEC_COL_TEXT_WHOLE;
+		}
+		else
+		{
+			char *values = palloc0(n * a->attlen);
+
+			if (!isnull)
+				for (int j = 0; j < n; j++)
+					store_att_byval(values + j * a->attlen, value, a->attlen);
+			out->layout = a->atttypid == BOOLOID ? VEXEC_BYTE_BOOL : VEXEC_FIXED;
+			out->width = out->stride = a->attlen;
+			out->values = values;
+		}
+		return;
+	}
 	if (in->valid)
 	{
 		if (!(start & 63))
@@ -761,13 +948,13 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 			out->validity = valid;
 		}
 	}
-	if (vd_spatial(s->types[i]))
+	if (vd_binary(s->types[i]))
 	{
 		Datum	   *values = palloc0_array(Datum, n);
 
 		for (int j = 0; j < n; j++)
 			if (!out->validity || (out->validity[j / 64] & (UINT64CONST(1) << (j % 64))))
-				values[j] = spatial_datum(s, i, start + j, a->atttypmod);
+				values[j] = binary_datum(s, i, start + j, a->atttypmod);
 		out->layout = VEXEC_DATUM;
 		out->values = values;
 	}
@@ -841,6 +1028,16 @@ src_next(void *state, VexecSourceBatch *batch)
 	batch->owner = owner;
 	batch->nrows = n;
 	batch->visible = NULL;
+	if (s->list.ndead)
+	{
+		uint64 *visible = palloc0_array(uint64, (n + 63) / 64);
+		int64 first = s->file->first + s->pos - s->file->start;
+
+		for (int j = 0; j < n; j++)
+			if (!vd_dead(&s->list, first + j))
+				visible[j / 64] |= UINT64CONST(1) << (j % 64);
+		batch->visible = visible;
+	}
 	batch->columns = palloc0_array(VexecColumn, s->total_cols);
 	for (int i = 0; i < s->ncols; i++)
 		expose_column(s, i, start, n, &batch->columns[i]);
@@ -854,7 +1051,17 @@ src_next(void *state, VexecSourceBatch *batch)
 	}
 	MemoryContextSwitchTo(old);
 	s->pos += n;
-	count_rows(s, n);
+	if (batch->visible)
+	{
+		int live = 0;
+
+		for (int j = 0; j < n; j++)
+			if (batch->visible[j / 64] & (UINT64CONST(1) << (j % 64)))
+				live++;
+		count_rows(s, live);
+	}
+	else
+		count_rows(s, n);
 	return true;
 }
 
@@ -929,7 +1136,7 @@ aggregate(void *state, int n, const VexecSourceAgg *reqs, VexecSourceAggAnswer *
 	for (int i = 0; i < n; i++)
 		if (reqs[i].kind != VEXEC_SRC_AGG_ROWS)
 			return false;
-	if (s->pos < s->stop || !claim(s))
+	if (s->list.ndead || s->pos < s->stop || !claim(s))
 		return false;
 	*rows = s->stop - s->pos;
 	for (int i = 0; i < n; i++)
@@ -957,10 +1164,10 @@ estimate(Relation rel, Snapshot snap, const VexecSourceSpec *spec, VexecSourceEs
 
 		width += w > 0 ? w : 32;
 	}
-	est->rows = l.rows - pruned.rows;
+	est->rows = Max(l.rows - pruned.rows - l.ndead, 0);
 	est->bytes = Min(width * est->rows, (double) l.bytes);
 	est->units = l.units - pruned.groups;
-	est->flags = spec->ncolumns == 0 && !(spec->flags & VEXEC_SRC_TIDS) ? VEXEC_EST_AGG_EXACT : 0;
+	est->flags = !l.ndead && spec->ncolumns == 0 && !(spec->flags & VEXEC_SRC_TIDS) ? VEXEC_EST_AGG_EXACT : 0;
 	est->fetch = random_page_cost * Max(1, spec->ncolumns);
 	if (est->size >= offsetof(VexecSourceEstimate, parallel_units) + sizeof(est->parallel_units))
 	{

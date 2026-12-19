@@ -3,6 +3,9 @@
 #define VEXEC_DUCKDB_ENGINE_H
 
 #include <stdint.h>
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -15,7 +18,7 @@ typedef enum VDType
 {
 	VD_BOOL, VD_INT2, VD_INT4, VD_INT8, VD_FLOAT4, VD_FLOAT8,
 	VD_DATE, VD_TIMESTAMP, VD_TIMESTAMPTZ, VD_TEXT, VD_BLOB,
-	VD_GEOMETRY, VD_GEOGRAPHY
+	VD_GEOMETRY, VD_GEOGRAPHY, VD_NUMERIC, VD_JSONB
 } VDType;
 
 /* Fixed-width values or signed 32-bit offsets into bytes. Epochs are
@@ -27,6 +30,7 @@ typedef struct VDColumn
 	const void *data;
 	const uint64_t *valid;
 	const char *bytes;
+	bool missing;
 } VDColumn;
 
 /* Borrowed from the reader's current flattened chunk. A nonzero SRID

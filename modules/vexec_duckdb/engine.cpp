@@ -50,6 +50,8 @@ LogicalType logical(VDType type) {
 	case VD_TEXT: return LogicalType::VARCHAR;
 	case VD_GEOMETRY: return LogicalType::GEOMETRY();
 	case VD_GEOGRAPHY:
+	case VD_NUMERIC:
+	case VD_JSONB:
 	case VD_BLOB: return LogicalType::BLOB;
 	}
 	throw std::runtime_error("unknown column type");
@@ -117,6 +119,7 @@ struct File {
 	DataTable *table;
 	vector<LogicalType> types;
 	vector<idx_t> srid_column;
+	idx_t natts = 0;
 
 	explicit File(const char *name) : path(name), db(database(name, false)), con(*db) {
 		con.BeginTransaction();
@@ -124,6 +127,13 @@ struct File {
 		    *con.context, QualifiedName(INVALID_CATALOG, DEFAULT_SCHEMA, "data"));
 		table = &entry.GetStorage();
 		types = table->GetTypes();
+		while (natts < types.size()) {
+			Identifier name("c" + std::to_string(natts + 1));
+			if (!entry.ColumnExists(name)) {
+				break;
+			}
+			natts++;
+		}
 		for (idx_t i = 0; i < types.size(); i++) {
 			if (types[i].id() == LogicalTypeId::GEOMETRY) {
 				if (srid_column.empty()) {
@@ -246,7 +256,7 @@ const char *vd_append(VDWriter *w, int nrows, const VDColumn *columns) {
 			if (w->kinds[i] == VD_GEOMETRY) {
 				append_geometry(v, w->chunk.data[extra], w->chunk.data[extra + 1], input, nrows);
 				extra += 2;
-			} else if (w->kinds[i] == VD_TEXT || w->kinds[i] == VD_BLOB || w->kinds[i] == VD_GEOGRAPHY) {
+			} else if (w->kinds[i] == VD_TEXT || w->kinds[i] == VD_BLOB || w->kinds[i] == VD_GEOGRAPHY || w->kinds[i] == VD_NUMERIC || w->kinds[i] == VD_JSONB) {
 				auto offsets = static_cast<const int32_t *>(input.data);
 				auto strings = FlatVector::GetDataMutable<string_t>(v);
 				for (int j = 0; j < nrows; j++) {
@@ -280,6 +290,8 @@ struct VDReader {
 	std::shared_ptr<File> file;
 	vector<StorageIndex> ids;
 	vector<VDType> kinds;
+	std::vector<int> physical;
+	std::vector<int> metadata;
 	DataChunk chunk;
 	std::unique_ptr<TableScanState> scan;
 	int64_t next = -1;
@@ -292,19 +304,24 @@ struct VDReader {
 	std::vector<Scratch> scratch;
 
 	VDReader(const char *path, int64_t rows, int n, const int16_t *attnums, const VDType *types)
-	    : kinds(types, types + n), scratch(n) {
+	    : kinds(types, types + n), physical(n, -1), metadata(n, -1), scratch(n) {
 		file = open_file(path, rows);
 		vector<LogicalType> cols;
 		for (int i = 0; i < n; i++) {
 			idx_t col = attnums[i] - 1;
-			if (col >= file->types.size() || file->types[col] != logical(types[i])) {
+			if (col >= file->natts) {
+				continue;
+			}
+			if (file->types[col] != logical(types[i])) {
 				throw std::runtime_error("DuckDB column type differs from table definition");
 			}
+			physical[i] = cols.size();
 			cols.push_back(file->types[col]);
 			ids.emplace_back(col);
 		}
 		for (int i = 0; i < n; i++) {
-			if (types[i] == VD_GEOMETRY) {
+			if (physical[i] >= 0 && types[i] == VD_GEOMETRY) {
+				metadata[i] = cols.size();
 				auto col = file->srid_column[attnums[i] - 1];
 				for (idx_t j = col; j <= col + 1; j++) {
 					ids.emplace_back(j);
@@ -312,11 +329,17 @@ struct VDReader {
 				}
 			}
 		}
+		// A projection consisting solely of added columns still needs a
+		// physical vector to drive the storage scan.
+		if (cols.empty()) {
+			ids.emplace_back(0);
+			cols.push_back(file->types[0]);
+		}
 		chunk.Initialize(Allocator::DefaultAllocator(), cols);
 	}
 
 	void expose_geometry(idx_t i, idx_t extra, VDColumn &col) {
-		auto &geom = chunk.data[i];
+		auto &geom = chunk.data[physical[i]];
 		auto &srid = chunk.data[extra];
 		auto &fallback = chunk.data[extra + 1];
 		auto shapes = FlatVector::GetData<string_t>(geom);
@@ -349,18 +372,21 @@ struct VDReader {
 
 	void expose(VDColumn *out) {
 		chunk.Flatten();
-		idx_t extra = kinds.size();
 		for (idx_t i = 0; i < kinds.size(); i++) {
-			auto &v = chunk.data[i];
+			auto &col = out[i];
+			col = {};
+			if (physical[i] < 0) {
+				col.missing = true;
+				continue;
+			}
+			auto &v = chunk.data[physical[i]];
 			auto data = FlatVector::GetData(v);
 			auto &mask = FlatVector::Validity(v);
-			auto &col = out[i];
 			col.valid = mask.GetData();
 			col.data = data;
 			if (kinds[i] == VD_GEOMETRY) {
-				expose_geometry(i, extra, col);
-				extra += 2;
-			} else if (kinds[i] == VD_TEXT || kinds[i] == VD_BLOB || kinds[i] == VD_GEOGRAPHY) {
+				expose_geometry(i, metadata[i], col);
+			} else if (kinds[i] == VD_TEXT || kinds[i] == VD_BLOB || kinds[i] == VD_GEOGRAPHY || kinds[i] == VD_NUMERIC || kinds[i] == VD_JSONB) {
 				auto &buf = scratch[i];
 				auto input = FlatVector::GetData<string_t>(v);
 				buf.offsets.resize(chunk.size() + 1);
@@ -438,7 +464,7 @@ const char *vd_extents(const char *path, int64_t rows, int16_t att, VDExtent *bo
 	return checked([&] {
 		auto file = open_file(path, rows);
 		idx_t col = att - 1;
-		if (col >= file->types.size() || file->types[col].id() != LogicalTypeId::GEOMETRY) {
+		if (col >= file->natts || file->types[col].id() != LogicalTypeId::GEOMETRY) {
 			return;
 		}
 		auto &groups = *file->table->GetRowGroupCollection();
