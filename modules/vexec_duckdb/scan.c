@@ -58,6 +58,8 @@ typedef struct VDScan
 	int			range_rows;
 	int64		scan_first;
 	int64		scan_end;
+	int64		index_next;
+	ItemPointerData index_root;
 	int64		next_unit;
 	int64		pos;
 	int64		stop;
@@ -164,6 +166,7 @@ vd_begin(Relation rel, Snapshot snap, int nkeys, ScanKey keys, ParallelTableScan
 	MemoryContextRegisterResetCallback(ctx, &s->cleanup);
 	s->list = vd_list(rel, snap);
 	s->scan_end = s->list.rows;
+	s->index_next = -1;
 	s->range_rows = parallel ? parallel_ranges(&s->list) : VD_GROUP;
 	if (flags & SO_TYPE_SAMPLESCAN)
 		s->sample_blocks = Max((s->list.end + MaxHeapTuplesPerPage - 1) /
@@ -190,6 +193,7 @@ vd_rescan(TableScanDesc scan, ScanKey key, bool params, bool strat, bool sync, b
 	VDScan	   *s = (VDScan *) scan;
 
 	s->next_unit = s->pos = s->stop = 0;
+	s->index_next = -1;
 	s->positioned = false;
 	s->bitmap_next = s->bitmap_count = 0;
 	if (scan->rs_flags & SO_TYPE_SEQSCAN)
@@ -563,11 +567,28 @@ store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 }
 
 static bool
-next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot, ItemPointer root)
+next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot, ItemPointer root,
+		  bool summarize)
 {
 	VDScan	   *s = (VDScan *) scan;
 	int64		pos;
 
+	/* A BRIN summary covers every version that could be needed by any
+	 * snapshot. Emit the rest of the root's HOT chain in the same range. */
+	if (summarize && s->index_next >= 0)
+	{
+		ItemPointerData target;
+
+		vd_tid(&target, s->index_next);
+		pos = tid_position(&s->list, &target);
+		if (pos < 0)
+			elog(ERROR, "missing DuckDB HOT successor");
+		s->index_next = vd_hot_next(&s->list, s->index_next);
+		*root = s->index_root;
+		store_slot(s, pos, slot, false);
+		pgstat_count_heap_getnext(scan->rs_rd);
+		return true;
+	}
 	for (;;)
 	{
 		if (scan->rs_parallel)
@@ -607,8 +628,12 @@ next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot, ItemPoint
 				if (vd_hot_child(&s->list, row))
 					continue;
 				vd_tid(root, row);
-				latest = vd_hot_latest(&s->list, row);
-				if (latest != row)
+				if (summarize)
+				{
+					s->index_root = *root;
+					s->index_next = vd_hot_next(&s->list, row);
+				}
+				else if ((latest = vd_hot_latest(&s->list, row)) != row)
 				{
 					vd_tid(&target, latest);
 					pos = tid_position(&s->list, &target);
@@ -629,13 +654,15 @@ next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot, ItemPoint
 bool
 vd_next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot)
 {
-	return next_slot(scan, dir, slot, NULL);
+	return next_slot(scan, dir, slot, NULL, false);
 }
 
 bool
-vd_next_index_slot(TableScanDesc scan, TupleTableSlot *slot, ItemPointer root)
+vd_next_index_slot(TableScanDesc scan, TupleTableSlot *slot, ItemPointer root,
+				   bool summarize)
 {
-	return next_slot(scan, ForwardScanDirection, slot, root);
+	return next_slot(scan, ForwardScanDirection, slot, root,
+					 summarize && scan->rs_snapshot == SnapshotAny);
 }
 
 bool
@@ -676,6 +703,7 @@ vd_set_scan_range(TableScanDesc scan, int64 first, int64 end)
 	s->scan_end = Max(s->scan_first, position_at_or_after(&s->list, end));
 	s->positioned = false;
 	s->pos = s->stop = 0;
+	s->index_next = -1;
 }
 
 /* The SQL TID bounds are inclusive. Offset zero and offsets past the

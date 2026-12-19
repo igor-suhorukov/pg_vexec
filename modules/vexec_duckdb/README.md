@@ -82,9 +82,11 @@ files also include the owning backend's number in their names.
 * UPDATE appends a replacement row. UPDATE and DELETE insert a row into
   the private heap `vexec_duckdb.deleted`. Both ordinary and vectorized
   scans apply PostgreSQL's snapshot to these records. Each replacement
-  has a new TID. When all referenced index attributes are unchanged,
+  has a new TID. When all non-summarizing index attributes are unchanged,
   a HOT link retains the index entries at the chain root, including for
-  bitmap scans, concurrent index validation and index vacuuming.
+  bitmap scans, concurrent index validation and index vacuuming. A changed
+  BRIN attribute expands the root's summary. Resummarization includes all
+  versions in that chain so older snapshots remain searchable.
 * PostgreSQL B-tree, GiST, SP-GiST and BRIN indexes can use these TIDs.
   A small PostgreSQL storage fork reserves logical TID blocks for indexed
   tables. Reservations survive transaction abort so stale index entries

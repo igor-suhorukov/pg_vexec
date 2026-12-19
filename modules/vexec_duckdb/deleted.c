@@ -214,6 +214,23 @@ vd_hot_child(const VDList *list, int64 row)
 				compare_hot_successor) != NULL;
 }
 
+int64
+vd_hot_root(const VDList *list, int64 row)
+{
+	while (list->nhot)
+	{
+		VDHotLink key = {.successor = row};
+		const VDHotLink *link = bsearch(&key, list->hot_by_successor, list->nhot,
+									   sizeof(VDHotLink), compare_hot_successor);
+
+		if (!link)
+			break;
+		row = link->row;
+		CHECK_FOR_INTERRUPTS();
+	}
+	return row;
+}
+
 bool
 vd_deleted(Relation rel, int64 row, Snapshot snap, int64 *successor,
 		   TransactionId *xid, CommandId *cid)

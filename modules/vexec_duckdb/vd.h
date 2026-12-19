@@ -105,6 +105,7 @@ vd_rowid(ItemPointer tid)
 extern bool vd_dead(const VDList *list, int64 id);
 extern int64 vd_hot_next(const VDList *list, int64 id);
 extern int64 vd_hot_latest(const VDList *list, int64 id);
+extern int64 vd_hot_root(const VDList *list, int64 id);
 extern bool vd_hot_child(const VDList *list, int64 id);
 extern bool vd_hot_supported(Relation rel);
 extern void vd_read_deleted(Relation rel, Snapshot snap, VDList *list);
@@ -150,7 +151,8 @@ extern TableScanDesc vd_begin(Relation rel, Snapshot snap, int nkeys, ScanKey ke
 extern void vd_end(TableScanDesc scan);
 extern void vd_rescan(TableScanDesc scan, ScanKey key, bool params, bool strat, bool sync, bool page);
 extern bool vd_next_slot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot);
-extern bool vd_next_index_slot(TableScanDesc scan, TupleTableSlot *slot, ItemPointer root);
+extern bool vd_next_index_slot(TableScanDesc scan, TupleTableSlot *slot, ItemPointer root,
+							   bool summarize);
 extern bool vd_scan_has_hot(TableScanDesc scan);
 extern void vd_set_scan_range(TableScanDesc scan, int64 first, int64 end);
 extern void vd_set_tidrange(TableScanDesc scan, ItemPointer min, ItemPointer max);

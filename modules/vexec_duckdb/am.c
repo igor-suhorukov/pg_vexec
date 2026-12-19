@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "postgres.h"
 
+#include "access/amapi.h"
 #include "access/multixact.h"
 #include "access/sysattr.h"
 #include "access/genam.h"
@@ -391,7 +392,7 @@ build_index(Relation rel, Relation idx, IndexInfo *info, bool sync, bool visible
 	if (vd_scan_has_hot(scan))
 		info->ii_BrokenHotChain = true;
 	econtext->ecxt_scantuple = slot;
-	while (vd_next_index_slot(scan, slot, &root))
+	while (vd_next_index_slot(scan, slot, &root, info->ii_Summarizing))
 	{
 		bool alive = !vd_scan_row_dead(scan, &slot->tts_tid);
 
@@ -434,7 +435,7 @@ vd_validate_index(Relation rel, Relation idx, IndexInfo *info, Snapshot snap, Va
 	/* Index scans visit roots in increasing logical TID order, even when
 	 * a HOT successor lies in a later file. Merge the visible root stream
 	 * with the sorted index TIDs supplied by core. */
-	while (vd_next_index_slot(scan, slot, &root))
+	while (vd_next_index_slot(scan, slot, &root, false))
 	{
 		int64 tid = itemptr_encode(&root);
 
@@ -561,13 +562,14 @@ delete_tuple(Relation rel, ItemPointer tid, CommandId cid, uint32 options, Snaps
 }
 
 /* Compare every index attribute, expression dependency and predicate
- * dependency without invoking user-defined equality functions. Include
- * summarizing indexes because DuckDB HOT links can cross logical blocks. */
+ * dependency without invoking user-defined equality functions. Summarizing
+ * indexes can be maintained at the chain root when their attributes change. */
 static bool
-indexed_unchanged(Relation rel, ItemPointer tid, TupleTableSlot *slot)
+indexed_unchanged(Relation rel, ItemPointer tid, TupleTableSlot *slot, bool *summarize)
 {
-	Bitmapset *attrs = bms_join(RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_HOT_BLOCKING),
-							   RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_SUMMARIZED));
+	Bitmapset *blocking = RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_HOT_BLOCKING);
+	Bitmapset *summarized = RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_SUMMARIZED);
+	Bitmapset *attrs = bms_union(blocking, summarized);
 	TupleTableSlot *oldslot = table_slot_create(rel, NULL);
 	bool same = vd_fetch(rel, tid, SnapshotSelf, oldslot);
 	int member = -1;
@@ -592,12 +594,76 @@ indexed_unchanged(Relation rel, ItemPointer tid, TupleTableSlot *slot)
 		}
 		oldvalue = slot_getattr(oldslot, attnum, &oldnull);
 		newvalue = slot_getattr(slot, attnum, &newnull);
-		same = oldnull == newnull &&
-			(oldnull || datum_image_eq(oldvalue, newvalue, attr->attbyval, attr->attlen));
+		if (oldnull != newnull ||
+			(!oldnull && !datum_image_eq(oldvalue, newvalue, attr->attbyval, attr->attlen)))
+		{
+			if (bms_is_member(member, blocking))
+				same = false;
+			else
+				*summarize = true;
+		}
 	}
 	ExecDropSingleTupleTableSlot(oldslot);
 	bms_free(attrs);
+	bms_free(blocking);
+	bms_free(summarized);
 	return same;
+}
+
+/* A concurrent build must be able to discover an update during validation.
+ * Use ordinary index insertion when a summarizing index is not ready and
+ * valid, or when it enforces a constraint that requires executor checks. */
+static List *
+open_summarizing_indexes(Relation rel, bool *safe)
+{
+	List *oids = RelationGetIndexList(rel);
+	List *indexes = NIL;
+
+	foreach_oid(oid, oids)
+	{
+		Relation idx = index_open(oid, RowExclusiveLock);
+
+		if (!idx->rd_indam->amsummarizing)
+		{
+			index_close(idx, RowExclusiveLock);
+			continue;
+		}
+		indexes = lappend(indexes, idx);
+		if (!idx->rd_index->indisready || !idx->rd_index->indisvalid ||
+			idx->rd_index->indisunique || idx->rd_index->indisexclusion)
+			*safe = false;
+	}
+	list_free(oids);
+	return indexes;
+}
+
+/* BRIN uses the supplied heap TID's block to choose the summary. DuckDB
+ * HOT versions may cross blocks, so summarize the new value at the root,
+ * leaving the slot's actual version TID unchanged for the executor. */
+static void
+summarize_update(Relation rel, List *indexes, ItemPointer root, TupleTableSlot *slot)
+{
+	EState *estate = CreateExecutorState();
+	MemoryContext old = MemoryContextSwitchTo(estate->es_query_cxt);
+	ExprContext *econtext = GetPerTupleExprContext(estate);
+
+	econtext->ecxt_scantuple = slot;
+	foreach_ptr(RelationData, idx, indexes)
+	{
+		IndexInfo *info = BuildIndexInfo(idx);
+		ExprState *predicate = ExecPrepareQual(info->ii_Predicate, estate);
+		Datum values[INDEX_MAX_KEYS];
+		bool nulls[INDEX_MAX_KEYS];
+
+		ResetExprContext(econtext);
+		if (predicate && !ExecQual(predicate, econtext))
+			continue;
+		FormIndexDatum(info, slot, estate, values, nulls);
+		index_insert(idx, values, nulls, root, rel, UNIQUE_CHECK_NO, false, info);
+		index_insert_cleanup(idx, info);
+	}
+	MemoryContextSwitchTo(old);
+	FreeExecutorState(estate);
 }
 
 static TM_Result
@@ -613,14 +679,36 @@ update_tuple(Relation rel, ItemPointer tid, TupleTableSlot *slot, CommandId cid,
 	*indexes = TU_None;
 	if (result == TM_Ok)
 	{
+		bool summarize = false;
 		bool locked = TransactionIdIsValid(vd_row_lock_owner(rel, tid));
 		bool hot = rel->rd_rel->relhasindex && vd_hot_supported(rel) &&
-			indexed_unchanged(rel, tid, slot);
+			indexed_unchanged(rel, tid, slot, &summarize);
+		List *summaries = NIL;
+		ItemPointerData root;
+
+		if (hot && summarize)
+		{
+			if (reentrant)
+				hot = false;
+			else
+				summaries = open_summarizing_indexes(rel, &hot);
+			if (hot)
+			{
+				VDList list = vd_list(rel, SnapshotSelf);
+
+				vd_tid(&root, vd_hot_root(&list, old));
+			}
+		}
 
 		if (reentrant && !hot)
 			vd_check_write_context();
 		vd_insert_replacement(rel, slot, cid, hot);
 		vd_mark_deleted(rel, old, vd_rowid(&slot->tts_tid), cid, hot);
+		if (hot && summarize)
+			summarize_update(rel, summaries, &root, slot);
+		foreach_ptr(RelationData, idx, summaries)
+			index_close(idx, RowExclusiveLock);
+		list_free(summaries);
 		if (locked)
 			vd_remember_row_lock(rel, &slot->tts_tid);
 		*indexes = hot ? TU_None : TU_All;

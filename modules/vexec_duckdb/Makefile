@@ -13,7 +13,7 @@ ifneq ($(wildcard $(shell $(PG_CONFIG) --sharedir)/extension/postgis.control),)
 REGRESS += postgis
 endif
 REGRESS_OPTS = --inputdir=test --outputdir=test
-ISOLATION = visibility mutation_visibility concurrent_index_visibility dead_tid_visibility tablespace_visibility
+ISOLATION = visibility mutation_visibility concurrent_index_visibility dead_tid_visibility brin_hot_visibility tablespace_visibility
 ISOLATION_OPTS = --inputdir=test --outputdir=test/isolation --load-extension=vexec_duckdb
 EXTRA_CLEAN = test/isolation test/results test/regression.diffs test/regression.out
 

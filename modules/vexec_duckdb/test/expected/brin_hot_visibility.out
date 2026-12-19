@@ -1,0 +1,42 @@
+Parsed test spec with 2 sessions
+
+starting permutation: start read_old change resummarize read_old read_new finish read_old read_new
+step start: BEGIN ISOLATION LEVEL REPEATABLE READ; SET enable_seqscan=off; SET enable_indexscan=off; SET enable_indexonlyscan=off;
+step read_old: SELECT count(*) FROM brin_versions WHERE val=0;
+count
+-----
+    1
+(1 row)
+
+step change: UPDATE brin_versions SET val=1 WHERE id=1;
+step resummarize: DO $$ BEGIN PERFORM brin_desummarize_range('brin_versions_idx', 0); END $$; SELECT brin_summarize_range('brin_versions_idx', 0);
+brin_summarize_range
+--------------------
+                   1
+(1 row)
+
+step read_old: SELECT count(*) FROM brin_versions WHERE val=0;
+count
+-----
+    1
+(1 row)
+
+step read_new: SELECT count(*) FROM brin_versions WHERE val=1;
+count
+-----
+    0
+(1 row)
+
+step finish: COMMIT;
+step read_old: SELECT count(*) FROM brin_versions WHERE val=0;
+count
+-----
+    0
+(1 row)
+
+step read_new: SELECT count(*) FROM brin_versions WHERE val=1;
+count
+-----
+    1
+(1 row)
+

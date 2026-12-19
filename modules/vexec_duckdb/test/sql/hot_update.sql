@@ -32,13 +32,22 @@ RESET enable_indexscan;
 RESET enable_indexonlyscan;
 VACUUM hot_rows;
 SELECT * FROM hot_rows WHERE id = 1;
--- An update of the indexed payload starts a new chain; the old root
--- must not resolve to it.
+-- Only BRIN indexes the payload now. A changed payload can retain the
+-- root's other index entries if the BRIN summary is extended at the root.
+SELECT pg_stat_force_next_flush();
+SELECT pg_stat_get_tuples_hot_updated('hot_rows'::regclass) AS hot_before \gset
 UPDATE hot_rows SET p = 13 WHERE id = 1;
+SELECT pg_stat_force_next_flush();
+SELECT pg_stat_get_tuples_hot_updated('hot_rows'::regclass) = :hot_before + 1 AS brin_hot;
 SELECT * FROM hot_rows WHERE id = 1;
 VACUUM hot_rows;
 SELECT count(*) FROM hot_rows WHERE p = 12;
 SELECT count(*) FROM hot_rows WHERE p = 13;
+-- A changed B-tree key must start a new chain.
+UPDATE hot_rows SET id = 4 WHERE id = 1;
+SELECT count(*) FROM hot_rows WHERE id = 1;
+SELECT * FROM hot_rows WHERE id = 4;
+UPDATE hot_rows SET id = 1 WHERE id = 4;
 BEGIN;
 SAVEPOINT hot_rollback;
 UPDATE hot_rows SET u = 102 WHERE id = 1;
