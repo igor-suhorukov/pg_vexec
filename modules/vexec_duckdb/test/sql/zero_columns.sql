@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+\pset format unaligned
+CREATE EXTENSION vexec;
+CREATE EXTENSION vexec_duckdb;
+SET vexec.mode = off;
+CREATE TABLE zerocol () USING vexec_duckdb;
+INSERT INTO zerocol DEFAULT VALUES;
+INSERT INTO zerocol SELECT FROM generate_series(1,2050);
+SELECT count(*), count(DISTINCT ctid) FROM zerocol;
+BEGIN;
+INSERT INTO zerocol DEFAULT VALUES;
+DELETE FROM zerocol WHERE ctid = '(0,1)';
+ROLLBACK;
+SELECT count(*) FROM zerocol;
+SET vexec.mode = force;
+INSERT INTO zerocol SELECT FROM generate_series(1,2);
+SELECT count(*) FROM zerocol;
+ALTER TABLE zerocol ADD COLUMN a int DEFAULT 7;
+INSERT INTO zerocol VALUES (NULL), (9);
+SELECT a, count(*) FROM zerocol GROUP BY a ORDER BY a NULLS FIRST;
+SET vexec.mode = off;
+CREATE INDEX ON zerocol(a);
+SET enable_seqscan = off;
+SELECT count(*) FROM zerocol WHERE a = 7;
+RESET enable_seqscan;
+ALTER TABLE zerocol DROP COLUMN a;
+INSERT INTO zerocol DEFAULT VALUES;
+SELECT count(*) FROM zerocol;
+TRUNCATE zerocol;
+SELECT count(*) FROM zerocol;
+DROP TABLE zerocol;
+SELECT count(*) FROM vexec_duckdb.files;
+DROP EXTENSION vexec_duckdb;
+DROP EXTENSION vexec;

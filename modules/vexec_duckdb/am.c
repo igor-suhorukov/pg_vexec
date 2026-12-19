@@ -140,9 +140,6 @@ new_locator(Relation rel, const RelFileLocator *loc, char persistence,
 						errmsg("vexec_duckdb does not support unlogged tables")));
 	if (persistence == RELPERSISTENCE_TEMP)
 		vd_temp_cleanup_hook();
-	if (!desc->natts)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("vexec_duckdb requires at least one column")));
 	for (int i = 0; i < desc->natts; i++)
 		(void) vd_type(TupleDescAttr(desc, i));
 	*frozen = InvalidTransactionId;

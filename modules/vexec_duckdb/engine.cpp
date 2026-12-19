@@ -214,6 +214,13 @@ struct VDWriter {
 	    : db(database(path, true)), con(*db), kinds(types, types + n) {
 		string sql = "CREATE TABLE data (";
 		vector<LogicalType> cols;
+		// DuckDB requires a physical column even for a PostgreSQL table with
+		// no attributes. Its name must not match any cN, because a later
+		// ADD COLUMN must read that attribute's missing value in this file.
+		if (n == 0) {
+			sql += "_vd_row BOOLEAN";
+			cols.push_back(LogicalType::BOOLEAN);
+		}
 		for (int i = 0; i < n; i++) {
 			cols.push_back(logical(types[i]));
 			sql += (i ? ", c" : "c") + std::to_string(i + 1) + " " + cols.back().ToString();
@@ -243,6 +250,10 @@ const char *vd_append(VDWriter *w, int nrows, const VDColumn *columns) {
 	return checked([&] {
 		w->chunk.Reset();
 		w->chunk.SetChildCardinality(nrows);
+		if (w->kinds.empty()) {
+			auto values = FlatVector::GetDataMutable<bool>(w->chunk.data[0]);
+			std::fill_n(values, nrows, false);
+		}
 		idx_t extra = w->kinds.size();
 		for (idx_t i = 0; i < w->kinds.size(); i++) {
 			auto &v = w->chunk.data[i];

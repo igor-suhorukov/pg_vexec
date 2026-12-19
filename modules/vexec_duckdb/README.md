@@ -136,6 +136,8 @@ round-trip.
 
 Permanent and temporary tables support INSERT, UPDATE, DELETE, ordinary
 index creation, row locking, adding and dropping columns, and TRUNCATE.
+Tables with zero columns store a hidden boolean column to retain row
+cardinality; columns added later receive their PostgreSQL missing values.
 PostgreSQL evaluates defaults and generated columns. Virtual generated
 columns occupy a NULL placeholder in DuckDB files and are evaluated by
 PostgreSQL, including after changing a virtual column's declared type.
