@@ -50,3 +50,20 @@ A valid header comes from the column's own PostGIS receiver. Only finite
 2D points with the same EWKB header qualify. Mixed SRIDs, changes of shape
 and empty points are covered by regression tests. Serial binary exports
 of all three SF1 tables matched heap byte for byte.
+
+## Native spatial bounds
+
+The read-only DuckDB metadata probe found finite pickup bounds for all
+49 groups and no fallback values. For Q1 and Q3 the query boxes intersect
+only three groups, or 368,640 of six million rows. The new estimates make
+PostgreSQL choose a parallel VecScan. The Q1 validation plan eliminated
+5,631,360 rows at the storage layer and checked 368,640 candidates for
+94 matches. Q2 uses an execution parameter, so its plan retained a full
+scan. Both zone groups cross the entire longitude range in Q6.
+
+Five-run medians before and after the change were 191.699 and 30.916 ms
+for Q1, and 237.060 and 32.121 ms for Q3. The [measurements](pruning.csv)
+include the initial experiment, a paired twelve-query check (`third`),
+and a repeat after accounting for pruned groups and vectors in the
+parallelism estimate (`prune`). The shared literal checks also passed
+the 17-test Parquet schedule including GeoParquet.

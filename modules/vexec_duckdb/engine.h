@@ -31,6 +31,12 @@ typedef struct VDColumn
 typedef struct VDReader VDReader;
 typedef struct VDWriter VDWriter;
 
+typedef struct VDExtent
+{
+	double		box[4];			/* xmin, xmax, ymin, ymax */
+	uint8_t		known;
+} VDExtent;
+
 /* A non-NULL return is an error owned by the engine. No PostgreSQL
  * callbacks or longjmps while C++ objects are on the stack. */
 const char *vd_create(VDWriter **out, const char *path, int n, const VDType *types);
@@ -41,6 +47,7 @@ const char *vd_open(VDReader **out, const char *path, int64_t rows, int n,
 					const int16_t *attnums, const VDType *types);
 const char *vd_read(VDReader *reader, int64_t start, int nrows, VDColumn *out);
 const char *vd_point(VDReader *reader, int64_t row, VDColumn *out);
+const char *vd_extents(const char *path, int64_t rows, int16_t att, VDExtent *bounds);
 void vd_close(VDReader *reader);
 void vd_forget(const char *path);
 

@@ -28,3 +28,4 @@ engine.o: CXXFLAGS += -std=c++17 -isystem $(DUCKDB_INCLUDE)
 engine.bc: BITCODE_CXXFLAGS += -std=c++17 -isystem $(DUCKDB_INCLUDE)
 $(OBJS): engine.h
 am.o storage.o scan.o: vd.h
+scan.o: $(VEXEC_INCLUDE)/vexec_geo_bounds.h

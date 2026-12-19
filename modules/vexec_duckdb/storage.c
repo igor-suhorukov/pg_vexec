@@ -225,6 +225,7 @@ read_manifest(RelFileLocator loc, Snapshot snap, bool drop)
 				palloc_array(VDFile, capacity);
 		}
 		f = &list.files[list.count++];
+		f->skip = NULL;
 		f->first = DatumGetInt64(values[2]);
 		f->rows = DatumGetInt64(values[3]);
 		f->bytes = DatumGetInt64(values[4]);

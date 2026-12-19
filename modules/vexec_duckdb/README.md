@@ -137,6 +137,14 @@ applies the column's type modifier on read. For repeated finite 2D points
 with the same SRID, the reader reuses the validated PostGIS v2 header
 returned by the column's receiver and copies the two coordinates.
 
+Vector scans can skip entire DuckDB row groups using native geometry
+bounds for a single constant `&&` or `ST_Intersects` restriction, or
+`ST_DWithin` on planar XY points with a literal point or axis-aligned
+rectangle. The original predicate checks the remaining rows. Groups
+with unknown bounds or possible EWKB fallback values are always read.
+The [SF1 experiments](../../doc/benchmarks/2026-12-19-spatialbench-duckdb-tuning/README.md)
+report the measurements behind these changes.
+
 DuckDB 2.0.1 has no separate geography type. A geography column uses a
 DuckDB `BLOB` containing PostGIS EWKB. PostgreSQL restores the geography
 type for geodetic operations. Existing bytea columns are unchanged.

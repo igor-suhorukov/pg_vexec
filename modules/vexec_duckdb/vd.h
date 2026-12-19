@@ -17,6 +17,7 @@ typedef struct VDFile
 	int64		bytes;
 	int64		id;
 	int64		unit;
+	bool	   *skip;			/* excluded physical groups for this scan */
 } VDFile;
 
 typedef struct VDList

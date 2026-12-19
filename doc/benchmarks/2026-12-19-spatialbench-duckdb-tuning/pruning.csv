@@ -1,0 +1,43 @@
+experiment,mode,query,storage,scan,samples,median_ms,measured_ms
+geo,auto,q1,duckdb,VecScan,5,29.691,55.184 33.746 29.404 28.402 29.691
+geo,auto,q3,duckdb,VecScan,5,30.817,31.748 30.817 29.145 32.714 29.488
+geo,auto,q6,duckdb,Seq Scan,5,376.035,376.035 385.006 384.999 373.285 374.823
+geo,auto,q2,duckdb,Seq Scan,5,156.544,156.319 156.544 156.303 160.54 159.236
+geo-force,force,q1,duckdb,VecScan,2,29.712,27.756 31.667
+geo-force,force,q3,duckdb,VecScan,2,31.427,31.626 31.227
+geo-force,force,q6,duckdb,VecScan,2,379.090,375.242 382.937
+geo-check,auto,q1,duckdb,VecScan,5,29.626,30.321 29.123 29.112 30.348 29.626
+geo-check,auto,q3,duckdb,VecScan,5,30.071,30.091 30.583 29.966 28.798 30.071
+geo-check,auto,q6,duckdb,Seq Scan,5,363.074,367.383 363.074 365.363 359.787 357.514
+prune,auto,q1,duckdb,VecScan,5,30.916,54.685 31.464 30.905 30.916 30.074
+prune,auto,q3,duckdb,VecScan,5,32.121,30.412 33.485 32.121 34.146 30.168
+prune,auto,q6,duckdb,Seq Scan,5,361.037,377.044 365.714 361.037 355.957 359.937
+prune,auto,q7,duckdb,VecScan,5,96.039,94.894 96.039 97.626 97.263 95.113
+prune,auto,q2,duckdb,Seq Scan,5,160.395,156.51 159.379 160.395 162.786 160.491
+prune,auto,q12,duckdb,Seq Scan,5,234.056,235.513 233.405 234.623 232.71 234.056
+prune,auto,q8,duckdb,Seq Scan,5,57.321,57.065 57.321 55.427 58.199 57.791
+prune,auto,q9,duckdb,Seq Scan,5,56.237,57.693 55.376 56.237 54.854 57.142
+third,auto,q1,heap,Seq Scan,3,120.078,120.7 120.015 120.078
+third,auto,q1,duckdb,VecScan,3,31.082,31.082 29.358 31.15
+third,auto,q2,duckdb,Seq Scan,3,160.331,160.331 161.775 158.725
+third,auto,q2,heap,Seq Scan,3,96.479,96.479 97.166 91.751
+third,auto,q3,heap,Seq Scan,3,158.746,158.746 156.838 162.321
+third,auto,q3,duckdb,VecScan,3,31.903,31.455 31.903 35.536
+third,auto,q4,duckdb,VecScan,3,160.000,167.829 160.0 158.152
+third,auto,q4,heap,Seq Scan,3,174.452,174.452 179.3 173.082
+third,auto,q5,heap,Seq Scan,3,986.889,974.935 1005.03 986.889
+third,auto,q5,duckdb,VecScan,3,991.096,991.096 976.139 1023.278
+third,auto,q6,duckdb,Seq Scan,3,369.286,369.286 367.706 374.496
+third,auto,q6,heap,Seq Scan,3,149.591,136.713 149.591 157.908
+third,auto,q7,heap,Seq Scan,3,196.043,196.043 196.657 192.43
+third,auto,q7,duckdb,VecScan,3,97.528,96.791 99.014 97.528
+third,auto,q8,duckdb,Seq Scan,3,57.324,57.803 57.324 55.42
+third,auto,q8,heap,Seq Scan,3,37.054,37.054 41.606 35.422
+third,auto,q9,heap,Seq Scan,3,30.782,29.785 31.024 30.782
+third,auto,q9,duckdb,Seq Scan,3,56.122,56.057 56.122 56.971
+third,auto,q10,duckdb,Seq Scan,3,1802.401,1761.189 1824.322 1802.401
+third,auto,q10,heap,Seq Scan,3,1707.622,1733.406 1668.9 1707.622
+third,auto,q11,heap,Seq Scan/Seq Scan,3,3226.007,3255.626 3163.997 3226.007
+third,auto,q11,duckdb,Seq Scan/Seq Scan,3,3777.296,3770.345 3891.139 3777.296
+third,auto,q12,duckdb,Seq Scan,3,233.504,234.956 233.293 233.504
+third,auto,q12,heap,Seq Scan,3,184.454,187.084 184.134 184.454

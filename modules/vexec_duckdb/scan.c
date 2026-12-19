@@ -17,9 +17,11 @@
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/rls.h"
 #include "utils/snapmgr.h"
 
 #include "vd.h"
+#include "vexec_geo_bounds.h"
 
 typedef struct VDParallel
 {
@@ -82,6 +84,16 @@ static void
 close_files(int code, Datum arg)
 {
 	vd_forget(NULL);
+}
+
+static void
+register_cleanup(void)
+{
+	if (!exit_registered)
+	{
+		on_proc_exit(close_files, (Datum) 0);
+		exit_registered = true;
+	}
 }
 
 static void
@@ -209,15 +221,23 @@ static bool
 claim(VDScan *s)
 {
 	VDParallel *p = (VDParallel *) s->base.rs_parallel;
-	int64		unit = p ? pg_atomic_fetch_add_u64(&p->next, 1) : s->next_unit++;
-	VDFile	   *f;
 
-	if (unit >= s->list.units)
-		return false;
-	f = find_file(&s->list, unit, true);
-	s->pos = f->start + (unit - f->unit) * s->range_rows;
-	s->stop = Min(s->pos + s->range_rows, f->start + f->rows);
-	return true;
+	for (;;)
+	{
+		int64		unit = p ? pg_atomic_fetch_add_u64(&p->next, 1) : s->next_unit++;
+		VDFile	   *f;
+		int64		offset;
+
+		if (unit >= s->list.units)
+			return false;
+		f = find_file(&s->list, unit, true);
+		offset = (unit - f->unit) * s->range_rows;
+		if (f->skip && f->skip[offset / VD_GROUP])
+			continue;
+		s->pos = f->start + offset;
+		s->stop = Min(s->pos + s->range_rows, f->start + f->rows);
+		return true;
+	}
 }
 
 static void
@@ -275,11 +295,7 @@ load_vector(VDScan *s, int64 pos, bool point)
 			elog(ERROR, "missing vexec_duckdb file for row " INT64_FORMAT, pos);
 		if (s->ncols)
 		{
-			if (!exit_registered)
-			{
-				on_proc_exit(close_files, (Datum) 0);
-				exit_registered = true;
-			}
+			register_cleanup();
 			path = vd_path(s->base.rs_rd, f->id);
 			vd_check(vd_open(&s->reader, path, f->rows, s->ncols, s->attrs, s->types));
 			pfree(path);
@@ -554,11 +570,124 @@ supports(Relation rel, AttrNumber att)
 		!TupleDescAttr(RelationGetDescr(rel), att - 1)->attisdropped;
 }
 
+/* A single, immutable spatial restriction on a declared geometry. The
+ * executor retains the original expression for the exact test. */
+static AttrNumber
+spatial_box(Relation rel, List *quals, double box[4])
+{
+	Node	   *expr;
+	List	   *args;
+	Oid			fn;
+	Var		   *var;
+	Const	   *c;
+	Form_pg_attribute a;
+	Oid			types[2];
+
+	if (list_length(quals) != 1)
+		return 0;
+	expr = linitial(quals);
+	if (IsA(expr, FuncExpr))
+	{
+		args = ((FuncExpr *) expr)->args;
+		fn = ((FuncExpr *) expr)->funcid;
+	}
+	else if (IsA(expr, OpExpr))
+	{
+		args = ((OpExpr *) expr)->args;
+		fn = get_opcode(((OpExpr *) expr)->opno);
+	}
+	else
+		return 0;
+	if (list_length(args) != 2 && list_length(args) != 3)
+		return 0;
+	if (IsA(linitial(args), Var) && IsA(lsecond(args), Const))
+	{
+		var = linitial(args);
+		c = lsecond(args);
+	}
+	else if (IsA(lsecond(args), Var) && IsA(linitial(args), Const))
+	{
+		var = lsecond(args);
+		c = linitial(args);
+	}
+	else
+		return 0;
+	if (var->varlevelsup || var->varattno <= 0 || var->varattno > RelationGetDescr(rel)->natts ||
+		c->constisnull || c->consttype != var->vartype || var->vartype < FirstNormalObjectId)
+		return 0;
+	a = TupleDescAttr(RelationGetDescr(rel), var->varattno - 1);
+	if (a->attisdropped || a->atttypid != var->vartype || vd_type(a) != VD_GEOMETRY ||
+		check_enable_rls(RelationGetRelid(rel), InvalidOid, true) != RLS_NONE)
+		return 0;
+	if (list_length(args) == 3)
+	{
+		Const	   *r = lthird(args);
+
+		if (!IsA(r, Const) || r->constisnull || r->consttype != FLOAT8OID ||
+			!vexec_geo_dwithin_box(fn, a->atttypid, a->atttypmod, c->constvalue,
+								  DatumGetFloat8(r->constvalue), box))
+			return 0;
+		return var->varattno;
+	}
+	types[0] = types[1] = a->atttypid;
+	if (fn != vexec_geo_postgis_function("geometry_overlaps", 2, types) &&
+		!vexec_geo_intersects_literal(fn, a->atttypid, a->atttypmod, c->constvalue))
+		return 0;
+	return vexec_geo_const_box(c->constvalue, a->atttypid, box) ? var->varattno : 0;
+}
+
+typedef struct VDPruned
+{
+	int64		rows;
+	int64		groups;
+	int64		vectors;
+} VDPruned;
+
+static VDPruned
+prune_groups(Relation rel, VDList *list, List *quals)
+{
+	double		box[4];
+	AttrNumber	att = spatial_box(rel, quals, box);
+	VDPruned	pruned = {0};
+
+	if (!att)
+		return pruned;
+	register_cleanup();
+	for (int i = 0; i < list->count; i++)
+	{
+		VDFile	   *f = &list->files[i];
+		int64		n = (f->rows + VD_GROUP - 1) / VD_GROUP;
+		VDExtent   *extents = palloc0_array(VDExtent, n);
+		char	   *path = vd_path(rel, f->id);
+
+		vd_check(vd_extents(path, f->rows, att, extents));
+		f->skip = palloc0_array(bool, n);
+		for (int64 j = 0; j < n; j++)
+		{
+			if (extents[j].known && !vexec_geo_boxes_overlap(box, extents[j].box))
+			{
+				int64		rows = Min(VD_GROUP, f->rows - j * VD_GROUP);
+
+				f->skip[j] = true;
+				pruned.rows += rows;
+				pruned.groups++;
+				pruned.vectors += (rows + VD_VECTOR - 1) / VD_VECTOR;
+			}
+		}
+		pfree(path);
+		pfree(extents);
+	}
+	return pruned;
+}
+
 static void *
 src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 {
 	VDScan	   *s = (VDScan *) scan;
+	MemoryContext old = MemoryContextSwitchTo(s->context);
 
+	prune_groups(scan->rs_rd, &s->list, spec->quals);
+	MemoryContextSwitchTo(old);
 	s->total_cols = spec->ncolumns;
 	s->nsteps = (spec->flags & VEXEC_SRC_STEPS) ? spec->nsteps : 1;
 	for (int i = 0; i < s->nsteps; i++)
@@ -792,6 +921,7 @@ static void
 estimate(Relation rel, Snapshot snap, const VexecSourceSpec *spec, VexecSourceEstimate *est)
 {
 	VDList		l = vd_list(rel, snap);
+	VDPruned	pruned = prune_groups(rel, &l, spec->quals);
 	double		width = 0;
 
 	for (int i = 0; i < spec->ncolumns; i++)
@@ -802,16 +932,17 @@ estimate(Relation rel, Snapshot snap, const VexecSourceSpec *spec, VexecSourceEs
 
 		width += w > 0 ? w : 32;
 	}
-	est->rows = l.rows;
-	est->bytes = Min(width * l.rows, (double) l.bytes);
-	est->units = l.units;
+	est->rows = l.rows - pruned.rows;
+	est->bytes = Min(width * est->rows, (double) l.bytes);
+	est->units = l.units - pruned.groups;
 	est->flags = spec->ncolumns == 0 && !(spec->flags & VEXEC_SRC_TIDS) ? VEXEC_EST_AGG_EXACT : 0;
 	est->fetch = random_page_cost * Max(1, spec->ncolumns);
 	if (est->size >= offsetof(VexecSourceEstimate, parallel_units) + sizeof(est->parallel_units))
 	{
-		est->raw = width * l.rows;
-		parallel_ranges(&l);
-		est->parallel_units = l.units;
+		int			range = parallel_ranges(&l);
+
+		est->raw = width * est->rows;
+		est->parallel_units = l.units - (range == VD_VECTOR ? pruned.vectors : pruned.groups);
 	}
 }
 

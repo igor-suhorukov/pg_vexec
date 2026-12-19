@@ -7,6 +7,8 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/types/geometry.hpp"
 #include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/statistics/geometry_stats.hpp"
+#include "duckdb/storage/table/row_group.hpp"
 #include "duckdb/storage/table/row_group_collection.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 
@@ -139,6 +141,16 @@ struct File {
 	}
 };
 std::shared_ptr<File> last_file;
+
+std::shared_ptr<File> open_file(const char *path, int64_t rows) {
+	if (!last_file || last_file->path != path) {
+		last_file = std::make_shared<File>(path);
+	}
+	if (last_file->table->GetRowGroupCollection()->GetTotalRows() != idx_t(rows)) {
+		throw std::runtime_error("DuckDB file row count differs from manifest");
+	}
+	return last_file;
+}
 
 template <class T>
 void change_epoch(const void *src, void *dst, const uint64_t *valid, idx_t n, T delta) {
@@ -280,13 +292,7 @@ struct VDReader {
 
 	VDReader(const char *path, int64_t rows, int n, const int16_t *attnums, const VDType *types)
 	    : kinds(types, types + n), scratch(n) {
-		if (!last_file || last_file->path != path) {
-			last_file = std::make_shared<File>(path);
-		}
-		file = last_file;
-		if (file->table->GetRowGroupCollection()->GetTotalRows() != idx_t(rows)) {
-			throw std::runtime_error("DuckDB file row count differs from manifest");
-		}
+		file = open_file(path, rows);
 		vector<LogicalType> cols;
 		for (int i = 0; i < n; i++) {
 			idx_t col = attnums[i] - 1;
@@ -436,6 +442,35 @@ const char *vd_point(VDReader *r, int64_t row, VDColumn *out) {
 			throw std::runtime_error("missing DuckDB row");
 		}
 		r->expose(out);
+	});
+}
+
+// Bounds are advisory. Check physical alignment up to each group, and
+// never prune by the native geometry if the EWKB fallback could be used.
+const char *vd_extents(const char *path, int64_t rows, int16_t att, VDExtent *bounds) {
+	return checked([&] {
+		auto file = open_file(path, rows);
+		idx_t col = att - 1;
+		if (col >= file->types.size() || file->types[col].id() != LogicalTypeId::GEOMETRY) {
+			return;
+		}
+		auto &groups = *file->table->GetRowGroupCollection();
+		for (idx_t i = 0; i * VD_GROUP < idx_t(rows); i++) {
+			auto group = groups.GetRowGroup(i);
+			auto expected = std::min<idx_t>(VD_GROUP, rows - i * VD_GROUP);
+			if (!group || group->GetCommittedRowCount() != expected) {
+				break;
+			}
+			auto fallback = group->GetStatistics(file->srid_column[col] + 1);
+			auto stats = group->GetStatistics(col);
+			if (!fallback || fallback->CanHaveNoNull() || !stats) {
+				continue;
+			}
+			auto &xy = GeometryStats::GetExtent(*stats);
+			if (xy.HasXY()) {
+				bounds[i] = {{xy.x_min, xy.x_max, xy.y_min, xy.y_max}, 1};
+			}
+		}
 	});
 }
 
