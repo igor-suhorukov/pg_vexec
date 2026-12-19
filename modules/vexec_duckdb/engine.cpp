@@ -64,6 +64,11 @@ LogicalType stored_type(VDType type) {
 	if (type == VD_TIMESTAMP || type == VD_TIMESTAMPTZ) {
 		return LogicalType::BIGINT;
 	}
+	// PostgreSQL functions can construct text datums containing arbitrary
+	// bytes. DuckDB's VARCHAR statistics require valid UTF-8.
+	if (type == VD_TEXT) {
+		return LogicalType::BLOB;
+	}
 	return logical(type);
 }
 

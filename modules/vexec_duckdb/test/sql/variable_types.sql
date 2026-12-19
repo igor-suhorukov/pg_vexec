@@ -45,6 +45,24 @@ ALTER TABLE variable_duck ADD COLUMN extra int[] DEFAULT ARRAY[1,NULL,3];
 SET vexec.mode = force;
 SELECT id, extra FROM variable_duck WHERE id IN (1,2053) ORDER BY id;
 DROP TABLE variable_duck, variable_ref;
+-- Binary-compatible extension functions can produce malformed text
+-- datums, including a truncated UTF-8 character and an embedded NUL.
+SET vexec.mode = off;
+CREATE CAST (bytea AS text) WITHOUT FUNCTION;
+CREATE CAST (text AS bytea) WITHOUT FUNCTION;
+CREATE TABLE raw_text_ref (id int, t text) USING heap;
+INSERT INTO raw_text_ref VALUES (1, '\x636166c3'::bytea::text),
+    (2, '\x610062'::bytea::text), (3, '\xc3a9'::bytea::text), (4, NULL);
+CREATE TABLE raw_text_duck (LIKE raw_text_ref) USING vexec_duckdb;
+INSERT INTO raw_text_duck SELECT * FROM raw_text_ref WHERE id = 1;
+SET vexec.mode = force;
+INSERT INTO raw_text_duck SELECT * FROM raw_text_ref WHERE id > 1;
+SELECT id, encode(t::bytea, 'hex') FROM raw_text_duck ORDER BY id;
+SET vexec.mode = off;
+SELECT id, encode(t::bytea, 'hex') FROM raw_text_duck ORDER BY id;
+DROP TABLE raw_text_duck, raw_text_ref;
+DROP CAST (text AS bytea);
+DROP CAST (bytea AS text);
 DROP TYPE float_span;
 DROP EXTENSION vexec_duckdb;
 DROP EXTENSION vexec;

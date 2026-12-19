@@ -133,8 +133,9 @@ with their PostgreSQL datum bytes. These internal representations, like
 heap tuples, depend on the PostgreSQL server's type definitions and ABI.
 Numeric and JSONB use DuckDB BLOB columns containing the
 PostgreSQL binary send representation, preserving arbitrary numeric
-precision, special values and JSONB semantics. Text uses VARCHAR in UTF-8
-databases and BLOB in other encodings.
+precision, special values and JSONB semantics. Text uses BLOB to preserve
+datum bytes in every encoding. Existing VARCHAR files in UTF-8 databases
+remain readable.
 New timestamp and timestamptz columns in DuckDB files use BIGINT with
 PostgreSQL's epoch and infinity sentinels, preserving the full PostgreSQL
 range. Existing files with native DuckDB timestamps remain readable.
