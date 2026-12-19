@@ -565,6 +565,10 @@ lock_tuple(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot, C
 static void
 truncate_nontransactional(Relation rel)
 {
+	/* ON COMMIT DELETE ROWS can run in the same command that published
+	 * a manifest tuple. Make those tuples visible to CatalogTupleDelete. */
+	vd_bulk_end(rel, 0);
+	CommandCounterIncrement();
 	vd_truncate(rel);
 	RelationTruncate(rel, 0);
 }

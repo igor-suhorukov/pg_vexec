@@ -281,6 +281,34 @@ SELECT to_regclass('temporary_changes') IS NULL AS dropped;
 dropped
 t
 (1 row)
+-- ON COMMIT DELETE ROWS must discard both the current command's manifest
+-- and earlier row versions, including those with indexes.
+CREATE TEMP TABLE temporary_clear (id int, payload text) USING vexec_duckdb ON COMMIT DELETE ROWS;
+INSERT INTO temporary_clear VALUES (1, 'one'), (2, 'two');
+SELECT count(*) FROM temporary_clear;
+count
+0
+(1 row)
+CREATE UNIQUE INDEX CONCURRENTLY temporary_clear_idx ON temporary_clear (id);
+BEGIN;
+INSERT INTO temporary_clear VALUES (1, 'one'), (2, 'two');
+UPDATE temporary_clear SET payload = 'ONE' WHERE id = 1;
+DELETE FROM temporary_clear WHERE id = 2;
+SELECT * FROM temporary_clear;
+id|payload
+1|ONE
+(1 row)
+COMMIT;
+SELECT count(*) FROM temporary_clear;
+count
+0
+(1 row)
+INSERT INTO temporary_clear VALUES (1, 'again');
+SELECT count(*) FROM temporary_clear;
+count
+0
+(1 row)
+DROP TABLE temporary_clear;
 SELECT count(*) AS temporary_files FROM vexec_duckdb.files WHERE backend <> -1;
 temporary_files
 0
