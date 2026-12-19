@@ -16,6 +16,17 @@ PG_MODULE_MAGIC_EXT(.name = "vexec_duckdb", .version = "1.0");
 static bool preloaded;
 TupleTableSlotOps vd_slot_ops;
 
+/* ANALYZE sorts sampled heap tuples by TID to recover physical row order. */
+static HeapTuple
+vd_copy_heap_tuple(TupleTableSlot *slot)
+{
+	HeapTuple	tuple = TTSOpsVirtual.copy_heap_tuple(slot);
+
+	tuple->t_self = slot->tts_tid;
+	tuple->t_tableOid = slot->tts_tableOid;
+	return tuple;
+}
+
 void
 _PG_init(void)
 {
@@ -23,6 +34,7 @@ _PG_init(void)
 	{
 		vd_slot_ops = TTSOpsVirtual;
 		vd_slot_ops.base_slot_size = sizeof(VDSlot);
+		vd_slot_ops.copy_heap_tuple = vd_copy_heap_tuple;
 		vd_storage_init();
 		vd_scan_init();
 		preloaded = true;

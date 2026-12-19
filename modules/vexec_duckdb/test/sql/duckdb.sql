@@ -67,6 +67,9 @@ SET vexec.mode = off;
 SELECT count(*) FROM ((TABLE ref EXCEPT ALL TABLE dst) UNION ALL
                       (TABLE dst EXCEPT ALL TABLE ref)) AS diff;
 ANALYZE dst;
+-- The sample must retain the insertion order of the increasing column.
+COPY (SELECT correlation FROM pg_stats
+      WHERE schemaname = current_schema AND tablename = 'dst' AND attname = 'n') TO STDOUT;
 VACUUM dst;
 SET min_parallel_table_scan_size = 0;
 SET max_parallel_workers_per_gather = 2;
