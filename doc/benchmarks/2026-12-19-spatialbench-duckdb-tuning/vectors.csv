@@ -1,0 +1,19 @@
+experiment,mode,query,storage,scan,samples,median_ms,measured_ms
+prune,auto,q1,duckdb,VecScan,5,30.916,54.685 31.464 30.905 30.916 30.074
+prune,auto,q3,duckdb,VecScan,5,32.121,30.412 33.485 32.121 34.146 30.168
+prune,auto,q6,duckdb,Seq Scan,5,361.037,377.044 365.714 361.037 355.957 359.937
+prune,auto,q7,duckdb,VecScan,5,96.039,94.894 96.039 97.626 97.263 95.113
+prune,auto,q2,duckdb,Seq Scan,5,160.395,156.51 159.379 160.395 162.786 160.491
+prune,auto,q12,duckdb,Seq Scan,5,234.056,235.513 233.405 234.623 232.71 234.056
+prune,auto,q8,duckdb,Seq Scan,5,57.321,57.065 57.321 55.427 58.199 57.791
+prune,auto,q9,duckdb,Seq Scan,5,56.237,57.693 55.376 56.237 54.854 57.142
+borrow,auto,q1,duckdb,VecScan,5,30.040,54.073 30.04 31.27 28.444 28.229
+borrow,auto,q3,duckdb,VecScan,5,30.263,30.296 30.263 30.091 31.342 29.953
+borrow,auto,q6,duckdb,Seq Scan,5,298.745,300.047 307.733 298.745 286.251 280.121
+borrow,auto,q7,duckdb,VecScan,5,86.542,93.276 88.736 86.542 85.676 86.196
+borrow,auto,q2,duckdb,Seq Scan,5,151.241,153.688 151.189 156.34 151.241 151.173
+borrow,auto,q12,duckdb,Seq Scan,5,224.081,224.782 224.081 221.726 225.54 221.727
+borrow,auto,q8,duckdb,Seq Scan,5,58.183,59.611 57.153 58.183 58.045 58.953
+borrow,auto,q9,duckdb,Seq Scan,5,59.914,57.059 59.914 60.169 60.587 57.022
+borrow-join,auto,q10,duckdb,Seq Scan,3,1724.395,1814.704 1724.395 1707.986
+borrow-join,auto,q11,duckdb,Seq Scan/Seq Scan,3,3575.188,3655.47 3546.665 3575.188

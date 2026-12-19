@@ -67,3 +67,17 @@ include the initial experiment, a paired twelve-query check (`third`),
 and a repeat after accounting for pruned groups and vectors in the
 parallelism estimate (`prune`). The shared literal checks also passed
 the 17-test Parquet schedule including GeoParquet.
+
+## Borrow native vectors
+
+The next experiment removed a full copy of every geometry through a
+second EWKB buffer. The reader now exposes a pointer, length and SRID
+from the pinned DuckDB chunk. The PostGIS receiver still gets writable
+storage, and the returned PostgreSQL values are independently owned.
+
+With the same scheduling, point headers and pruning, five-run medians
+across Q1, Q2, Q3, Q6, Q7, Q8, Q9 and Q12 summed to 1,028 ms before and
+939 ms after. Q6 fell from 361 to 299 ms. Q8 and Q9 increased by 0.9 and
+3.7 ms in this screen and warrant a repeat. Three additional runs on
+Q10 and Q11 took 1,724 and 3,575 ms. The [measurements](vectors.csv)
+record each trial. All three serial binary exports still matched heap.

@@ -285,6 +285,7 @@ struct VDReader {
 	int64_t next = -1;
 	struct Scratch {
 		std::vector<int64_t> dates;
+		std::vector<VDGeometry> geometries;
 		std::vector<int32_t> offsets;
 		std::vector<char> bytes;
 	};
@@ -322,42 +323,28 @@ struct VDReader {
 		auto srids = FlatVector::GetData<int32_t>(srid);
 		auto other = FlatVector::GetData<string_t>(fallback);
 		auto &valid = FlatVector::Validity(srid);
-		auto &buf = scratch[i];
-		buf.bytes.clear();
-		buf.offsets.resize(chunk.size() + 1);
+		auto &values = scratch[i].geometries;
+		values.resize(chunk.size());
+		auto &primary = FlatVector::Validity(geom);
+		auto &secondary = FlatVector::Validity(fallback);
 		for (idx_t j = 0; j < chunk.size(); j++) {
-			buf.offsets[j] = buf.bytes.size();
 			if (!valid.RowIsValid(j)) {
 				continue;
 			}
-			bool native = FlatVector::Validity(geom).RowIsValid(j);
-			if (native == FlatVector::Validity(fallback).RowIsValid(j)) {
+			bool native = primary.RowIsValid(j);
+			if (native == secondary.RowIsValid(j)) {
 				throw std::runtime_error("inconsistent DuckDB geometry storage");
 			}
 			auto &value = native ? shapes[j] : other[j];
 			auto len = value.GetSize();
 			auto data = value.GetData();
-			bool add_srid = native && srids[j] != 0;
-			if (len < 5 || data[0] != 1 || buf.bytes.size() + len + (add_srid ? 4 : 0) > INT32_MAX) {
-				throw std::runtime_error("invalid or oversized DuckDB geometry vector");
+			if (len < 5 || data[0] != 1 || len > INT32_MAX - 5) {
+				throw std::runtime_error("invalid or oversized DuckDB geometry");
 			}
-			if (add_srid) {
-				// As in GeoParquet, keep the ISO Z/M codes and add the root
-				// EWKB flag and SRID. PostGIS accepts both representations.
-				char header[9] = {1};
-				auto type = Load<uint32_t>(const_data_ptr_cast(data + 1)) | ewkb_srid;
-				Store<uint32_t>(type, data_ptr_cast(header + 1));
-				Store<int32_t>(srids[j], data_ptr_cast(header + 5));
-				buf.bytes.insert(buf.bytes.end(), header, header + sizeof(header));
-				data += 5;
-				len -= 5;
-			}
-			buf.bytes.insert(buf.bytes.end(), data, data + len);
+			values[j] = {data, static_cast<int32_t>(len), native ? srids[j] : 0};
 		}
-		buf.offsets.back() = buf.bytes.size();
 		col.valid = valid.GetData();
-		col.data = buf.offsets.data();
-		col.bytes = buf.bytes.data();
+		col.data = values.data();
 	}
 
 	void expose(VDColumn *out) {

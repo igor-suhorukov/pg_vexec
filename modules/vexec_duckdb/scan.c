@@ -42,7 +42,7 @@ typedef struct VDBatch
  * coordinates. See vexec_postgis/src/reader.c for the serialized layout. */
 typedef struct VDPoint
 {
-	char		wire[9];		/* little-endian EWKB tag, type and SRID */
+	int32		srid;			/* 0 until the receiver validates a point */
 	char		header[16];		/* varlena header through point count */
 } VDPoint;
 
@@ -321,25 +321,39 @@ static Datum
 spatial_datum(VDScan *s, int i, int row, int32 typmod)
 {
 	const VDColumn *c = &s->cols[i];
-	const int32 *offsets = c->data;
-	const char *wire = c->bytes + offsets[row];
+	const char *wire;
+	int32		len;
+	int32		srid = 0;
 	VDPoint    *point = NULL;
 	StringInfoData buf;
 	Datum		value;
 
-	buf.len = offsets[row + 1] - offsets[row];
-	/* Same column, typmod and SRID. Empty points use NaN and must go
-	 * through PostGIS, as must geography, Z/M and other WKB encodings. */
-	if (s->types[i] == VD_GEOMETRY && buf.len == 25 &&
-		memcmp(wire, "\001\001\000\000\040", 5) == 0)
+	if (s->types[i] == VD_GEOMETRY)
+	{
+		const VDGeometry *g = (const VDGeometry *) c->data + row;
+
+		wire = g->data;
+		len = g->length;
+		srid = g->srid;
+	}
+	else
+	{
+		const int32 *offsets = c->data;
+
+		wire = c->bytes + offsets[row];
+		len = offsets[row + 1] - offsets[row];
+	}
+	/* A nonzero SRID here implies native WKB. Empty points use NaN and
+	 * must go through PostGIS, as must geography and Z/M values. */
+	if (srid && len == 21 && memcmp(wire, "\001\001\000\000\000", 5) == 0)
 	{
 		double		xy[2];
 
-		memcpy(xy, wire + 9, sizeof(xy));
+		memcpy(xy, wire + 5, sizeof(xy));
 		if (isfinite(xy[0]) && isfinite(xy[1]))
 		{
 			point = &s->points[i];
-			if (memcmp(point->wire, wire, sizeof(point->wire)) == 0)
+			if (point->srid == srid)
 			{
 				char	   *result = palloc(32);
 
@@ -349,9 +363,20 @@ spatial_datum(VDScan *s, int i, int row, int32 typmod)
 			}
 		}
 	}
+	buf.len = len + (srid ? 4 : 0);
 	buf.maxlen = buf.len + 1;
 	buf.data = palloc(buf.maxlen);
-	memcpy(buf.data, wire, buf.len);
+	if (srid)
+	{
+		/* ISO WKB is little endian. Set the EWKB root SRID flag and keep
+		 * the ISO Z/M codes, which PostGIS accepts. */
+		memcpy(buf.data, wire, 5);
+		buf.data[4] |= 0x20;
+		memcpy(buf.data + 5, &srid, sizeof(srid));
+		memcpy(buf.data + 9, wire + 5, len - 5);
+	}
+	else
+		memcpy(buf.data, wire, len);
 	buf.data[buf.len] = '\0';
 	buf.cursor = 0;
 	value = ReceiveFunctionCall(&s->receive[i], &buf, s->ioparams[i], typmod);
@@ -365,10 +390,10 @@ spatial_datum(VDScan *s, int i, int row, int32 typmod)
 
 		if (VARATT_IS_4B_U(p) && VARSIZE(p) == 32 && p[7] == 0x40 &&
 			memcmp(p + 8, "\001\000\000\000\001\000\000\000", 8) == 0 &&
-			memcmp(p + 16, wire + 9, 16) == 0)
+			memcmp(p + 16, wire + 5, 16) == 0)
 		{
 			memcpy(point->header, p, sizeof(point->header));
-			memcpy(point->wire, wire, sizeof(point->wire));
+			point->srid = srid;
 		}
 	}
 	return value;

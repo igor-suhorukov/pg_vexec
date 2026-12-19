@@ -19,14 +19,24 @@ typedef enum VDType
 } VDType;
 
 /* Fixed-width values or signed 32-bit offsets into bytes. Epochs are
- * PostgreSQL's on the C side. Both PostGIS types cross this boundary as
- * EWKB. The validity bitmap may be absent. */
+ * PostgreSQL's on the C side. Both PostGIS types are written as EWKB.
+ * Reads of VD_GEOMETRY return a VDGeometry array instead of offsets.
+ * The validity bitmap may be absent. */
 typedef struct VDColumn
 {
 	const void *data;
 	const uint64_t *valid;
 	const char *bytes;
 } VDColumn;
+
+/* Borrowed from the reader's current flattened chunk. A nonzero SRID
+ * must be restored on the native WKB. Fallback values are already EWKB. */
+typedef struct VDGeometry
+{
+	const char *data;
+	int32_t		length;
+	int32_t		srid;
+} VDGeometry;
 
 typedef struct VDReader VDReader;
 typedef struct VDWriter VDWriter;
