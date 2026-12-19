@@ -1,0 +1,7 @@
+suite,mode,cases,baseline_median_s,candidate_median_s,change_pct,baseline_differences,candidate_differences
+PostgreSQL,off,243,4.813275,4.768154,-0.937,0,0
+PostgreSQL,auto,243,4.813463,4.773385,-0.833,31,31
+PostgreSQL,force,243,5.019018,5.018244,-0.015,85,85
+PostGIS,off,139,8.389503,8.367784,-0.259,0,0
+PostGIS,auto,139,7.830404,7.788126,-0.54,3,3
+PostGIS,force,139,7.948664,7.916039,-0.41,9,9

@@ -1,0 +1,16 @@
+experiment,mode,query,storage,scan,samples,median_ms,measured_ms
+shorter-s1024,auto,q8,duckdb,Seq Scan,5,48.143,65.927 46.464 48.143 47.456 48.974
+shorter-s1024,auto,q9,duckdb,Seq Scan,5,57.010,58.316 52.981 57.13 57.01 56.084
+shorter-s1024,auto,q6,duckdb,Seq Scan,5,453.299,446.15 478.747 484.093 453.299 449.809
+zones-s1024,auto,q10,duckdb,Seq Scan,3,1813.935,1817.294 1778.952 1813.935
+zones-s1024,auto,q11,duckdb,Seq Scan/Seq Scan,3,3740.062,3740.062 3726.901 3816.296
+shorter-borrow,auto,q8,duckdb,Seq Scan,5,57.662,70.063 57.662 57.282 55.2 58.737
+shorter-borrow,auto,q9,duckdb,Seq Scan,5,55.447,58.113 57.388 53.815 54.407 55.447
+shorter-borrow,auto,q6,duckdb,Seq Scan,5,279.871,279.871 276.711 281.924 290.385 272.944
+zones-borrow,auto,q10,duckdb,Seq Scan,3,1751.886,1752.657 1733.109 1751.886
+zones-borrow,auto,q11,duckdb,Seq Scan/Seq Scan,3,3572.458,3596.325 3549.878 3572.458
+shorter-s512,auto,q8,duckdb,Seq Scan,5,42.416,64.894 41.472 41.733 42.89 42.416
+shorter-s512,auto,q9,duckdb,Seq Scan,5,56.530,55.547 56.53 56.502 58.063 58.105
+shorter-s512,auto,q6,duckdb,Seq Scan,5,795.977,795.977 771.126 820.667 795.064 823.654
+zones-s512,auto,q10,duckdb,Seq Scan,3,2075.528,2075.528 2075.196 2104.769
+zones-s512,auto,q11,duckdb,Seq Scan/Seq Scan,3,4260.374,4352.051 4251.062 4260.374
