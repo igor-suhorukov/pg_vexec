@@ -2,11 +2,12 @@
 MODULE_big = vexec_duckdb
 OBJS = am.o storage.o scan.o deleted.o brin.o engine.o
 EXTENSION = vexec_duckdb
-DATA = vexec_duckdb--1.0.sql vexec_duckdb--1.1.sql vexec_duckdb--1.0--1.1.sql
+DATA = vexec_duckdb--1.0.sql vexec_duckdb--1.1.sql vexec_duckdb--1.0--1.1.sql \
+	vexec_duckdb--1.1--1.2.sql vexec_duckdb--1.2.sql
 PGFILEDESC = "vexec_duckdb - DuckDB columnar storage for PostgreSQL and vexec"
 
 PG_CONFIG ?= pg_config
-REGRESS = duckdb fixed_types variable_types user_types rewrite foreign_key_reentrant zero_columns concurrent_index compaction
+REGRESS = duckdb fixed_types variable_types user_types rewrite foreign_key_reentrant zero_columns concurrent_index compaction unlogged
 ifneq ($(wildcard $(shell $(PG_CONFIG) --sharedir)/extension/postgis.control),)
 REGRESS += postgis
 endif

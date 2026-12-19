@@ -40,6 +40,7 @@ module against the matching headers and library, restart PostgreSQL, and
 run `ALTER EXTENSION vexec_duckdb UPDATE` in each database that uses it.
 Version 1.1 adds row-version metadata and a backend identifier to the
 manifest. Existing permanent DuckDB files retain their format and names.
+Version 1.2 adds separate unlogged manifests for unlogged tables.
 The preload registers the access method's batch interfaces and transaction
 callbacks. DuckDB starts in a backend on first use.
 
@@ -134,7 +135,7 @@ databases and BLOB in other encodings.
 Finite timestamps must fit DuckDB's microsecond range. Both infinities
 round-trip.
 
-Permanent and temporary tables support INSERT, UPDATE, DELETE, ordinary and concurrent
+Permanent, unlogged and temporary tables support INSERT, UPDATE, DELETE, ordinary and concurrent
 index creation, row locking, adding and dropping columns, and TRUNCATE.
 Tables with zero columns store a hidden boolean column to retain row
 cardinality; columns added later receive their PostgreSQL missing values.
@@ -150,7 +151,13 @@ reclaim the old files at commit. CLUSTER arranges the rows in index order.
 Like a table-rewriting ALTER TABLE, these rewrites are not MVCC-safe for
 transactions with snapshots taken before the rewrite commits.
 
-Unlogged tables, TABLESAMPLE, concurrent REPACK,
+Unlogged tables retain their rows across clean shutdowns, and PostgreSQL
+resets their file and deletion manifests, indexes and TID reservations
+after crash recovery. As with other DuckDB files, crashes can leave
+unreferenced files on disk. ALTER TABLE SET LOGGED and SET UNLOGGED rewrite
+the data into the corresponding manifest.
+
+TABLESAMPLE, concurrent REPACK,
 tablespace moves and preparing file-changing transactions remain
 unsupported. Small indexed writes and updates can be expensive because
 each statement checkpoints a DuckDB file.

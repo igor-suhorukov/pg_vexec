@@ -6,6 +6,7 @@
 #include "access/genam.h"
 #include "access/xact.h"
 #include "catalog/storage.h"
+#include "catalog/storage_xlog.h"
 #include "executor/executor.h"
 #include "storage/lmgr.h"
 #include "storage/predicate.h"
@@ -136,10 +137,10 @@ new_locator(Relation rel, const RelFileLocator *loc, char persistence,
 			TransactionId *frozen, MultiXactId *multi)
 {
 	TupleDesc	desc = RelationGetDescr(rel);
+	SMgrRelation smgr;
 
 	if (persistence == RELPERSISTENCE_UNLOGGED)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("vexec_duckdb does not support unlogged tables")));
+		vd_check_unlogged();
 	if (persistence == RELPERSISTENCE_TEMP)
 		vd_temp_cleanup_hook();
 	for (int i = 0; i < desc->natts; i++)
@@ -149,7 +150,15 @@ new_locator(Relation rel, const RelFileLocator *loc, char persistence,
 	if (rel->rd_locator.relNumber != loc->relNumber)
 		vd_truncate(rel);
 	/* PostgreSQL owns the reservation fork's lifecycle. DuckDB owns data. */
-	smgrclose(RelationCreateStorage(*loc, persistence, true));
+	smgr = RelationCreateStorage(*loc, persistence, true);
+	if (persistence == RELPERSISTENCE_UNLOGGED)
+	{
+		/* Recovery restores the empty reservation fork and the unlogged
+		 * manifests together with the table's unlogged PostgreSQL indexes. */
+		smgrcreate(smgr, INIT_FORKNUM, false);
+		log_smgrcreate(loc, INIT_FORKNUM);
+	}
+	smgrclose(smgr);
 }
 
 static uint64

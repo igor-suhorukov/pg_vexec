@@ -18,9 +18,11 @@
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
 #include "catalog/pg_type.h"
+#include "catalog/pg_am.h"
 #include "catalog/storage.h"
 #include "storage/smgr.h"
 #include "commands/extension.h"
+#include "commands/defrem.h"
 #include "common/relpath.h"
 #include "executor/executor.h"
 #include "mb/pg_wchar.h"
@@ -59,6 +61,7 @@ typedef struct Writer
 	Oid			relid;
 	RelFileLocator locator;
 	ProcNumber backend;
+	char		persistence;
 	SubTransactionId subid;
 	CommandId	cid;
 	VDFile		file;
@@ -83,6 +86,32 @@ static bool observing_ddl;
 static bool temporary_seen;
 static bool temp_exit_pending;
 static bool temp_exit_registered;
+
+/* Extension upgrades can create catalogs after the AM. Explicit
+ * dependencies ensure cascading extension drops visit all DuckDB tables
+ * before deleting their metadata, regardless of catalog creation order. */
+PG_FUNCTION_INFO_V1(vexec_duckdb_manifest_dependencies);
+
+Datum
+vexec_duckdb_manifest_dependencies(PG_FUNCTION_ARGS)
+{
+	const char *names[] = {"files", "deleted", "files_unlogged", "deleted_unlogged"};
+	Oid nsp = get_namespace_oid("vexec_duckdb", false);
+	ObjectAddress am;
+
+	ObjectAddressSet(am, AccessMethodRelationId, get_table_am_oid("vexec_duckdb", false));
+	for (int i = 0; i < lengthof(names); i++)
+	{
+		ObjectAddress catalog;
+		Oid oid = get_relname_relid(names[i], nsp);
+
+		if (!OidIsValid(oid))
+			elog(ERROR, "missing vexec_duckdb catalog %s", names[i]);
+		ObjectAddressSet(catalog, RelationRelationId, oid);
+		recordDependencyOn(&am, &catalog, DEPENDENCY_NORMAL);
+	}
+	PG_RETURN_VOID();
+}
 
 /* As in vexec_parquet, neither a fixed schema nor a type name on
  * search_path identifies a PostGIS type. PostGIS itself is optional. */
@@ -261,12 +290,18 @@ cleanup_file(Pending *p)
 }
 
 static Relation
-manifest(LOCKMODE lock)
+manifest(char persistence, LOCKMODE lock)
 {
 	Oid			nsp = get_namespace_oid("vexec_duckdb", false);
-	Oid			oid = get_relname_relid("files", nsp);
-	Relation	cat = table_open(oid, lock);
+	Oid			oid = get_relname_relid(persistence == RELPERSISTENCE_UNLOGGED ?
+										"files_unlogged" : "files", nsp);
+	Relation	cat;
 
+	if (!OidIsValid(oid) && persistence == RELPERSISTENCE_UNLOGGED)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("unlogged vexec_duckdb tables require extension version 1.2"),
+						errhint("Run ALTER EXTENSION vexec_duckdb UPDATE.")));
+	cat = table_open(oid, lock);
 	if ((RelationGetDescr(cat)->natts != 6 && RelationGetDescr(cat)->natts != 7) || !OidIsValid(RelationGetPrimaryKeyIndex(cat, false)))
 		elog(ERROR, "invalid vexec_duckdb manifest");
 	return cat;
@@ -282,10 +317,10 @@ by_start(const void *a, const void *b)
 }
 
 static VDList
-read_manifest(RelFileLocator loc, ProcNumber backend, Snapshot snap, bool drop)
+read_manifest(RelFileLocator loc, ProcNumber backend, char persistence, Snapshot snap, bool drop)
 {
 	LOCKMODE	lock = drop ? RowExclusiveLock : AccessShareLock;
-	Relation	cat = manifest(lock);
+	Relation	cat = manifest(persistence, lock);
 	ScanKeyData keys[3];
 	int nkeys = 2;
 	SysScanDesc scan;
@@ -373,7 +408,8 @@ vd_list(Relation rel, Snapshot snap)
 	else if (!snap)
 		snap = ActiveSnapshotSet() ? GetActiveSnapshot() : GetLatestSnapshot();
 	{
-		VDList list = read_manifest(rel->rd_locator, rel->rd_backend, snap, false);
+		VDList list = read_manifest(rel->rd_locator, rel->rd_backend,
+									rel->rd_rel->relpersistence, snap, false);
 
 		vd_read_deleted(rel, snap, &list);
 		return list;
@@ -384,7 +420,7 @@ vd_list(Relation rel, Snapshot snap)
 static void
 publish(Writer *w, int64 bytes)
 {
-	Relation	cat = manifest(RowExclusiveLock);
+	Relation	cat = manifest(w->persistence, RowExclusiveLock);
 	Relation	index = index_open(RelationGetPrimaryKeyIndex(cat, false), RowExclusiveLock);
 	Datum		values[7];
 	Datum		index_values[4];
@@ -582,7 +618,8 @@ writer_for(Relation rel, CommandId cid)
 	context = AllocSetContextCreate(TopTransactionContext, "vexec_duckdb writer",
 									ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(context);
-	list = read_manifest(rel->rd_locator, rel->rd_backend, SnapshotSelf, false);
+	list = read_manifest(rel->rd_locator, rel->rd_backend,
+						 rel->rd_rel->relpersistence, SnapshotSelf, false);
 	w = palloc0(sizeof(Writer));
 	w->context = context;
 	w->next = writers;
@@ -590,6 +627,7 @@ writer_for(Relation rel, CommandId cid)
 	w->relid = RelationGetRelid(rel);
 	w->locator = rel->rd_locator;
 	w->backend = rel->rd_backend;
+	w->persistence = rel->rd_rel->relpersistence;
 	w->cid = cid;
 	w->subid = GetCurrentSubTransactionId();
 	w->reserve = rel->rd_rel->relhasindex || vd_reserved_blocks(rel) > 0;
@@ -749,7 +787,8 @@ void
 vd_truncate(Relation rel)
 {
 	vd_bulk_end(rel, 0);
-	read_manifest(rel->rd_locator, rel->rd_backend, SnapshotSelf, true);
+	read_manifest(rel->rd_locator, rel->rd_backend,
+				  rel->rd_rel->relpersistence, SnapshotSelf, true);
 	vd_clear_deleted(rel);
 }
 
@@ -831,13 +870,21 @@ on_plan(Query *parse, const char *query, int options, ParamListInfo params,
 void
 vd_temp_cleanup_hook(void)
 {
-	Relation cat = manifest(AccessShareLock);
+	Relation cat = manifest(RELPERSISTENCE_TEMP, AccessShareLock);
 
 	if (RelationGetDescr(cat)->natts != 7)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("temporary vexec_duckdb tables require extension version 1.1")));
 	table_close(cat, AccessShareLock);
 	temporary_seen = true;
+}
+
+void
+vd_check_unlogged(void)
+{
+	Relation cat = manifest(RELPERSISTENCE_UNLOGGED, AccessShareLock);
+
+	table_close(cat, AccessShareLock);
 }
 
 /* Observe cascading drops during DDL. A permanent

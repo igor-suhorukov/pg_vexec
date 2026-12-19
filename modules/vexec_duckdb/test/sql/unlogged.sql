@@ -1,0 +1,53 @@
+-- SPDX-License-Identifier: Apache-2.0
+\pset format unaligned
+CREATE EXTENSION vexec;
+CREATE EXTENSION vexec_duckdb VERSION '1.1';
+SET vexec.mode = off;
+CREATE UNLOGGED TABLE needs_upgrade (a int) USING vexec_duckdb;
+ALTER EXTENSION vexec_duckdb UPDATE;
+SELECT extversion FROM pg_extension WHERE extname = 'vexec_duckdb';
+CREATE UNLOGGED TABLE transient_rows (id int PRIMARY KEY, val text) USING vexec_duckdb;
+INSERT INTO transient_rows VALUES (1,'a'), (2,'b'), (3,'c');
+UPDATE transient_rows SET val = 'B' WHERE id = 2;
+DELETE FROM transient_rows WHERE id = 3;
+CREATE TABLE durable_rows (id int PRIMARY KEY) USING vexec_duckdb;
+INSERT INTO durable_rows VALUES (7);
+SELECT relpersistence FROM pg_class WHERE oid = 'transient_rows'::regclass;
+SELECT count(*) FROM vexec_duckdb.files_unlogged;
+SELECT count(*) FROM vexec_duckdb.deleted_unlogged;
+SELECT count(*) FROM vexec_duckdb.files;
+BEGIN;
+DELETE FROM transient_rows WHERE id = 1;
+INSERT INTO transient_rows VALUES (4,'d');
+ROLLBACK;
+SET enable_seqscan = off;
+SELECT id,val FROM transient_rows WHERE id >= 1 ORDER BY id;
+RESET enable_seqscan;
+ALTER TABLE transient_rows SET LOGGED;
+SELECT relpersistence FROM pg_class WHERE oid = 'transient_rows'::regclass;
+SELECT * FROM transient_rows ORDER BY id;
+SELECT count(*) FROM vexec_duckdb.files_unlogged;
+SELECT count(*) FROM vexec_duckdb.deleted_unlogged;
+SELECT count(*) FROM vexec_duckdb.files;
+ALTER TABLE transient_rows SET UNLOGGED;
+SELECT relpersistence FROM pg_class WHERE oid = 'transient_rows'::regclass;
+SELECT * FROM transient_rows ORDER BY id;
+SELECT count(*) FROM vexec_duckdb.files_unlogged;
+SELECT count(*) FROM vexec_duckdb.files;
+VACUUM FULL transient_rows;
+BEGIN;
+TRUNCATE transient_rows;
+INSERT INTO transient_rows VALUES (10,'ten');
+ROLLBACK;
+SELECT * FROM transient_rows ORDER BY id;
+TRUNCATE transient_rows;
+SELECT count(*) FROM transient_rows;
+SELECT count(*) FROM vexec_duckdb.files_unlogged;
+INSERT INTO transient_rows VALUES (5,'e');
+SELECT * FROM durable_rows;
+DROP TABLE durable_rows;
+DROP EXTENSION vexec_duckdb CASCADE;
+SELECT count(*) AS remaining_physical_files
+FROM pg_ls_dir('base/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f
+WHERE left(f, 3) = 'vd_';
+DROP EXTENSION vexec;

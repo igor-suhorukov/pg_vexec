@@ -101,6 +101,7 @@ extern void vd_read_removable(Relation rel, VDList *list);
 extern void vd_slot_writer(TupleTableSlot *slot, TransactionId xmin, CommandId cmin);
 extern bool vd_list_contains(const VDList *list, ItemPointer tid);
 extern void vd_temp_cleanup_hook(void);
+extern void vd_check_unlogged(void);
 extern BlockNumber vd_reserved_blocks(Relation rel);
 extern void vd_reserve_blocks(Relation rel, BlockNumber blocks);
 extern bool vd_bitmap_next(TableScanDesc scan, TupleTableSlot *slot, bool *recheck,

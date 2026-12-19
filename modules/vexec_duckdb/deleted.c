@@ -22,10 +22,11 @@
 #include "vd.h"
 
 static Relation
-deleted_catalog(LOCKMODE mode, bool required)
+deleted_catalog(Relation rel, LOCKMODE mode, bool required)
 {
 	Oid nsp = get_namespace_oid("vexec_duckdb", false);
-	Oid oid = get_relname_relid("deleted", nsp);
+	Oid oid = get_relname_relid(rel->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED ?
+								"deleted_unlogged" : "deleted", nsp);
 
 	if (!OidIsValid(oid))
 	{
@@ -66,7 +67,7 @@ compare_row(const void *a, const void *b)
 static void
 read_deleted(Relation rel, Snapshot snap, VDList *list, TransactionId oldest)
 {
-	Relation cat = deleted_catalog(AccessShareLock, false);
+	Relation cat = deleted_catalog(rel, AccessShareLock, false);
 	SysScanDesc scan;
 	HeapTuple tuple;
 	int capacity = 0;
@@ -130,7 +131,7 @@ vd_deleted(Relation rel, int64 row, Snapshot snap, int64 *successor,
 
 	if (row < 0)
 		return false;
-	cat = deleted_catalog(AccessShareLock, false);
+	cat = deleted_catalog(rel, AccessShareLock, false);
 	if (!cat)
 		return false;
 	scan = scan_deleted(cat, rel, snap, row);
@@ -157,7 +158,7 @@ vd_deleted(Relation rel, int64 row, Snapshot snap, int64 *successor,
 void
 vd_mark_deleted(Relation rel, int64 row, int64 successor, CommandId cid)
 {
-	Relation cat = deleted_catalog(RowExclusiveLock, true);
+	Relation cat = deleted_catalog(rel, RowExclusiveLock, true);
 	Relation index = index_open(RelationGetPrimaryKeyIndex(cat, false), RowExclusiveLock);
 	Datum values[5] = {ObjectIdGetDatum(rel->rd_locator.spcOid),
 		ObjectIdGetDatum(rel->rd_locator.relNumber), Int64GetDatum(row),
@@ -178,7 +179,7 @@ vd_mark_deleted(Relation rel, int64 row, int64 successor, CommandId cid)
 void
 vd_clear_deleted(Relation rel)
 {
-	Relation cat = deleted_catalog(RowExclusiveLock, false);
+	Relation cat = deleted_catalog(rel, RowExclusiveLock, false);
 	SysScanDesc scan;
 	HeapTuple tuple;
 
