@@ -250,9 +250,8 @@ claim(VDScan *s)
 }
 
 static void
-projection(VDScan *s, int n, const AttrNumber *attrs)
+projection(VDScan *s, TupleDesc desc, int n, const AttrNumber *attrs)
 {
-	TupleDesc	desc = RelationGetDescr(s->base.rs_rd);
 	MemoryContext old = MemoryContextSwitchTo(s->context);
 
 	s->attrs = palloc_array(AttrNumber, Max(n, 1));
@@ -481,7 +480,11 @@ static void
 store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 {
 	Relation	rel = s->base.rs_rd;
-	TupleDesc	desc = RelationGetDescr(rel);
+	/* During a table rewrite, rd_att already describes the new schema,
+	 * while PostgreSQL supplies a slot with the old tuple descriptor.
+	 * Decode the stored rows using that descriptor, and write only its
+	 * attributes. */
+	TupleDesc	desc = slot->tts_tupleDescriptor;
 	MemoryContext old;
 	int			row;
 
@@ -489,10 +492,10 @@ store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 	MemoryContextReset(s->row_context);
 	old = MemoryContextSwitchTo(s->row_context);
 	if (!s->attrs)
-		projection(s, desc->natts, NULL);
+		projection(s, desc, desc->natts, NULL);
 	load_vector(s, pos, point);
 	row = pos - s->vector_start;
-	memset(slot->tts_isnull, true, sizeof(bool) * slot->tts_tupleDescriptor->natts);
+	memset(slot->tts_isnull, true, sizeof(bool) * desc->natts);
 	for (int i = 0; i < s->ncols; i++)
 	{
 		VDColumn   *c = &s->cols[i];
@@ -698,7 +701,7 @@ vd_fetch(Relation rel, ItemPointer tid, Snapshot snap, TupleTableSlot *slot)
 		VDSlot	   *vs = (VDSlot *) slot;
 
 		if (slot->tts_ops == &vd_slot_ops && vs->attrs)
-			projection(s, vs->nattrs, vs->attrs);
+			projection(s, slot->tts_tupleDescriptor, vs->nattrs, vs->attrs);
 		store_slot(s, pos, slot, true);
 		ExecMaterializeSlot(slot);
 	}
@@ -903,7 +906,8 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 		}
 		s->steps[i] = step;
 		s->first_col[i] = first;
-		projection(step, end - first, spec->attnums ? spec->attnums + first : NULL);
+		projection(step, RelationGetDescr(scan->rs_rd), end - first,
+				   spec->attnums ? spec->attnums + first : NULL);
 	}
 	s->tids = (spec->flags & VEXEC_SRC_TIDS) != 0;
 	s->max_rows = spec->max_rows > 0 ? spec->max_rows : VD_VECTOR;
