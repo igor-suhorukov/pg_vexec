@@ -1,0 +1,11 @@
+layout,relation,storage,rows,bytes
+idx,building,heap,20000,4546560
+idx,customer,heap,30000,2539520
+idx,trip,heap,6000000,1391796224
+idx,zone,heap,156095,1505804288
+rowstore,building,heap,20000,3686400
+rowstore,trip,heap,6000000,894189568
+rowstore,zone,heap,156095,1494097920
+typed,building,vexec_duckdb,20000,2633728
+typed,trip,vexec_duckdb,6000000,220213248
+typed,zone,vexec_duckdb,156095,1221865472

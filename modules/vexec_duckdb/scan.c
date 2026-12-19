@@ -47,6 +47,8 @@ typedef struct VDScan
 	int			ncols;
 	AttrNumber *attrs;
 	VDType	   *types;
+	FmgrInfo   *receive;
+	Oid		   *ioparams;
 	VDColumn   *cols;
 	VDFile	   *file;
 	VDReader   *reader;
@@ -198,7 +200,20 @@ projection(VDScan *s, int n, const AttrNumber *attrs)
 		if (a->attisdropped)
 			continue;
 		s->attrs[s->ncols] = att;
-		s->types[s->ncols++] = vd_type(a);
+		s->types[s->ncols] = vd_type(a);
+		if (vd_spatial(s->types[s->ncols]))
+		{
+			Oid			receive;
+
+			if (!s->receive)
+			{
+				s->receive = palloc0_array(FmgrInfo, n);
+				s->ioparams = palloc_array(Oid, n);
+			}
+			getTypeBinaryInputInfo(a->atttypid, &receive, &s->ioparams[s->ncols]);
+			fmgr_info(receive, &s->receive[s->ncols]);
+		}
+		s->ncols++;
 	}
 	MemoryContextSwitchTo(old);
 }
@@ -246,6 +261,30 @@ load_vector(VDScan *s, int64 pos, bool point)
 	}
 }
 
+/* As for COPY BINARY, pass a writable, zero-terminated field and the
+ * declared typmod. Never expose WKB as a PostGIS in-memory datum. */
+static Datum
+spatial_datum(VDScan *s, int i, int row, int32 typmod)
+{
+	const VDColumn *c = &s->cols[i];
+	const int32 *offsets = c->data;
+	StringInfoData buf;
+	Datum		value;
+
+	buf.len = offsets[row + 1] - offsets[row];
+	buf.maxlen = buf.len + 1;
+	buf.data = palloc(buf.maxlen);
+	memcpy(buf.data, c->bytes + offsets[row], buf.len);
+	buf.data[buf.len] = '\0';
+	buf.cursor = 0;
+	value = ReceiveFunctionCall(&s->receive[i], &buf, s->ioparams[i], typmod);
+	if (buf.cursor != buf.len)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+						errmsg("incorrect binary data format for PostGIS column")));
+	pfree(buf.data);
+	return value;
+}
+
 static void
 store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 {
@@ -271,7 +310,9 @@ store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 		if (c->valid && !(c->valid[row >> 6] & (UINT64CONST(1) << (row & 63))))
 			continue;
 		slot->tts_isnull[j] = false;
-		if (width < 0)
+		if (vd_spatial(s->types[i]))
+			slot->tts_values[j] = spatial_datum(s, i, row, TupleDescAttr(desc, j)->atttypmod);
+		else if (width < 0)
 		{
 			const int32 *offsets = c->data;
 
@@ -493,7 +534,17 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 			out->validity = valid;
 		}
 	}
-	if (a->attlen < 0)
+	if (vd_spatial(s->types[i]))
+	{
+		Datum	   *values = palloc0_array(Datum, n);
+
+		for (int j = 0; j < n; j++)
+			if (!out->validity || (out->validity[j / 64] & (UINT64CONST(1) << (j % 64))))
+				values[j] = spatial_datum(s, i, start + j, a->atttypmod);
+		out->layout = VEXEC_DATUM;
+		out->values = values;
+	}
+	else if (a->attlen < 0)
 	{
 		const int32 *off = (const int32 *) in->data + start;
 		int64	   *size = palloc(sizeof(int64));

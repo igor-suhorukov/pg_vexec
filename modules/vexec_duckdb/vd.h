@@ -54,6 +54,12 @@ extern const TableAmRoutine vd_am;
 extern void vd_storage_init(void);
 extern void vd_scan_init(void);
 extern VDType vd_type(Form_pg_attribute attr);
+static inline bool
+vd_spatial(VDType type)
+{
+	return type == VD_GEOMETRY || type == VD_GEOGRAPHY;
+}
+
 extern VDList vd_list(Relation rel, Snapshot snapshot);
 extern char *vd_path(Relation rel, int64 id);
 extern void vd_truncate(Relation rel);

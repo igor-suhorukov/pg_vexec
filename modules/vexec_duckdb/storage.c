@@ -12,10 +12,13 @@
 #include "access/genam.h"
 #include "access/table.h"
 #include "access/xact.h"
+#include "catalog/dependency.h"
 #include "catalog/index.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
+#include "catalog/pg_type.h"
+#include "commands/extension.h"
 #include "common/relpath.h"
 #include "executor/executor.h"
 #include "mb/pg_wchar.h"
@@ -30,6 +33,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 #include "varatt.h"
 
 #include "vd.h"
@@ -59,6 +63,7 @@ typedef struct Writer
 	VDColumn   *cols;
 	int		   *widths;
 	StringInfoData *strings;
+	FmgrInfo   *send;
 } Writer;
 
 static Pending *pending;
@@ -67,6 +72,33 @@ static ExecutorFinish_hook_type previous_finish;
 static ProcessUtility_hook_type previous_utility;
 static object_access_hook_type previous_access;
 static bool observing_ddl;
+
+/* As in vexec_parquet, neither a fixed schema nor a type name on
+ * search_path identifies a PostGIS type. PostGIS itself is optional. */
+static VDType
+postgis_type(Oid oid)
+{
+	Oid			ext = get_extension_oid("postgis", true);
+
+	if (OidIsValid(ext) && getExtensionOfObject(TypeRelationId, oid) == ext)
+	{
+		HeapTuple	tuple = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
+
+		if (HeapTupleIsValid(tuple))
+		{
+			Form_pg_type type = (Form_pg_type) GETSTRUCT(tuple);
+			bool		geometry = strcmp(NameStr(type->typname), "geometry") == 0;
+			bool		geography = strcmp(NameStr(type->typname), "geography") == 0;
+
+			ReleaseSysCache(tuple);
+			if (geometry || geography)
+				return geometry ? VD_GEOMETRY : VD_GEOGRAPHY;
+		}
+	}
+	ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("vexec_duckdb does not support type %s", format_type_be(oid))));
+	pg_unreachable();
+}
 
 VDType
 vd_type(Form_pg_attribute attr)
@@ -89,10 +121,7 @@ vd_type(Form_pg_attribute attr)
 		case BPCHAROID:
 			return GetDatabaseEncoding() == PG_UTF8 ? VD_TEXT : VD_BLOB;
 		case BYTEAOID: return VD_BLOB;
-		default:
-			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							errmsg("vexec_duckdb does not support type %s",
-								   format_type_be(attr->atttypid))));
+		default: return postgis_type(attr->atttypid);
 	}
 	pg_unreachable();
 }
@@ -355,6 +384,7 @@ writer_for(Relation rel, CommandId cid)
 	w->cols = palloc0_array(VDColumn, w->natts);
 	w->widths = palloc_array(int, w->natts);
 	w->strings = palloc0_array(StringInfoData, w->natts);
+	w->send = palloc0_array(FmgrInfo, w->natts);
 	types = palloc_array(VDType, w->natts);
 	for (int i = 0; i < w->natts; i++)
 	{
@@ -363,6 +393,14 @@ writer_for(Relation rel, CommandId cid)
 		VDColumn   *col = &w->cols[i];
 
 		types[i] = vd_type(a);
+		if (vd_spatial(types[i]))
+		{
+			Oid			send;
+			bool		varlena;
+
+			getTypeBinaryOutputInfo(a->atttypid, &send, &varlena);
+			fmgr_info(send, &w->send[i]);
+		}
 		w->widths[i] = width;
 		col->valid = palloc(VD_VECTOR / 8);
 		memset((void *) col->valid, 0xff, VD_VECTOR / 8);
@@ -380,6 +418,15 @@ writer_for(Relation rel, CommandId cid)
 }
 
 static void
+append_spatial(Writer *w, int i, Datum value)
+{
+	bytea	   *wire = SendFunctionCall(&w->send[i], value);
+
+	appendBinaryStringInfo(&w->strings[i], VARDATA(wire), VARSIZE(wire) - VARHDRSZ);
+	pfree(wire);
+}
+
+static void
 append_slot(Writer *w, TupleTableSlot *slot)
 {
 	int			row = w->buffered;
@@ -393,6 +440,8 @@ append_slot(Writer *w, TupleTableSlot *slot)
 
 		if (slot->tts_isnull[i])
 			((uint64 *) col->valid)[row / 64] &= ~(UINT64CONST(1) << (row % 64));
+		else if (OidIsValid(w->send[i].fn_oid))
+			append_spatial(w, i, value);
 		else if (width < 0)
 		{
 			struct varlena *vl = PG_DETOAST_DATUM_PACKED(value);
@@ -611,7 +660,9 @@ sink_supports(Relation rel, AttrNumber att, VexecSinkLayout *layout)
 	if (a->attisdropped)
 		return false;
 	memset(layout, 0, sizeof(*layout));
-	if (a->attlen < 0)
+	if (vd_spatial(vd_type(a)))
+		layout->layout = VEXEC_DATUM;
+	else if (a->attlen < 0)
 		layout->layout = VEXEC_OFFSETS;
 	else
 	{
@@ -664,6 +715,21 @@ sink_put(void *state, VexecSinkBatch *batch)
 				dst->data = w->cols[i].data;
 				dst->bytes = "";
 			}
+			else if (OidIsValid(w->send[i].fn_oid))
+			{
+				const Datum *datums = (const Datum *) src->values + off;
+				int32	   *offsets = (int32 *) w->cols[i].data;
+
+				resetStringInfo(&w->strings[i]);
+				for (int j = 0; j < n; j++)
+				{
+					if (!dst->valid || (dst->valid[j / 64] & (UINT64CONST(1) << (j % 64))))
+						append_spatial(w, i, datums[j]);
+					offsets[j + 1] = w->strings[i].len;
+				}
+				dst->data = offsets;
+				dst->bytes = w->strings[i].data;
+			}
 			else if (w->widths[i] < 0)
 			{
 				dst->data = (const int32 *) src->values + off;
@@ -673,6 +739,9 @@ sink_put(void *state, VexecSinkBatch *batch)
 				dst->data = (const char *) src->values + off * w->widths[i];
 		}
 		vd_check(vd_append(w->db, n, sink->cols));
+		for (int i = 0; i < w->natts; i++)
+			if (OidIsValid(w->send[i].fn_oid))
+				resetStringInfo(&w->strings[i]);
 	}
 	if (batch->tids)
 		for (int i = 0; i < batch->nrows; i++)

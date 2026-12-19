@@ -1,0 +1,121 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The extension need not be in public, and a same-named type is insufficient.
+\pset format unaligned
+CREATE SCHEMA gis;
+CREATE EXTENSION postgis SCHEMA gis;
+CREATE EXTENSION vexec;
+CREATE EXTENSION vexec_duckdb;
+CREATE DOMAIN public.geometry AS bytea;
+CREATE TABLE impostor(g public.geometry) USING vexec_duckdb;
+ERROR:  vexec_duckdb does not support type geometry
+DROP DOMAIN public.geometry;
+SET search_path = public, gis;
+SET vexec.mode = off;
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE shapes (id int, a geometry, b geography, c geometry(Point,4326), note text)
+    USING vexec_duckdb;
+INSERT INTO shapes VALUES
+  (1, 'SRID=3857;POINT ZM(1 2 3 4)', 'SRID=4326;POINT(20 30)', 'POINT(1 2)', 'one'),
+  (2, 'LINESTRING M(1 2 3,4 5 6)', NULL, 'POINT EMPTY', 'two'),
+  (3, 'SRID=4326;CIRCULARSTRING(0 0,1 1,2 0)', 'POINT EMPTY', NULL, NULL),
+  (4, NULL, NULL, NULL, 'four'),
+  (5, 'SRID=32631;GEOMETRYCOLLECTION(POINT(1 2),LINESTRING(1 2,3 4))', 'POINT(0 0)', 'POINT(5 6)', '');
+COPY shapes (id,a,c) FROM STDIN;
+SELECT id, ST_AsEWKT(a), ST_AsEWKT(b), ST_AsEWKT(c), note FROM shapes ORDER BY id;
+id|st_asewkt|st_asewkt|st_asewkt|note
+1|SRID=3857;POINT(1 2 3 4)|SRID=4326;POINT(20 30)|SRID=4326;POINT(1 2)|one
+2|LINESTRINGM(1 2 3,4 5 6)||SRID=4326;POINT EMPTY|two
+3|SRID=4326;CIRCULARSTRING(0 0,1 1,2 0)|SRID=4326;POINT EMPTY||
+4||||four
+5|SRID=32631;GEOMETRYCOLLECTION(POINT(1 2),LINESTRING(1 2,3 4))|SRID=4326;POINT(0 0)|SRID=4326;POINT(5 6)|
+6|SRID=4326;POLYGON((0 0,1 0,1 1,0 0))||SRID=4326;POINT(6 7)|
+7|POINT EMPTY|||
+(7 rows)
+SELECT id, ST_AsEWKT(c), ST_AsEWKT(a) FROM shapes WHERE ctid IN ('(0,1)','(0,3)','(0,6)') ORDER BY id;
+id|st_asewkt|st_asewkt
+1|SRID=4326;POINT(1 2)|SRID=3857;POINT(1 2 3 4)
+3||SRID=4326;CIRCULARSTRING(0 0,1 1,2 0)
+6|SRID=4326;POINT(6 7)|SRID=4326;POLYGON((0 0,1 0,1 1,0 0))
+(3 rows)
+INSERT INTO shapes (c) VALUES ('SRID=3857;POINT(1 2)');
+ERROR:  Geometry SRID (3857) does not match column SRID (4326)
+INSERT INTO shapes (c) VALUES ('LINESTRING(0 0,1 1)');
+ERROR:  Geometry type (LineString) does not match column type (Point)
+BEGIN;
+INSERT INTO shapes (a) VALUES ('SRID=4326;POINT(0 0)');
+ROLLBACK;
+ANALYZE shapes;
+SET vexec.mode = force;
+SET vexec.batch_format = arrow;
+SELECT id, ST_AsEWKT(c), ST_AsEWKT(b), ST_AsEWKT(a) FROM shapes ORDER BY id;
+id|st_asewkt|st_asewkt|st_asewkt
+1|SRID=4326;POINT(1 2)|SRID=4326;POINT(20 30)|SRID=3857;POINT(1 2 3 4)
+2|SRID=4326;POINT EMPTY||LINESTRINGM(1 2 3,4 5 6)
+3||SRID=4326;POINT EMPTY|SRID=4326;CIRCULARSTRING(0 0,1 1,2 0)
+4|||
+5|SRID=4326;POINT(5 6)|SRID=4326;POINT(0 0)|SRID=32631;GEOMETRYCOLLECTION(POINT(1 2),LINESTRING(1 2,3 4))
+6|SRID=4326;POINT(6 7)||SRID=4326;POLYGON((0 0,1 0,1 1,0 0))
+7|||POINT EMPTY
+(7 rows)
+SELECT id, ST_SRID(a), ST_X(c) FROM shapes WHERE c IS NOT NULL AND NOT ST_IsEmpty(c) ORDER BY id;
+id|st_srid|st_x
+1|3857|1
+5|32631|5
+6|4326|6
+(3 rows)
+-- Exercise multiple vectors, varying validity masks, parallel reads and TOAST.
+SET vexec.mode = off;
+CREATE TABLE source_geo USING heap AS
+SELECT i, CASE WHEN i%7<>0 THEN ST_SetSRID(ST_Point(i%120,i%60),4326) END AS g,
+       CASE WHEN i%11<>0 THEN ST_SetSRID(ST_Point(i%120,i%60),4326)::geography END AS gg,
+       CASE WHEN i%101=0 THEN ST_Buffer(ST_Point(0,0),1,512)
+            WHEN i%3=0 THEN ST_GeomFromText('CIRCULARSTRING(0 0,1 1,2 0)',3857)
+            ELSE ST_SetSRID(ST_Point(i%11,1),3857) END AS shape
+FROM generate_series(1,125003) i;
+CREATE TABLE target_geo (LIKE source_geo) USING vexec_duckdb;
+SET vexec.mode = force;
+INSERT INTO target_geo SELECT * FROM source_geo;
+ANALYZE target_geo;
+SET min_parallel_table_scan_size = 0;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET max_parallel_workers_per_gather = 2;
+ALTER TABLE target_geo SET (parallel_workers = 2);
+SELECT count(*), count(g), count(gg), sum(ST_X(g)), sum(ST_SRID(shape)) FROM target_geo;
+count|count|count|sum|sum
+125003|107146|113640|6373835|477365462
+(1 row)
+SELECT count(*) AS mismatches FROM target_geo d JOIN source_geo h USING (i)
+WHERE ST_AsEWKB(d.g) IS DISTINCT FROM ST_AsEWKB(h.g)
+   OR ST_AsBinary(d.gg) IS DISTINCT FROM ST_AsBinary(h.gg)
+   OR ST_AsEWKB(d.shape) IS DISTINCT FROM ST_AsEWKB(h.shape);
+mismatches
+0
+(1 row)
+SET vexec.mode = off;
+SELECT count(*) AS mismatches FROM target_geo d JOIN source_geo h USING (i)
+WHERE ST_AsEWKB(d.g) IS DISTINCT FROM ST_AsEWKB(h.g)
+   OR ST_AsBinary(d.gg) IS DISTINCT FROM ST_AsBinary(h.gg)
+   OR ST_AsEWKB(d.shape) IS DISTINCT FROM ST_AsEWKB(h.shape);
+mismatches
+0
+(1 row)
+ALTER TABLE shapes DROP COLUMN a;
+ALTER TABLE shapes RENAME COLUMN c TO renamed;
+INSERT INTO shapes (id,renamed) VALUES (8,'POINT(8 9)');
+SELECT id, ST_AsEWKT(renamed) FROM shapes ORDER BY id;
+id|st_asewkt
+1|SRID=4326;POINT(1 2)
+2|SRID=4326;POINT EMPTY
+3|
+4|
+5|SRID=4326;POINT(5 6)
+6|SRID=4326;POINT(6 7)
+7|
+8|SRID=4326;POINT(8 9)
+(8 rows)
+DROP TABLE source_geo, target_geo, shapes;
+DROP EXTENSION vexec_duckdb;
+DROP EXTENSION vexec;
+DROP EXTENSION postgis;
+DROP SCHEMA gis;

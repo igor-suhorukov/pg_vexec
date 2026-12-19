@@ -1,0 +1,49 @@
+mode,query,layout,workers_launched,scans,indexes,plan_preorder
+auto,q1,heap,8,rowstore.trip,,Limit > Gather Merge > Sort > Seq Scan
+auto,q1,duckdb,8,typed.trip,,Limit > Gather Merge > Sort > Seq Scan
+auto,q2,heap,8,idx.zone rowstore.trip,zone_z_name_idx,Aggregate > Limit > Index Scan > Gather > Aggregate > Seq Scan
+auto,q2,duckdb,8,idx.zone typed.trip,zone_z_name_idx,Aggregate > Limit > Index Scan > Gather > Aggregate > Seq Scan
+auto,q3,heap,8,rowstore.trip,,Aggregate > Gather Merge > Sort > Seq Scan
+auto,q3,duckdb,8,typed.trip,,Aggregate > Gather Merge > Sort > Seq Scan
+auto,q4,heap,8,rowstore.trip idx.zone,zone_z_boundary_idx,Sort > VecAgg > Nested Loop > Limit > Gather Merge > Sort > Seq Scan > Index Scan
+auto,q4,duckdb,8,typed.trip idx.zone,zone_z_boundary_idx,Sort > VecAgg > Nested Loop > Limit > Gather Merge > VecSort > VecScan > Index Scan
+auto,q5,heap,8,rowstore.trip idx.customer,,Limit > Gather Merge > VecSort > VecAgg > VecRepartition > VecAgg > Hash Join > Seq Scan > Hash > VecScan
+auto,q5,duckdb,8,typed.trip idx.customer,,Limit > Gather Merge > VecSort > VecAgg > VecRepartition > VecAgg > VecHashJoin > VecScan > VecScan
+auto,q6,heap,8,rowstore.zone idx.trip,trip_t_pickuploc_idx,Sort > Aggregate > Nested Loop > Gather Merge > Sort > Seq Scan > Bitmap Heap Scan > Bitmap Index Scan
+auto,q6,duckdb,8,typed.zone idx.trip,trip_t_pickuploc_idx,Sort > Aggregate > Nested Loop > Gather Merge > Sort > Seq Scan > Bitmap Heap Scan > Bitmap Index Scan
+auto,q7,heap,8,rowstore.trip,,Limit > Gather Merge > Result > Sort > Seq Scan
+auto,q7,duckdb,8,typed.trip,,Limit > Gather Merge > Result > Sort > VecScan
+auto,q8,heap,8,rowstore.building idx.trip,trip_t_pickuploc_idx,Limit > Gather Merge > VecSort > VecAgg > VecRepartition > VecAgg > Nested Loop > Seq Scan > Index Scan
+auto,q8,duckdb,8,typed.building idx.trip,trip_t_pickuploc_idx,Limit > Gather Merge > VecSort > VecAgg > VecRepartition > VecAgg > Nested Loop > Seq Scan > Index Scan
+auto,q9,heap,8,rowstore.building idx.building,building_b_boundary_idx,Limit > Gather Merge > VecSort > Nested Loop > Seq Scan > Index Scan
+auto,q9,duckdb,8,typed.building idx.building,building_b_boundary_idx,Limit > Gather Merge > VecSort > Nested Loop > Seq Scan > Index Scan
+auto,q10,heap,8,rowstore.zone idx.trip,trip_t_pickuploc_idx,Limit > Sort > Aggregate > Gather Merge > Sort > Aggregate > Nested Loop > Seq Scan > IndexRuntimeKeyReuse > Index Scan
+auto,q10,duckdb,8,typed.zone idx.trip,trip_t_pickuploc_idx,Limit > Sort > Aggregate > Gather Merge > Sort > Aggregate > Nested Loop > Seq Scan > IndexRuntimeKeyReuse > Index Scan
+auto,q11,heap,8,rowstore.zone idx.trip rowstore.zone idx.trip,trip_t_pickuploc_idx trip_t_dropoffloc_idx,VecAgg > Gather > VecAgg > Hash Join > Nested Loop > Seq Scan > IndexRuntimeKeyReuse > Index Scan > Hash > Nested Loop > Seq Scan > IndexRuntimeKeyReuse > Index Scan
+auto,q11,duckdb,8,typed.zone idx.trip typed.zone idx.trip,trip_t_pickuploc_idx trip_t_dropoffloc_idx,VecAgg > Gather > VecAgg > Hash Join > Nested Loop > Seq Scan > IndexRuntimeKeyReuse > Index Scan > Hash > Nested Loop > Seq Scan > IndexRuntimeKeyReuse > Index Scan
+auto,q12,heap,8,rowstore.trip idx.building idx.trip idx.building,building_b_boundary_idx trip_t_pickuploc_idx building_b_boundary_idx,Limit > Gather > VecAgg > VecRepartition > VecAgg > Seq Scan > Nested Loop > CTE Scan > Aggregate > Limit > Index Scan > Nested Loop > VecAgg > Subquery Scan > WindowAgg > Sort > CTE Scan > CTE Scan > Nested Loop > CTE Scan > Bitmap Heap Scan > Bitmap Index Scan > Sort > Nested Loop > CTE Scan > Aggregate > Limit > Index Scan
+auto,q12,duckdb,8,typed.trip idx.building idx.trip idx.building,building_b_boundary_idx trip_t_pickuploc_idx building_b_boundary_idx,Limit > Gather > VecAgg > VecRepartition > VecAgg > Seq Scan > Nested Loop > CTE Scan > Aggregate > Limit > Index Scan > Nested Loop > VecAgg > Subquery Scan > WindowAgg > Sort > CTE Scan > CTE Scan > Nested Loop > CTE Scan > Bitmap Heap Scan > Bitmap Index Scan > Sort > Nested Loop > CTE Scan > Aggregate > Limit > Index Scan
+off,q1,heap,8,rowstore.trip,,Limit > Gather Merge > Sort > Seq Scan
+off,q1,duckdb,8,typed.trip,,Limit > Gather Merge > Sort > Seq Scan
+off,q2,heap,8,idx.zone rowstore.trip,zone_z_name_idx,Aggregate > Limit > Index Scan > Gather > Aggregate > Seq Scan
+off,q2,duckdb,8,idx.zone typed.trip,zone_z_name_idx,Aggregate > Limit > Index Scan > Gather > Aggregate > Seq Scan
+off,q3,heap,8,rowstore.trip,,Aggregate > Gather Merge > Sort > Seq Scan
+off,q3,duckdb,8,typed.trip,,Aggregate > Gather Merge > Sort > Seq Scan
+off,q4,heap,8,rowstore.trip idx.zone,zone_z_boundary_idx,Sort > Aggregate > Nested Loop > Limit > Gather Merge > Sort > Seq Scan > Index Scan
+off,q4,duckdb,8,typed.trip idx.zone,zone_z_boundary_idx,Sort > Aggregate > Nested Loop > Limit > Gather Merge > Sort > Seq Scan > Index Scan
+off,q5,heap,8,rowstore.trip idx.customer,customer_pkey,Limit > Sort > Aggregate > Merge Join > Gather Merge > Sort > Seq Scan > Index Scan
+off,q5,duckdb,8,typed.trip idx.customer,customer_pkey,Limit > Sort > Aggregate > Merge Join > Gather Merge > Sort > Seq Scan > Index Scan
+off,q6,heap,8,rowstore.zone idx.trip,trip_t_pickuploc_idx,Sort > Aggregate > Nested Loop > Gather Merge > Sort > Seq Scan > Bitmap Heap Scan > Bitmap Index Scan
+off,q6,duckdb,8,typed.zone idx.trip,trip_t_pickuploc_idx,Sort > Aggregate > Nested Loop > Gather Merge > Sort > Seq Scan > Bitmap Heap Scan > Bitmap Index Scan
+off,q7,heap,8,rowstore.trip,,Limit > Gather Merge > Result > Sort > Seq Scan
+off,q7,duckdb,8,typed.trip,,Limit > Gather Merge > Result > Sort > Seq Scan
+off,q8,heap,8,rowstore.building idx.trip,trip_t_pickuploc_idx,Limit > Sort > Aggregate > Gather Merge > Sort > Aggregate > Nested Loop > Seq Scan > Index Scan
+off,q8,duckdb,8,typed.building idx.trip,trip_t_pickuploc_idx,Limit > Sort > Aggregate > Gather Merge > Sort > Aggregate > Nested Loop > Seq Scan > Index Scan
+off,q9,heap,8,rowstore.building idx.building,building_b_boundary_idx,Limit > Gather Merge > Result > Sort > Nested Loop > Seq Scan > Index Scan
+off,q9,duckdb,8,typed.building idx.building,building_b_boundary_idx,Limit > Gather Merge > Result > Sort > Nested Loop > Seq Scan > Index Scan
+off,q10,heap,8,rowstore.zone idx.trip,trip_t_pickuploc_idx,Limit > Sort > Aggregate > Gather Merge > Sort > Aggregate > Nested Loop > Seq Scan > Index Scan
+off,q10,duckdb,8,typed.zone idx.trip,trip_t_pickuploc_idx,Limit > Sort > Aggregate > Gather Merge > Sort > Aggregate > Nested Loop > Seq Scan > Index Scan
+off,q11,heap,8,rowstore.zone idx.trip rowstore.zone idx.trip,trip_t_pickuploc_idx trip_t_dropoffloc_idx,Aggregate > Gather > Aggregate > Hash Join > Nested Loop > Seq Scan > Index Scan > Hash > Nested Loop > Seq Scan > Index Scan
+off,q11,duckdb,8,typed.zone idx.trip typed.zone idx.trip,trip_t_pickuploc_idx trip_t_dropoffloc_idx,Aggregate > Gather > Aggregate > Hash Join > Nested Loop > Seq Scan > Index Scan > Hash > Nested Loop > Seq Scan > Index Scan
+off,q12,heap,8,rowstore.trip idx.building idx.trip idx.building,building_b_boundary_idx trip_t_pickuploc_idx building_b_boundary_idx,Limit > Aggregate > Gather > Seq Scan > Nested Loop > CTE Scan > Aggregate > Limit > Index Scan > Nested Loop > Aggregate > Subquery Scan > WindowAgg > Sort > CTE Scan > CTE Scan > Nested Loop > CTE Scan > Bitmap Heap Scan > Bitmap Index Scan > Sort > Nested Loop > CTE Scan > Aggregate > Limit > Index Scan
+off,q12,duckdb,8,typed.trip idx.building idx.trip idx.building,building_b_boundary_idx trip_t_pickuploc_idx building_b_boundary_idx,Limit > Aggregate > Gather > Seq Scan > Nested Loop > CTE Scan > Aggregate > Limit > Index Scan > Nested Loop > Aggregate > Subquery Scan > WindowAgg > Sort > CTE Scan > CTE Scan > Nested Loop > CTE Scan > Bitmap Heap Scan > Bitmap Index Scan > Sort > Nested Loop > CTE Scan > Aggregate > Limit > Index Scan

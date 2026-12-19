@@ -5,6 +5,7 @@
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/types/geometry.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/row_group_collection.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
@@ -45,9 +46,50 @@ LogicalType logical(VDType type) {
 	case VD_TIMESTAMP: return LogicalType::TIMESTAMP;
 	case VD_TIMESTAMPTZ: return LogicalType::TIMESTAMP_TZ;
 	case VD_TEXT: return LogicalType::VARCHAR;
+	case VD_GEOMETRY: return LogicalType::GEOMETRY();
+	case VD_GEOGRAPHY:
 	case VD_BLOB: return LogicalType::BLOB;
 	}
 	throw std::runtime_error("unknown column type");
+}
+
+// DuckDB normalizes EWKB to little-endian ISO WKB, without a per-value SRID.
+// Keep the SRID separately. Shapes outside DuckDB's model (e.g. curves) have
+// an EWKB value instead of a geometry. A NULL SRID denotes a SQL NULL.
+constexpr uint32_t ewkb_srid = 0x20000000;
+
+void append_geometry(Vector &geom, Vector &srid, Vector &fallback, const VDColumn &input, int n) {
+	auto &heap = StringVector::GetStringHeap(geom);
+	auto shapes = FlatVector::GetDataMutable<string_t>(geom);
+	auto srids = FlatVector::GetDataMutable<int32_t>(srid);
+	auto other = FlatVector::GetDataMutable<string_t>(fallback);
+	auto &valid = FlatVector::ValidityMutable(geom);
+	auto &srid_valid = FlatVector::ValidityMutable(srid);
+	auto &other_valid = FlatVector::ValidityMutable(fallback);
+	auto offsets = static_cast<const int32_t *>(input.data);
+	for (int j = 0; j < n; j++) {
+		if (!valid.RowIsValid(j)) {
+			srid_valid.SetInvalid(j);
+			other_valid.SetInvalid(j);
+			continue;
+		}
+		const char *p = input.bytes + offsets[j];
+		auto len = offsets[j + 1] - offsets[j];
+		if (len < 5 || p[0] != 1) {
+			throw std::runtime_error("expected little-endian PostGIS EWKB");
+		}
+		auto has_srid = (Load<uint32_t>(const_data_ptr_cast(p + 1)) & ewkb_srid) != 0;
+		if (has_srid && len < 9) {
+			throw std::runtime_error("truncated PostGIS EWKB");
+		}
+		srids[j] = has_srid ? Load<int32_t>(const_data_ptr_cast(p + 5)) : 0;
+		if (Geometry::FromBinary(string_t(p, len), shapes[j], heap, false)) {
+			other_valid.SetInvalid(j);
+		} else {
+			valid.SetInvalid(j);
+			other[j] = StringVector::AddStringOrBlob(fallback, p, len);
+		}
+	}
 }
 
 std::unique_ptr<DuckDB> database(const char *path, bool writing) {
@@ -72,6 +114,7 @@ struct File {
 	Connection con;
 	DataTable *table;
 	vector<LogicalType> types;
+	vector<idx_t> srid_column;
 
 	explicit File(const char *name) : path(name), db(database(name, false)), con(*db) {
 		con.BeginTransaction();
@@ -79,6 +122,20 @@ struct File {
 		    *con.context, QualifiedName(INVALID_CATALOG, DEFAULT_SCHEMA, "data"));
 		table = &entry.GetStorage();
 		types = table->GetTypes();
+		for (idx_t i = 0; i < types.size(); i++) {
+			if (types[i].id() == LogicalTypeId::GEOMETRY) {
+				if (srid_column.empty()) {
+					srid_column.resize(types.size());
+				}
+				Identifier name("c" + std::to_string(i + 1) + "_srid");
+				auto col = entry.GetColumnIndex(name).index;
+				if (col + 1 >= types.size() || types[col] != LogicalType::INTEGER ||
+				    types[col + 1] != LogicalType::BLOB) {
+					throw std::runtime_error("missing DuckDB geometry metadata");
+				}
+				srid_column[i] = col;
+			}
+		}
 	}
 };
 std::shared_ptr<File> last_file;
@@ -139,6 +196,16 @@ struct VDWriter {
 			cols.push_back(logical(types[i]));
 			sql += (i ? ", c" : "c") + std::to_string(i + 1) + " " + cols.back().ToString();
 		}
+		// Append metadata after the original columns so physical attribute
+		// numbers stay stable across renames, dropped columns and appends.
+		for (int i = 0; i < n; i++) {
+			if (types[i] == VD_GEOMETRY) {
+				auto name = "c" + std::to_string(i + 1);
+				sql += ", " + name + "_srid INTEGER, " + name + "_ewkb BLOB";
+				cols.push_back(LogicalType::INTEGER);
+				cols.push_back(LogicalType::BLOB);
+			}
+		}
 		execute(sql + ")");
 		con.BeginTransaction();
 		appender = std::make_unique<Appender>(con, "data");
@@ -154,6 +221,7 @@ const char *vd_append(VDWriter *w, int nrows, const VDColumn *columns) {
 	return checked([&] {
 		w->chunk.Reset();
 		w->chunk.SetChildCardinality(nrows);
+		idx_t extra = w->kinds.size();
 		for (idx_t i = 0; i < w->kinds.size(); i++) {
 			auto &v = w->chunk.data[i];
 			auto &input = columns[i];
@@ -163,7 +231,10 @@ const char *vd_append(VDWriter *w, int nrows, const VDColumn *columns) {
 				mask.EnsureWritable();
 				memcpy(mask.GetData(), input.valid, ((nrows + 63) / 64) * sizeof(uint64_t));
 			}
-			if (w->kinds[i] == VD_TEXT || w->kinds[i] == VD_BLOB) {
+			if (w->kinds[i] == VD_GEOMETRY) {
+				append_geometry(v, w->chunk.data[extra], w->chunk.data[extra + 1], input, nrows);
+				extra += 2;
+			} else if (w->kinds[i] == VD_TEXT || w->kinds[i] == VD_BLOB || w->kinds[i] == VD_GEOGRAPHY) {
 				auto offsets = static_cast<const int32_t *>(input.data);
 				auto strings = FlatVector::GetDataMutable<string_t>(v);
 				for (int j = 0; j < nrows; j++) {
@@ -225,19 +296,78 @@ struct VDReader {
 			cols.push_back(file->types[col]);
 			ids.emplace_back(col);
 		}
+		for (int i = 0; i < n; i++) {
+			if (types[i] == VD_GEOMETRY) {
+				auto col = file->srid_column[attnums[i] - 1];
+				for (idx_t j = col; j <= col + 1; j++) {
+					ids.emplace_back(j);
+					cols.push_back(file->types[j]);
+				}
+			}
+		}
 		chunk.Initialize(Allocator::DefaultAllocator(), cols);
+	}
+
+	void expose_geometry(idx_t i, idx_t extra, VDColumn &col) {
+		auto &geom = chunk.data[i];
+		auto &srid = chunk.data[extra];
+		auto &fallback = chunk.data[extra + 1];
+		auto shapes = FlatVector::GetData<string_t>(geom);
+		auto srids = FlatVector::GetData<int32_t>(srid);
+		auto other = FlatVector::GetData<string_t>(fallback);
+		auto &valid = FlatVector::Validity(srid);
+		auto &buf = scratch[i];
+		buf.bytes.clear();
+		buf.offsets.resize(chunk.size() + 1);
+		for (idx_t j = 0; j < chunk.size(); j++) {
+			buf.offsets[j] = buf.bytes.size();
+			if (!valid.RowIsValid(j)) {
+				continue;
+			}
+			bool native = FlatVector::Validity(geom).RowIsValid(j);
+			if (native == FlatVector::Validity(fallback).RowIsValid(j)) {
+				throw std::runtime_error("inconsistent DuckDB geometry storage");
+			}
+			auto &value = native ? shapes[j] : other[j];
+			auto len = value.GetSize();
+			auto data = value.GetData();
+			bool add_srid = native && srids[j] != 0;
+			if (len < 5 || data[0] != 1 || buf.bytes.size() + len + (add_srid ? 4 : 0) > INT32_MAX) {
+				throw std::runtime_error("invalid or oversized DuckDB geometry vector");
+			}
+			if (add_srid) {
+				// As in GeoParquet, keep the ISO Z/M codes and add the root
+				// EWKB flag and SRID. PostGIS accepts both representations.
+				char header[9] = {1};
+				auto type = Load<uint32_t>(const_data_ptr_cast(data + 1)) | ewkb_srid;
+				Store<uint32_t>(type, data_ptr_cast(header + 1));
+				Store<int32_t>(srids[j], data_ptr_cast(header + 5));
+				buf.bytes.insert(buf.bytes.end(), header, header + sizeof(header));
+				data += 5;
+				len -= 5;
+			}
+			buf.bytes.insert(buf.bytes.end(), data, data + len);
+		}
+		buf.offsets.back() = buf.bytes.size();
+		col.valid = valid.GetData();
+		col.data = buf.offsets.data();
+		col.bytes = buf.bytes.data();
 	}
 
 	void expose(VDColumn *out) {
 		chunk.Flatten();
-		for (idx_t i = 0; i < ids.size(); i++) {
+		idx_t extra = kinds.size();
+		for (idx_t i = 0; i < kinds.size(); i++) {
 			auto &v = chunk.data[i];
 			auto data = FlatVector::GetData(v);
 			auto &mask = FlatVector::Validity(v);
 			auto &col = out[i];
 			col.valid = mask.GetData();
 			col.data = data;
-			if (kinds[i] == VD_TEXT || kinds[i] == VD_BLOB) {
+			if (kinds[i] == VD_GEOMETRY) {
+				expose_geometry(i, extra, col);
+				extra += 2;
+			} else if (kinds[i] == VD_TEXT || kinds[i] == VD_BLOB || kinds[i] == VD_GEOGRAPHY) {
 				auto &buf = scratch[i];
 				auto input = FlatVector::GetData<string_t>(v);
 				buf.offsets.resize(chunk.size() + 1);

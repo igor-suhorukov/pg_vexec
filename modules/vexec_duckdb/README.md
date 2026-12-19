@@ -95,7 +95,8 @@ functions can report zero for these tables. Administrators can inspect
 
 Supported column types are boolean, smallint, integer, bigint, real,
 double precision, date, timestamp, timestamptz, text, varchar, char(n)
-and bytea. Text uses VARCHAR in UTF-8 databases and BLOB in other encodings.
+and bytea, plus PostGIS geometry and geography when PostGIS is installed.
+Text uses VARCHAR in UTF-8 databases and BLOB in other encodings.
 Finite timestamps must fit DuckDB's microsecond range. Both infinities
 round-trip.
 
@@ -105,6 +106,45 @@ CLUSTER, tablespace moves or preparing file-changing transactions.
 Ordinary VACUUM refreshes statistics. To consolidate many files, load a
 fresh table with a single statement.
 
+## PostGIS columns
+
+Install PostGIS before declaring spatial columns. The module resolves the
+extension's types through PostgreSQL's catalogs and uses their binary send
+and receive functions. PostGIS can be outside `public`. DuckDB's spatial
+extension is optional. Preload and install `vexec_postgis` to use its
+vectorized kernels.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS postgis;
+CREATE TABLE stops (
+    id bigint,
+    point geometry(Point,4326),
+    location geography(Point,4326)
+) USING vexec_duckdb;
+INSERT INTO stops VALUES
+    (1, 'SRID=4326;POINT(-111.76 34.87)', 'SRID=4326;POINT(-111.76 34.87)');
+SELECT id, ST_X(point), ST_Y(point), ST_SRID(location) FROM stops;
+```
+
+PostGIS geometry maps to DuckDB's native `GEOMETRY`. Each geometry `cN`
+has two companion columns at the end of the table. DuckDB normalizes EWKB
+to WKB, so `cN_srid` stores each row's SRID, including 0 for unknown.
+For shapes outside DuckDB's geometry model, such as circular strings,
+`cN` is NULL and `cN_ewkb` holds the original PostGIS EWKB. A SQL NULL
+has all three fields NULL. PostgreSQL reconstructs the geometry and
+applies the column's type modifier on read.
+
+DuckDB 2.0.1 has no separate geography type. A geography column uses a
+DuckDB `BLOB` containing PostGIS EWKB. PostgreSQL restores the geography
+type for geodetic operations. Existing bytea columns are unchanged.
+To migrate EWKB from bytea, load a new table with `ST_GeomFromEWKB` or
+`ST_GeogFromWKB` in the loading query. Use heap for indexed inputs when
+a spatial join requires GiST.
+
+The [SpatialBench SF1 comparison](../../doc/benchmarks/2026-12-19-spatialbench-duckdb/README.md)
+measures all 12 queries on typed DuckDB and heap tables, with the same
+indexed heap inputs. It includes an earlier run using bytea and EWKB views.
+
 ## Tests
 
 Run `make -C modules/vexec_duckdb installcheck` with the build variables above
@@ -113,6 +153,9 @@ and `PGUSER` settings. Set `vexec.pool_workers = 0` for repeated installchecks
 so persistent workers do not hold open the test database. The regression
 and two-session isolation tests cover batch and slot paths, filtered scans,
 parallel reads, TIDs, constraints, savepoints, concurrent writers and DDL.
+When PostgreSQL provides `postgis.control`, installcheck also tests
+mixed SRIDs, Z/M coordinates, empty geometries, curves, geography and
+comparison with a heap table.
 The repository's container harness also accepts `VEXEC_WITH_DUCKDB=1`
 with the two DuckDB paths exported inside the build container.
 

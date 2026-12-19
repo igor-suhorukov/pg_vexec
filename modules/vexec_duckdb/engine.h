@@ -14,11 +14,13 @@ extern "C" {
 typedef enum VDType
 {
 	VD_BOOL, VD_INT2, VD_INT4, VD_INT8, VD_FLOAT4, VD_FLOAT8,
-	VD_DATE, VD_TIMESTAMP, VD_TIMESTAMPTZ, VD_TEXT, VD_BLOB
+	VD_DATE, VD_TIMESTAMP, VD_TIMESTAMPTZ, VD_TEXT, VD_BLOB,
+	VD_GEOMETRY, VD_GEOGRAPHY
 } VDType;
 
 /* Fixed-width values or signed 32-bit offsets into bytes. Epochs are
- * PostgreSQL's on the C side. The validity bitmap may be absent. */
+ * PostgreSQL's on the C side. Both PostGIS types cross this boundary as
+ * EWKB. The validity bitmap may be absent. */
 typedef struct VDColumn
 {
 	const void *data;
