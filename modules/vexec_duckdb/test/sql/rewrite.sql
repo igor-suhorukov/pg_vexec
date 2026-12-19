@@ -18,5 +18,51 @@ SELECT * FROM identity_rewrite ORDER BY a;
 SELECT attname, atttypid::regtype, attidentity FROM pg_attribute
 WHERE attrelid = 'identity_rewrite'::regclass AND attnum > 0 ORDER BY attnum;
 DROP TABLE identity_rewrite;
+-- The alter_table crash used a DDL command inside a PL/pgSQL function.
+-- Exercise both physical rewrites and metadata-only fast defaults, and
+-- inspect the rows as well as the change in the file locator.
+CREATE FUNCTION did_rewrite(tab regclass, ddl text) RETURNS boolean
+LANGUAGE plpgsql AS $$
+DECLARE oldfile oid;
+BEGIN
+    SELECT relfilenode INTO oldfile FROM pg_class WHERE oid = tab;
+    EXECUTE ddl;
+    RETURN oldfile <> (SELECT relfilenode FROM pg_class WHERE oid = tab);
+END$$;
+CREATE TABLE rewrite_test (id int PRIMARY KEY, col text) USING vexec_duckdb;
+INSERT INTO rewrite_test VALUES (1,'something'), (2,NULL);
+SELECT did_rewrite('rewrite_test', $$ALTER TABLE rewrite_test
+    ADD COLUMN empty1 text, ADD COLUMN serial1 serial$$);
+SELECT did_rewrite('rewrite_test', $$ALTER TABLE rewrite_test
+    ADD COLUMN serial2 serial, ADD COLUMN empty2 text$$);
+SELECT did_rewrite('rewrite_test', $$ALTER TABLE rewrite_test
+    ADD COLUMN empty3 text, ADD COLUMN fast3 int DEFAULT 42$$);
+SELECT did_rewrite('rewrite_test', $$ALTER TABLE rewrite_test
+    ADD COLUMN fast4 int DEFAULT 42, ADD COLUMN empty4 text$$);
+SELECT did_rewrite('rewrite_test', $$ALTER TABLE rewrite_test
+    ADD COLUMN empty5 text, ADD COLUMN fast5 int DEFAULT 42, ADD COLUMN serial5 serial$$);
+SELECT did_rewrite('rewrite_test', $$ALTER TABLE rewrite_test
+    ADD COLUMN serial6 serial, ADD COLUMN empty6 text, ADD COLUMN fast6 int DEFAULT 42$$);
+SELECT * FROM rewrite_test ORDER BY id;
+-- Rolling back a physical rewrite must restore the old rows, index and
+-- manifest. In particular no file for the aborted new locator may survive.
+BEGIN;
+SAVEPOINT before_rewrite;
+SELECT did_rewrite('rewrite_test', $$ALTER TABLE rewrite_test
+    ADD COLUMN aborted serial, ALTER COLUMN id TYPE bigint$$);
+SELECT id, aborted FROM rewrite_test ORDER BY id;
+ROLLBACK TO SAVEPOINT before_rewrite;
+SET enable_seqscan = off;
+SELECT id, col, serial1, fast3, fast5 FROM rewrite_test WHERE id = 2;
+RESET enable_seqscan;
+COMMIT;
+SELECT count(*) AS obsolete_files FROM vexec_duckdb.files
+WHERE filenumber <> pg_relation_filenode('rewrite_test');
+SELECT count(*) AS obsolete_physical_files
+FROM pg_ls_dir('base/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f
+WHERE left(f, 3) = 'vd_' AND split_part(f, '_', 2) <> pg_relation_filenode('rewrite_test')::text;
+DROP TABLE rewrite_test;
+SELECT count(*) AS remaining_files FROM vexec_duckdb.files;
+DROP FUNCTION did_rewrite(regclass, text);
 DROP EXTENSION vexec_duckdb;
 DROP EXTENSION vexec;

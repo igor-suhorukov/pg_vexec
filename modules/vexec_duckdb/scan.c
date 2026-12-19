@@ -260,8 +260,11 @@ projection(VDScan *s, TupleDesc desc, int n, const AttrNumber *attrs)
 	for (int i = 0; i < n; i++)
 	{
 		AttrNumber	att = attrs ? attrs[i] : i + 1;
-		Form_pg_attribute a = TupleDescAttr(desc, att - 1);
+		Form_pg_attribute a;
 
+		if (att <= 0 || att > desc->natts)
+			elog(ERROR, "vexec_duckdb projection attribute %d is outside the tuple descriptor", att);
+		a = TupleDescAttr(desc, att - 1);
 		if (a->attisdropped)
 			continue;
 		s->attrs[s->ncols] = att;
@@ -500,9 +503,15 @@ store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 	{
 		VDColumn   *c = &s->cols[i];
 		int			j = s->attrs[i] - 1;
-		Form_pg_attribute a = TupleDescAttr(desc, j);
-		int			width = a->attlen;
+		Form_pg_attribute a;
+		int			width;
 
+		/* Even if a caller reuses a scan with a narrower slot, never write
+		 * beyond the slot's attribute arrays. */
+		if (unlikely(j >= desc->natts))
+			elog(ERROR, "vexec_duckdb scan attribute %d is outside the tuple slot", j + 1);
+		a = TupleDescAttr(desc, j);
+		width = a->attlen;
 		if (c->missing)
 		{
 			slot->tts_values[j] = getmissingattr(desc, j + 1, &slot->tts_isnull[j]);
