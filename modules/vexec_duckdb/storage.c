@@ -86,7 +86,7 @@ static bool temp_exit_registered;
 /* As in vexec_parquet, neither a fixed schema nor a type name on
  * search_path identifies a PostGIS type. PostGIS itself is optional. */
 static VDType
-postgis_type(Oid oid)
+other_type(Oid oid, Form_pg_attribute attr)
 {
 	Oid			ext = get_extension_oid("postgis", true);
 
@@ -105,6 +105,21 @@ postgis_type(Oid oid)
 				return geometry ? VD_GEOMETRY : VD_GEOGRAPHY;
 		}
 	}
+	/* PostgreSQL validates the types of table columns. Its ordinary base,
+	 * enum and composite datums are self-contained once detoasted, just as
+	 * they are when stored in a heap tuple. Keep fixed-width by-value
+	 * aliases compatible with the corresponding integer layouts. */
+	if (attr->attbyval)
+	{
+		switch (attr->attlen)
+		{
+			case 2: return VD_INT2;
+			case 4: return VD_INT4;
+			case 8: return VD_INT8;
+		}
+	}
+	if (attr->attlen > 0 || attr->attlen == -1)
+		return VD_BLOB;
 	ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					errmsg("vexec_duckdb does not support type %s", format_type_be(oid))));
 	pg_unreachable();
@@ -113,9 +128,14 @@ postgis_type(Oid oid)
 VDType
 vd_type(Form_pg_attribute attr)
 {
+	Oid type;
+
 	if (attr->attisdropped)
 		return VD_BLOB;
-	switch (attr->atttypid)
+	/* Domain constraints are checked by PostgreSQL at assignment time.
+	 * A domain and its base type must have the same physical layout. */
+	type = getBaseType(attr->atttypid);
+	switch (type)
 	{
 		case BOOLOID: return VD_BOOL;
 		case INT2OID: return VD_INT2;
@@ -187,11 +207,11 @@ vd_type(Form_pg_attribute attr)
 		default:
 			/* Arrays and ranges already have a self-contained PostgreSQL
 			 * representation, including dimensions, bounds and nulls. */
-			if (OidIsValid(get_element_type(attr->atttypid)) ||
-				get_typtype(attr->atttypid) == TYPTYPE_RANGE ||
-				get_typtype(attr->atttypid) == TYPTYPE_MULTIRANGE)
+			if (OidIsValid(get_element_type(type)) ||
+				get_typtype(type) == TYPTYPE_RANGE ||
+				get_typtype(type) == TYPTYPE_MULTIRANGE)
 				return VD_BLOB;
-			return postgis_type(attr->atttypid);
+			return other_type(type, attr);
 	}
 	pg_unreachable();
 }
@@ -557,7 +577,7 @@ writer_for(Relation rel, CommandId cid)
 			Oid			send;
 			bool		varlena;
 
-			getTypeBinaryOutputInfo(a->atttypid, &send, &varlena);
+			getTypeBinaryOutputInfo(getBaseType(a->atttypid), &send, &varlena);
 			fmgr_info(send, &w->send[i]);
 		}
 		w->widths[i] = width;
@@ -939,17 +959,19 @@ static bool
 sink_supports(Relation rel, AttrNumber att, VexecSinkLayout *layout)
 {
 	Form_pg_attribute a = TupleDescAttr(RelationGetDescr(rel), att - 1);
+	VDType type;
 
 	if (a->attisdropped)
 		return false;
 	memset(layout, 0, sizeof(*layout));
-	if (vd_binary(vd_type(a)))
+	type = vd_type(a);
+	if (vd_binary(type))
 		layout->layout = VEXEC_DATUM;
 	else if (a->attlen < 0)
 		layout->layout = VEXEC_OFFSETS;
 	else
 	{
-		layout->layout = a->atttypid == BOOLOID ? VEXEC_BYTE_BOOL : VEXEC_FIXED;
+		layout->layout = type == VD_BOOL ? VEXEC_BYTE_BOOL : VEXEC_FIXED;
 		layout->width = layout->stride = a->attlen;
 	}
 	return true;

@@ -7,11 +7,31 @@ CREATE EXTENSION vexec;
 CREATE EXTENSION vexec_duckdb;
 CREATE DOMAIN public.geometry AS bytea;
 CREATE TABLE impostor(g public.geometry) USING vexec_duckdb;
-ERROR:  vexec_duckdb does not support type geometry
+INSERT INTO impostor VALUES (decode('00ff', 'hex'));
+SELECT encode(g, 'hex') FROM impostor;
+encode
+00ff
+(1 row)
+DROP TABLE impostor;
 DROP DOMAIN public.geometry;
 SET search_path = public, gis;
 SET vexec.mode = off;
 SET max_parallel_workers_per_gather = 0;
+CREATE DOMAIN point_domain AS geometry(Point,4326);
+CREATE TABLE domain_geo (g point_domain) USING vexec_duckdb;
+INSERT INTO domain_geo VALUES ('SRID=4326;POINT(1 2)');
+SELECT ST_AsEWKT(g) FROM domain_geo;
+st_asewkt
+SRID=4326;POINT(1 2)
+(1 row)
+SET vexec.mode = force;
+SELECT ST_AsEWKT(g) FROM domain_geo;
+st_asewkt
+SRID=4326;POINT(1 2)
+(1 row)
+SET vexec.mode = off;
+DROP TABLE domain_geo;
+DROP DOMAIN point_domain;
 CREATE TABLE shapes (id int, a geometry, b geography, c geometry(Point,4326), note text)
     USING vexec_duckdb;
 INSERT INTO shapes VALUES

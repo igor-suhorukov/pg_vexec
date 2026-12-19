@@ -65,6 +65,7 @@ typedef struct VDScan
 	FmgrInfo   *receive;
 	FmgrInfo   *input;
 	Oid		   *ioparams;
+	int32	   *typmods;
 	VDPoint    *points;
 	VDColumn   *cols;
 	VDFile	   *file;
@@ -269,22 +270,28 @@ projection(VDScan *s, int n, const AttrNumber *attrs)
 		if (vd_binary(s->types[s->ncols]))
 		{
 			Oid			receive;
+			int32		typmod = a->atttypmod;
+			Oid			type = getBaseTypeAndTypmod(a->atttypid, &typmod);
 
 			if (!s->receive)
 			{
 				s->receive = palloc0_array(FmgrInfo, n);
 				s->input = palloc0_array(FmgrInfo, n);
 				s->ioparams = palloc_array(Oid, n);
+				s->typmods = palloc_array(int32, n);
 				s->points = palloc0_array(VDPoint, n);
 			}
-			getTypeBinaryInputInfo(a->atttypid, &receive, &s->ioparams[s->ncols]);
+			/* Read the stored base value, without reapplying domain checks.
+			 * A NOT VALID domain constraint can exclude existing rows. */
+			s->typmods[s->ncols] = typmod;
+			getTypeBinaryInputInfo(type, &receive, &s->ioparams[s->ncols]);
 			fmgr_info(receive, &s->receive[s->ncols]);
 			if (s->types[s->ncols] == VD_GEOMETRY)
 			{
 				Oid input;
 				Oid ioparam;
 
-				getTypeInputInfo(a->atttypid, &input, &ioparam);
+				getTypeInputInfo(type, &input, &ioparam);
 				fmgr_info(input, &s->input[s->ncols]);
 			}
 		}
@@ -335,11 +342,12 @@ load_vector(VDScan *s, int64 pos, bool point)
 /* As for COPY BINARY, pass a writable, zero-terminated field and the
  * declared typmod. Never expose WKB as a PostGIS in-memory datum. */
 static Datum
-binary_datum(VDScan *s, int i, int row, int32 typmod)
+binary_datum(VDScan *s, int i, int row)
 {
 	const VDColumn *c = &s->cols[i];
 	const char *wire;
 	int32		len;
+	int32		typmod = s->typmods[i];
 	int32		srid = 0;
 	VDPoint    *point = NULL;
 	StringInfoData buf;
@@ -501,7 +509,7 @@ store_slot(VDScan *s, int64 pos, TupleTableSlot *slot, bool point)
 			continue;
 		slot->tts_isnull[j] = false;
 		if (vd_binary(s->types[i]))
-			slot->tts_values[j] = binary_datum(s, i, row, a->atttypmod);
+			slot->tts_values[j] = binary_datum(s, i, row);
 		else if (s->types[i] == VD_BLOB && width > 0)
 			slot->tts_values[j] = fixed_blob_datum(c, row, a);
 		else if (width < 0)
@@ -905,6 +913,7 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 static bool
 text_payload(Oid type)
 {
+	type = getBaseType(type);
 	return type == TEXTOID || type == VARCHAROID || type == BPCHAROID ||
 		type == JSONOID || type == XMLOID;
 }
@@ -974,7 +983,7 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 					else
 						memcpy(values + j * stride, DatumGetPointer(value), a->attlen);
 				}
-			out->layout = a->atttypid == BOOLOID ? VEXEC_BYTE_BOOL : VEXEC_FIXED;
+			out->layout = s->types[i] == VD_BOOL ? VEXEC_BYTE_BOOL : VEXEC_FIXED;
 			out->width = a->attlen;
 			out->stride = stride;
 			out->values = values;
@@ -1001,7 +1010,7 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 
 		for (int j = 0; j < n; j++)
 			if (!out->validity || (out->validity[j / 64] & (UINT64CONST(1) << (j % 64))))
-				values[j] = binary_datum(s, i, start + j, a->atttypmod);
+				values[j] = binary_datum(s, i, start + j);
 		out->layout = VEXEC_DATUM;
 		out->values = values;
 	}
@@ -1036,7 +1045,7 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 	}
 	else
 	{
-		out->layout = a->atttypid == BOOLOID ? VEXEC_BYTE_BOOL : VEXEC_FIXED;
+		out->layout = s->types[i] == VD_BOOL ? VEXEC_BYTE_BOOL : VEXEC_FIXED;
 		out->width = out->stride = a->attlen;
 		out->values = (const char *) in->data + start * a->attlen;
 	}

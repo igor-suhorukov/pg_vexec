@@ -1,0 +1,124 @@
+-- SPDX-License-Identifier: Apache-2.0
+\pset format unaligned
+CREATE EXTENSION vexec;
+CREATE EXTENSION vexec_duckdb;
+SET vexec.mode = off;
+SET max_parallel_workers_per_gather = 0;
+CREATE DOMAIN short_label AS varchar(8) CHECK (VALUE <> '');
+CREATE DOMAIN nested_label AS short_label;
+CREATE DOMAIN decimal_value AS numeric(10,2) CHECK (VALUE > 0);
+CREATE DOMAIN flag AS boolean;
+CREATE DOMAIN int_array AS int[];
+CREATE DOMAIN json_domain AS jsonb;
+CREATE TYPE paint AS ENUM ('red', 'green', 'blue');
+CREATE TYPE measurement AS (n int, label text, shades paint[]);
+-- A user-defined base type with only textual input/output functions.
+CREATE TYPE custom_integer;
+CREATE FUNCTION custom_integer_in(cstring) RETURNS custom_integer
+    AS 'int4in' LANGUAGE internal IMMUTABLE STRICT;
+NOTICE:  return type custom_integer is only a shell
+CREATE FUNCTION custom_integer_out(custom_integer) RETURNS cstring
+    AS 'int4out' LANGUAGE internal IMMUTABLE STRICT;
+NOTICE:  argument type custom_integer is only a shell
+LINE 1: CREATE FUNCTION custom_integer_out(custom_integer) RETURNS c...
+                                           ^
+CREATE TYPE custom_integer (INPUT = custom_integer_in, OUTPUT = custom_integer_out,
+                            INTERNALLENGTH = 4, PASSEDBYVALUE, ALIGNMENT = int4);
+CREATE CAST (custom_integer AS int) WITHOUT FUNCTION;
+CREATE TABLE user_ref (
+    id int, label nested_label, amount decimal_value, enabled flag,
+    items int_array, data json_domain, shade paint, reading measurement,
+    readings measurement[], custom custom_integer
+) USING heap;
+INSERT INTO user_ref
+SELECT i, ('v' || i)::nested_label, 1.25, i%2 = 0,
+       ARRAY[1,NULL,i], jsonb_build_object('id',i), 'red'::paint,
+       ROW(i,repeat(md5(i::text),100),ARRAY['green'::paint,NULL])::measurement,
+       ARRAY[ROW(i,'short',ARRAY['blue'::paint])::measurement,NULL],
+       (i::text)::custom_integer
+FROM generate_series(1,2051) i;
+INSERT INTO user_ref(id) VALUES (2052);
+CREATE TABLE user_duck (LIKE user_ref) USING vexec_duckdb;
+INSERT INTO user_duck SELECT * FROM user_ref WHERE id = 1;
+SET vexec.mode = force;
+SET vexec.batch_format = arrow;
+EXPLAIN (COSTS OFF) INSERT INTO user_duck SELECT * FROM user_ref WHERE id > 1;
+QUERY PLAN
+Vec Insert on user_duck
+  Write: sink vexec_duckdb
+  ->  Vec Seq Scan on user_ref
+        Filter: (id > 1)
+(4 rows)
+INSERT INTO user_duck SELECT * FROM user_ref WHERE id > 1;
+SELECT count(*) FROM ((SELECT refrow::text FROM user_ref refrow EXCEPT ALL SELECT duckrow::text FROM user_duck duckrow)
+                     UNION ALL (SELECT duckrow::text FROM user_duck duckrow EXCEPT ALL SELECT refrow::text FROM user_ref refrow)) diff;
+count
+0
+(1 row)
+EXPLAIN (COSTS OFF) SELECT id, shade, custom, enabled FROM user_duck WHERE id IN (1,2051,2052) ORDER BY id;
+QUERY PLAN
+Vec Sort
+  Sort Key: id
+  ->  Vec Seq Scan on user_duck
+        Filter: (id = ANY ('{1,2051,2052}'::integer[]))
+(4 rows)
+SELECT id, shade, custom, enabled FROM user_duck WHERE id IN (1,2051,2052) ORDER BY id;
+id|shade|custom|enabled
+1|red|1|f
+2051|red|2051|f
+2052|||
+(3 rows)
+SET vexec.mode = off;
+SELECT count(*) FROM ((SELECT refrow::text FROM user_ref refrow EXCEPT ALL SELECT duckrow::text FROM user_duck duckrow)
+                     UNION ALL (SELECT duckrow::text FROM user_duck duckrow EXCEPT ALL SELECT refrow::text FROM user_ref refrow)) diff;
+count
+0
+(1 row)
+ALTER TYPE paint RENAME VALUE 'red' TO 'scarlet';
+SELECT id, shade, (reading).n, length((reading).label), (readings[1]).shades
+FROM user_duck WHERE id IN (1,2051,2052) ORDER BY id;
+id|shade|n|length|shades
+1|scarlet|1|3200|{blue}
+2051|scarlet|2051|3200|{blue}
+2052||||
+(3 rows)
+CREATE INDEX ON user_duck (shade);
+SET enable_seqscan = off;
+SELECT count(*) FROM user_duck WHERE shade = 'scarlet';
+count
+2051
+(1 row)
+RESET enable_seqscan;
+ALTER TABLE user_duck ALTER COLUMN custom TYPE int USING custom::int;
+ALTER TABLE user_duck ALTER COLUMN label TYPE varchar(8);
+ALTER TABLE user_duck ALTER COLUMN enabled TYPE boolean;
+SELECT id, custom, label, enabled FROM user_duck WHERE id IN (1,2051,2052) ORDER BY id;
+id|custom|label|enabled
+1|1|v1|f
+2051|2051|v2051|f
+2052|||
+(3 rows)
+-- Domain checks belong to assignment, including domains over binary-encoded
+-- types. A new NOT VALID constraint must not make existing rows unreadable.
+ALTER DOMAIN decimal_value ADD CONSTRAINT above_two CHECK (VALUE > 2) NOT VALID;
+INSERT INTO user_duck (id, amount) VALUES (2053,1.25);
+ERROR:  value for domain decimal_value violates check constraint "above_two"
+SELECT id, amount FROM user_duck WHERE id IN (1,2053) ORDER BY id;
+id|amount
+1|1.25
+(1 row)
+SET vexec.mode = force;
+SELECT id, amount FROM user_duck WHERE id = 1;
+id|amount
+1|1.25
+(1 row)
+DROP TABLE user_duck, user_ref;
+DROP TYPE custom_integer CASCADE;
+NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to function custom_integer_in(cstring)
+drop cascades to function custom_integer_out(custom_integer)
+drop cascades to cast from custom_integer to integer
+DROP TYPE measurement, paint;
+DROP DOMAIN nested_label, short_label, decimal_value, flag, int_array, json_domain;
+DROP EXTENSION vexec_duckdb;
+DROP EXTENSION vexec;

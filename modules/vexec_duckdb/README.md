@@ -121,6 +121,12 @@ polygon, tsvector, tsquery, vectors, transaction snapshots, arrays, ranges
 and multiranges use BLOB columns containing the detoasted datum payload.
 This preserves array dimensions and lower bounds, null elements, range
 flags and the other metadata needed by PostgreSQL operators.
+Domains share their base type's storage; PostgreSQL checks domain constraints
+when assigning a value. Enums, composites and user-defined base types are
+also supported. Fixed-width pass-by-value types use the corresponding
+integer representation where possible, and other types use BLOB columns
+with their PostgreSQL datum bytes. These internal representations, like
+heap tuples, depend on the PostgreSQL server's type definitions and ABI.
 Numeric and JSONB use DuckDB BLOB columns containing the
 PostgreSQL binary send representation, preserving arbitrary numeric
 precision, special values and JSONB semantics. Text uses VARCHAR in UTF-8
