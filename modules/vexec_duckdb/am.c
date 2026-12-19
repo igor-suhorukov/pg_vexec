@@ -313,7 +313,8 @@ index_fetch(IndexFetchTableData *data, ItemPointer tid, Snapshot snap, TupleTabl
 			bool *again, bool *dead)
 {
 	VDIndexFetch *fetch = (VDIndexFetch *) data;
-	ItemPointerData key = *again ? fetch->next : *tid;
+	bool continued = *again;
+	ItemPointerData key = continued ? fetch->next : *tid;
 	bool found;
 
 	if (dead)
@@ -321,6 +322,8 @@ index_fetch(IndexFetchTableData *data, ItemPointer tid, Snapshot snap, TupleTabl
 	found = vd_fetch_index(data->rel, &key, snap, slot, &fetch->next, again);
 	if (found)
 		*tid = slot->tts_tid;
+	else if (dead && !continued && !*again)
+		*dead = vd_aborted_index_tid(data->rel, &key);
 	return found;
 }
 

@@ -1,0 +1,29 @@
+Parsed test spec with 2 sessions
+
+starting permutation: start insert probe commit_insert probe finish
+step start: BEGIN ISOLATION LEVEL REPEATABLE READ; SET enable_seqscan=off; SELECT id FROM dead_tid WHERE id=0;
+id
+--
+ 0
+(1 row)
+
+step insert: BEGIN; INSERT INTO dead_tid VALUES (1);
+step probe: SELECT count(*) FROM dead_tid WHERE id=1;
+count
+-----
+    0
+(1 row)
+
+step commit_insert: COMMIT;
+step probe: SELECT count(*) FROM dead_tid WHERE id=1;
+count
+-----
+    0
+(1 row)
+
+step finish: COMMIT; SELECT count(*) FROM dead_tid WHERE id=1;
+count
+-----
+    1
+(1 row)
+

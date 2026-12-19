@@ -964,6 +964,39 @@ vd_unlock_writer(Relation rel)
 	LockRelease(&tag, ExclusiveLock, false);
 }
 
+/* A reserved TID with no manifest entry can never be reused. Test
+ * current visibility under the writer lock, without publishing a pending
+ * append or waiting for a concurrent or prepared writer. */
+bool
+vd_aborted_index_tid(Relation rel, ItemPointer tid)
+{
+	int64 row = vd_rowid(tid);
+	bool dead = false;
+	MemoryContext context;
+	MemoryContext old;
+
+	if (row < 0 || !vd_lock_writer(rel, false))
+		return false;
+	if (row >= (int64) vd_reserved_blocks(rel) * MaxHeapTuplesPerPage)
+		goto done;
+	for (Writer *w = writers; w; w = w->next)
+		if (w->relid == RelationGetRelid(rel))
+			goto done;
+	context = AllocSetContextCreate(CurrentMemoryContext, "DuckDB dead index TID",
+									ALLOCSET_SMALL_SIZES);
+	old = MemoryContextSwitchTo(context);
+	{
+		VDList list = read_manifest(rel, SnapshotSelf, false);
+
+		dead = !vd_list_contains(&list, tid);
+	}
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(context);
+done:
+	vd_unlock_writer(rel);
+	return dead;
+}
+
 /* Keep mutation and row-lock conflicts separate from allocation of new
  * TIDs. This is still a coarse, relation-wide lock, but compatible row
  * locks (including prepared transactions) can coexist. */

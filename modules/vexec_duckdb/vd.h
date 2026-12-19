@@ -133,6 +133,7 @@ extern void vd_truncate(Relation rel);
 extern void vd_check_write_context(void);
 extern bool vd_lock_writer(Relation rel, bool wait);
 extern void vd_unlock_writer(Relation rel);
+extern bool vd_aborted_index_tid(Relation rel, ItemPointer tid);
 extern bool vd_lock_rows(Relation rel, LockTupleMode mode, bool wait);
 extern TransactionId vd_row_lock_owner(Relation rel, ItemPointer tid);
 extern void vd_remember_row_lock(Relation rel, ItemPointer tid);
