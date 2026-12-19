@@ -33,5 +33,23 @@ ALTER TABLE tid_data SET (parallel_workers = 2);
 SELECT array_agg(id ORDER BY id) FROM tid_data WHERE ctid >= '(0,2)' AND ctid <= '(2,1)';
 RESET enable_seqscan;
 DROP TABLE tid_data;
+-- BRIN resummarization must read the correct logical range, including
+-- files after a reservation gap and ranges with deleted versions.
+CREATE TABLE brin_range (id int, v int) USING vexec_duckdb;
+INSERT INTO brin_range SELECT i, i FROM generate_series(1,1000) i;
+CREATE INDEX brin_range_idx ON brin_range USING brin(v) WITH (pages_per_range=1);
+BEGIN;
+INSERT INTO brin_range VALUES (1001, 1001);
+ROLLBACK;
+INSERT INTO brin_range SELECT i, i FROM generate_series(1002,1300) i;
+DELETE FROM brin_range WHERE id = 1200;
+UPDATE brin_range SET v = 2000 WHERE id = 1201;
+SELECT brin_summarize_new_values('brin_range_idx') > 0 AS summarized;
+SELECT brin_summarize_new_values('brin_range_idx') = 0 AS complete;
+SET enable_seqscan = off;
+SELECT array_agg(id ORDER BY id) FROM brin_range WHERE v BETWEEN 1198 AND 1203;
+SELECT id FROM brin_range WHERE v = 2000;
+RESET enable_seqscan;
+DROP TABLE brin_range;
 DROP EXTENSION vexec_duckdb;
 DROP EXTENSION vexec;

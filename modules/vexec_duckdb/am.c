@@ -347,15 +347,22 @@ build_index(Relation rel, Relation idx, IndexInfo *info, bool sync, bool visible
 		snapshot = info->ii_Concurrent ? RegisterSnapshot(GetTransactionSnapshot()) : SnapshotAny;
 		scan = table_beginscan(rel, snapshot, 0, NULL, 0);
 	}
+	if (first != 0 || count != InvalidBlockNumber)
+	{
+		int64 start = (int64) first * MaxHeapTuplesPerPage;
+		int64 end = count == InvalidBlockNumber ? PG_INT64_MAX :
+			((int64) first + count) * MaxHeapTuplesPerPage;
+
+		/* BRIN summarizes one logical block range at a time. Seek to
+		 * its first row instead of decoding every row in the relation. */
+		vd_set_scan_range(scan, start, end);
+	}
 	econtext->ecxt_scantuple = slot;
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{
-		BlockNumber block = ItemPointerGetBlockNumber(&slot->tts_tid);
 		bool alive = !vd_scan_row_dead(scan, &slot->tts_tid);
 
 		CHECK_FOR_INTERRUPTS();
-		if (block < first || (count != InvalidBlockNumber && block - first >= count))
-			continue;
 		ResetExprContext(econtext);
 		if (predicate && !ExecQual(predicate, econtext))
 			continue;

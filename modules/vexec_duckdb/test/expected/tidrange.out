@@ -73,5 +73,35 @@ array_agg
 (1 row)
 RESET enable_seqscan;
 DROP TABLE tid_data;
+-- BRIN resummarization must read the correct logical range, including
+-- files after a reservation gap and ranges with deleted versions.
+CREATE TABLE brin_range (id int, v int) USING vexec_duckdb;
+INSERT INTO brin_range SELECT i, i FROM generate_series(1,1000) i;
+CREATE INDEX brin_range_idx ON brin_range USING brin(v) WITH (pages_per_range=1);
+BEGIN;
+INSERT INTO brin_range VALUES (1001, 1001);
+ROLLBACK;
+INSERT INTO brin_range SELECT i, i FROM generate_series(1002,1300) i;
+DELETE FROM brin_range WHERE id = 1200;
+UPDATE brin_range SET v = 2000 WHERE id = 1201;
+SELECT brin_summarize_new_values('brin_range_idx') > 0 AS summarized;
+summarized
+t
+(1 row)
+SELECT brin_summarize_new_values('brin_range_idx') = 0 AS complete;
+complete
+t
+(1 row)
+SET enable_seqscan = off;
+SELECT array_agg(id ORDER BY id) FROM brin_range WHERE v BETWEEN 1198 AND 1203;
+array_agg
+{1198,1199,1202,1203}
+(1 row)
+SELECT id FROM brin_range WHERE v = 2000;
+id
+1201
+(1 row)
+RESET enable_seqscan;
+DROP TABLE brin_range;
 DROP EXTENSION vexec_duckdb;
 DROP EXTENSION vexec;
