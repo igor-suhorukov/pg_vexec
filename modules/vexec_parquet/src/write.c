@@ -131,10 +131,21 @@ typedef struct RestVersion
 static RestVersion *rest_head;
 static bool preserve_rest;
 
+static RestVersion *
+latest_rest(const char *identifier)
+{
+	for (RestVersion *v = rest_head; v; v = v->prev)
+		if (strcmp(v->table, identifier) == 0)
+			return v;
+	return NULL;
+}
+
 const char *
 vpq_rest_staged(const char *identifier)
 {
-	return rest_head && strcmp(rest_head->table, identifier) == 0 ? rest_head->staged : "";
+	RestVersion *v = latest_rest(identifier);
+
+	return v ? v->staged : "";
 }
 
 static void
@@ -143,11 +154,16 @@ stage_rest(WriteBuffer *b, const char *path)
 	MemoryContext old;
 	RestVersion *v;
 
-	if (rest_head && (rest_head->relid != b->relid || strcmp(rest_head->staged, b->base) != 0 ||
-					  strcmp(rest_head->table, b->rest) != 0 ||
-					  strcmp(rest_head->catalog.url, vpq_catalog_url) != 0))
+	RestVersion *last = latest_rest(b->rest);
+
+	if (rest_head && (strcmp(rest_head->catalog.url, vpq_catalog_url) != 0 ||
+					  strcmp(rest_head->catalog.warehouse, vpq_warehouse) != 0 ||
+					  strcmp(rest_head->catalog.token, vpq_catalog_token) != 0))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("only one writable Iceberg REST table per transaction is supported")));
+						errmsg("Iceberg transaction requires a single REST catalog and identity")));
+	if (last && (last->relid != b->relid || strcmp(last->staged, b->base) != 0))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("conflicting writable bindings for the same Iceberg table")));
 	old = MemoryContextSwitchTo(TopTransactionContext);
 	v = palloc0(sizeof(RestVersion));
 	v->prev = rest_head;
@@ -157,7 +173,7 @@ stage_rest(WriteBuffer *b, const char *path)
 	v->catalog.token = pstrdup(vpq_catalog_token);
 	v->catalog.warehouse = pstrdup(vpq_warehouse);
 	v->table = pstrdup(b->rest);
-	v->base = rest_head ? rest_head->base : pstrdup(b->base);
+	v->base = last ? last->base : pstrdup(b->base);
 	v->staged = pstrdup(path);
 	rest_head = v;
 	MemoryContextSwitchTo(old);
@@ -167,6 +183,9 @@ void
 vpq_rest_publish(XactEvent event)
 {
 	RestVersion *v = rest_head;
+	vpq_rest_change *changes;
+	List	   *seen = NIL;
+	int			n = 0;
 	bool		conflict = false;
 	int			rc;
 
@@ -175,7 +194,18 @@ vpq_rest_publish(XactEvent event)
 	if (event == XACT_EVENT_PRE_PREPARE)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("cannot prepare an Iceberg REST commit")));
-	rc = vpq_iceberg_publish(&v->catalog, v->table, v->base, v->staged, &preserve_rest, &conflict);
+	for (RestVersion *p = v; p; p = p->prev)
+		n++;
+	changes = palloc_array(vpq_rest_change, n);
+	n = 0;
+	for (RestVersion *p = v; p; p = p->prev)
+	{
+		if (list_member_oid(seen, p->relid))
+			continue;
+		seen = lappend_oid(seen, p->relid);
+		changes[n++] = (vpq_rest_change) {p->table, p->base, p->staged};
+	}
+	rc = vpq_iceberg_publish(&v->catalog, changes, n, &preserve_rest, &conflict);
 	if (conflict)
 		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 						errmsg("Iceberg REST commit conflict, retry the transaction")));

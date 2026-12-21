@@ -523,6 +523,8 @@ table_url(const vpq_catalog &catalog, const std::string &table)
 			"set vexec_parquet.iceberg_catalog_url to an HTTPS REST endpoint");
 	if (!url.ends_with('/'))
 		url += '/';
+	if (table.empty())
+		return url + "transactions/commit";
 	url += "namespaces/";
 	auto last = table.rfind('.');
 	require(last != std::string::npos && !table.starts_with('.') && !table.ends_with('.') &&
@@ -583,6 +585,8 @@ catalog_request(const vpq_catalog &catalog, const std::string &table,
 		*preserve = false;
 		*conflict = status == 409;
 	}
+	if (status == 204 && table.empty())
+		return nullptr;
 	if (status != 200)
 		throw std::runtime_error("Iceberg REST catalog returned HTTP " + std::to_string(status));
 	// Never echo a malformed response, which may contain vended secrets.
@@ -604,6 +608,7 @@ vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table)
 	auto root = checked_path(catalog.warehouse);
 	if (!root.ends_with('/'))
 		root += '/';
+	require(!table.empty(), "expected Iceberg namespace.table");
 	auto response = catalog_request(catalog, table);
 	require(response.contains("metadata-location") && response["metadata-location"].is_string(),
 			"missing Iceberg metadata-location");
@@ -612,15 +617,14 @@ vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table)
 
 // As in pg_lake's external_rest_catalog_table.c, the request checks
 // identity, branch head, schema and spec before applying any changes.
-void
-vpq::publish(const vpq_catalog &catalog, const char *table, const char *base,
-			 const char *staged, bool *preserve, bool *conflict)
+static Json
+table_change(const vpq_rest_change &change)
 {
-	MetadataFile files[] = {{base, -1, {}}, {staged, -1, {}}};
-	read_metadata(files, 2);
+	vpq::MetadataFile files[] = {{change.base, -1, {}}, {change.staged, -1, {}}};
+	vpq::read_metadata(files, 2);
 	auto before = parse_json(files[0].data);
 	auto after = parse_json(files[1].data);
-	std::string name(table);
+	std::string name(change.table);
 	Json ns = Json::array();
 	size_t start = 0;
 	for (size_t dot; (dot = name.find('.', start)) != std::string::npos; start = dot + 1)
@@ -648,11 +652,28 @@ vpq::publish(const vpq_catalog &catalog, const char *table, const char *base,
 		updates.push_back(ref);
 	}
 	require(!updates.empty(), "no snapshots in Iceberg commit");
-	Json request = {{"identifier", {{"namespace", ns}, {"name", name.substr(start)}}},
-					{"requirements", requirements}, {"updates", updates}};
-	auto result = catalog_request(catalog, table, request.dump(), preserve, conflict);
-	require(result.contains("metadata-location") && result.at("metadata-location").is_string(),
-			"missing Iceberg commit result");
+	return {{"identifier", {{"namespace", ns}, {"name", name.substr(start)}}},
+			{"requirements", requirements}, {"updates", updates}};
+}
+
+void
+vpq::publish(const vpq_catalog &catalog, const vpq_rest_change *changes, int count,
+			 bool *preserve, bool *conflict)
+{
+	if (count == 1)
+	{
+		auto result = catalog_request(catalog, changes->table, table_change(*changes).dump(), preserve, conflict);
+		require(result.contains("metadata-location") && result.at("metadata-location").is_string(),
+				"missing Iceberg commit result");
+		return;
+	}
+	// Build every change before issuing the one atomic request. Never
+	// fall back to a sequence of single-table commits.
+	Json batch = Json::array();
+	for (int i = 0; i < count; ++i)
+		batch.push_back(table_change(changes[i]));
+	Json request = {{"table-changes", std::move(batch)}};
+	catalog_request(catalog, "", request.dump(), preserve, conflict);
 }
 
 // Only the Hadoop convention publishes by atomically creating the next

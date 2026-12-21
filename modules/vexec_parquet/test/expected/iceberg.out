@@ -429,4 +429,33 @@ k|label
 3|one
 101|uncertain
 (3 rows)
-DROP TABLE ice_rw, ice_conflict, ice_uncertain;
+-- Interleave writes and roll a savepoint back across both tables.
+CREATE TABLE ice_other (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table = 'org.sales.other', iceberg_writable = true);
+BEGIN;
+INSERT INTO ice_rw (k) VALUES (10);
+INSERT INTO ice_other (k) VALUES (20);
+SAVEPOINT pair;
+DELETE FROM ice_rw;
+DELETE FROM ice_other;
+ROLLBACK TO pair;
+INSERT INTO ice_rw (k) VALUES (11);
+SELECT (SELECT sum(k) FROM ice_rw), (SELECT sum(k) FROM ice_other);
+sum|sum
+127|20
+(1 row)
+COMMIT;
+SELECT (SELECT sum(k) FROM ice_rw), (SELECT sum(k) FROM ice_other);
+sum|sum
+127|20
+(1 row)
+BEGIN;
+INSERT INTO ice_conflict (k) VALUES (1);
+INSERT INTO ice_other (k) VALUES (999);
+COMMIT;
+ERROR:  Iceberg REST commit conflict, retry the transaction
+SELECT (SELECT sum(k) FROM ice_rw), (SELECT sum(k) FROM ice_other);
+sum|sum
+127|20
+(1 row)
+DROP TABLE ice_rw, ice_conflict, ice_uncertain, ice_other;

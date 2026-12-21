@@ -23,6 +23,8 @@ class Catalog(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Authorization") != "Bearer test-token":
             return self.send_error(401)
+        if self.path == prefix + "other":
+            return self.respond(self.server.other)
         if self.path in (prefix + "write", prefix + "conflict", prefix + "uncertain"):
             return self.respond(self.server.head)
         if self.path != prefix + "events":
@@ -36,13 +38,41 @@ class Catalog(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.headers.get("Authorization") != "Bearer test-token":
             return self.send_error(401)
-        if self.path == prefix + "conflict":
-            return self.send_error(409)
-        if self.path not in (prefix + "write", prefix + "uncertain") or self.headers.get_content_type() != "application/json":
+        if self.headers.get_content_type() != "application/json":
             return self.send_error(400)
-        change = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        assert change["identifier"] == {"namespace": ["org", "sales"], "name": self.path.split("/")[-1]}
-        table = json.loads(self.server.head.read_text())
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        batch = self.path == "/v1/warehouse/transactions/commit"
+        changes = body["table-changes"] if batch else [body]
+        if batch:
+            assert len(changes) > 1
+        heads = {}
+        for change in changes:
+            name = change["identifier"]["name"]
+            assert batch or self.path == prefix + name
+            assert name not in heads
+            if name == "conflict":
+                return self.send_error(409)
+            path = self.server.other if name == "other" else self.server.head
+            candidate = self.apply(change, path, name)
+            if candidate is None:
+                return self.send_error(409)
+            heads[name] = candidate
+        for name, path in heads.items():
+            if name == "other":
+                self.server.other = path
+            else:
+                self.server.head = path
+        if batch:
+            self.send_response(204)
+            self.end_headers()
+        elif self.path == prefix + "uncertain":
+            self.send_error(503)  # catalog published, response lost at gateway
+        else:
+            self.respond(path)
+
+    def apply(self, change, path, name):
+        assert change["identifier"] == {"namespace": ["org", "sales"], "name": name}
+        table = json.loads(path.read_text())
         current = table["current-snapshot-id"]
         expected = {"assert-table-uuid": {"uuid": table["table-uuid"]},
                     "assert-ref-snapshot-id": {"ref": "main", "snapshot-id": None if current < 0 else current},
@@ -51,7 +81,7 @@ class Catalog(BaseHTTPRequestHandler):
                     "assert-default-spec-id": {"default-spec-id": table["default-spec-id"]},
                     "assert-last-assigned-partition-id": {"last-assigned-partition-id": table["last-partition-id"]}}
         if {r.pop("type"): r for r in change["requirements"]} != expected:
-            return self.send_error(409)
+            return None
         for update in change["updates"]:
             if update["action"] == "add-snapshot":
                 snapshot = update["snapshot"]
@@ -62,15 +92,17 @@ class Catalog(BaseHTTPRequestHandler):
                 assert update["action"] == "set-snapshot-ref" and update["ref-name"] == "main"
                 assert update["snapshot-id"] == table["snapshots"][-1]["snapshot-id"]
                 table["current-snapshot-id"] = update["snapshot-id"]
-        self.server.head = meta / f"rest-{table['current-snapshot-id']}.metadata.json"
-        self.server.head.write_text(json.dumps(table))
-        if self.path == prefix + "uncertain":
-            return self.send_error(503)  # catalog published, response lost at gateway
-        self.respond(self.server.head)
+        path = meta / f"rest-{table['current-snapshot-id']}.metadata.json"
+        path.write_text(json.dumps(table))
+        return path
 
 
 with HTTPServer(("127.0.0.1", 0), Catalog) as server:
     server.version = "v1.metadata.json"
     server.head = meta / "empty.metadata.json"
+    server.other = meta / "other.metadata.json"
+    other = json.loads(server.head.read_text())
+    other["table-uuid"] = "809c63c5-9641-48f8-94a7-4e1c2f172f06"
+    server.other.write_text(json.dumps(other))
     (root / "rest.url").write_text(f"http://127.0.0.1:{server.server_port}/v1/warehouse")
     server.serve_forever()

@@ -219,4 +219,23 @@ BEGIN;
 INSERT INTO ice_uncertain VALUES (101, NULL, 'uncertain');
 COMMIT;
 SELECT k, label FROM ice_rw ORDER BY k;
-DROP TABLE ice_rw, ice_conflict, ice_uncertain;
+-- Interleave writes and roll a savepoint back across both tables.
+CREATE TABLE ice_other (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table = 'org.sales.other', iceberg_writable = true);
+BEGIN;
+INSERT INTO ice_rw (k) VALUES (10);
+INSERT INTO ice_other (k) VALUES (20);
+SAVEPOINT pair;
+DELETE FROM ice_rw;
+DELETE FROM ice_other;
+ROLLBACK TO pair;
+INSERT INTO ice_rw (k) VALUES (11);
+SELECT (SELECT sum(k) FROM ice_rw), (SELECT sum(k) FROM ice_other);
+COMMIT;
+SELECT (SELECT sum(k) FROM ice_rw), (SELECT sum(k) FROM ice_other);
+BEGIN;
+INSERT INTO ice_conflict (k) VALUES (1);
+INSERT INTO ice_other (k) VALUES (999);
+COMMIT;
+SELECT (SELECT sum(k) FROM ice_rw), (SELECT sum(k) FROM ice_other);
+DROP TABLE ice_rw, ice_conflict, ice_uncertain, ice_other;

@@ -2434,12 +2434,12 @@ vpq_iceberg_commit(vpq_iceberg *snapshot, const vpq_change *change)
 }
 
 extern "C" int
-vpq_iceberg_publish(const vpq_catalog *catalog, const char *table, const char *base,
-					const char *staged, bool *preserve, bool *conflict)
+vpq_iceberg_publish(const vpq_catalog *catalog, const vpq_rest_change *changes, int count,
+					 bool *preserve, bool *conflict)
 {
 	ENGINE_TRY
 	{
-		vpq::publish(*catalog, table, base, staged, preserve, conflict);
+		vpq::publish(*catalog, changes, count, preserve, conflict);
 		return VPQ_OK;
 	}
 	ENGINE_CATCH

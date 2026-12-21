@@ -66,8 +66,8 @@ void write_metadata(const std::string &path, const std::string &data, bool sync)
 void read_metadata(MetadataFile *files, int count);
 std::string hadoop_metadata(const std::string &location);
 std::string rest_metadata(const vpq_catalog &catalog, const std::string &table);
-void publish(const vpq_catalog &catalog, const char *table, const char *base,
-			 const char *staged, bool *preserve, bool *conflict);
+void publish(const vpq_catalog &catalog, const vpq_rest_change *changes, int count,
+			  bool *preserve, bool *conflict);
 bool same_metadata(const vpq_iceberg *snapshot, const std::string &metadata);
 
 vpq_iceberg *load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,

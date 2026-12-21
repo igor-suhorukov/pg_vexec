@@ -216,13 +216,16 @@ COMMIT;
 ```
 
 The transaction sees its staged snapshots. Just before PostgreSQL commits,
-the extension sends one CommitTable request for the surviving changes.
+the extension sends one CommitTable request for a single table or one
+`transactions/commit` request for all tables written in the same catalog.
 The catalog must still have the original UUID, main snapshot, schema,
 spec and assigned field IDs. HTTP 409 raises SQLSTATE `40001`. If the
 outcome is unknown (`40003`), check the catalog before retrying. Files
 that could be visible are retained and may need orphan cleanup.
 
-Use one writable REST table per transaction. PREPARE TRANSACTION is
+Use a single catalog and identity across writes. Multiple tables require a
+catalog with atomic transactions. A rejected batch aborts all changes. The
+extension never falls back to individual table commits. PREPARE TRANSACTION is
 unsupported. A catalog commit cannot be undone by PostgreSQL if a later
 local commit step fails. Keep independent PostgreSQL changes in a separate
 transaction when atomicity is required.
