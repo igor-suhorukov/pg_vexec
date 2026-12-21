@@ -715,13 +715,18 @@ void
 vpq::discover(vpq_catalog &catalog)
 {
 	catalog.can_commit = catalog.can_batch = true;
-	if (!*catalog.name)
+	if (!*catalog.name && !catalog.discover)
 		return;
 	auto url = catalog_base(catalog);
 	require(url.ends_with("/v1/"), "Iceberg discovery requires a catalog URL ending in /v1");
-	std::unique_ptr<char, decltype(&curl_free)> name(curl_easy_escape(nullptr, catalog.name, 0), curl_free);
-	require(name != nullptr, "cannot encode Iceberg warehouse name");
-	auto config = catalog_request(catalog, url + "config?warehouse=" + name.get());
+	url += "config";
+	if (*catalog.name)
+	{
+		std::unique_ptr<char, decltype(&curl_free)> name(curl_easy_escape(nullptr, catalog.name, 0), curl_free);
+		require(name != nullptr, "cannot encode Iceberg warehouse name");
+		url += std::string("?warehouse=") + name.get();
+	}
+	auto config = catalog_request(catalog, url);
 	require(config.is_object(), "invalid Iceberg catalog configuration");
 	std::string prefix;
 	for (auto section : {"defaults", "overrides"})

@@ -28,6 +28,7 @@ WHERE name LIKE 'vexec_parquet.%' ORDER BY name;
  vexec_parquet.iceberg_catalog_name     |         |      | superuser  | string
  vexec_parquet.iceberg_catalog_realm    |         |      | superuser  | string
  vexec_parquet.iceberg_catalog_url      |         |      | superuser  | string
+ vexec_parquet.iceberg_discovery        | off     |      | superuser  | bool
  vexec_parquet.iceberg_warehouse        |         |      | superuser  | string
  vexec_parquet.read_memory_mb           | 256     | MB   | user       | integer
  vexec_parquet.row_group_rows           | 131072  |      | user       | integer
@@ -44,7 +45,7 @@ WHERE name LIKE 'vexec_parquet.%' ORDER BY name;
  vexec_parquet.storage                  |         |      | superuser  | string
  vexec_parquet.sync                     | off     |      | superuser  | bool
  vexec_parquet.write_nested             | off     |      | user       | bool
-(34 rows)
+(35 rows)
 
 -- the secrets are not shown to anyone
 SHOW vexec_parquet.s3_secret_access_key;

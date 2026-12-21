@@ -53,6 +53,7 @@ bool		vpq_enable_text_marks = true;
 bool		vpq_enable_projected_footers = true;
 char	   *vpq_s3_endpoint = NULL;
 char	   *vpq_catalog_url = NULL;
+bool		vpq_catalog_discovery = false;
 char	   *vpq_catalog_name = NULL;
 char	   *vpq_catalog_realm = NULL;
 char	   *vpq_catalog_token = NULL;
@@ -278,8 +279,11 @@ _PG_init(void)
 	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_url",
 							   "Iceberg REST catalog base URL including /v1 and optional prefix.",
 							   NULL, &vpq_catalog_url, "", PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec_parquet.iceberg_discovery",
+							 "Discover REST endpoints even when no logical warehouse is specified.",
+							 NULL, &vpq_catalog_discovery, false, PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_name",
-							   "Logical warehouse for REST /v1/config discovery, empty for an explicit prefix.",
+							   "Logical warehouse for REST /v1/config discovery. A name enables discovery.",
 							   NULL, &vpq_catalog_name, "", PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_realm",
 							   "Optional Polaris-Realm header for all Iceberg REST requests.",

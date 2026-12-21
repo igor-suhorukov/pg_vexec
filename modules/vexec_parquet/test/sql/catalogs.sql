@@ -42,3 +42,23 @@ SET vexec_parquet.iceberg_catalog_name = 'invalid';
 SELECT sum(k) FROM polaris;
 RESET vexec_parquet.iceberg_catalog_realm;
 DROP TABLE polaris;
+
+-- Gravitino's default catalog has no prefix. It advertises no atomic batch.
+SELECT :'base' || '/iceberg/v1' AS gravitino \gset
+SET vexec_parquet.iceberg_catalog_url = :'gravitino';
+RESET vexec_parquet.iceberg_catalog_name;
+SET vexec_parquet.iceberg_discovery = on;
+CREATE TABLE grav (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table='org.sales.discovered', iceberg_writable=true);
+CREATE TABLE grav_other (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table='org.sales.other', iceberg_writable=true);
+BEGIN;
+INSERT INTO grav (k) VALUES (999);
+INSERT INTO grav_other (k) VALUES (1000);
+ROLLBACK;
+SELECT sum(k) FROM grav;
+SET vexec_parquet.iceberg_catalog_name = 'reports';
+INSERT INTO grav (k) VALUES (13);
+SELECT sum(k) FROM grav;
+CREATE TABLE grav_policy (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.restricted');
+DROP TABLE grav, grav_other;

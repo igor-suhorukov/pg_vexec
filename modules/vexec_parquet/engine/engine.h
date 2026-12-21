@@ -137,6 +137,7 @@ typedef struct vpq_catalog
 	const char *warehouse;		/* permitted storage root */
 	const char *name;			/* logical warehouse for REST discovery */
 	const char *realm;
+	bool		discover;			/* request config even without a warehouse */
 	char		prefix[1024];
 	bool		can_commit;
 	bool		can_batch;

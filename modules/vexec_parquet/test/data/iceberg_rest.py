@@ -39,6 +39,10 @@ class Catalog(BaseHTTPRequestHandler):
                 return False
             if self.path.startswith(polaris + "/"):
                 self.path = self.path.replace(polaris, "/v1/warehouse", 1)
+        for route in ("/iceberg/v1/reports", "/iceberg/v1"):
+            if self.path.startswith(route + "/namespaces/"):
+                self.path = self.path.replace(route, "/v1/warehouse", 1)
+                break
         if self.path.startswith(lakekeeper + "/"):
             self.path = self.path.replace(lakekeeper, "/v1/warehouse", 1)
         return True
@@ -54,6 +58,11 @@ class Catalog(BaseHTTPRequestHandler):
             return self.json_reply({"defaults": {"prefix": "../other"}, "overrides": {}})
         if not self.route():
             return
+        if self.path == "/iceberg/v1/config":
+            return self.json_reply({"defaults": {}, "overrides": {}, "endpoints": endpoints[:2]})
+        if self.path == "/iceberg/v1/config?warehouse=reports":
+            return self.json_reply({"defaults": {"prefix": "reports"}, "overrides": {},
+                                    "endpoints": endpoints[:2]})
         if self.path == "/api/catalog/v1/config?warehouse=team%20sales":
             return self.json_reply({"defaults": {"prefix": "unused"},
                                     "overrides": {"prefix": "team%20sales", "namespace-separator": "%1F"},

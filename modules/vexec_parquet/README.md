@@ -104,6 +104,26 @@ Polaris supplies the encoded prefix in `overrides`. The client preserves
 its encoding and accepts a single path segment. Use a managed catalog
 for multi-table writes. Federated catalogs may refuse atomic commits.
 
+**Connect to the Apache Gravitino Iceberg REST service**
+
+Use the Iceberg service URL. For its default catalog, request discovery
+without a warehouse parameter. For a named catalog, set
+`iceberg_catalog_name` to the catalog name, for example `reports`.
+
+```sql
+SET vexec_parquet.iceberg_catalog_url = 'https://gravitino.example/iceberg/v1';
+RESET vexec_parquet.iceberg_catalog_name;
+RESET vexec_parquet.iceberg_catalog_realm;
+SET vexec_parquet.iceberg_discovery = on;
+SET vexec_parquet.iceberg_warehouse = 's3://analytics-bucket/reports';
+```
+
+The live test accepts `VPQ_ICEBERG_TEST_DISCOVERY=on`. When the service
+advertises only single-table commits, writing a second table raises an
+error before publication. Row filters and masks in `read-restrictions`
+cause a load error. To return to manual routing, reset both discovery
+and the catalog name.
+
 For a Hadoop table with numbered metadata, use the table root.
 
 ```sql
