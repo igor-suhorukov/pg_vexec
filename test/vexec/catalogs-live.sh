@@ -46,9 +46,43 @@ for i in {1..60}; do
 done
 keeper=(-e LAKEKEEPER__PG_ENCRYPTION_KEY=local-test-only-key
 	-e LAKEKEEPER__PG_DATABASE_URL_READ=postgresql://postgres:test@127.0.0.1:5432/postgres
-	-e LAKEKEEPER__PG_DATABASE_URL_WRITE=postgresql://postgres:test@127.0.0.1:5432/postgres "$lk")
+	-e LAKEKEEPER__PG_DATABASE_URL_WRITE=postgresql://postgres:test@127.0.0.1:5432/postgres)
+if [[ ${VPQ_OPENFGA:-0} == 1 ]]; then
+	start_service openfga/openfga:v1.14 run --playground-enabled=false
+	docker exec -d "$pg" /opt/arrow/bin/python -I /src/test/vexec/test-issuer.py
+	keeper+=(-e LAKEKEEPER__AUTHZ_BACKEND=openfga
+		-e LAKEKEEPER__OPENFGA__ENDPOINT=http://127.0.0.1:8081
+		-e LAKEKEEPER__OPENID_PROVIDER_URI=http://127.0.0.1:9350
+		-e LAKEKEEPER__OPENID_AUDIENCE=lakekeeper)
+	docker exec "$pg" /opt/arrow/bin/python -I -c '
+import urllib.request, time
+for url in ("http://127.0.0.1:8080/healthz", "http://127.0.0.1:9350/keys"):
+    for i in range(60):
+        try:
+            urllib.request.urlopen(url, timeout=2).close()
+            break
+        except OSError:
+            time.sleep(1)
+    else:
+        raise RuntimeError(url)'
+fi
+keeper+=("$lk")
 docker run --rm --network "container:$pg" "${keeper[@]}" migrate
 start_service "${keeper[@]}" serve
+if [[ ${VPQ_OPENFGA:-0} == 1 ]]; then
+	docker exec -i "$pg" bash -e <<'CHECK'
+. /src/test/vexec/lib.sh
+server_init /tmp/fga "shared_preload_libraries='vexec,vexec_parquet'" \
+	"vexec_parquet.iceberg_vending=on" "vexec_parquet.iceberg_audit=on" \
+	"vexec_parquet.iceberg_token_directory='/tmp/fga'" \
+	"vexec_parquet.iceberg_warehouse='s3://vpq-fga/data'" \
+	"vexec_parquet.s3_region='us-east-1'" "vexec_parquet.s3_endpoint='http://127.0.0.1:9300'"
+server_start /tmp/fga || { cat /tmp/fga/log; exit 1; }
+/opt/arrow/bin/python -I /src/test/vexec/catalogs-live.py fga
+server_stop /tmp/fga
+CHECK
+	exit 0
+fi
 check_iceberg keeper -e VPQ_ICEBERG_TEST_REST_URL=http://127.0.0.1:8181/catalog/v1 \
 	-e VPQ_ICEBERG_TEST_CATALOG_NAME=demo -e VPQ_ICEBERG_TEST_SECOND=sales.more -e VPQ_ICEBERG_TEST_VENDING=on
 # Polaris uses the same port as Lakekeeper.

@@ -1001,6 +1001,12 @@ OAuth client credentials, and both exercise two-table commits. Gravitino
 The lakeFS quickstart test covers branch writes, savepoints, repository
 operations, tag reads and temporary branch cleanup.
 
+Run `VPQ_OPENFGA=1 test/vexec/catalogs-live.sh` for an isolated Lakekeeper
+authorization test instead. It starts OpenFGA, an ephemeral loopback OIDC
+issuer and a private S3 service. An owner publishes a row. A second login
+with PostgreSQL SELECT sees a catalog denial, gets the row after a namespace
+grant, then sees a denial on the next transaction after revocation.
+
 For an independent S3 round trip, use a disposable bucket with list,
 read, write and delete permissions. In the Parquet development image
 after building, use a Python environment with boto3, PyArrow and

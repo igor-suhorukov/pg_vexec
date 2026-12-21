@@ -51,7 +51,12 @@ client = boto3.client("s3", endpoint_url=s3, region_name="us-east-1",
 client.create_bucket(Bucket=bucket)
 logical = "demo"
 
-if provider == "keeper":
+if provider in ("keeper", "fga"):
+    if provider == "fga":
+        from pathlib import Path
+        import subprocess
+
+        session.headers["Authorization"] = "Bearer " + Path("/tmp/owner.jwt").read_text()
     url = host + "/catalog/v1"
     wait_ready(host + "/health")
     call(host + "/management/v1/bootstrap", {"accept-terms-of-use": True})
@@ -104,3 +109,38 @@ for name in ("events", "more"):
         "properties": {"format-version": "2", "write.metadata.compression-codec": "gzip"},
     })
     print(result["metadata-location"])
+
+if provider == "fga":
+    def sql(query, deny=False):
+        result = subprocess.run(["psql", "-XqAt", "-h", "/tmp/fga/sock", "-U", "postgres",
+                                 "-v", "ON_ERROR_STOP=1", "-c", query], capture_output=True, text=True)
+        if deny:
+            assert result.returncode and any(f"HTTP {s}" in result.stderr for s in (403, 404)), result
+        else:
+            assert not result.returncode, result.stderr
+        return result.stdout.strip()
+
+    sql("CREATE EXTENSION vexec_parquet; CREATE ROLE reader LOGIN")
+    for role, name in [("postgres", "owner"), ("reader", "reader")]:
+        oid = sql(f"SELECT '{role}'::regrole::oid")
+        token = Path(f"/tmp/{name}.jwt")
+        if role == "reader":
+            auth = {"Authorization": "Bearer " + token.read_text()}
+        token.rename(f"/tmp/fga/{oid}")
+    setup = f"SET vexec_parquet.iceberg_catalog_url='{url}/{prefix}'; "
+    sql(setup + "CREATE TABLE events(k bigint, d date, label text) USING vexec_parquet "
+        "WITH (iceberg_table='sales.events', iceberg_writable=true); GRANT SELECT ON events TO reader")
+    sql(setup + "INSERT INTO events(k) VALUES (42)")
+    read = setup + "SET SESSION AUTHORIZATION reader; SELECT sum(k) FROM events"
+    sql(read, deny=True)
+    session.get(url + "/config?warehouse=demo", headers=auth, timeout=10)
+    who = session.get(host + "/management/v1/whoami", headers=auth, timeout=10).json()
+    uid = who.get("user", who)["id"]
+    namespace = call(ns + "/sales")["properties"]["namespace_id"]
+    assignments = host + f"/management/v1/permissions/namespace/{namespace}/assignments"
+    grant = [{"type": "select", "user": uid}]
+    call(assignments, {"writes": grant})
+    assert sql(read) == "42"
+    call(assignments, {"deletes": grant})
+    sql(read, deny=True)
+    print("OpenFGA denial, grant, vended S3 read and revocation passed.")
