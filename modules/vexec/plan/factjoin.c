@@ -5,6 +5,7 @@
 
 #include "access/table.h"
 #include "access/transam.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_statistic.h"
 #include "miscadmin.h"
@@ -12,6 +13,7 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/tlist.h"
+#include "parser/parse_oper.h"
 #include "parser/parse_relation.h"
 #include "parser/parsetree.h"
 #include "rewrite/rewriteManip.h"
@@ -22,7 +24,10 @@
 #include "utils/typcache.h"
 #include "utils/array.h"
 
+#include "gp_core_api.h"
+#include "motion/motion.h"
 #include "plan/plan.h"
+#include "plan/shape.h"
 
 #define MAX_JOIN_INPUTS 32
 
@@ -87,7 +92,7 @@ domain_key(Query *root, RangeTblEntry *rte)
 /* An equality or a short IN list on an analyzed dimension column.
  * Use its estimated distinct count to avoid fencing an unrestricted star. */
 static bool
-selective_filter(Query *q, Node *n, int id, double rows)
+selective_filter(Query *q, Node *n, int id, double rows, int ratio)
 {
 	List *args;
 	Oid opno;
@@ -167,7 +172,7 @@ selective_filter(Query *q, Node *n, int id, double rows)
 	ReleaseSysCache(stats);
 	if (distinct < 0)
 		distinct *= -rows;
-	return values > 0 && distinct >= 4.0 * values;
+	return values > 0 && distinct >= ratio * (double) values;
 }
 
 /* Use only a fact with a smaller composite-key partner, a filtered
@@ -226,7 +231,7 @@ find_join(Query *root, Query *q, List *quals, FactJoin *j)
 			j->fact = fact->varno;
 			j->key = fact->varattno;
 		}
-		else if (bms_get_singleton_member(pull_varnos(NULL, n), &id) && selective_filter(q, n, id, rows[id]))
+		else if (bms_get_singleton_member(pull_varnos(NULL, n), &id) && selective_filter(q, n, id, rows[id], 4))
 			filtered = bms_add_member(filtered, id);
 	}
 	if (!j->fact || rows[j->fact] <= 0)
@@ -534,7 +539,7 @@ restrict_dimension_peer(Query *q)
 				(id != a->varno && id != b->varno))
 				continue;
 			rel = table_open(r->relid, NoLock);
-			selective = selective_filter(q, n, id, rel->rd_rel->reltuples);
+			selective = selective_filter(q, n, id, rel->rd_rel->reltuples, 4);
 			table_close(rel, NoLock);
 			if (!selective || contain_volatile_functions(n))
 				continue;
@@ -646,7 +651,7 @@ aggregate_after_join(Query *q)
 		if (IsA(n, OpExpr) && bms_get_singleton_member(pull_varnos(NULL, n), &id))
 		{
 			restricted = bms_add_member(restricted, id);
-			if (selective_filter(q, n, id, rows[id]))
+			if (selective_filter(q, n, id, rows[id], 4))
 				selective = bms_add_member(selective, id);
 		}
 	}
@@ -715,4 +720,213 @@ vexec_split_fact_join(Query *root)
 			return;
 		}
 	}
+}
+
+/*
+ * In a duplicate-insensitive aggregate, a bridge B joined to a filtered
+ * dimension D can contribute just the set of matching keys. A single key
+ * may have equality edges to several facts. Keep ALL these edges, so no
+ * inference about transitive clauses, nullability or foreign keys is needed.
+ */
+static bool
+set_target(TargetEntry *tle)
+{
+	Aggref *a;
+	Node *arg;
+
+	if (tle->resjunk || !IsA(tle->expr, Aggref))
+		return false;
+	a = (Aggref *) tle->expr;
+	if (a->agglevelsup || a->aggfilter || a->aggorder || a->aggdirectargs ||
+		list_length(a->args) != 1)
+		return false;
+	arg = (Node *) linitial_node(TargetEntry, a->args)->expr;
+	if (!shape_var(arg) || !shape_type(arg))
+		return false;
+	switch (a->aggfnoid)
+	{
+		case F_MIN_INT2: case F_MIN_INT4: case F_MIN_INT8:
+		case F_MAX_INT2: case F_MAX_INT4: case F_MAX_INT8:
+		case F_MIN_TEXT: case F_MAX_TEXT: case F_MIN_DATE: case F_MAX_DATE:
+			return true;
+		case F_COUNT_ANY:
+			return a->aggdistinct != NIL;
+		default:
+			return false;
+	}
+}
+
+static bool
+unsafe_restriction(Node *n, void *context)
+{
+	if (!n || IsA(n, Const))
+		return false;
+	if (IsA(n, Var))
+		return !shape_var(n) || !shape_type(n);
+	if (IsA(n, OpExpr))
+	{
+		OpExpr *op = (OpExpr *) n;
+
+		if (op->opno >= FirstNormalObjectId || list_length(op->args) != 2 ||
+			(op->opresulttype != BOOLOID) ||
+			(get_opcode(op->opno) != F_TEXTLIKE && get_opcode(op->opno) != F_TEXTNLIKE &&
+			 get_op_index_interpretation(op->opno) == NIL))
+			return true;
+	}
+	else if (!IsA(n, BoolExpr) && !IsA(n, RelabelType) && !IsA(n, NullTest))
+		return true;
+	return expression_tree_walker(n, unsafe_restriction, context);
+}
+
+/* Number the two inputs in ascending order, so ChangeVarNodes cannot
+ * accidentally renumber a Var twice. Retain the original column grants. */
+static Query *
+filtered_keys(Query *q, int dim, Var *key, List *quals)
+{
+	Query *keys = makeNode(Query);
+	SortGroupClause *sort = makeNode(SortGroupClause);
+	int ids[2] = {Min(key->varno, dim), Max(key->varno, dim)};
+
+	keys->commandType = CMD_SELECT;
+	keys->querySource = QSRC_ORIGINAL;
+	keys->canSetTag = true;
+	keys->jointree = makeFromExpr(list_make2(shape_ref(1), shape_ref(2)),
+								 (Node *) make_ands_explicit(copyObject(quals)));
+	shape_column(keys, (Expr *) key);
+	for (int i = 0; i < 2; ++i)
+	{
+		RangeTblEntry *r = copyObject(rt_fetch(ids[i], q->rtable));
+		RTEPermissionInfo *perm = getRTEPermissionInfo(q->rteperminfos, r);
+
+		r->perminfoindex = i + 1;
+		keys->rtable = lappend(keys->rtable, r);
+		keys->rteperminfos = lappend(keys->rteperminfos, copyObject(perm));
+		ChangeVarNodes((Node *) keys->jointree->quals, ids[i], i + 1, 0);
+		ChangeVarNodes((Node *) keys->targetList, ids[i], i + 1, 0);
+	}
+	sort->tleSortGroupRef = 1;
+	get_sort_group_operators(key->vartype, true, true, false,
+							 &sort->sortop, &sort->eqop, NULL, &sort->hashable);
+	linitial_node(TargetEntry, keys->targetList)->ressortgroupref = 1;
+	keys->distinctClause = list_make1(sort);
+	return keys;
+}
+
+void
+vexec_filter_bridge(Query *q)
+{
+	List *from = NIL, *quals, *keep = NIL, *outer = NIL;
+	Node *filter = NULL, *link = NULL;
+	Bitmapset *outputs;
+	Var *fk = NULL, *key = NULL;
+	int dim = 0;
+	int keyrel = list_length(q->rtable) + 1;
+	double rows[MAX_JOIN_INPUTS] = {0};
+	bool fanout = false;
+	const GpCoreApi *core;
+
+	if (!vexec_enable_join_filter || !q->hasAggs || keyrel < 5 || keyrel > MAX_JOIN_INPUTS ||
+		!shape_plain(q) || q->groupClause || q->hasGroupRTE || q->havingQual || q->hasSubLinks ||
+		q->cteList || q->setOperations || q->windowClause || q->distinctClause ||
+		q->limitCount || q->limitOffset || q->sortClause)
+		return;
+	foreach_ptr(TargetEntry, tle, q->targetList)
+		if (!set_target(tle))
+			return;
+	quals = make_ands_implicit((Expr *) q->jointree->quals);
+	foreach_ptr(Node, n, q->jointree->fromlist)
+		if (!vexec_inner_from(n, NULL, &from, &quals))
+			return;
+	foreach_ptr(Node, n, quals)
+	{
+		if (IsA(n, ScalarArrayOpExpr))
+		{
+			if (filter || !bms_get_singleton_member(pull_varnos(NULL, n), &dim))
+				return;
+			filter = n;
+		}
+	}
+	if (!filter || list_length(from) < 4)
+		return;
+	core = vexec_gp_core();
+	if (core && !core->is_single_node())
+		return;
+	outputs = pull_varnos(NULL, (Node *) q->targetList);
+	if (bms_is_member(dim, outputs))
+		return;
+	foreach_ptr(RangeTblRef, ref, from)
+	{
+		RangeTblEntry *r = rt_fetch(ref->rtindex, q->rtable);
+
+		if (r->rtekind != RTE_RELATION || r->relkind != RELKIND_RELATION || r->tablesample ||
+			r->securityQuals || r->lateral || !r->perminfoindex || (r->inh && has_subclass(r->relid)) ||
+			get_rel_relam(r->relid) != HEAP_TABLE_AM_OID)
+			return;
+		{
+			Relation rel = table_open(r->relid, NoLock);
+
+			rows[ref->rtindex] = rel->rd_rel->reltuples;
+			table_close(rel, NoLock);
+		}
+	}
+	if (rows[dim] <= 0 || !selective_filter(q, filter, dim, rows[dim], 256))
+		return;
+	foreach_ptr(Node, n, quals)
+	{
+		Var *a, *b;
+
+		if (n == filter)
+			continue;
+		if (unsafe_restriction(n, NULL))
+			return;
+		if (bms_is_member(dim, pull_varnos(NULL, n)))
+		{
+			if (link || !join_keys(n, &a, &b))
+				return;
+			fk = a->varno == dim ? b : a;
+			link = n;
+		}
+	}
+	if (!fk || bms_is_member(fk->varno, outputs))
+		return;
+	foreach_ptr(Node, n, quals)
+	{
+		if (n == filter || n == link)
+			continue;
+		if (bms_is_member(fk->varno, pull_varnos(NULL, n)))
+		{
+			Var *a, *b, *v;
+			OpExpr *op;
+
+			if (!join_keys(n, &a, &b))
+				return;
+			v = a->varno == fk->varno ? a : b;
+			if (v->varattno == fk->varattno || (key && key->varattno != v->varattno))
+				return;
+			key = v;
+			v = v == a ? b : a;
+			if (!fanout && vexec_repeated_key(q, v, rows[v->varno], 8))
+				fanout = true;
+			op = copyObject((OpExpr *) n);
+			v = a == key ? linitial_node(Var, op->args) : lsecond_node(Var, op->args);
+			v->varno = v->varnosyn = keyrel;
+			v->varattno = v->varattnosyn = 1;
+			n = (Node *) op;
+		}
+		outer = lappend(outer, n);
+	}
+	/* Deduplication costs more than direct probes for low fanout joins.
+	 * Demand a many-to-many edge before fencing the join order. */
+	if (!key || !fanout || !vexec_repeated_key(q, key, rows[key->varno], 8))
+		return;
+	foreach_ptr(RangeTblRef, ref, from)
+	{
+		if (ref->rtindex == key->varno)
+			keep = lappend(keep, shape_ref(keyrel));
+		else if (ref->rtindex != dim)
+			keep = lappend(keep, ref);
+	}
+	q->rtable = lappend(q->rtable, shape_subquery(filtered_keys(q, dim, key, list_make2(filter, link)),
+												 "vexec_matching_keys"));
+	q->jointree = makeFromExpr(keep, (Node *) make_ands_explicit(outer));
 }

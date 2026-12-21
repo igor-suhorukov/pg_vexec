@@ -164,6 +164,7 @@ REGRESS += vexec_array_memory
 REGRESS += vexec_modulo_prefilter
 REGRESS += vexec_dense_minmax
 REGRESS += vexec_dense_bigint
+REGRESS += vexec_bridge
 
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 OBJS += expr/k_fused.o

@@ -239,13 +239,12 @@ transfer_to_leaf(JoinGraph *g, int leaf, int anchor, int *parent)
 	g->query->hasSubLinks = true;
 }
 
-static bool
-repeated_key(JoinGraph *g, Var *key)
+bool
+vexec_repeated_key(Query *q, Var *key, double rows, int repeats)
 {
-	RangeTblEntry *rte = rt_fetch(key->varno, g->query->rtable);
+	RangeTblEntry *rte = rt_fetch(key->varno, q->rtable);
 	HeapTuple tuple = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(rte->relid),
 									 Int16GetDatum(key->varattno), BoolGetDatum(false));
-	double rows = g->rows[key->varno];
 	double distinct;
 	double nonnull;
 
@@ -256,7 +255,7 @@ repeated_key(JoinGraph *g, Var *key)
 	ReleaseSysCache(tuple);
 	if (distinct < 0)
 		distinct *= -rows;
-	return rows >= 256 && distinct > 0 && nonnull >= 4 * distinct;
+	return rows >= 256 && distinct > 0 && nonnull >= repeats * distinct;
 }
 
 /* The parser supplies the server version's grouping Vars, coercions and
@@ -315,7 +314,8 @@ frequency_count(Query *q, JoinGraph *g)
 		return;
 	keys[0] = linitial_node(Var, edge->args);
 	keys[1] = lsecond_node(Var, edge->args);
-	if (!repeated_key(g, keys[0]) || !repeated_key(g, keys[1]))
+	if (!vexec_repeated_key(q, keys[0], g->rows[keys[0]->varno], 4) ||
+		!vexec_repeated_key(q, keys[1], g->rows[keys[1]->varno], 4))
 		return;
 	type = keys[0]->vartype == INT2OID ? "int2" : keys[0]->vartype == INT4OID ? "int4" : "int8";
 	sql = psprintf("SELECT COALESCE(pg_catalog.sum(l.n::pg_catalog.numeric OPERATOR(pg_catalog.*) "

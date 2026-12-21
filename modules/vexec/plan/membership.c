@@ -643,11 +643,11 @@ uses_nullable_input(Node *n, AntiMatch *m)
 
 /* Make the remaining inner joins a FROM list. Their old join aliases
  * include nullable columns that no longer have a binding after conversion. */
-static bool
-remaining_from(Node *n, JoinExpr *removed, List **from, List **quals)
+bool
+vexec_inner_from(Node *n, JoinExpr *removed, List **from, List **quals)
 {
 	if (n == (Node *) removed)
-		return remaining_from(removed->larg, removed, from, quals);
+		return vexec_inner_from(removed->larg, removed, from, quals);
 	if (IsA(n, RangeTblRef))
 	{
 		*from = lappend(*from, n);
@@ -659,8 +659,8 @@ remaining_from(Node *n, JoinExpr *removed, List **from, List **quals)
 		if (j->jointype != JOIN_INNER || j->usingClause || j->alias || j->isNatural)
 			return false;
 		*quals = list_concat(*quals, make_ands_implicit((Expr *) j->quals));
-		return remaining_from(j->larg, removed, from, quals) &&
-			remaining_from(j->rarg, removed, from, quals);
+		return vexec_inner_from(j->larg, removed, from, quals) &&
+			vexec_inner_from(j->rarg, removed, from, quals);
 	}
 	return false;
 }
@@ -707,7 +707,7 @@ rewrite_absent_match(Query *q)
 		match = (AntiMatch) {q, j, test, key->varno};
 		if (contain_volatile_functions((Node *) q) ||
 			query_tree_walker(q, uses_nullable_input, &match, QTW_IGNORE_JOINALIASES) ||
-			!remaining_from(linitial(q->jointree->fromlist), j, &from, &edges))
+			!vexec_inner_from(linitial(q->jointree->fromlist), j, &from, &edges))
 			continue;
 		pairs = make_ands_implicit((Expr *) j->quals);
 		foreach(jc, pairs)
