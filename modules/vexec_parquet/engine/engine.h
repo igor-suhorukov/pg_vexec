@@ -126,6 +126,8 @@ typedef struct vpq_data_file
 	int64_t		rows;
 	int			nbounds;
 	const vpq_bound *bounds;
+	const char *partition;
+	size_t		partition_size;
 } vpq_data_file;
 
 typedef struct vpq_catalog
@@ -165,7 +167,7 @@ typedef struct vpq_change
 	const char *manifest;
 	int			nfiles;
 	vpq_data_file *files;
-	const char *delete_file;
+	const char **delete_files;
 	const char *delete_manifest;
 	int			ndeletes;
 	uint64_t   *rowids;
@@ -173,6 +175,7 @@ typedef struct vpq_change
 } vpq_change;
 
 extern bool vpq_iceberg_projected(const vpq_iceberg *snapshot);
+extern int	vpq_iceberg_split_deletes(vpq_iceberg *snapshot, vpq_change *change, int *count);
 extern const char *vpq_iceberg_root(const vpq_iceberg *snapshot);
 extern const char *vpq_iceberg_type(const vpq_iceberg *snapshot, int id, bool *required);
 extern int	vpq_iceberg_commit(vpq_iceberg *snapshot, const vpq_change *change);
@@ -606,6 +609,18 @@ typedef struct vpq_column_data
 
 #define VPQ_DEFAULT_CODEC "lz4"
 
+typedef struct vpq_partition
+{
+	const char *tuple;
+	size_t		size;
+	const int64_t *indices;
+	int64_t		count;
+} vpq_partition;
+
+extern int	vpq_iceberg_split(vpq_iceberg *snapshot, int ncols, const vpq_column_spec *specs,
+							  const vpq_column_data *cols, int64_t nrows, int *count);
+extern vpq_partition vpq_iceberg_group(const vpq_iceberg *snapshot, int index);
+
 typedef struct vpq_write_options
 {
 	const char *codec;			/* NULL uses VPQ_DEFAULT_CODEC */
@@ -615,6 +630,7 @@ typedef struct vpq_write_options
 	bool		dictionary;
 	bool		page_index;
 	bool		sync;			/* fsync a local file and its directory */
+	const vpq_partition *partition;
 } vpq_write_options;
 
 /*

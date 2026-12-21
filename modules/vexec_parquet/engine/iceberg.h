@@ -5,6 +5,7 @@
 #include <array>
 #include <map>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -36,6 +37,22 @@ struct vpq_iceberg
 	std::string metadata;
 	std::string root;
 	bool projected = false;
+	int spec = 0;
+	struct Transform
+	{
+		int id, source;
+		std::string name, transform;
+	};
+	std::vector<Transform> transforms;
+	// Scratch groups belong to the pinned snapshot, including on PG errors.
+	struct Group
+	{
+		std::string tuple;
+		std::vector<int64_t> rows;
+	};
+	std::vector<Group> groups;
+	using Positions = std::map<std::string_view, std::vector<int64_t>>;
+	std::map<std::string, Positions> positions;
 	std::unordered_set<int> required;
 	struct Manifest
 	{
@@ -70,6 +87,9 @@ struct MetadataFile
 
 void apply_deletes(vpq_iceberg &snapshot, IcebergFile &data);
 void commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change);
+void split_deletes(vpq_iceberg &snapshot, vpq_change &change);
+void split_data(vpq_iceberg &snapshot, int ncols, const vpq_column_spec *specs,
+				const vpq_column_data *cols, int64_t nrows);
 void create_iceberg(const std::string &root, const char *path, const char *uuid, int64_t ms,
 					const vpq_schema_field *fields, int count, bool sync);
 void write_metadata(const std::string &path, const std::string &data, bool sync);

@@ -168,3 +168,14 @@ equality = delete_file("keys", 2,
                        [field("x", pa.int64(), 9), field("y", pa.string(), 2)], (2, 9))
 write("mixed", [snapshot("mixed", [entry(0), entry(1), entry(2, sequence=3)],
                          delete_entries=[positions, equality])])
+
+# Compound partition spec with nonsequential source IDs and optional fields.
+partitioned = json.loads((meta / "empty.metadata.json").read_text())
+partitioned["partition-specs"] = [{"spec-id": 1, "fields": [
+    {"name": "d_month", "transform": "month", "field-id": 1000, "source-id": 6},
+    {"name": "k_bucket", "transform": "bucket[4]", "field-id": 1001, "source-id": 9},
+    {"name": "label_prefix", "transform": "truncate[2]", "field-id": 1002, "source-id": 2}
+]}]
+partitioned["last-partition-id"] = 1002
+partitioned["default-spec-id"] = 1
+(meta / "partitioned.metadata.json").write_text(json.dumps(partitioned))

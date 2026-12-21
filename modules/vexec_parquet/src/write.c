@@ -333,7 +333,7 @@ iceberg_begin(WriteBuffer *b, VpqTable *t, Relation rel)
 	root = vpq_iceberg_root(b->iceberg);
 	if (!root || !t->utf8 || !t->natts)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("Iceberg writes require unpartitioned v2 metadata, every required field and UTF8")));
+						errmsg("Iceberg writes require writable metadata, every required field and UTF8")));
 	b->dir = psprintf("%sdata", root);
 	b->first_rowid = b->next_rowid = l->rows;
 	b->end_rowid = VPQ_MAX_ROWID;
@@ -1024,7 +1024,8 @@ vpq_create_iceberg(Relation rel, const char *location)
 }
 
 static void
-iceberg_add_file(WriteBuffer *b, char *path, int64 written, VpqRawStat *raw, int nrg)
+iceberg_add_file(WriteBuffer *b, char *path, int64 written, VpqRawStat *raw, int nrg,
+				 const vpq_partition *part)
 {
 	MemoryContext old = MemoryContextSwitchTo(b->cxt);
 	vpq_data_file *file = palloc0(sizeof(vpq_data_file));
@@ -1032,7 +1033,15 @@ iceberg_add_file(WriteBuffer *b, char *path, int64 written, VpqRawStat *raw, int
 
 	file->path = pstrdup(path);
 	file->size = written;
-	file->rows = b->nrows;
+	file->rows = part ? part->count : b->nrows;
+	if (part)
+	{
+		char	   *tuple = palloc(part->size);
+
+		memcpy(tuple, part->tuple, part->size);
+		file->partition = tuple;
+		file->partition_size = part->size;
+	}
 	file->bounds = bounds;
 	for (int i = 0; i < b->ncols; i++)
 	{
@@ -1043,14 +1052,34 @@ iceberg_add_file(WriteBuffer *b, char *path, int64 written, VpqRawStat *raw, int
 
 		if (col->kind != VPQ_K_INT4 && col->kind != VPQ_K_INT8 && col->kind != VPQ_K_DATE)
 			continue;
-		for (int g = 0; g < nrg; g++)
+		if (part && part->count != b->nrows)
 		{
-			VpqRawStat *s = &raw[g * b->ncols + i];
+			ColBuf	   *c = &b->cols[i];
 
-			if (s->has_minmax)
+			for (int64 j = 0; j < part->count; j++)
 			{
-				lo = Min(lo, s->imin);
-				hi = Max(hi, s->imax);
+				int64		r = part->indices[j];
+				int64		v;
+
+				if (c->nulls && !(c->validity[r >> 3] & (1 << (r & 7))))
+					continue;
+				v = c->width == 4 ? ((int32 *) c->values)[r] : ((int64 *) c->values)[r];
+				lo = Min(lo, v);
+				hi = Max(hi, v);
+			}
+			offset = 0; /* Arrow dates already use the Unix epoch */
+		}
+		else
+		{
+			for (int g = 0; g < nrg; g++)
+			{
+				VpqRawStat *s = &raw[g * b->ncols + i];
+
+				if (s->has_minmax)
+				{
+					lo = Min(lo, s->imin);
+					hi = Max(hi, s->imax);
+				}
 			}
 		}
 		if (lo <= hi)
@@ -1089,15 +1118,19 @@ iceberg_finish(WriteBuffer *b)
 	{
 		HASH_SEQ_STATUS seq;
 		uint64	   *rowid;
+		int			count;
 
 		if (!b->dir_made && !b->s3)
 			VPQ_CHECK(vpq_make_dir(b->dir), "making Iceberg data directory");
-		change.delete_file = iceberg_path(b, b->dir, "-pos.parquet");
 		change.delete_manifest = iceberg_path(b, dir, "-deletes.avro");
 		change.rowids = palloc_array(uint64_t, hash_get_num_entries(b->deleted));
 		hash_seq_init(&seq, b->deleted);
 		while ((rowid = hash_seq_search(&seq)))
 			change.rowids[change.ndeletes++] = *rowid;
+		VPQ_CHECK(vpq_iceberg_split_deletes(b->iceberg, &change, &count), "grouping Iceberg deletes");
+		change.delete_files = palloc_array(const char *, count);
+		for (int i = 0; i < count; i++)
+			change.delete_files[i] = iceberg_path(b, b->dir, "-pos.parquet");
 	}
 	change.sync = vpq_sync;
 	VPQ_CHECK(vpq_iceberg_commit(b->iceberg, &change), "writing Iceberg snapshot");
@@ -1146,7 +1179,7 @@ buffer_flush(WriteBuffer *b)
 		if (!b->dir_made && !b->s3)
 			VPQ_CHECK(vpq_make_dir(b->dir), "making Iceberg data directory");
 		b->dir_made = true;
-		path = iceberg_path(b, b->dir, ".parquet");
+		path = NULL;
 	}
 	else
 	{
@@ -1263,9 +1296,25 @@ buffer_flush(WriteBuffer *b)
 	/* where the transaction aborts, its file goes with it */
 	if (b->iceberg)
 	{
-		VPQ_CHECK(vpq_write_file(path, b->ncols, specs, data, nrows, &opts, &written,
-								 NULL, NULL, NULL), "writing Iceberg data file");
-		iceberg_add_file(b, path, written, raw, nrg);
+		int			count;
+
+		VPQ_CHECK(vpq_iceberg_split(b->iceberg, b->ncols, specs, data, nrows, &count),
+				  "grouping Iceberg partitions");
+		for (int i = 0; i < Max(1, count); i++)
+		{
+			vpq_partition part;
+
+			CHECK_FOR_INTERRUPTS();
+			if (count)
+			{
+				part = vpq_iceberg_group(b->iceberg, i);
+				opts.partition = &part;
+			}
+			path = iceberg_path(b, b->dir, ".parquet");
+			VPQ_CHECK(vpq_write_file(path, b->ncols, specs, data, nrows, &opts, &written,
+									 NULL, NULL, NULL), "writing Iceberg data file");
+			iceberg_add_file(b, path, written, raw, nrg, opts.partition);
+		}
 		goto done;
 	}
 	vpq_pending_delete(path, false, false);

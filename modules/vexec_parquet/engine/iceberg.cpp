@@ -807,9 +807,12 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 													  snapshot->at("schema-id") : table.at("current-schema-id")));
 	auto widths = bind_schema(schema, ncols, names, ids);
 	// Unbound optional fields are null on append. A replacement must preserve them.
-	if (version == 2 && !historical && table.contains("partition-specs") &&
-		by_id(table.at("partition-specs"), "spec-id", number(table.at("default-spec-id"))).at("fields").empty())
+	if (version == 2 && !historical && table.contains("partition-specs"))
 	{
+		out->spec = table.at("default-spec-id").get<int>();
+		for (auto &p : by_id(table.at("partition-specs"), "spec-id", out->spec).at("fields"))
+			out->transforms.push_back({p.at("field-id").get<int>(), p.at("source-id").get<int>(),
+									   p.at("name").get<std::string>(), p.at("transform").get<std::string>()});
 		out->root = table.at("location").get<std::string>();
 		if (!out->root.ends_with('/'))
 			out->root += '/';
@@ -989,5 +992,5 @@ extern "C" vpq_data_file
 vpq_iceberg_get(const vpq_iceberg *snapshot, int index)
 {
 	const auto &f = snapshot->files[index];
-	return {f.path.c_str(), f.size, f.rows, int(f.bounds.size()), f.bounds.data()};
+	return {f.path.c_str(), f.size, f.rows, int(f.bounds.size()), f.bounds.data(), nullptr, 0};
 }

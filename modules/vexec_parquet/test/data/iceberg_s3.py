@@ -6,11 +6,14 @@ import subprocess
 import uuid
 
 import boto3
-from pyiceberg.partitioning import PartitionSpec
+import pyarrow.parquet as pq
+from pyiceberg.expressions import EqualTo
+from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import StaticTable
 from pyiceberg.table.metadata import new_table_metadata
 from pyiceberg.table.sorting import SortOrder
+from pyiceberg.transforms import BucketTransform
 from pyiceberg.types import LongType, NestedField, StringType
 
 bucket = os.environ["VPQ_ICEBERG_TEST_BUCKET"]
@@ -24,7 +27,8 @@ location = f"s3://{bucket}/{prefix[:-1]}"
 initial = prefix + "metadata/v1.metadata.json"
 schema = Schema(NestedField(1, "k", LongType(), required=True),
                 NestedField(2, "name", StringType(), required=False))
-metadata = new_table_metadata(schema, PartitionSpec(), SortOrder(), location, {"format-version": "2"})
+spec = PartitionSpec(PartitionField(1, 1000, BucketTransform(8), "k_bucket"))
+metadata = new_table_metadata(schema, spec, SortOrder(), location, {"format-version": "2"})
 properties = {"s3.region": region}
 if endpoint:
     properties["s3.endpoint"] = endpoint
@@ -69,6 +73,14 @@ try:
     table = StaticTable.from_metadata(latest, properties=properties)
     snapshots = table.snapshots()
     assert len(snapshots) == 3
+    # A wrong partition tuple can pass a full scan and still lose filtered rows.
+    bucket_of = BucketTransform(8).transform(LongType())
+    for task in table.scan().plan_files():
+        keys = table.io.new_input(task.file.file_path)
+        with keys.open() as stream:
+            values = pq.read_table(stream, columns=["k"])["k"].to_pylist()
+        assert all(bucket_of(k) == task.file.partition[0] for k in values)
+    assert table.scan(row_filter=EqualTo("k", 1025)).to_arrow().to_pylist() == [{"k": 1025, "name": "changed"}]
     for i, snapshot in enumerate(snapshots):
         data = table.scan(snapshot_id=snapshot.snapshot_id).to_arrow()
         expected = [(k, "changed" if i and k in (7, 1025) else f"value-{k}")

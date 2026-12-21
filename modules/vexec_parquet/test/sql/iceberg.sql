@@ -296,3 +296,16 @@ INSERT INTO ice_nest VALUES (4, '{{1},{2}}');
 UPDATE ice_nest SET a = '{9}' WHERE k = 2;
 SELECT * FROM ice_nest ORDER BY k;
 DROP TABLE ice_nest;
+
+SELECT :'meta' || 'partitioned.metadata.json' AS partitioned \gset
+CREATE TABLE ice_split (d date, k bigint, label text) USING vexec_parquet
+  WITH (iceberg_metadata = :'partitioned', iceberg_writable = true);
+INSERT INTO ice_split VALUES
+  ('1969-12-31', -1, 'éñA'), (NULL, NULL, NULL), ('2001-01-01', 4, 'B'),
+  ('1969-12-01', -1, 'éñC'), ('2001-01-10', 4, 'B'), (NULL, NULL, NULL);
+SELECT count(*), sum(rows) FROM vexec_parquet.files('ice_split');
+SELECT * FROM ice_split WHERE k < 0 ORDER BY d;
+UPDATE ice_split SET d = '2026-01-01', k = 3 WHERE k = -1 OR label IS NULL;
+DELETE FROM ice_split WHERE label IS NULL OR d = '2001-01-01';
+SELECT * FROM ice_split ORDER BY k, label;
+DROP TABLE ice_split;

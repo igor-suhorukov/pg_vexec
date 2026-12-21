@@ -184,7 +184,7 @@ metadata location and write flag in the table options. Creation rejects
 an occupied metadata directory. Rollback removes the new metadata file.
 DROP TABLE leaves the Iceberg files in place.
 
-To take over an existing unpartitioned v2 table as its sole catalog,
+To take over an existing v2 table as its sole catalog,
 register the current metadata file with writes enabled. Declare each
 required field with its corresponding PostgreSQL type. INSERT and COPY
 write nulls for omitted optional fields. UPDATE needs every field so
@@ -200,10 +200,19 @@ SELECT unnest(reloptions) FROM pg_class WHERE oid = 'daily'::regclass;
 ```
 
 INSERT and COPY write Parquet data, Avro manifests and versioned JSON.
-DELETE writes a sorted position delete file. UPDATE publishes both the
+DELETE writes a sorted position delete file per affected partition. UPDATE publishes both the
 position deletes and replacement rows in one snapshot. Memory for deleted
 row IDs and paths grows with the number of affected rows. Delete targets
-must use the current unpartitioned spec.
+must use the current partition spec.
+
+Each buffer flush groups rows by the current Iceberg partition tuple.
+The writer supports identity on common primitive columns, year/month/day
+on dates and timestamps, hour on timestamps, bucket on integers, temporal
+types, strings, binary and UUID, and truncate on integers, strings and
+binary. Compound keys and nulls are supported. High cardinality produces
+many small files. Grouping can reorder buffered rows, so use logical keys
+instead of retaining `ctid` across statements.
+
 PostgreSQL publishes the new `iceberg_metadata` in the table options.
 Savepoints and rollbacks restore the old pointer and clean up staged
 files. DROP TABLE leaves Iceberg files intact. Other catalogs and Hadoop
@@ -221,7 +230,7 @@ to historical snapshots are unsupported.
 **Publishing through a REST catalog**
 
 Use `iceberg_table` and `iceberg_writable` together to publish into an
-existing unpartitioned v2 REST table. The same schema, permissions and
+existing v2 REST table. The same schema, permissions and
 locking rules apply.
 
 ```sql

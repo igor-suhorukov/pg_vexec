@@ -38,6 +38,7 @@
 #include <vector>
 
 #include <arrow/api.h>
+#include <arrow/compute/api_vector.h>
 #include <arrow/array/concatenate.h>
 #include <arrow/extension/json.h>
 #include <arrow/extension/uuid.h>
@@ -2429,6 +2430,38 @@ vpq_iceberg_init(const char *root, const char *path, const char *uuid, int64_t m
 	ENGINE_TRY
 	{
 		vpq::create_iceberg(root, path, uuid, ms, fields, count, sync);
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+extern "C" int
+vpq_iceberg_split(vpq_iceberg *snapshot, int ncols, const vpq_column_spec *specs,
+				  const vpq_column_data *cols, int64_t nrows, int *count)
+{
+	ENGINE_TRY
+	{
+		vpq::split_data(*snapshot, ncols, specs, cols, nrows);
+		*count = snapshot->groups.size();
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+extern "C" vpq_partition
+vpq_iceberg_group(const vpq_iceberg *snapshot, int index)
+{
+	const auto &g = snapshot->groups[index];
+	return {g.tuple.data(), g.tuple.size(), g.rows.data(), int64_t(g.rows.size())};
+}
+
+extern "C" int
+vpq_iceberg_split_deletes(vpq_iceberg *snapshot, vpq_change *change, int *count)
+{
+	ENGINE_TRY
+	{
+		vpq::split_deletes(*snapshot, *change);
+		*count = snapshot->positions.size();
 		return VPQ_OK;
 	}
 	ENGINE_CATCH
@@ -6196,6 +6229,13 @@ vpq_write_file(const char *path, int ncols, const vpq_column_spec *specs,
 
 		auto		schema = arrow::schema(fields, arrow::key_value_metadata({"vexec_parquet"}, {"1"}));
 		auto		table = arrow::Table::Make(schema, arrays, nrows);
+		if (auto *p = options->partition; p && p->count != nrows)
+		{
+			auto indices = std::make_shared<arrow::Int64Array>(
+				p->count, arrow::Buffer::Wrap(p->indices, p->count));
+			ASSIGN_OR_FAIL(auto subset, arrow::compute::Take(table, indices));
+			table = subset.table();
+		}
 
 		parquet::WriterProperties::Builder wb;
 
