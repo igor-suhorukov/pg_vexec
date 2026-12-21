@@ -211,3 +211,30 @@ count
 4096
 (1 row)
 DROP TABLE ice_root;
+-- REST refresh follows LoadTable across transactions, preserving prepared plans.
+\getenv catalog VPQ_TEST_REST
+SET vexec_parquet.iceberg_catalog_url = :'catalog';
+SET vexec_parquet.iceberg_warehouse = :'data';
+CREATE TABLE ice_denied (k bigint) USING vexec_parquet WITH (iceberg_table = 'org.sales.events');
+ERROR:  vexec_parquet: resolving Iceberg snapshot: Iceberg REST catalog returned HTTP 401
+SET vexec_parquet.iceberg_catalog_token = 'test-token';
+CREATE TABLE ice_unknown (k bigint) USING vexec_parquet WITH (iceberg_table = 'org.sales.missing');
+ERROR:  vexec_parquet: resolving Iceberg snapshot: Iceberg REST catalog returned HTTP 404
+BEGIN;
+CREATE TABLE ice_rest (k bigint) USING vexec_parquet WITH (iceberg_table = 'org.sales.events');
+PREPARE totals AS SELECT count(*), sum(k) FROM ice_rest;
+EXECUTE totals;
+count|sum
+4096|-8390656
+(1 row)
+EXECUTE totals;
+count|sum
+4096|-8390656
+(1 row)
+COMMIT;
+EXECUTE totals;
+count|sum
+32768|402636800
+(1 row)
+DEALLOCATE totals;
+DROP TABLE ice_rest;

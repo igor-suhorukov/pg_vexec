@@ -61,7 +61,7 @@ ARROW_CFLAGS ?= $(shell pkg-config --cflags arrow parquet arrow-s3)
 ARROW_LIBS ?= $(shell pkg-config --libs arrow parquet arrow-s3)
 
 PG_CPPFLAGS = -I$(srcdir)/src -I$(srcdir)/engine -I$(VEXEC_INCLUDE)
-SHLIB_LINK = $(ARROW_LIBS) -lstdc++ -lz -lzstd -lsnappy
+SHLIB_LINK = $(ARROW_LIBS) -lstdc++ -lz -lzstd -lsnappy -lcurl
 
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)

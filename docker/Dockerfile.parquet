@@ -38,7 +38,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /tmp/apache-arrow-apt-source.deb \
     && rm /tmp/apache-arrow-apt-source.deb \
     && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        nlohmann-json3-dev zlib1g-dev libzstd-dev libsnappy-dev \
+        libcurl4-openssl-dev nlohmann-json3-dev zlib1g-dev libzstd-dev libsnappy-dev \
         libarrow-dev=${ARROW_VERSION} libparquet-dev=${ARROW_VERSION} libarrow-s3-dev=${ARROW_VERSION} \
         libarrow2600=${ARROW_VERSION} libparquet2600=${ARROW_VERSION} libarrow-s3-2600=${ARROW_VERSION} \
     && rm -rf /var/lib/apt/lists/* \

@@ -43,6 +43,26 @@ library's hooks.
 
 ## Iceberg snapshots
 
+For automatic refresh from an Iceberg REST catalog, configure the URL
+including its API version and optional prefix. Set these superuser settings
+consistently for all readers. Configure `vexec_parquet.iceberg_catalog_token`
+securely on the server if the catalog needs a bearer token.
+
+```sql
+SET vexec_parquet.iceberg_catalog_url = 'https://catalog.example/v1/warehouse';
+SET vexec_parquet.iceberg_warehouse = 's3://warehouse';
+CREATE TABLE sales (id bigint) USING vexec_parquet
+  WITH (iceberg_table = 'org.sales.events');
+```
+
+The first access in a transaction calls the REST LoadTable endpoint. All
+scans of that identifier in the transaction use its returned metadata
+location. Subsequent transactions see catalog changes, including prepared
+queries. Catalog errors fail the query. Names are dot-separated ASCII
+letters, digits, hyphens and underscores. Only HTTPS and loopback HTTP on
+127.0.0.1 are allowed. Metadata must be within the configured warehouse.
+Use the server's own storage credentials. Vended credentials are ignored.
+
 For a Hadoop table with numbered metadata, use the table root.
 
 ```sql
@@ -96,7 +116,7 @@ bounded batches using `vexec_parquet.footer_threads`. Only live entries
 contribute rows. The leader sends file identities, counts, field IDs and
 bounds to parallel workers. File order and TIDs stay stable across filters.
 Use immutable paths and keep the snapshot and all its files available
-until readers finish. Changes in a remote catalog require an explicit
+until readers finish. For pinned metadata, changing versions requires an explicit
 `ALTER TABLE` here.
 
 Planning uses manifest file sizes and row counts. With vexec enabled, an
@@ -140,8 +160,7 @@ reads.
 
 - Read-only Iceberg v1 and v2 snapshots with Parquet data files, including
   partitioned data whose selected columns are present in the files. There
-  is no catalog discovery, automatic refresh, commit or partition-transform
-  pruning. Hive directory inference is a separate mode.
+  is no commit or partition-transform pruning. Hive directory inference is a separate mode.
 - The reader rejects delete manifests, position and equality delete files,
   other data formats and newer table versions. Use a snapshot that has
   materialized deletes in its data files. Parquet field IDs are required.
@@ -600,8 +619,8 @@ alone.
 
 ## Building and testing
 
-The Iceberg metadata reader also uses nlohmann JSON, zlib, Zstandard and
-Snappy. Debian build packages are `nlohmann-json3-dev zlib1g-dev libzstd-dev
+The Iceberg metadata reader also uses libcurl, nlohmann JSON, zlib, Zstandard and
+Snappy. Debian build packages are `libcurl4-openssl-dev nlohmann-json3-dev zlib1g-dev libzstd-dev
 libsnappy-dev`. Both Parquet build images include them.
 
 ```sh

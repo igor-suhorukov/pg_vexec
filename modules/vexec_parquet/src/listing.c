@@ -49,6 +49,53 @@ typedef struct ExternalCache
 
 static ExternalCache cache;		/* one: a statement's last external listing */
 
+/* A relcache rebuild must not move a transaction to a later snapshot. */
+typedef struct IcebergPin
+{
+	char	   *location;
+	bool		rest;
+	char	   *path;
+} IcebergPin;
+
+static List *pins = NIL;
+
+static char *
+pin_metadata(VpqTable *t, const char *leader_path)
+{
+	vpq_catalog catalog = {vpq_catalog_url, vpq_catalog_token, vpq_warehouse};
+	MemoryContext old;
+	IcebergPin *pin;
+	ListCell   *lc;
+	char		path[MAXPGPATH];
+
+	if (!t->opts.iceberg_location && !t->opts.iceberg_table)
+		return t->opts.location;
+	foreach(lc, pins)
+	{
+		pin = lfirst(lc);
+		if (pin->rest == t->opts.iceberg_table && strcmp(pin->location, t->opts.location) == 0)
+		{
+			if (leader_path && strcmp(leader_path, pin->path) != 0)
+				elog(ERROR, "inconsistent Iceberg snapshots in parallel scan");
+			return pin->path;
+		}
+	}
+	if (!leader_path)
+	{
+		vpq_engine_ready();
+		VPQ_CHECK(vpq_iceberg_resolve(t->opts.location, t->opts.iceberg_table ? &catalog : NULL,
+									 path, sizeof(path)), "resolving Iceberg snapshot");
+	}
+	old = MemoryContextSwitchTo(TopTransactionContext);
+	pin = palloc(sizeof(IcebergPin));
+	pin->location = pstrdup(t->opts.location);
+	pin->rest = t->opts.iceberg_table;
+	pin->path = pstrdup(leader_path ? leader_path : path);
+	pins = lappend(pins, pin);
+	MemoryContextSwitchTo(old);
+	return pin->path;
+}
+
 /* The process's own listings read and columns' statistics decoded (vexec_parquet.read_stats()) */
 VpqListingStats vpq_listing_stats;
 
@@ -189,10 +236,12 @@ vpq_iceberg_listing(VpqTable *t)
 	MemoryContext old = MemoryContextSwitchTo(l->cxt);
 
 	l->nids = t->natts;
+	l->metadata = pin_metadata(t, NULL);
 	l->ids = palloc0_array(int, Max(1, t->natts));
 	/* Keep one version across a transaction, including repeated planning,
 	 * self joins and TID fetches. Reuse decoded immutable metadata on a hit. */
-	if (!t->iceberg || (t->opts.iceberg_location && t->iceberg_lxid != MyProc->vxid.lxid))
+	if (!t->iceberg || ((t->opts.iceberg_location || t->opts.iceberg_table) &&
+						t->iceberg_lxid != MyProc->vxid.lxid))
 	{
 		const char **names = palloc0_array(const char *, Max(1, t->natts));
 		bool		first = !t->iceberg;
@@ -204,7 +253,7 @@ vpq_iceberg_listing(VpqTable *t)
 				l->ids[i] = t->cols[i].iceberg_id;
 			}
 		vpq_engine_ready();
-		VPQ_CHECK(vpq_iceberg_open(t->opts.location, t->opts.iceberg_location, t->opts.iceberg_snapshot_id,
+		VPQ_CHECK(vpq_iceberg_open(l->metadata, t->opts.iceberg_snapshot_id,
 								   t->natts, names, l->ids, vpq_footer_threads, &t->iceberg), "reading Iceberg snapshot");
 		t->iceberg_cleanup.func = close_iceberg;
 		t->iceberg_cleanup.arg = t->iceberg;
@@ -634,6 +683,7 @@ vpq_listing_all(VpqTable *t)
 void
 vpq_listings_xact_end(void)
 {
+	pins = NIL;
 	memset(&cache, 0, sizeof(cache));
 	memset(own_cache, 0, sizeof(own_cache));
 	own_next = 0;
@@ -649,6 +699,8 @@ vpq_listing_serialized_size(VpqListing *l)
 {
 	Size		size = sizeof(int32) + sizeof(int) * l->nids;
 
+	if (l->ids)
+		size += strlen(l->metadata) + 1;
 	for (int i = 0; i < l->nfiles; i++)
 		size += sizeof(int32) + strlen(l->files[i].path) + 1 + sizeof(int64) * 4 + sizeof(int32) +
 			(l->ids ? sizeof(int64) + sizeof(vpq_bound) * l->files[i].nbounds :
@@ -666,6 +718,10 @@ vpq_listing_serialize(VpqListing *l, char *out)
 	p += sizeof(n);
 	if (l->ids)
 	{
+		size_t		len = strlen(l->metadata) + 1;
+
+		memcpy(p, l->metadata, len);
+		p += len;
 		memcpy(p, l->ids, sizeof(int) * l->nids);
 		p += sizeof(int) * l->nids;
 	}
@@ -712,6 +768,8 @@ vpq_listing_deserialize(Relation rel, VpqTable *t, const char *in, Snapshot snap
 	p += sizeof(n);
 	if (t->opts.iceberg)
 	{
+		l->metadata = pin_metadata(t, p);
+		p += strlen(p) + 1;
 		l->nids = t->natts;
 		l->ids = palloc_array(int, Max(1, l->nids));
 		memcpy(l->ids, p, sizeof(int) * l->nids);

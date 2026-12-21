@@ -93,6 +93,9 @@ extern bool vpq_enable_step_pages;
 extern bool vpq_enable_text_marks;
 extern bool vpq_enable_projected_footers;
 extern char *vpq_s3_endpoint;
+extern char *vpq_catalog_url;
+extern char *vpq_catalog_token;
+extern char *vpq_warehouse;
 extern char *vpq_s3_region;
 extern char *vpq_s3_access_key_id;
 extern char *vpq_s3_secret_access_key;
@@ -144,6 +147,7 @@ typedef struct VpqOptions
 	bool		hive_partitioning;
 	bool		iceberg;
 	bool		iceberg_location;
+	bool		iceberg_table;
 	int64		iceberg_snapshot_id; /* -1 for current */
 	char	   *location;		/* external: where it reads */
 	char	   *storage;		/* own: the files' root, NULL for the default */
@@ -323,6 +327,7 @@ typedef struct VpqListing
 	int			refs;
 	int			nfiles;
 	int			nids;			/* Iceberg field IDs for parallel workers */
+	char	   *metadata;		/* resolved Iceberg metadata of the leader */
 	int		   *ids;
 	VpqFileEntry *files;
 	int			nunits;

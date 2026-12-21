@@ -6,6 +6,7 @@
 #include "iceberg.h"
 
 #include <nlohmann/json.hpp>
+#include <curl/curl.h>
 #include <snappy.h>
 #include <zlib.h>
 #include <zstd.h>
@@ -467,6 +468,104 @@ bind_schema(const Json &schema, int ncols, const char *const *names, int *ids)
 	return widths;
 }
 } // namespace
+
+namespace
+{
+size_t
+receive_catalog(char *data, size_t size, size_t count, void *arg) noexcept
+{
+	auto &body = *static_cast<std::string *>(arg);
+	if (size != 1 || count > vpq::max_metadata_bytes - body.size())
+		return 0;
+	try
+	{
+		body.append(data, count);
+		return count;
+	}
+	catch (...)
+	{
+		return 0;
+	}
+}
+
+std::string
+table_url(const vpq_catalog &catalog, const std::string &table)
+{
+	std::string url(catalog.url);
+	require((url.starts_with("https://") || url.starts_with("http://127.0.0.1:")) &&
+			url.find_first_of("?#@\\\r\n") == std::string::npos,
+			"set vexec_parquet.iceberg_catalog_url to an HTTPS REST endpoint");
+	if (!url.ends_with('/'))
+		url += '/';
+	url += "namespaces/";
+	auto last = table.rfind('.');
+	require(last != std::string::npos && !table.starts_with('.') && !table.ends_with('.') &&
+			table.find("..") == std::string::npos, "expected Iceberg namespace.table");
+	for (size_t i = 0; i < table.size(); ++i)
+	{
+		char c = table[i];
+		if (c == '.')
+			url += i == last ? "/tables/" : "%1F";
+		else
+		{
+			require((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+					(c >= '0' && c <= '9') || c == '-' || c == '_', "invalid Iceberg identifier");
+			url += c;
+		}
+	}
+	return url;
+}
+
+Json
+catalog_request(const vpq_catalog &catalog, const std::string &table)
+{
+	auto url = table_url(catalog, table);
+	std::string body;
+	std::string token(catalog.token);
+	require(token.find_first_of("\r\n") == std::string::npos, "invalid Iceberg bearer token");
+	std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+	auto handle = curl.get();
+	require(handle && !curl_easy_setopt(handle, CURLOPT_URL, url.c_str()) &&
+			!curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L) &&
+			!curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT, 5L) &&
+			!curl_easy_setopt(handle, CURLOPT_TIMEOUT, 30L) &&
+			!curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, receive_catalog) &&
+			!curl_easy_setopt(handle, CURLOPT_WRITEDATA, &body), "cannot configure Iceberg REST request");
+	if (!token.empty())
+		require(!curl_easy_setopt(handle, CURLOPT_HTTPAUTH, long(CURLAUTH_BEARER)) &&
+				!curl_easy_setopt(handle, CURLOPT_XOAUTH2_BEARER, token.c_str()),
+				"cannot configure Iceberg authentication");
+	auto rc = curl_easy_perform(handle);
+	if (rc != CURLE_OK)
+		throw std::runtime_error(std::string("Iceberg REST request failed: ") + curl_easy_strerror(rc));
+	long status = 0;
+	curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
+	if (status != 200)
+		throw std::runtime_error("Iceberg REST catalog returned HTTP " + std::to_string(status));
+	// Never echo a malformed response, which may contain vended secrets.
+	try
+	{
+		return parse_json(body);
+	}
+	catch (...)
+	{
+		throw std::runtime_error("invalid Iceberg REST response");
+	}
+}
+} // namespace
+
+std::string
+vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table)
+{
+	require(*catalog.warehouse, "set vexec_parquet.iceberg_warehouse for REST tables");
+	auto root = checked_path(catalog.warehouse);
+	if (!root.ends_with('/'))
+		root += '/';
+	auto response = catalog_request(catalog, table);
+	require(response.contains("metadata-location") && response["metadata-location"].is_string(),
+			"missing Iceberg metadata-location");
+	return checked_path(response["metadata-location"].get<std::string>(), root);
+}
 
 // Only the Hadoop convention publishes by atomically creating the next
 // numbered file. Never guess at the latest UUID-named catalog metadata.

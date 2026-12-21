@@ -2403,12 +2403,26 @@ vpq::read_metadata(MetadataFile *files, int count)
 }
 
 extern "C" int
-vpq_iceberg_open(const char *metadata, bool discover, int64_t snapshot_id, int ncols,
+vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, char *out, size_t size)
+{
+	ENGINE_TRY
+	{
+		std::string path = catalog ? vpq::rest_metadata(*catalog, table) : vpq::hadoop_metadata(table);
+		if (path.size() >= size)
+			return fail("Iceberg metadata path too long");
+		memcpy(out, path.c_str(), path.size() + 1);
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+extern "C" int
+vpq_iceberg_open(const char *metadata, int64_t snapshot_id, int ncols,
 				 const char *const *names, int *ids, int threads, vpq_iceberg **out)
 {
 	ENGINE_TRY
 	{
-		std::string path = discover ? vpq::hadoop_metadata(metadata) : metadata;
+		std::string path(metadata);
 		if (!vpq::same_metadata(*out, path))
 		{
 			auto next = vpq::load_iceberg(path, snapshot_id, ncols, names, ids, threads);

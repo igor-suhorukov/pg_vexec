@@ -128,7 +128,16 @@ typedef struct vpq_data_file
 	const vpq_bound *bounds;
 } vpq_data_file;
 
-extern int	vpq_iceberg_open(const char *metadata, bool discover, int64_t snapshot_id, int ncols,
+typedef struct vpq_catalog
+{
+	const char *url;
+	const char *token;
+	const char *warehouse;
+} vpq_catalog;
+
+extern int	vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, char *out, size_t size);
+extern int	vpq_iceberg_open(const char *metadata,
+							 int64_t snapshot_id, int ncols,
 							 const char *const *names, int *ids, int threads, vpq_iceberg **out);
 extern void vpq_iceberg_close(vpq_iceberg *snapshot);
 extern int	vpq_iceberg_count(const vpq_iceberg *snapshot);

@@ -38,6 +38,14 @@ echo "vexec and vexec_parquet on $("$BINDIR/pg_config" --version), Arrow C++ $(p
 
 # moto's S3 server on the loopback, its bucket vpq-test
 s3_up() {
+	"$PYTHON" -I "$MOD/test/data/iceberg_rest.py" "$W/data" > "$W/rest.log" 2>&1 &
+	REST_PID=$!
+	for _ in $(seq 100); do
+		[ -s "$W/data/rest.url" ] && break
+		sleep 0.1
+	done
+	VPQ_TEST_REST=$(cat "$W/data/rest.url") || return 1
+	export VPQ_TEST_REST
 	"$(dirname "$PYTHON")/moto_server" -H 127.0.0.1 -p 9000 > "$W/moto.log" 2>&1 &
 	MOTO_PID=$!
 	for _ in $(seq 100); do
@@ -61,7 +69,8 @@ for path in root.rglob('*'):
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/vexec-parquet-XXXXXX")"
 MOTO_PID=""
-trap '[ -n "$MOTO_PID" ] && kill "$MOTO_PID" 2> /dev/null' EXIT
+REST_PID=""
+trap '[ -n "$REST_PID" ] && kill "$REST_PID" 2> /dev/null; [ -n "$MOTO_PID" ] && kill "$MOTO_PID" 2> /dev/null' EXIT
 PG_REGRESS="$("$BINDIR/pg_config" --pkglibdir)/pgxs/src/test/regress/pg_regress"
 PG_ISOLATION_REGRESS="$("$BINDIR/pg_config" --pkglibdir)/pgxs/src/test/isolation/pg_isolation_regress"
 rc=0
@@ -103,7 +112,7 @@ for part in ${PARQUET_PARTS:-suite parquet differential}; do
 			r=$?
 			grep -E "^(ok|not ok)|^# (All|[0-9]+ of)" "$W/isolation.out" | grep -E "not ok|^#"
 			[ $r -eq 0 ] || { rc=1; head -200 "$W/isolation/regression.diffs"; }
-			kill "$MOTO_PID" 2> /dev/null; MOTO_PID=""
+			kill "$MOTO_PID" "$REST_PID" 2> /dev/null; MOTO_PID=""; REST_PID=""
 			if [ -n "${RESULTS_DIR:-}" ]; then
 				mkdir -p "$RESULTS_DIR/parquet"
 				cp -r "$W/regress" "$W/isolation" "$W/regress.out" "$W/isolation.out" "$RESULTS_DIR/parquet/" 2> /dev/null

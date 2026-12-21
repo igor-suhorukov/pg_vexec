@@ -98,3 +98,20 @@ SELECT count(*), sum(k) FROM ice_root;
 ALTER TABLE ice_root SET (iceberg_snapshot_id = 100);
 SELECT count(*) FROM ice_root;
 DROP TABLE ice_root;
+
+-- REST refresh follows LoadTable across transactions, preserving prepared plans.
+\getenv catalog VPQ_TEST_REST
+SET vexec_parquet.iceberg_catalog_url = :'catalog';
+SET vexec_parquet.iceberg_warehouse = :'data';
+CREATE TABLE ice_denied (k bigint) USING vexec_parquet WITH (iceberg_table = 'org.sales.events');
+SET vexec_parquet.iceberg_catalog_token = 'test-token';
+CREATE TABLE ice_unknown (k bigint) USING vexec_parquet WITH (iceberg_table = 'org.sales.missing');
+BEGIN;
+CREATE TABLE ice_rest (k bigint) USING vexec_parquet WITH (iceberg_table = 'org.sales.events');
+PREPARE totals AS SELECT count(*), sum(k) FROM ice_rest;
+EXECUTE totals;
+EXECUTE totals;
+COMMIT;
+EXECUTE totals;
+DEALLOCATE totals;
+DROP TABLE ice_rest;

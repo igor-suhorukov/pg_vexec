@@ -52,6 +52,9 @@ bool		vpq_enable_step_pages = true;
 bool		vpq_enable_text_marks = true;
 bool		vpq_enable_projected_footers = true;
 char	   *vpq_s3_endpoint = NULL;
+char	   *vpq_catalog_url = NULL;
+char	   *vpq_catalog_token = NULL;
+char	   *vpq_warehouse = NULL;
 char	   *vpq_s3_region = NULL;
 char	   *vpq_s3_access_key_id = NULL;
 char	   *vpq_s3_secret_access_key = NULL;
@@ -266,6 +269,16 @@ _PG_init(void)
 							 "Whether a parallel scan that keeps few row groups reads them as ranges of rows.",
 							 "Only where no device may read the scan's units.",
 							 &vpq_enable_row_ranges, true, PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_url",
+							   "Iceberg REST catalog base URL including /v1 and optional prefix.",
+							   NULL, &vpq_catalog_url, "", PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_token",
+							   "Bearer token for the Iceberg REST catalog.", NULL,
+							   &vpq_catalog_token, "", PGC_SUSET,
+							   GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomStringVariable("vexec_parquet.iceberg_warehouse",
+							   "Permitted root for metadata returned by the REST catalog.",
+							   NULL, &vpq_warehouse, "", PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("vexec_parquet.s3_endpoint",
 							   "S3's endpoint, host[:port], or with its http:// or https:// scheme.",
 							   "Empty: AWS's, or AWS_ENDPOINT_URL's.",
