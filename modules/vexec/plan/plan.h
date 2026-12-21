@@ -185,6 +185,8 @@ typedef struct VexecPlanState
 	char	   *first_refusal;
 	int			nmarks;
 	VexecPlanningMark *marks;
+	uint64		feedback_key;
+	uint32		avoid_probes;
 } VexecPlanState;
 
 extern Path *vexec_set_project_path(PlannerInfo *root, Path *input, VexecPlanState *ps);

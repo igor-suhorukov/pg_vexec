@@ -20,3 +20,17 @@ In the initial SQL screen on 26c, an IN subquery took 1449 ms, a DISTINCT subque
 ## Avoid transferring a predicate back to a unique index
 
 Reproduce with the setup in [vexec_feedback.sql](../../../modules/vexec/sql/vexec_feedback.sql), replacing 120000 with 8000, leaving feedback off and running the first SELECT twice with EXPLAIN (ANALYZE, TIMING OFF). The old plan discarded 31,996,000 pairs at a semi join and took 613.526 and 605.923 ms. AUTO now keeps the unique index probe (3.890 and 3.254 ms). The original 120,000-key case was cancelled. FORCE retains the old rewrite for coverage.
+
+## Learn from underestimated probes
+
+Set `vexec.join_feedback = on` in AUTO to sample serial aggregate joins in the current backend. Repeatedly plan an unparameterized SELECT. At least 65,536 outer rows and a 32-fold underestimate make an indexed inner relation a candidate for a hashable join on the next fresh plan if it fits the estimated hash budget. The 32-entry history uses the analyzed tree (including literal values) and role. Each sample lasts eight plan lookups. Cached plans are left alone. No result data is cached. The setting defaults to off since a changed data distribution can make this advice stale.
+
+Three consecutive EXPLAIN (ANALYZE, VERBOSE, TIMING OFF, FORMAT JSON) executions per query in a new session gave the following times. These are sequential observations including warm-cache effects. The separate [regression](../../../modules/vexec/sql/vexec_feedback.sql) verifies a changed join after a regular SELECT and checks isolation from another literal.
+
+| JOB | First | Second | Third |
+|---|---:|---:|---:|
+| 6d | 2727.767 | 688.202 | 646.377 |
+| 16b | 6386.354 | 2005.780 | 2170.813 |
+| 17a | 4090.726 | 1479.974 | 1498.755 |
+| 17b | 3103.828 | 1172.376 | 893.056 |
+| 17e | 4237.505 | 3672.739 | 3797.869 |

@@ -90,6 +90,7 @@ bool		vexec_aggregate_statistics = true;
 bool		vexec_enable_asof_join = false;
 bool		vexec_enable_hashjoin = true;
 bool		vexec_enable_join_filter = true;
+bool		vexec_join_feedback = false;
 bool		vexec_enable_sort = true;
 bool		vexec_prefer_vector_sort = true;
 bool		vexec_enable_late_exchange = true;
@@ -603,6 +604,11 @@ define_settings(void)
 							 "Enables vector hash joins.",
 							 NULL, &vexec_enable_hashjoin, true,
 							 PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec.join_feedback",
+							 "Use observed index probe counts when replanning local aggregates.",
+							 "Applies to fresh plans of repeated statements in the same session.",
+							 &vexec_join_feedback, false, PGC_USERSET, GUC_EXPLAIN,
+							 NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.enable_join_filter",
 							 "Lets a vector hash join lend the scan on its outer side its inner keys.",
 							 "Once its table is built, an inner, semi or right join's integer key "

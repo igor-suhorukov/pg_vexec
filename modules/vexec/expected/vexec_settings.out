@@ -97,6 +97,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.gpu_sort_rank                   | on                        |      | user       | bool    |         |              |                             | t
  vexec.gpu_transfer_cost               | 0.0001                    |      | user       | real    | 0       | 1.79769e+308 |                             | t
  vexec.heap_page_reader                | on                        |      | user       | bool    |         |              |                             | f
+ vexec.join_feedback                   | off                       |      | user       | bool    |         |              |                             | t
  vexec.min_rows                        | 10000                     |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.mode                            | off                       |      | user       | enum    |         |              | {off,explain,auto,force}    | t
  vexec.orca                            | on                        |      | user       | bool    |         |              |                             | t
@@ -114,7 +115,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.scan_row_bytes                  | 32                        |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.scan_rows_per_worker            | 163840                    |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.trust_source_text               | on                        |      | user       | bool    |         |              |                             | f
-(101 rows)
+(102 rows)
 
 -- the modes
 SET vexec.mode = explain;

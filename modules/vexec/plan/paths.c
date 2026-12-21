@@ -88,6 +88,7 @@
 #include "expr/intlike.h"
 #include "expr/kernel.h"
 #include "plan/plan.h"
+#include "plan/feedback.h"
 #include "source/source.h"
 
 static int	planner_id = -1;
@@ -534,6 +535,8 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			vexec_transfer_predicates(parse);
 			vexec_hoist_invariants(parse);
 			vexec_share_filter_expressions(parse);
+			if (vexec_join_feedback && ps->mode == VEXEC_MODE_AUTO && !glob->boundParams)
+				vexec_feedback_plan(parse, ps);
 		}
 		ps->layout = vexec_layout_config();
 		ps->statement = vexec_device_asked_token();
@@ -571,6 +574,10 @@ vexec_planner_shutdown(PlannerGlobal *glob, Query *parse, const char *query_stri
 	if (vexec_debug_check_plans || vexec_debug_require_vector)
 		nodes = vexec_check_plan(pstmt, ps ? ps->mode : VEXEC_MODE_OFF);
 
+	if (ps && ps->feedback_key)
+		pstmt->extension_state = lappend(pstmt->extension_state,
+										 makeDefElem("vexec_feedback",
+													 (Node *) makeString(psprintf(UINT64_FORMAT, ps->feedback_key)), -1));
 	if (ps != NULL && ps->record)
 		pstmt->extension_state = lappend(pstmt->extension_state,
 										 makeDefElem("vexec", vexec_reasons_node(ps), -1));
@@ -2040,6 +2047,7 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 	Path *inner = innerrel->cheapest_total_path;
 	bool ordinary = root->parse->hasAggs || root->parse->sortClause != NIL;
 	bool repeated;
+	bool learned;
 	ListCell *lc;
 
 	if (prev_join_path_setup)
@@ -2066,7 +2074,11 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 		(repeated_append_probe(root, outer, innerrel, inner) ||
 		 repeated_append_probe(root, inner, outerrel, outer)))
 		repeated = true;
-	if (!repeated && (!ordinary || jointype != JOIN_INNER || !root->parse->cteList))
+	learned = ps->avoid_probes && root->query_level == 1 && jointype == JOIN_INNER &&
+		innerrel->reloptkind == RELOPT_BASEREL && innerrel->relid < 32 &&
+		(ps->avoid_probes & (1U << innerrel->relid)) && IS_JOIN_REL(outerrel) &&
+		inner->rows * (inner->pathtarget->width + 64.0) <= get_hash_memory_limit();
+	if (!learned && !repeated && (!ordinary || jointype != JOIN_INNER || !root->parse->cteList))
 		return;
 
 	/* An indexed or otherwise parameterized probe can avoid the rescan. */
@@ -2093,7 +2105,7 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 			rinfo->hashjoinoperator < FirstNormalObjectId &&
 			clause_sides_match_join(rinfo, outerrel->relids, innerrel->relids) &&
 			(jointype == JOIN_INNER || !RINFO_IS_PUSHED_DOWN(rinfo, joinrel->relids)) &&
-			(repeated || (ordinary && jointype == JOIN_INNER && root->parse->cteList &&
+			(repeated || learned || (ordinary && jointype == JOIN_INNER && root->parse->cteList &&
 						  same_cte_hash_key(root, rinfo))))
 		{
 			extra->pgs_mask &= ~PGS_NESTLOOP_ANY;

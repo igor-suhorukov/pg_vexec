@@ -37,6 +37,7 @@
 #include "nodes/plannodes.h"
 
 #include "vexec.h"
+#include "plan/feedback.h"
 #include "egress/egress.h"
 #include "exec/exec.h"
 #include "exec/vector_udf.h"
@@ -178,7 +179,15 @@ vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 			(vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE) &&
 			(dest->mydest == DestRemote || dest->mydest == DestRemoteExecute))
 			queryDesc->dest = vexec_remote_receiver(queryDesc);
-		run_query(queryDesc, direction, count);
+		if (vexec_join_feedback && !saved && vexec_mode == VEXEC_MODE_AUTO &&
+			count == 0 && ScanDirectionIsForward(direction) && !queryDesc->already_executed)
+		{
+			vexec_feedback_sample(queryDesc, true);
+			run_query(queryDesc, direction, count);
+			vexec_feedback_sample(queryDesc, false);
+		}
+		else
+			run_query(queryDesc, direction, count);
 	}
 	PG_FINALLY();
 	{

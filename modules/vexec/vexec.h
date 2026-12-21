@@ -144,6 +144,7 @@ extern PGDLLIMPORT bool vexec_aggregate_statistics;
 extern PGDLLIMPORT bool vexec_enable_asof_join;
 extern PGDLLIMPORT bool vexec_enable_hashjoin;
 extern PGDLLIMPORT bool vexec_enable_join_filter;
+extern PGDLLIMPORT bool vexec_join_feedback;
 extern PGDLLIMPORT bool vexec_enable_sort;
 extern PGDLLIMPORT bool vexec_prefer_vector_sort;
 extern PGDLLIMPORT bool vexec_enable_late_exchange;
