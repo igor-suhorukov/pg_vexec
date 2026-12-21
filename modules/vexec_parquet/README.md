@@ -137,9 +137,8 @@ standalone call executes immediately and returns its normal result. The
 remote API has no prepare phase. A deferred operation cannot share a
 transaction with a PostgreSQL XID, an Iceberg write or PREPARE TRANSACTION.
 Once lakeFS accepts the request a later local failure cannot undo it.
-No automatic retries or
-forced merges are performed. If SQLSTATE `40003` reports an unknown
-outcome, inspect the repository before retrying.
+The client never retries or forces a merge. If SQLSTATE `40003` reports
+an unknown outcome, inspect the repository before retrying.
 
 ## Iceberg snapshots
 
@@ -960,6 +959,21 @@ make PG_CONFIG=... installcheck                      # a server with vexec and v
 test/vexec/run.sh parquet                            # the leg, in docker/Dockerfile.parquet's image
 ```
 
+For a live integration run with disposable services, run
+[`test/vexec/catalogs-live.sh`](../../test/vexec/catalogs-live.sh) from the
+repository root on a Docker host. It uses the local
+`pg_accel/vexec-dev:vanilla-parquet` image (override with `VPQ_DEV_IMAGE`)
+and pulls missing provider images. Containers share a private loopback
+interface and expose no host ports. The test bootstraps an empty Lakekeeper
+installation with the provider's example license flag.
+
+The runner creates gzip Iceberg v2 tables and tests rollback, publication,
+reads and deletes. Lakekeeper v0.13.4 uses Silo STS sessions, Polaris uses
+OAuth client credentials, and both exercise two-table commits. Gravitino
+1.3.0 uses the JDBC backend with SQLite and a single S3 table per commit.
+The lakeFS quickstart test covers branch writes, savepoints, repository
+operations, tag reads and temporary branch cleanup.
+
 For an independent S3 round trip, use a disposable bucket with list,
 read, write and delete permissions. In the Parquet development image
 after building, use a Python environment with boto3, PyArrow and
@@ -981,8 +995,8 @@ default Moto suite and runs only when explicitly invoked.
 
 For a live REST catalog test, provision a disposable v2 table with
 `k long`, `d date` and `label string`. Supply a bearer token through
-`VPQ_ICEBERG_TEST_TOKEN` if required and provide the usual storage
-credentials in the environment. For example, in the same build image.
+`VPQ_ICEBERG_TEST_TOKEN` or configure OAuth. Supply storage credentials
+in the environment or enable vending. Run this in the same build image.
 
 ```sh
 export VPQ_ICEBERG_TEST_REST_URL=https://catalog.example/v1/warehouse
