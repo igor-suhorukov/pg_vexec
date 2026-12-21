@@ -363,10 +363,14 @@ read_bounds(const Type &map, Cursor &in, const Widths &widths, bool lower,
 	});
 }
 
+// A v2 manifest carries its own spec ID, including after partition
+// evolution. Only use transforms that encode the exact source value.
+using PartitionKeys = std::unordered_map<int, int>;
+
 void
 read_manifest(const vpq::MetadataFile &manifest, const std::string &root, const Widths &widths,
 			  std::unordered_set<std::string> &seen, vpq_iceberg &result,
-			  vpq_iceberg::Manifest *legacy = nullptr)
+			  vpq_iceberg::Manifest *legacy = nullptr, const PartitionKeys *keys = nullptr)
 {
 	records(manifest.data, [&](const Type &entry, Cursor &in) {
 		int64_t status = -1;
@@ -400,7 +404,15 @@ read_manifest(const vpq::MetadataFile &manifest, const std::string &root, const 
 							{
 								const auto &type = part.branch(in);
 								auto start = in.rest;
-								type.skip(in);
+								if (keys && type.kind == Type::Integer && keys->contains(part.id))
+								{
+									int source = keys->at(part.id);
+									auto value = type.integer(in);
+									if (widths.at(source) == 8 || (value >= INT32_MIN && value <= INT32_MAX))
+										file.bounds.push_back({source, widths.at(source), value, value});
+								}
+								else
+									type.skip(in);
 								file.partition[part.id] = start.substr(0, start.size() - in.rest.size());
 							}
 							break;
@@ -439,7 +451,11 @@ read_manifest(const vpq::MetadataFile &manifest, const std::string &root, const 
 		{
 			auto hi = upper.find(id);
 			if (hi != upper.end() && hi->second >= lo)
+			{
+				if (keys)
+					std::erase_if(file.bounds, [id](const auto &b) { return b.field_id == id; });
 				file.bounds.push_back({id, widths.at(id), lo, hi->second});
+			}
 		}
 		if (manifest.deletes)
 		{
@@ -1252,6 +1268,17 @@ vpq::load_iceberg(const std::string &metadata, const char *policy, int64_t snaps
 		auto list = checked_path(snapshot->at("manifest-list").get<std::string>(), root);
 		// Bound in-flight metadata independently of the number of manifests.
 		// Decode in list order so TIDs never depend on I/O completion order.
+		std::unordered_map<int64_t, PartitionKeys> sources;
+		if (version == 2 && table.contains("partition-specs"))
+			for (const auto &spec : table.at("partition-specs"))
+				for (const auto &p : spec.at("fields"))
+				{
+					int id = p.at("source-id").get<int>();
+					auto w = widths.find(id);
+					if (w != widths.end() && (p.at("transform") == "identity" ||
+						(w->second == -4 && p.at("transform") == "day")))
+						sources[number(spec.at("spec-id"))].emplace(p.at("field-id").get<int>(), id);
+				}
 		std::vector<MetadataFile> batch;
 		int64_t bytes = 0;
 		auto flush = [&]() {
@@ -1259,12 +1286,18 @@ vpq::load_iceberg(const std::string &metadata, const char *policy, int64_t snaps
 				return;
 			read_metadata(batch.data(), batch.size());
 			for (auto &file : batch)
-				read_manifest(file, root, widths, seen, *out);
+			{
+				auto it = sources.find(file.spec);
+				read_manifest(file, root, widths, seen, *out, nullptr,
+							  file.deletes || it == sources.end() ? nullptr : &it->second);
+			}
 			batch.clear();
 			bytes = 0;
 		};
 		records(read(list), [&](const Type &entry, Cursor &in) {
 			auto &saved = out->manifests.emplace_back();
+			// Missing or null counts are unknown. Never infer zero from a default.
+			bool no_added = false, no_existing = false;
 			if (version == 1)
 				std::fill(saved.attributes.begin() + 6, saved.attributes.end(), -1);
 			constexpr int fields[] = {501, 502, 517, 515, 516, 503, 504, 505, 506, 512, 513, 514};
@@ -1276,7 +1309,14 @@ vpq::load_iceberg(const std::string &metadata, const char *policy, int64_t snaps
 				if (id == 500)
 					manifest = field.bytes(in);
 				else if (it != std::end(fields))
-					saved.attributes[it - fields] = field.integer(in);
+				{
+					auto value = field.integer(in);
+					saved.attributes[it - fields] = value;
+					if (id == 504)
+						no_added = value == 0;
+					if (id == 505)
+						no_existing = value == 0;
+				}
 				else
 				{
 					if (id == 519)
@@ -1294,7 +1334,10 @@ vpq::load_iceberg(const std::string &metadata, const char *policy, int64_t snaps
 				flush();
 			require(spec >= 0 && sequence >= 0 && (content == 0 || (version == 2 && content == 1)),
 					"invalid Iceberg manifest attributes");
-			batch.push_back({checked_path(manifest, root), length, {}, sequence, spec, content == 1});
+			auto path = checked_path(manifest, root);
+			if (version == 2 && no_added && no_existing)
+				return; // only deleted entries, keep the descriptor for commits
+			batch.push_back({path, length, {}, sequence, spec, content == 1});
 			bytes += length;
 		});
 		flush();

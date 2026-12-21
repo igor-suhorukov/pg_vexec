@@ -23,6 +23,17 @@ DROP TABLE ice_spark;
 -- nullable field, an existing file, added files and a deleted file.
 \getenv data VPQ_TEST_DATA
 SELECT :'data' || '/iceberg/metadata/' AS meta \gset
+-- No column metrics. Decode day(date) in the manifest partition tuple.
+SET vexec.mode = force;
+SELECT :'meta' || 'byday.metadata.json' AS path \gset
+CREATE TABLE ice_day (k bigint, d date) USING vexec_parquet WITH (iceberg_metadata = :'path');
+SELECT count(*) FROM vexec_parquet.read_stats(true);
+SELECT count(*), sum(k) FROM ice_day WHERE d = DATE '1970-01-01' + 19001;
+SELECT footers_read FROM vexec_parquet.read_stats(true);
+SET vexec_parquet.enable_pruning = off;
+SELECT count(*), sum(k) FROM ice_day WHERE d = DATE '1970-01-01' + 19001;
+RESET vexec_parquet.enable_pruning;
+DROP TABLE ice_day;
 SELECT :'meta' || 'table.metadata.json' AS path \gset
 SET vexec.mode = force;
 SELECT count(*) FROM vexec_parquet.read_stats(true);

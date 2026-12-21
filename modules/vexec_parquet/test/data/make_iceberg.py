@@ -33,10 +33,14 @@ def blob(data):
     return integer(len(data)) + data
 
 
-def container(schema_file, rows, codec="null"):
+def container(schema_file, rows, codec="null", partition=False):
     # The first JSON object after avro.schema is Spark's writer schema.
     raw = schema_file.read_bytes().split(b"avro.schema", 1)[1]
     schema, _ = json.JSONDecoder().raw_decode(raw[raw.index(b"{"):].decode(errors="replace"))
+    if partition:
+        data = next(f["type"] for f in schema["fields"] if f["field-id"] == 2)
+        parts = next(f["type"] for f in data["fields"] if f["field-id"] == 102)
+        parts["fields"].append({"name": "part_day", "field-id": 1000, "type": ["null", "int"]})
     sync = b"iceberg-test-ocf"
     header = (b"Obj\x01" + integer(2) + blob("avro.schema") + blob(json.dumps(schema))
               + blob("avro.codec") + blob(codec) + integer(0) + sync)
@@ -54,7 +58,7 @@ def field(name, typ, field_id):
     return pa.field(name, typ, metadata={"PARQUET:field_id": str(field_id)})
 
 
-def entry(index, status=1, path=None, content=0, fmt="PARQUET", metrics=True, sequence=None):
+def entry(index, status=1, path=None, content=0, fmt="PARQUET", metrics=True, sequence=None, partition=False):
     low = (index - 1) * rows
     high = low + rows - 1
     day = 19000 + index
@@ -80,18 +84,19 @@ def entry(index, status=1, path=None, content=0, fmt="PARQUET", metrics=True, se
     return (integer(status) + integer(1) + integer(100)
             + (integer(0) if sequence is None else integer(1) + integer(sequence))
             + integer(0) + integer(content)
-            + blob(path or local.as_uri()) + blob(fmt) + integer(rows)
+            + blob(path or local.as_uri()) + blob(fmt)
+            + (integer(1) + integer(day) if partition else b"") + integer(rows)
             + integer(local.stat().st_size) + b"\x00" * 4 + bounds(low) + bounds(high)
             + b"\x00" * 4)
 
 
-def snapshot(name, entries, snapshot_id=200, codec="null", deletes=False, corrupt=False, delete_entries=None):
+def snapshot(name, entries, snapshot_id=200, codec="null", deletes=False, corrupt=False, delete_entries=None, partition=False):
     listing = meta / f"snap-{name}.avro"
     records = []
     for i in range(0, len(entries), 4):
         part = entries[i:i + 4]
         manifest = meta / (f"{name}.avro" if not i else f"{name}-{i}.avro")
-        data = container(next(spark.glob("*-m0.avro")), part, codec)
+        data = container(next(spark.glob("*-m0.avro")), part, codec, partition)
         if corrupt:
             # pg_lake_iceberg/tests/pytests/test_avro_block_header.py
             data += integer(1) + integer(-53)
@@ -99,6 +104,12 @@ def snapshot(name, entries, snapshot_id=200, codec="null", deletes=False, corrup
         records.append(blob(manifest.as_uri()) + integer(len(data)) + integer(0) + integer(int(deletes))
                        + integer(2) + integer(1) + integer(snapshot_id)
                        + integer(len(part)) + integer(0) * 5 + integer(0))
+    if partition:
+        # A deleted-only manifest with a valid descriptor. No live files
+        # depend on the (deliberately unavailable) manifest body.
+        records.append(blob((meta / "retired.avro").as_uri()) + integer(100) + integer(0) * 2
+                       + integer(2) + integer(1) + integer(snapshot_id)
+                       + integer(0) * 2 + integer(1) + integer(0) * 4)
     if delete_entries:
         path = meta / f"{name}-deletes.avro"
         data = container(next(spark.glob("*-m0.avro")), delete_entries, "snappy")
@@ -112,6 +123,10 @@ def snapshot(name, entries, snapshot_id=200, codec="null", deletes=False, corrup
 
 def write(name, snapshots, version=2):
     table = json.loads(next(spark.glob("00001*.json")).read_text())
+    if name == "byday":
+        table["last-partition-id"] = 1000
+        table["partition-specs"] = [{"spec-id": 0, "fields": [
+            {"field-id": 1000, "source-id": 6, "name": "part_day", "transform": "day"}]}]
     table["location"] = root.as_uri()
     table["format-version"] = version
     table["current-snapshot-id"] = snapshots[-1]["snapshot-id"] if snapshots else -1
@@ -140,6 +155,8 @@ schema["schema-id"] = 1
 schema["fields"][0]["name"] = "new_key"
 refs["schemas"].append(schema)
 (meta / "refs.metadata.json").write_text(json.dumps(refs))
+write("byday", [snapshot("byday", [entry(i, metrics=False, partition=True) for i in range(count)],
+                         partition=True)])
 write("empty", [])
 write("legacy", [{"snapshot-id": 100, "manifests": [(meta / "old.avro").as_uri()]}], 1)
 write("unknown", [snapshot("unknown", [entry(0, metrics=False)])])

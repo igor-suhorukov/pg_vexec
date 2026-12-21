@@ -34,3 +34,9 @@ Three consecutive EXPLAIN (ANALYZE, VERBOSE, TIMING OFF, FORMAT JSON) executions
 | 17a | 4090.726 | 1479.974 | 1498.755 |
 | 17b | 3103.828 | 1172.376 | 893.056 |
 | 17e | 4237.505 | 3672.739 | 3797.869 |
+
+## Iceberg partitions without column statistics
+
+The v2 reader uses each manifest's spec and partition field IDs. Integer and date identity values and day(date) supply missing bounds. Nulls and other transforms have no additional pruning. Explicit zero added and existing file counts allow skipping a deleted-only manifest body. Other manifests still have to be read to preserve file numbering and delete semantics.
+
+Run make_iceberg.py with count 128, then the day predicate in [iceberg.sql](../../../modules/vexec_parquet/test/sql/iceberg.sql) in serial FORCE, six times on a fresh server. The timed fixture had 32 live manifests before the regression added an unavailable retired manifest. Both builds returned 4,096 rows and sum 8,386,560, also with pruning disabled. First execution opened 128 versus 1 Parquet footers and took 26.628 versus 29.639 ms. The next five psql times had medians of 1.069 versus 0.299 ms. The single cold observation does not establish a startup improvement.
