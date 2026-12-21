@@ -8944,12 +8944,18 @@ vexec_agg_set_topn(VexecNode *node, int64 bound, List *keycols, List *sortops,
 		s->outkind[s->topkeycol[0]] == VEXEC_AGGCOL_AGG &&
 		get_opcode(linitial_oid(sortops)) == F_INT8GT)
 	{
+		Plan	   *input = s->producer->child->plan;
 		bool		plain = true;
 
 		foreach_node(TargetEntry, tle, plan->targetlist)
 			if (!IsA(tle->expr, Var) && !IsA(tle->expr, Const))
 				plain = false;
-		if (plain)
+		/* The partial table must eliminate more than half the input
+		 * bytes to fit when this estimate exceeds twice work_mem.
+		 * Prefer the streaming exchange there. A bad estimate can only
+		 * change the strategy. The runtime cap still applies. */
+		if (plain && input->plan_rows * (double) s->producer->node.css.ss.ps.plan->plan_width
+			<= 2.0 * work_mem * 1024)
 			vexec_repart_count_bound(s->node.vec_child, (int) bound, s->pk_stateoff[0]);
 	}
 	s->topcols = palloc(sizeof(int) * Max(s->noutcols, 1));
