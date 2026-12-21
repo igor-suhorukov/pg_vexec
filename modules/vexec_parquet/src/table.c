@@ -406,6 +406,8 @@ build_table(Relation rel, TupleDesc desc, MemoryContext parent)
 	t->cxt = cxt;
 	t->relid = RelationGetRelid(rel);
 	vpq_relation_options(rel, &t->opts);
+	if (t->opts.iceberg_table)
+		t->staged = pstrdup(vpq_rest_staged(t->opts.location));
 	t->external = t->opts.location != NULL;
 	vpq_storage_of(rel, &rel->rd_locator, &t->storage);
 	t->utf8 = GetDatabaseEncoding() == PG_UTF8;
@@ -476,7 +478,8 @@ vpq_table(Relation rel)
 
 		/* a relation of another storage or shape by now: a rewrite's, an ALTER's */
 		if (t->storage.relnumber == rel->rd_locator.relNumber && t->storage.spc == rel->rd_locator.spcOid &&
-			t->natts == RelationGetNumberOfAttributes(rel))
+			t->natts == RelationGetNumberOfAttributes(rel) &&
+			(!t->staged || strcmp(t->staged, vpq_rest_staged(t->opts.location)) == 0))
 			return t;
 		drop_entry(e);
 		hash_search(tables, &relid, HASH_REMOVE, NULL);

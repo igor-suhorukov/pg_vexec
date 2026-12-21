@@ -543,7 +543,8 @@ table_url(const vpq_catalog &catalog, const std::string &table)
 }
 
 Json
-catalog_request(const vpq_catalog &catalog, const std::string &table)
+catalog_request(const vpq_catalog &catalog, const std::string &table,
+				const std::string &request = {}, bool *preserve = nullptr, bool *conflict = nullptr)
 {
 	auto url = table_url(catalog, table);
 	std::string body;
@@ -561,11 +562,27 @@ catalog_request(const vpq_catalog &catalog, const std::string &table)
 		require(!curl_easy_setopt(handle, CURLOPT_HTTPAUTH, long(CURLAUTH_BEARER)) &&
 				!curl_easy_setopt(handle, CURLOPT_XOAUTH2_BEARER, token.c_str()),
 				"cannot configure Iceberg authentication");
+	std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr, curl_slist_free_all);
+	if (!request.empty())
+	{
+		headers.reset(curl_slist_append(nullptr, "Content-Type: application/json"));
+		require(headers && !curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.get()) &&
+				!curl_easy_setopt(handle, CURLOPT_POSTFIELDS, request.c_str()),
+				"cannot configure Iceberg commit");
+		// A connection loss can mean that the response was lost after the
+		// catalog committed. Never remove potentially published files.
+		*preserve = true;
+	}
 	auto rc = curl_easy_perform(handle);
 	if (rc != CURLE_OK)
 		throw std::runtime_error(std::string("Iceberg REST request failed: ") + curl_easy_strerror(rc));
 	long status = 0;
 	curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
+	if (preserve && status >= 400 && status < 500 && status != 408)
+	{
+		*preserve = false;
+		*conflict = status == 409;
+	}
 	if (status != 200)
 		throw std::runtime_error("Iceberg REST catalog returned HTTP " + std::to_string(status));
 	// Never echo a malformed response, which may contain vended secrets.
@@ -591,6 +608,51 @@ vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table)
 	require(response.contains("metadata-location") && response["metadata-location"].is_string(),
 			"missing Iceberg metadata-location");
 	return checked_path(response["metadata-location"].get<std::string>(), root);
+}
+
+// As in pg_lake's external_rest_catalog_table.c, the request checks
+// identity, branch head, schema and spec before applying any changes.
+void
+vpq::publish(const vpq_catalog &catalog, const char *table, const char *base,
+			 const char *staged, bool *preserve, bool *conflict)
+{
+	MetadataFile files[] = {{base, -1, {}}, {staged, -1, {}}};
+	read_metadata(files, 2);
+	auto before = parse_json(files[0].data);
+	auto after = parse_json(files[1].data);
+	std::string name(table);
+	Json ns = Json::array();
+	size_t start = 0;
+	for (size_t dot; (dot = name.find('.', start)) != std::string::npos; start = dot + 1)
+		ns.push_back(name.substr(start, dot - start));
+	auto current = before["current-snapshot-id"];
+	if (current == -1)
+		current = nullptr;
+	Json requirements = {
+		{{"type", "assert-table-uuid"}, {"uuid", before.at("table-uuid")}},
+		{{"type", "assert-ref-snapshot-id"}, {"ref", "main"}, {"snapshot-id", current}},
+		{{"type", "assert-current-schema-id"}, {"current-schema-id", before.at("current-schema-id")}},
+		{{"type", "assert-last-assigned-field-id"}, {"last-assigned-field-id", before.at("last-column-id")}},
+		{{"type", "assert-default-spec-id"}, {"default-spec-id", before.at("default-spec-id")}},
+		{{"type", "assert-last-assigned-partition-id"},
+		 {"last-assigned-partition-id", before.at("last-partition-id")}}};
+	Json updates = Json::array();
+	auto &snapshots = after.at("snapshots");
+	for (size_t i = before["snapshots"].size(); i < snapshots.size(); ++i)
+	{
+		updates.push_back({{"action", "add-snapshot"}, {"snapshot", snapshots[i]}});
+		auto ref = after.at("refs").at("main");
+		ref["action"] = "set-snapshot-ref";
+		ref["ref-name"] = "main";
+		ref["snapshot-id"] = snapshots[i].at("snapshot-id");
+		updates.push_back(ref);
+	}
+	require(!updates.empty(), "no snapshots in Iceberg commit");
+	Json request = {{"identifier", {{"namespace", ns}, {"name", name.substr(start)}}},
+					{"requirements", requirements}, {"updates", updates}};
+	auto result = catalog_request(catalog, table, request.dump(), preserve, conflict);
+	require(result.contains("metadata-location") && result.at("metadata-location").is_string(),
+			"missing Iceberg commit result");
 }
 
 // Only the Hadoop convention publishes by atomically creating the next

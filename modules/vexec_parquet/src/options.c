@@ -416,9 +416,9 @@ vpq_relation_options(Relation rel, VpqOptions *opts)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("Iceberg cannot be combined with hive_partitioning")));
 	if (opts->iceberg_writable && (!opts->iceberg || opts->iceberg_location ||
-								   opts->iceberg_table || opts->iceberg_snapshot_id >= 0))
+								   opts->iceberg_snapshot_id >= 0))
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						errmsg("Iceberg writes require current iceberg_metadata")));
+						errmsg("Iceberg writes require current iceberg_metadata or iceberg_table")));
 }
 
 static void

@@ -136,6 +136,8 @@ typedef struct vpq_catalog
 } vpq_catalog;
 
 extern int	vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, char *out, size_t size);
+extern int	vpq_iceberg_publish(const vpq_catalog *catalog, const char *table, const char *base,
+								const char *staged, bool *preserve, bool *conflict);
 extern int	vpq_iceberg_open(const char *metadata,
 							 int64_t snapshot_id, int ncols,
 							 const char *const *names, int *ids, int threads, vpq_iceberg **out);

@@ -171,7 +171,10 @@ xact_callback(XactEvent event, void *arg)
 		bool		pushed;
 
 		if (!vpq_write_pending() && !vpq_tombstones_pending() && !vpq_counters_pending())
+		{
+			vpq_rest_publish(event);
 			return;
+		}
 		pushed = !ActiveSnapshotSet();
 
 		if (pushed)
@@ -181,6 +184,7 @@ xact_callback(XactEvent event, void *arg)
 		vpq_counters_xact_callback(event);
 		if (pushed)
 			PopActiveSnapshot();
+		vpq_rest_publish(event);
 		return;
 	}
 	vpq_tombstones_xact_callback(event);

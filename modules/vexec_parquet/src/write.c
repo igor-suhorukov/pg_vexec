@@ -98,6 +98,7 @@ typedef struct WriteBuffer
 	int			page_bytes;
 	bool		dir_made;
 	vpq_iceberg *iceberg;
+	char	   *rest;
 	char	   *base;
 	List	   *files;
 	HTAB	   *deleted;
@@ -110,8 +111,81 @@ typedef struct PendingDelete
 	char	   *path;
 	bool		dir;
 	bool		at_commit;
+	bool		rest;
 	SubTransactionId subid;
 } PendingDelete;
+
+/* Statements stage immutable versions locally. Subtransaction rollback
+ * pops its versions. One REST commit publishes the entire surviving chain. */
+typedef struct RestVersion
+{
+	struct RestVersion *prev;
+	SubTransactionId subid;
+	Oid			relid;
+	vpq_catalog catalog;
+	char	   *table;
+	char	   *base;
+	char	   *staged;
+} RestVersion;
+
+static RestVersion *rest_head;
+static bool preserve_rest;
+
+const char *
+vpq_rest_staged(const char *identifier)
+{
+	return rest_head && strcmp(rest_head->table, identifier) == 0 ? rest_head->staged : "";
+}
+
+static void
+stage_rest(WriteBuffer *b, const char *path)
+{
+	MemoryContext old;
+	RestVersion *v;
+
+	if (rest_head && (rest_head->relid != b->relid || strcmp(rest_head->staged, b->base) != 0 ||
+					  strcmp(rest_head->table, b->rest) != 0 ||
+					  strcmp(rest_head->catalog.url, vpq_catalog_url) != 0))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("only one writable Iceberg REST table per transaction is supported")));
+	old = MemoryContextSwitchTo(TopTransactionContext);
+	v = palloc0(sizeof(RestVersion));
+	v->prev = rest_head;
+	v->subid = GetCurrentSubTransactionId();
+	v->relid = b->relid;
+	v->catalog.url = pstrdup(vpq_catalog_url);
+	v->catalog.token = pstrdup(vpq_catalog_token);
+	v->catalog.warehouse = pstrdup(vpq_warehouse);
+	v->table = pstrdup(b->rest);
+	v->base = rest_head ? rest_head->base : pstrdup(b->base);
+	v->staged = pstrdup(path);
+	rest_head = v;
+	MemoryContextSwitchTo(old);
+}
+
+void
+vpq_rest_publish(XactEvent event)
+{
+	RestVersion *v = rest_head;
+	bool		conflict = false;
+	int			rc;
+
+	if (!v)
+		return;
+	if (event == XACT_EVENT_PRE_PREPARE)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot prepare an Iceberg REST commit")));
+	rc = vpq_iceberg_publish(&v->catalog, v->table, v->base, v->staged, &preserve_rest, &conflict);
+	if (conflict)
+		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						errmsg("Iceberg REST commit conflict, retry the transaction")));
+	if (rc != VPQ_OK && preserve_rest)
+		ereport(ERROR, (errcode(ERRCODE_T_R_STATEMENT_COMPLETION_UNKNOWN),
+						errmsg("Iceberg REST commit outcome is unknown"),
+						errhint("Check the catalog before retrying. Staged files were preserved.")));
+	if (rc != VPQ_OK)
+		vpq_engine_error(rc, "committing Iceberg REST changes");
+}
 
 static List *buffers = NIL;		/* in TopTransactionContext */
 static List *pending = NIL;		/* in TopTransactionContext */
@@ -206,6 +280,8 @@ iceberg_begin(WriteBuffer *b, VpqTable *t, Relation rel)
 						errmsg("Iceberg table is in use, retry the write")));
 	l = vpq_iceberg_listing(t);
 	b->iceberg = t->iceberg;
+	if (t->opts.iceberg_table)
+		b->rest = pstrdup(t->opts.location);
 	b->base = pstrdup(l->metadata);
 	root = vpq_iceberg_root(b->iceberg);
 	if (!root || !t->utf8 || !t->natts)
@@ -842,7 +918,7 @@ column_stats(ColBuf *c, int64 from, int64 to, VpqRawStat *s)
 }
 
 static char *
-iceberg_path(const char *dir, const char *suffix)
+iceberg_path(WriteBuffer *b, const char *dir, const char *suffix)
 {
 	uint64		nonce[2];
 	char	   *path;
@@ -852,6 +928,15 @@ iceberg_path(const char *dir, const char *suffix)
 	path = psprintf("%s/%016llx%016llx%s", dir, (unsigned long long) nonce[0],
 					(unsigned long long) nonce[1], suffix);
 	vpq_pending_delete(path, false, false);
+	if (b->rest)
+	{
+		/* Staged JSON is private. The catalog generates its own metadata
+		 * and references our immutable data, delete and manifest files. */
+		if (strcmp(suffix, ".metadata.json") == 0)
+			vpq_pending_delete(path, false, true);
+		else
+			((PendingDelete *) llast(pending))->rest = true;
+	}
 	return path;
 }
 
@@ -907,11 +992,11 @@ iceberg_finish(WriteBuffer *b)
 		elog(ERROR, "could not generate Iceberg snapshot ID");
 	change.id &= PG_INT64_MAX;
 	change.timestamp_ms = (GetCurrentTimestamp() + VPQ_EPOCH_USECS) / 1000;
-	change.metadata = iceberg_path(dir, ".metadata.json");
-	change.list = iceberg_path(dir, "-list.avro");
+	change.metadata = iceberg_path(b, dir, ".metadata.json");
+	change.list = iceberg_path(b, dir, "-list.avro");
 	if (b->files)
 	{
-		change.manifest = iceberg_path(dir, "-m0.avro");
+		change.manifest = iceberg_path(b, dir, "-m0.avro");
 		change.nfiles = list_length(b->files);
 		change.files = palloc_array(vpq_data_file, change.nfiles);
 		foreach(lc, b->files)
@@ -924,8 +1009,8 @@ iceberg_finish(WriteBuffer *b)
 
 		if (!b->dir_made && !b->s3)
 			VPQ_CHECK(vpq_make_dir(b->dir), "making Iceberg data directory");
-		change.delete_file = iceberg_path(b->dir, "-pos.parquet");
-		change.delete_manifest = iceberg_path(dir, "-deletes.avro");
+		change.delete_file = iceberg_path(b, b->dir, "-pos.parquet");
+		change.delete_manifest = iceberg_path(b, dir, "-deletes.avro");
 		change.rowids = palloc_array(uint64_t, hash_get_num_entries(b->deleted));
 		hash_seq_init(&seq, b->deleted);
 		while ((rowid = hash_seq_search(&seq)))
@@ -933,7 +1018,10 @@ iceberg_finish(WriteBuffer *b)
 	}
 	change.sync = vpq_sync;
 	VPQ_CHECK(vpq_iceberg_commit(b->iceberg, &change), "writing Iceberg snapshot");
-	vpq_publish_metadata(b->relid, b->base, change.metadata);
+	if (b->rest)
+		stage_rest(b, change.metadata);
+	else
+		vpq_publish_metadata(b->relid, b->base, change.metadata);
 	b->finished = true;
 }
 
@@ -975,7 +1063,7 @@ buffer_flush(WriteBuffer *b)
 		if (!b->dir_made && !b->s3)
 			VPQ_CHECK(vpq_make_dir(b->dir), "making Iceberg data directory");
 		b->dir_made = true;
-		path = iceberg_path(b->dir, ".parquet");
+		path = iceberg_path(b, b->dir, ".parquet");
 	}
 	else
 	{
@@ -1521,6 +1609,7 @@ vpq_pending_delete(const char *path, bool dir, bool at_commit)
 	p->path = pstrdup(path);
 	p->dir = dir;
 	p->at_commit = at_commit;
+	p->rest = false;
 	p->subid = GetCurrentSubTransactionId();
 	pending = lappend(pending, p);
 	MemoryContextSwitchTo(old);
@@ -1595,9 +1684,11 @@ run_pending(bool committed)
 	{
 		PendingDelete *p = lfirst(lc);
 
-		if (p->at_commit == committed)
+		if (p->at_commit == committed && !(p->rest && preserve_rest))
 			do_delete(p);
 	}
+	rest_head = NULL;
+	preserve_rest = false;
 }
 
 static void
@@ -1652,6 +1743,8 @@ write_subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTransact
 			}
 			break;
 		case SUBXACT_EVENT_COMMIT_SUB:
+			for (RestVersion *v = rest_head; v && v->subid == mySubid; v = v->prev)
+				v->subid = parentSubid;
 			foreach(lc, buffers)
 			{
 				WriteBuffer *b = lfirst(lc);
@@ -1671,6 +1764,8 @@ write_subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTransact
 			{
 				List	   *keep = NIL;
 
+				while (rest_head && rest_head->subid == mySubid)
+					rest_head = rest_head->prev;
 				/* its rows gone, and their ids never given again */
 				foreach(lc, buffers)
 				{

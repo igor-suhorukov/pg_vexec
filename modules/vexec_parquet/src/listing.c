@@ -70,6 +70,8 @@ pin_metadata(VpqTable *t, const char *leader_path)
 
 	if (!t->opts.iceberg_location && !t->opts.iceberg_table)
 		return t->opts.location;
+	if (t->staged && *t->staged)
+		return t->staged;
 	foreach(lc, pins)
 	{
 		pin = lfirst(lc);

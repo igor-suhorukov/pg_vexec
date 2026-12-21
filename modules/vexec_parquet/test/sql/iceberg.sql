@@ -184,3 +184,39 @@ ALTER TABLE ice_write SET (iceberg_snapshot_id = 100);
 CREATE TABLE ice_orig (k bigint) USING vexec_parquet WITH (iceberg_metadata = :'initial');
 SELECT count(*) FROM ice_orig;
 DROP TABLE ice_orig, ice_write;
+
+-- A single REST commit publishes only the surviving statement snapshots.
+CREATE TABLE ice_rw (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table = 'org.sales.write', iceberg_writable = true);
+BEGIN;
+INSERT INTO ice_rw VALUES (1, NULL, 'one'), (2, NULL, 'two');
+SAVEPOINT s;
+DELETE FROM ice_rw;
+SELECT count(*) FROM ice_rw;
+ROLLBACK TO s;
+UPDATE ice_rw SET k = 3 WHERE k = 1;
+SELECT k, label FROM ice_rw ORDER BY k;
+COMMIT;
+SELECT k, label FROM ice_rw ORDER BY k;
+BEGIN;
+DELETE FROM ice_rw;
+ROLLBACK;
+SELECT count(*) FROM ice_rw;
+CREATE TABLE ice_conflict (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table = 'org.sales.conflict', iceberg_writable = true);
+BEGIN;
+INSERT INTO ice_conflict VALUES (99, NULL, 'conflict');
+COMMIT;
+SELECT count(*) FROM ice_conflict;
+BEGIN;
+DELETE FROM ice_rw;
+PREPARE TRANSACTION 'ice_should_not_prepare';
+SELECT count(*) FROM ice_rw;
+-- A failed response after publication must not unlink committed files.
+CREATE TABLE ice_uncertain (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table = 'org.sales.uncertain', iceberg_writable = true);
+BEGIN;
+INSERT INTO ice_uncertain VALUES (101, NULL, 'uncertain');
+COMMIT;
+SELECT k, label FROM ice_rw ORDER BY k;
+DROP TABLE ice_rw, ice_conflict, ice_uncertain;

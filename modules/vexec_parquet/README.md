@@ -200,6 +200,33 @@ take an exclusive table lock through transaction end. Retry a conflicting
 write in a new transaction. Use UTF8 and primitive columns with matching
 types. Nested writes and writes to historical snapshots are unsupported.
 
+**Publishing through a REST catalog**
+
+Use `iceberg_table` and `iceberg_writable` together to publish into an
+existing unpartitioned v2 REST table. The same schema, permissions and
+locking rules apply.
+
+```sql
+CREATE TABLE daily_rest (id bigint, event_day date) USING vexec_parquet
+  WITH (iceberg_table = 'sales.daily', iceberg_writable = true);
+BEGIN;
+INSERT INTO daily_rest VALUES (1, DATE '2026-12-01');
+UPDATE daily_rest SET event_day = DATE '2026-12-02' WHERE id = 1;
+COMMIT;
+```
+
+The transaction sees its staged snapshots. Just before PostgreSQL commits,
+the extension sends one CommitTable request for the surviving changes.
+The catalog must still have the original UUID, main snapshot, schema,
+spec and assigned field IDs. HTTP 409 raises SQLSTATE `40001`. If the
+outcome is unknown (`40003`), check the catalog before retrying. Files
+that could be visible are retained and may need orphan cleanup.
+
+Use one writable REST table per transaction. PREPARE TRANSACTION is
+unsupported. A catalog commit cannot be undone by PostgreSQL if a later
+local commit step fails. Keep independent PostgreSQL changes in a separate
+transaction when atomicity is required.
+
 **Scope and limits**
 
 - Reads cover Iceberg v1 and v2 snapshots with Parquet data files, including

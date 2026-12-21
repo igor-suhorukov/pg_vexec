@@ -359,10 +359,74 @@ count|sum|min|max
 2991|4518461|10|12999
 (1 row)
 ALTER TABLE ice_write SET (iceberg_snapshot_id = 100);
-ERROR:  Iceberg writes require current iceberg_metadata
+ERROR:  Iceberg writes require current iceberg_metadata or iceberg_table
 CREATE TABLE ice_orig (k bigint) USING vexec_parquet WITH (iceberg_metadata = :'initial');
 SELECT count(*) FROM ice_orig;
 count
 0
 (1 row)
 DROP TABLE ice_orig, ice_write;
+-- A single REST commit publishes only the surviving statement snapshots.
+CREATE TABLE ice_rw (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table = 'org.sales.write', iceberg_writable = true);
+BEGIN;
+INSERT INTO ice_rw VALUES (1, NULL, 'one'), (2, NULL, 'two');
+SAVEPOINT s;
+DELETE FROM ice_rw;
+SELECT count(*) FROM ice_rw;
+count
+0
+(1 row)
+ROLLBACK TO s;
+UPDATE ice_rw SET k = 3 WHERE k = 1;
+SELECT k, label FROM ice_rw ORDER BY k;
+k|label
+2|two
+3|one
+(2 rows)
+COMMIT;
+SELECT k, label FROM ice_rw ORDER BY k;
+k|label
+2|two
+3|one
+(2 rows)
+BEGIN;
+DELETE FROM ice_rw;
+ROLLBACK;
+SELECT count(*) FROM ice_rw;
+count
+2
+(1 row)
+CREATE TABLE ice_conflict (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table = 'org.sales.conflict', iceberg_writable = true);
+BEGIN;
+INSERT INTO ice_conflict VALUES (99, NULL, 'conflict');
+COMMIT;
+ERROR:  Iceberg REST commit conflict, retry the transaction
+SELECT count(*) FROM ice_conflict;
+count
+2
+(1 row)
+BEGIN;
+DELETE FROM ice_rw;
+PREPARE TRANSACTION 'ice_should_not_prepare';
+ERROR:  cannot prepare an Iceberg REST commit
+SELECT count(*) FROM ice_rw;
+count
+2
+(1 row)
+-- A failed response after publication must not unlink committed files.
+CREATE TABLE ice_uncertain (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table = 'org.sales.uncertain', iceberg_writable = true);
+BEGIN;
+INSERT INTO ice_uncertain VALUES (101, NULL, 'uncertain');
+COMMIT;
+ERROR:  Iceberg REST commit outcome is unknown
+HINT:  Check the catalog before retrying. Staged files were preserved.
+SELECT k, label FROM ice_rw ORDER BY k;
+k|label
+2|two
+3|one
+101|uncertain
+(3 rows)
+DROP TABLE ice_rw, ice_conflict, ice_uncertain;

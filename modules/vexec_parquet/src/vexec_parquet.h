@@ -238,6 +238,7 @@ typedef struct VpqTable
 	VpqOptions	opts;
 	vpq_iceberg *iceberg;		/* immutable snapshot, loaded on first listing */
 	LocalTransactionId iceberg_lxid;
+	char	   *staged;
 	MemoryContextCallback iceberg_cleanup;
 	VpqStorage	storage;		/* own */
 	char	   *dir;			/* own: the storage's directory, a location */
@@ -563,6 +564,8 @@ extern void vpq_counters_xact_callback(XactEvent event);
 extern bool vpq_counters_pending(void);
 extern bool vpq_tombstones_pending(void);
 extern bool vpq_write_pending(void);
+extern const char *vpq_rest_staged(const char *identifier);
+extern void vpq_rest_publish(XactEvent event);
 extern List *vpq_files_visible(const VpqStorage *st, Snapshot snapshot);
 extern List *vpq_files_all(const VpqStorage *st, bool retain_for_readers);
 extern void vpq_retire_dead_files(const VpqStorage *st, const uint64 *dead, int ndead);
