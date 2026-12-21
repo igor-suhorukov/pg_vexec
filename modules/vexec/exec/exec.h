@@ -804,6 +804,24 @@ extern void vexec_agg_allow_freeze(VexecNode *node);
  * merges them as they lie (vecagg.c, vecrepart.c)
  */
 typedef struct VexecPackSink VexecPackSink;
+
+/* Keys are immutable after the first successful CAS. Zero means empty. */
+#define VEXEC_COUNT_SLOTS (1U << 18)
+typedef struct VexecCountSlot
+{
+	pg_atomic_uint64 id;
+	pg_atomic_uint64 count;
+} VexecCountSlot;
+
+typedef struct VexecCountTable
+{
+	pg_atomic_uint32 next;
+	VexecCountSlot slots[VEXEC_COUNT_SLOTS];
+} VexecCountTable;
+
+extern void vexec_repart_offer_counts(VexecNode *node);
+extern VexecCountTable *vexec_pack_counts(VexecPackSink *sink);
+extern void vexec_pack_counts_ready(VexecPackSink *sink);
 extern char *vexec_pack_alloc(VexecPackSink *sink, int partition, Size len);
 extern void vexec_pack_batch_end(VexecPackSink *sink);
 extern bool vexec_agg_pack_ok(VexecNode *node);

@@ -149,6 +149,7 @@ extern PGDLLIMPORT bool vexec_enable_batch_lookup;
 extern PGDLLIMPORT bool vexec_enable_robust_transfer;
 extern PGDLLIMPORT bool vexec_enable_wide_comparison;
 extern PGDLLIMPORT bool vexec_enable_count_pruning;
+extern PGDLLIMPORT bool vexec_enable_shared_count;
 extern PGDLLIMPORT int vexec_adaptive_join_memory;
 extern PGDLLIMPORT bool vexec_join_feedback;
 extern PGDLLIMPORT bool vexec_enable_sort;

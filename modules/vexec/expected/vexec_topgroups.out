@@ -43,4 +43,16 @@ BEGIN
   EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT t,count(*) FROM tg_input GROUP BY t ORDER BY 2 LIMIT 5' INTO plan;
   IF plan::text LIKE '%Count Lower Bound%' THEN RAISE EXCEPTION 'ascending order'; END IF;
 END $$;
-DROP TABLE tg_input;
+SET vexec.enable_shared_count=on;
+SET vexec.mode=force;
+DO $$
+DECLARE plan json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, TIMING OFF, FORMAT JSON) CREATE TEMP TABLE tg_counts AS SELECT k,count(*) AS n FROM tg_input GROUP BY k' INTO plan;
+  IF plan::text NOT LIKE '%Shared Count Rows%' THEN RAISE EXCEPTION 'expected shared counters'; END IF;
+  SET LOCAL vexec.mode=off;
+  IF EXISTS (WITH ref AS (SELECT k,count(*) FROM tg_input GROUP BY k)
+             (TABLE ref EXCEPT ALL TABLE tg_counts) UNION ALL (TABLE tg_counts EXCEPT ALL TABLE ref))
+    THEN RAISE EXCEPTION 'shared counters differ'; END IF;
+END $$;
+DROP TABLE tg_counts, tg_input;

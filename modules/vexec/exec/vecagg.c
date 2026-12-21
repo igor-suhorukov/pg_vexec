@@ -677,6 +677,9 @@ struct VexecAggState
 								 * numeric sum, among the states: each group
 								 * packed by a copy */
 	VexecPackSink *sink;		/* NULL: none packed */
+	VexecCountTable *shared_counts;
+	int64		shared_rows;
+	bool		shared_full;
 	Datum	   *pk_keyvals;		/* a group's by-reference keys and extras, */
 	Datum	   *pk_extravals;	/* as they are packed */
 	bool	   *pk_extranulls;
@@ -4331,6 +4334,89 @@ count_key_cache(VexecAggState *s, int nlist)
 	return true;
 }
 
+/* One 32-bit integer and one extra code for NULL. Keep overflow rows
+ * in the normal batch. The final stage combines both sources, so a
+ * participant can independently give up probing a crowded table. */
+#define COUNT_NULL_ID (UINT64CONST(1) << 33)
+
+static pg_noinline int
+shared_count_batch(VexecAggState *s, int nlist)
+{
+	const VexecVec *v = &s->node.in->cols[s->keys[0].col];
+	int			left = 0;
+
+	if (run_key_kind(s->keys, v) != RUN_KEY_INT)
+		return nlist;
+	for (int j = 0; j < nlist; j++)
+	{
+		int			row = s->rows[j];
+		uint64		id = vexec_vec_isnull(v, row) ? COUNT_NULL_ID :
+			(uint64) (uint32) vkey_value(v, row) + 1;
+		uint32		h = murmurhash32((uint32) id);
+		int			i;
+
+		for (i = 0; i < 8; i++)
+		{
+			VexecCountSlot *slot = &s->shared_counts->slots[(h + i) & (VEXEC_COUNT_SLOTS - 1)];
+			uint64		found = pg_atomic_read_u64(&slot->id);
+
+			if (found == id || (!found &&
+				(pg_atomic_compare_exchange_u64(&slot->id, &found, id) || found == id)))
+			{
+				pg_atomic_fetch_add_u64(&slot->count, 1);
+				break;
+			}
+		}
+		if (i == 8)
+			s->rows[left++] = row;
+	}
+	s->shared_rows += nlist - left;
+	s->rows_batched += nlist - left;
+	if (left > nlist / 4)
+		s->shared_full = true;
+	return left;
+}
+
+/* Only the writers participate. Recreate a normal packed partial for
+ * each occupied slot, with the producer's original partition hash. */
+static void
+shared_count_drain(VexecAggState *s)
+{
+	VexecCountTable *table = s->shared_counts;
+	uint32		base;
+
+	vexec_pack_counts_ready(s->sink);
+	while ((base = pg_atomic_fetch_add_u32(&table->next, 1024)) < VEXEC_COUNT_SLOTS)
+	{
+		CHECK_FOR_INTERRUPTS();
+		for (uint32 i = base; i < base + 1024; i++)
+		{
+			VexecCountSlot *slot = &table->slots[i];
+			uint64		id = pg_atomic_read_u64(&slot->id);
+			VexecAggProbe probe;
+			uint32		hash;
+			char	   *g;
+			Datum		d;
+
+			if (!id)
+				continue;
+			d = Int32GetDatum((int32) (id - 1));
+			probe_set(s->keys, &probe, d, id == COUNT_NULL_ID);
+			hash = probes_hash(s->keys, &probe, 1);
+			g = vexec_pack_alloc(s->sink, s->deal(s->deal_arg, hash), s->groupsize);
+			memset(g, 0, s->groupsize);
+			*(uint32 *) g = hash;
+			((uint32 *) g)[1] = s->groupsize;
+			group_keynulls(s, g)[0] = probe.isnull;
+			group_keys(s, g)[0] = d;
+			*(int64 *) group_state(s, g, s->trans) = pg_atomic_read_u64(&slot->count);
+			s->packed_groups++;
+		}
+		vexec_pack_batch_end(s->sink);
+	}
+	s->shared_counts = NULL;
+}
+
 static void
 agg_batch(VexecAggState *s)
 {
@@ -4415,6 +4501,12 @@ agg_batch(VexecAggState *s)
 		s->filtered_rows += nlist - kept;
 		nlist = kept;
 		if (nlist == 0)
+			return;
+	}
+	if (s->shared_counts && !s->shared_full && !any_redo && !s->any_lazy && !s->reading)
+	{
+		nlist = shared_count_batch(s, nlist);
+		if (!nlist)
 			return;
 	}
 	if (!s->array_decided && !s->ngroups && nlist && !s->reading && !s->sorted)
@@ -8191,6 +8283,8 @@ vexec_agg_pack(VexecNode *node, VexecPackSink *sink, int npartitions,
 	if (node->css.ss.ps.chgParam != NULL)
 		ExecReScan(&node->css.ss.ps);
 	s->sink = sink;
+	s->shared_counts = vexec_pack_counts(sink);
+	s->shared_full = false;
 	s->deal = deal;
 	s->deal_arg = arg;
 	/* Start high-diversity pairs in bypass. The ordinary sampling and
@@ -8248,6 +8342,8 @@ vexec_agg_pack_all(VexecNode *node)
 		vexec_node_rescan(&s->node);
 		s->filled = false;
 	}
+	if (s->shared_counts)
+		shared_count_drain(s);
 	s->done = true;
 	s->sink = NULL;
 	if (ps->instrument)
@@ -8432,6 +8528,14 @@ unpack_setup(VexecAggState *s)
 	s->pk_readcxt = AllocSetContextCreate(s->node.mcxt, "VecAgg packed groups read back",
 										  ALLOCSET_DEFAULT_SIZES);
 	s->unpack_ok = vexec_repart_offer_unpack(rep);
+	if (vexec_enable_shared_count && s->unpack_ok && s->hashes_from_child &&
+		s->nkeys == 1 && p->nkeys == 1 && p->keys[0].kind == KEY_BITS &&
+		p->keys[0].typlen == 4 && p->keys[0].typbyval &&
+		p->strategy == AGG_HASHED && !p->sorted_planned && !p->topk &&
+		!p->nextra && !p->dev && !p->any_lazy &&
+		s->ntrans == 1 && s->trans[0].kind == VEXEC_AGG_COMBINE_COUNT &&
+		p->ntrans == 1 && p->trans[0].kind == VEXEC_AGG_COUNT_STAR && p->trans[0].filter < 0)
+		vexec_repart_offer_counts(rep);
 }
 
 /* ---------------------------------------------------------------------
@@ -10915,6 +11019,8 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		if (es->verbose)
 		{
 			ExplainPropertyInteger("Batches", NULL, node->stats.batches, es);
+			if (s->shared_rows > 0)
+				ExplainPropertyInteger("Shared Count Rows", NULL, s->shared_rows, es);
 			if (s->rows_by_postgres > 0)
 				ExplainPropertyInteger("Rows Evaluated Row by Row", NULL, s->rows_by_postgres, es);
 			/* F26 */

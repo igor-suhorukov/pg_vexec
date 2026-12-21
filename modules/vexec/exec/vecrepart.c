@@ -258,6 +258,7 @@ typedef struct RepartShared
 								 * read beside (above) */
 	pg_atomic_uint32 topk_bound;	/* C5: the first stages' boundary */
 	Size		count_off;
+	Size		table_off;
 	Size		sts_size;		/* each partition's SharedTuplestore */
 	char		stores[FLEXIBLE_ARRAY_MEMBER];
 } RepartShared;
@@ -342,6 +343,7 @@ typedef struct VexecRepartState
 	Size		pk_shared;		/* the bytes of its chunks in shared memory */
 	int64		pk_area_blocks; /* M1: of them, the exchange area's blocks */
 	Size		pk_files;		/* and in files */
+	bool		count_table;
 	int			count_bound;
 	Size		count_stateoff;
 	uint64		count_floor;
@@ -675,6 +677,44 @@ pack_release(PackChunk *c)
 #else
 	(void) c;
 #endif
+}
+
+void
+vexec_repart_offer_counts(VexecNode *node)
+{
+	VexecRepartState *s = (VexecRepartState *) node;
+
+	Assert(node->kind == VEXEC_NODE_REPART);
+	s->count_table = work_mem >= 8192 && s->pack_ok;
+}
+
+VexecCountTable *
+vexec_pack_counts(VexecPackSink *k)
+{
+	RepartShared *sh = k->s->shared;
+
+	return sh->table_off ? (VexecCountTable *) ((char *) sh + sh->table_off) : NULL;
+}
+
+static void
+count_table_init(RepartShared *sh)
+{
+	VexecCountTable *table = (VexecCountTable *) ((char *) sh + sh->table_off);
+
+	pg_atomic_init_u32(&table->next, 0);
+	for (uint32 i = 0; i < VEXEC_COUNT_SLOTS; i++)
+	{
+		pg_atomic_init_u64(&table->slots[i].id, 0);
+		pg_atomic_init_u64(&table->slots[i].count, 0);
+	}
+}
+
+void
+vexec_pack_counts_ready(VexecPackSink *k)
+{
+	if (repart_wait_event == 0)
+		repart_wait_event = WaitEventExtensionNew("VexecRepartition");
+	BarrierArriveAndWait(&k->s->shared->barrier, repart_wait_event);
 }
 
 void
@@ -1885,6 +1925,8 @@ repart_estimate_dsm(CustomScanState *css, ParallelContext *pcxt)
 	size = add_size(size, mul_size(nparticipants, PACK_SEGMENTS * sizeof(uint8)));
 	if (((VexecRepartState *) css)->count_bound)
 		size = add_size(MAXALIGN(size), sizeof(CountShared));
+	else if (((VexecRepartState *) css)->count_table)
+		size = add_size(MAXALIGN(size), sizeof(VexecCountTable));
 	return size;
 }
 
@@ -1981,11 +2023,17 @@ repart_initialize_dsm(CustomScanState *css, ParallelContext *pcxt, void *coordin
 	sh->segs_off = sh->heads_off + sh->npartitions * sizeof(pg_atomic_uint64);
 	sh->nsegs_off = sh->segs_off + sh->nparticipants * PACK_SEGMENTS * sizeof(dsm_handle);
 	sh->kinds_off = sh->nsegs_off + sh->nparticipants * sizeof(uint32);
+	sh->table_off = 0;
 	sh->count_off = 0;
 	if (s->count_bound)
 	{
 		sh->count_off = MAXALIGN(sh->kinds_off + sh->nparticipants * PACK_SEGMENTS);
 		count_init(sh, s);
+	}
+	else if (s->count_table)
+	{
+		sh->table_off = MAXALIGN(sh->kinds_off + sh->nparticipants * PACK_SEGMENTS);
+		count_table_init(sh);
 	}
 	for (int p = 0; p < sh->npartitions; p++)
 		pg_atomic_init_u64(&pack_heads(sh)[p], (uint64) PACK_NONE);
@@ -2042,6 +2090,8 @@ repart_reinitialize_dsm(CustomScanState *css, ParallelContext *pcxt, void *coord
 	memset(pack_kinds(sh), PACK_KIND_DSM, sh->nparticipants * PACK_SEGMENTS);
 	if (sh->count_off)
 		count_init(sh, s);
+	if (sh->table_off)
+		count_table_init(sh);
 	pg_atomic_write_u32(&sh->writing, 0);
 	s->pk_reads = false;
 	s->pk_early = false;
