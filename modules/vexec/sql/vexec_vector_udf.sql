@@ -151,6 +151,11 @@ DO $$
 DECLARE fmt text; mode text; p jsonb;
 BEGIN
   PERFORM vv.access_hook(0::oid);
+  -- A hook wrapping Parquet's observer must still disable direct transitions.
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) SELECT k,vv.roll(x,y) FROM vv.t GROUP BY k' INTO p;
+  IF p::text LIKE '%Vector SFUNC Calls%' THEN
+    RAISE EXCEPTION 'direct transition with an unrecognized object hook';
+  END IF;
   FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
     PERFORM set_config('vexec.batch_format',fmt,true);
     EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT vv.tag(s) FROM vv.t WHERE i%3=0' INTO p;

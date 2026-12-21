@@ -3,7 +3,6 @@
 
 #include "access/transam.h"
 #include "catalog/namespace.h"
-#include "catalog/objectaccess.h"
 #include "catalog/pg_language_d.h"
 #include "catalog/pg_proc.h"
 #include "miscadmin.h"
@@ -14,6 +13,7 @@
 
 #include "batch/export.h"
 #include "exec/vector_udf.h"
+#include "vexec_object_access.h"
 #include "expr/kernel.h"
 
 PG_FUNCTION_INFO_V1(vexec_vector_function);
@@ -36,9 +36,9 @@ companion(Oid fn, char kind, bool table, const char *suffix, bool scalar_expr)
 
 	/* vexec_compile_top initializes the original scalar FuncExpr through
 	 * ExecInitExpr/Qual, including ACL and object-access checks, before binding.
-	 * A relation hook (such as Parquet's) must not disable that scalar kernel.
-	 * Other callback roles retain the conservative object-hook fallback. */
-	if (fn < FirstNormalObjectId || (object_access_hook && !scalar_expr))
+	 * Other callback roles retain the conservative fallback unless the
+	 * only installed hook is Parquet's relation observer. */
+	if (fn < FirstNormalObjectId || (!scalar_expr && vexec_other_access_hook()))
 		return NULL;
 	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
 	if (!HeapTupleIsValid(tuple))

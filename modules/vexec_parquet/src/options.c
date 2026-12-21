@@ -73,6 +73,7 @@
 #include "utils/syscache.h"
 
 #include "vexec_parquet.h"
+#include "vexec_object_access.h"
 
 #define VPQ_AM_NAME "vexec_parquet"
 
@@ -122,6 +123,8 @@ vpq_options_init(void)
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = vpq_ProcessUtility;
 	prev_object_access = object_access_hook;
+	if (!prev_object_access)
+		*vexec_parquet_observer_slot() = vpq_object_access;
 	object_access_hook = vpq_object_access;
 }
 

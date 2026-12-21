@@ -4,7 +4,6 @@
 
 #include "access/transam.h"
 #include "catalog/namespace.h"
-#include "catalog/objectaccess.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_language_d.h"
 #include "catalog/pg_proc.h"
@@ -24,6 +23,7 @@
 
 #include "exec/aggtrans.h"
 #include "exec/vector_udf.h"
+#include "vexec_object_access.h"
 #include "expr/kernel.h"
 
 PG_FUNCTION_INFO_V1(vexec_batch_state);
@@ -140,7 +140,7 @@ bind_transition(Aggref *agg, AggSplit split, Oid sfunc, Oid state, VexecAggTrans
 
 	if (agg->aggfnoid < FirstNormalObjectId || DO_AGGSPLIT_COMBINE(split) ||
 		agg->aggdistinct || (agg->aggorder && !AGGKIND_IS_ORDERED_SET(agg->aggkind)) ||
-		agg->aggvariadic || object_access_hook)
+		agg->aggvariadic || vexec_other_access_hook())
 		return false;
 	if (sfunc < FirstNormalObjectId || !vexec_kernel_permitted(sfunc))
 		return false;
