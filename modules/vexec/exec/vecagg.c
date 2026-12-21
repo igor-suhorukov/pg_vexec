@@ -8820,6 +8820,25 @@ vexec_agg_set_topn(VexecNode *node, int64 bound, List *keycols, List *sortops,
 		if (t->share < 0 && vexec_aggtrans_int64_result(t, s->aggstate, aggno))
 			s->topdirect = s->stateoff + t->stateoff;
 	}
+	/* Only ordinary COUNT(*) in both phases. No other transition or
+	 * projected expression whose errors pruning could hide. */
+	if (vexec_enable_count_pruning && s->unpack_ok && s->hashes_from_child &&
+		s->ntrans == 1 && s->trans[0].kind == VEXEC_AGG_COMBINE_COUNT &&
+		s->producer->ntrans == 1 && s->pk_trans[0]->kind == VEXEC_AGG_COUNT_STAR &&
+		s->pk_trans[0]->filter < 0 && s->nextra == 0 && !plan->qual &&
+		s->nkeys == s->producer->nkeys && s->nkeys > 0 &&
+		bound <= 64 && s->topkeycol[0] >= 0 &&
+		s->outkind[s->topkeycol[0]] == VEXEC_AGGCOL_AGG &&
+		get_opcode(linitial_oid(sortops)) == F_INT8GT)
+	{
+		bool		plain = true;
+
+		foreach_node(TargetEntry, tle, plan->targetlist)
+			if (!IsA(tle->expr, Var) && !IsA(tle->expr, Const))
+				plain = false;
+		if (plain)
+			vexec_repart_count_bound(s->node.vec_child, (int) bound, s->pk_stateoff[0]);
+	}
 	s->topcols = palloc(sizeof(int) * Max(s->noutcols, 1));
 	for (int i = 0; i < s->noutcols; i++)
 		if (s->topneeded[i])

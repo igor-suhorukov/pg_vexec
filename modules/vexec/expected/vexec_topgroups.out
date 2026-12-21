@@ -1,0 +1,43 @@
+-- SPDX-License-Identifier: Apache-2.0
+SET client_min_messages=warning;
+CREATE EXTENSION IF NOT EXISTS vexec;
+SET vexec.mode=off;
+CREATE TABLE tg_input WITH (parallel_workers=3) AS
+ SELECT i, k, CASE WHEN k IS NOT NULL THEN 'key-' || k END AS t
+ FROM (SELECT i, CASE WHEN i%37=0 THEN NULL WHEN i%8<2 THEN i%80 ELSE i END AS k
+       FROM generate_series(1,500000) i) s;
+ALTER TABLE tg_input ALTER k SET (n_distinct=30000), ALTER t SET (n_distinct=30000);
+ANALYZE tg_input;
+SET cpu_operator_cost=0.25;
+SET max_parallel_workers_per_gather=3;
+SET min_parallel_table_scan_size=0;
+SET parallel_setup_cost=0;
+SET parallel_tuple_cost=0;
+SET work_mem='64MB';
+SET vexec.enable_count_pruning=on;
+DO $$
+DECLARE q text; key text; budget text; plan json; r record; ref text[]; got text[];
+BEGIN
+  FOREACH key IN ARRAY ARRAY['k','t'] LOOP
+    q := format('SELECT %1$I,count(*) AS n FROM tg_input GROUP BY %1$I ORDER BY n DESC,%1$I LIMIT 10', key);
+    SET LOCAL vexec.mode=off;
+    ref := '{}';
+    FOR r IN EXECUTE q LOOP ref := array_append(ref,r::text); END LOOP;
+    SET LOCAL vexec.mode=force;
+    FOREACH budget IN ARRAY ARRAY['64MB','768kB'] LOOP
+      PERFORM set_config('vexec.repartition_shared_memory',budget,true);
+      EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ' || q INTO plan;
+      IF budget='64MB' AND plan::text !~ '"Partial Groups Pruned": [1-9]' THEN
+        RAISE EXCEPTION 'no pruning for % %',key,plan;
+      ELSIF budget='768kB' AND plan::text NOT LIKE '%"Count Buffer Full": true%' THEN
+        RAISE EXCEPTION 'expected fallback for %',key;
+      END IF;
+      got := '{}';
+      FOR r IN EXECUTE q LOOP got := array_append(got,r::text); END LOOP;
+      IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION '% versus %',got,ref; END IF;
+    END LOOP;
+  END LOOP;
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT t,count(*) FROM tg_input GROUP BY t ORDER BY 2 LIMIT 5' INTO plan;
+  IF plan::text LIKE '%Count Lower Bound%' THEN RAISE EXCEPTION 'ascending order'; END IF;
+END $$;
+DROP TABLE tg_input;

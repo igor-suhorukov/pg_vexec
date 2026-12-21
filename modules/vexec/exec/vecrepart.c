@@ -204,6 +204,30 @@ typedef struct PackChunk
 /* the wait at the barrier, as pg_stat_activity names it */
 static uint32 repart_wait_event = 0;
 
+/* COUNT(*) is nonnegative. A bin total bounds every key in it from
+ * above, even when unrelated keys collide. A single partial count is a
+ * lower bound for one real key. Witnesses in different bins necessarily
+ * refer to different keys. No estimates enter the decision to skip. */
+#define COUNT_BINS 65536
+#define COUNT_BLOCK (256 * 1024)
+
+typedef struct CountShared
+{
+	int			bound;
+	Size		stateoff;
+	pg_atomic_uint32 failed;
+	pg_atomic_uint64 floor;
+	pg_atomic_uint64 skipped;
+	pg_atomic_uint64 bins[COUNT_BINS];
+} CountShared;
+
+typedef struct CountBlock
+{
+	struct CountBlock *next;
+	Size		used;
+	char		data[FLEXIBLE_ARRAY_MEMBER];
+} CountBlock;
+
 /* The node's chunk of the DSM. */
 typedef struct RepartShared
 {
@@ -230,6 +254,7 @@ typedef struct RepartShared
 	pg_atomic_uint32 writing;	/* D2: participants writing, which others
 								 * read beside (above) */
 	pg_atomic_uint32 topk_bound;	/* C5: the first stages' boundary */
+	Size		count_off;
 	Size		sts_size;		/* each partition's SharedTuplestore */
 	char		stores[FLEXIBLE_ARRAY_MEMBER];
 } RepartShared;
@@ -314,6 +339,11 @@ typedef struct VexecRepartState
 	Size		pk_shared;		/* the bytes of its chunks in shared memory */
 	int64		pk_area_blocks; /* M1: of them, the exchange area's blocks */
 	Size		pk_files;		/* and in files */
+	int			count_bound;
+	Size		count_stateoff;
+	uint64		count_floor;
+	uint64		count_skipped;
+	bool		count_failed;
 	int64		pk_chunks_read;
 } VexecRepartState;
 
@@ -335,6 +365,9 @@ struct VexecPackSink
 	Size		seg_used;
 	Size		seg_size;
 	bool		no_segments;	/* none to be had: local chunks from now */
+	CountBlock *blocks;
+	Size		remaining;
+	bool		buffering;
 	bool		prefetch;		/* F34: vexec.enable_pack_prefetch, as it began */
 };
 
@@ -640,6 +673,65 @@ pack_release(PackChunk *c)
 #endif
 }
 
+void
+vexec_repart_count_bound(VexecNode *node, int bound, Size stateoff)
+{
+	VexecRepartState *s = (VexecRepartState *) node;
+
+	Assert(node->kind == VEXEC_NODE_REPART && bound > 0 && bound <= 64);
+	if (work_mem >= 4096 && s->pack_ok)
+	{
+		s->count_bound = bound;
+		s->count_stateoff = stateoff;
+	}
+}
+
+static inline CountShared *
+count_shared(RepartShared *sh)
+{
+	return (CountShared *) ((char *) sh + sh->count_off);
+}
+
+static void
+count_init(RepartShared *sh, VexecRepartState *s)
+{
+	CountShared *cs = count_shared(sh);
+
+	cs->bound = s->count_bound;
+	cs->stateoff = s->count_stateoff;
+	pg_atomic_init_u32(&cs->failed, 0);
+	pg_atomic_init_u64(&cs->floor, 0);
+	pg_atomic_init_u64(&cs->skipped, 0);
+	for (int i = 0; i < COUNT_BINS; i++)
+		pg_atomic_init_u64(&cs->bins[i], 0);
+}
+
+/* Use a single sequential log per writer. Do not move an entry until
+ * the producer has finished updating the states of the entire batch. */
+static char *
+count_alloc(VexecPackSink *k, Size len)
+{
+	CountBlock *b = k->blocks;
+
+	if (!b || b->used + len > COUNT_BLOCK)
+	{
+		if (len > COUNT_BLOCK - MAXALIGN(offsetof(CountBlock, data)) ||
+			k->remaining < COUNT_BLOCK)
+		{
+			pg_atomic_write_u32(&count_shared(k->s->shared)->failed, 1);
+			k->buffering = false;
+			return NULL;
+		}
+		b = MemoryContextAlloc(k->cxt, COUNT_BLOCK);
+		b->next = k->blocks;
+		b->used = MAXALIGN(offsetof(CountBlock, data));
+		k->blocks = b;
+		k->remaining -= COUNT_BLOCK;
+	}
+	b->used += len;
+	return (char *) b + b->used - len;
+}
+
 /* A shared chunk onto its partition's list, which other participants push onto too. */
 static void
 pack_push(VexecRepartState *s, int p, PackChunk *c, PackPointer ptr)
@@ -759,6 +851,12 @@ vexec_pack_alloc(VexecPackSink *k, int p, Size len)
 	char	   *g;
 
 	Assert(len == MAXALIGN(len));
+	if (k->buffering)
+	{
+		g = count_alloc(k, len);
+		if (g)
+			return g;
+	}
 	if (c == NULL || c->size - c->used < len)
 	{
 		Size		bytes = TYPEALIGN(PACK_PAGE, Max(k->next_size[p], PACK_CHUNK_HEADER + len));
@@ -821,6 +919,92 @@ vexec_pack_batch_end(VexecPackSink *k)
 	k->full = NIL;
 }
 
+/* The k largest witnesses, at most one per bin, in decreasing order. */
+static void
+count_publish(VexecPackSink *k, CountShared *cs)
+{
+	uint64		best[64] = {0};
+	uint32		keys[64] = {0};
+	uint64	   *totals = MemoryContextAllocZero(k->cxt, sizeof(uint64) * COUNT_BINS);
+	int			last = cs->bound - 1;
+	uint64		old;
+
+	for (CountBlock *b = k->blocks; b; b = b->next)
+	{
+		CHECK_FOR_INTERRUPTS();
+		for (Size pos = MAXALIGN(offsetof(CountBlock, data)); pos < b->used;)
+		{
+			const char *g = (const char *) b + pos;
+			uint32		bin = *(const uint32 *) g & (COUNT_BINS - 1);
+			uint64		n = *(const uint64 *) (g + cs->stateoff);
+			int			i;
+
+			pos += ((const uint32 *) g)[1];
+			totals[bin] += n;
+			if (n <= best[last])
+				continue;
+			for (i = 0; i < last && best[i] && keys[i] != bin; i++)
+				;
+			if (best[i] >= n)
+				continue;
+			while (i > 0 && best[i - 1] < n)
+			{
+				keys[i] = keys[i - 1];
+				best[i] = best[i - 1];
+				i--;
+			}
+			best[i] = n;
+			keys[i] = bin;
+		}
+	}
+	for (int i = 0; i < COUNT_BINS; i++)
+		if (totals[i])
+			pg_atomic_fetch_add_u64(&cs->bins[i], totals[i]);
+	pfree(totals);
+	old = pg_atomic_read_u64(&cs->floor);
+	while (old < best[last] && !pg_atomic_compare_exchange_u64(&cs->floor, &old, best[last]))
+		;
+}
+
+static void
+count_finish(VexecPackSink *k)
+{
+	VexecRepartState *s = k->s;
+	CountShared *cs = count_shared(s->shared);
+	uint64		skipped = 0;
+	uint64		cut;
+
+	k->buffering = false;
+	if (!pg_atomic_read_u32(&cs->failed))
+		count_publish(k, cs);
+	/* Late participants cannot have any unscanned input. As in the
+	 * normal packed path they detach when they see phase > 0. */
+	BarrierArriveAndWait(&s->shared->barrier, repart_wait_event);
+	cut = pg_atomic_read_u32(&cs->failed) ? 0 : pg_atomic_read_u64(&cs->floor);
+	while (k->blocks)
+	{
+		CountBlock *b = k->blocks;
+
+		CHECK_FOR_INTERRUPTS();
+		for (Size pos = MAXALIGN(offsetof(CountBlock, data)); pos < b->used;)
+		{
+			const char *g = (const char *) b + pos;
+			uint32		hash = *(const uint32 *) g;
+			uint32		len = ((const uint32 *) g)[1];
+
+			if (cut > 1 && pg_atomic_read_u64(&cs->bins[hash & (COUNT_BINS - 1)]) < cut)
+				skipped++;
+			else
+				memcpy(vexec_pack_alloc(k, hash_partition(s, hash), len), g, len);
+			pos += len;
+		}
+		vexec_pack_batch_end(k);
+		k->blocks = b->next;
+		pfree(b);
+	}
+	pg_atomic_fetch_add_u64(&cs->skipped, skipped);
+}
+
 /*
  * This participant's groups, made by the partial VecAgg below in their
  * partitions' chunks; then each partition's last chunk retired.
@@ -848,9 +1032,21 @@ write_packed(VexecRepartState *s)
 	}
 	k->cxt = AllocSetContextCreate(mcxt, "VecRepartition chunks", ALLOCSET_DEFAULT_SIZES);
 	s->sink = k;
+	if (sh->count_off)
+	{
+		Size		budget = Min(k->budget, (Size) work_mem * 1024);
+		Size		histogram = sizeof(uint64) * COUNT_BINS;
+
+		k->buffering = true;
+		k->remaining = budget > histogram ? budget - histogram : 0;
+		if (repart_wait_event == 0)
+			repart_wait_event = WaitEventExtensionNew("VexecRepartition");
+	}
 
 	vexec_agg_pack((VexecNode *) s->child, k, sh->npartitions, deal_partition, s);
 	vexec_agg_pack_all((VexecNode *) s->child);
+	if (sh->count_off)
+		count_finish(k);
 
 	for (p = 0; p < sh->npartitions; p++)
 		if (k->cur[p] != NULL)
@@ -1623,7 +1819,10 @@ repart_estimate_dsm(CustomScanState *css, ParallelContext *pcxt)
 	size = add_size(size, mul_size(nparticipants, PACK_SEGMENTS * sizeof(dsm_handle)));
 	size = add_size(size, mul_size(nparticipants, sizeof(uint32)));
 	/* M1: the segments' kinds */
-	return add_size(size, mul_size(nparticipants, PACK_SEGMENTS * sizeof(uint8)));
+	size = add_size(size, mul_size(nparticipants, PACK_SEGMENTS * sizeof(uint8)));
+	if (((VexecRepartState *) css)->count_bound)
+		size = add_size(MAXALIGN(size), sizeof(CountShared));
+	return size;
 }
 
 /*
@@ -1719,6 +1918,12 @@ repart_initialize_dsm(CustomScanState *css, ParallelContext *pcxt, void *coordin
 	sh->segs_off = sh->heads_off + sh->npartitions * sizeof(pg_atomic_uint64);
 	sh->nsegs_off = sh->segs_off + sh->nparticipants * PACK_SEGMENTS * sizeof(dsm_handle);
 	sh->kinds_off = sh->nsegs_off + sh->nparticipants * sizeof(uint32);
+	sh->count_off = 0;
+	if (s->count_bound)
+	{
+		sh->count_off = MAXALIGN(sh->kinds_off + sh->nparticipants * PACK_SEGMENTS);
+		count_init(sh, s);
+	}
 	for (int p = 0; p < sh->npartitions; p++)
 		pg_atomic_init_u64(&pack_heads(sh)[p], (uint64) PACK_NONE);
 	memset(pack_nsegs(sh), 0, sizeof(uint32) * sh->nparticipants);
@@ -1772,6 +1977,8 @@ repart_reinitialize_dsm(CustomScanState *css, ParallelContext *pcxt, void *coord
 		pg_atomic_write_u64(&pack_heads(sh)[p], (uint64) PACK_NONE);
 	memset(pack_nsegs(sh), 0, sizeof(uint32) * sh->nparticipants);
 	memset(pack_kinds(sh), PACK_KIND_DSM, sh->nparticipants * PACK_SEGMENTS);
+	if (sh->count_off)
+		count_init(sh, s);
 	pg_atomic_write_u32(&sh->writing, 0);
 	s->pk_reads = false;
 	s->pk_early = false;
@@ -1847,6 +2054,14 @@ repart_shutdown(CustomScanState *css)
 
 	vexec_repart_release_kept(&s->node);
 	end_reading(s);
+	if (s->shared && s->shared->count_off)
+	{
+		CountShared *cs = count_shared(s->shared);
+
+		s->count_floor = pg_atomic_read_u64(&cs->floor);
+		s->count_skipped = pg_atomic_read_u64(&cs->skipped);
+		s->count_failed = pg_atomic_read_u32(&cs->failed);
+	}
 	pack_unmap_all(s);
 	s->shared = NULL;
 	s->parts = NULL;
@@ -1900,6 +2115,12 @@ repart_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	vexec_node_explain_properties(&s->node, ancestors, es);
 	if (es->analyze && s->npartitions > 0)
 		ExplainPropertyInteger("Partitions", NULL, s->npartitions, es);
+	if (es->analyze && s->count_bound)
+	{
+		ExplainPropertyUInteger("Count Lower Bound", NULL, s->count_floor, es);
+		ExplainPropertyUInteger("Partial Groups Pruned", NULL, s->count_skipped, es);
+		ExplainPropertyBool("Count Buffer Full", s->count_failed, es);
+	}
 	if (es->analyze && (s->pk_groups > 0 || s->pk_chunks_read > 0))
 	{
 		ExplainPropertyInteger("Packed Groups Written", NULL, s->pk_groups, es);
