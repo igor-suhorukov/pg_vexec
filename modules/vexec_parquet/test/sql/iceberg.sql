@@ -250,3 +250,22 @@ INSERT INTO local_guard VALUES (2);
 COMMIT;
 SELECT (SELECT count(*) FROM local_guard), (SELECT sum(k) FROM ice_other);
 DROP TABLE local_guard, ice_rw, ice_conflict, ice_uncertain, ice_other;
+
+-- An aborted CREATE leaves no table metadata. Reusing a live root fails.
+SELECT :'data' || '/new-table' AS fresh \gset
+BEGIN;
+CREATE TABLE ice_new (k int) USING vexec_parquet WITH (iceberg_create = :'fresh');
+ROLLBACK;
+CREATE TABLE ice_new (k bigint NOT NULL, amount numeric(10,2), label text) USING vexec_parquet
+  WITH (iceberg_create = :'fresh');
+SELECT count(*) FROM ice_new;
+INSERT INTO ice_new VALUES (1, 9.50, 'first'), (2, 10.25, NULL);
+UPDATE ice_new SET amount = amount + 1 WHERE k = 1;
+CREATE TABLE ice_again (k bigint) USING vexec_parquet WITH (iceberg_create = :'fresh');
+SELECT * FROM ice_new ORDER BY k;
+DROP TABLE ice_new;
+CREATE TABLE ice_init_s3 (k int) USING vexec_parquet
+  WITH (iceberg_create = 's3://testbucketcdw/new-iceberg/');
+INSERT INTO ice_init_s3 SELECT generate_series(1, 2048);
+SELECT count(*), sum(k) FROM ice_init_s3;
+DROP TABLE ice_init_s3;

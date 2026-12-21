@@ -2423,6 +2423,18 @@ vpq_iceberg_dead(vpq_iceberg *snapshot, int index, int64_t lo, int64_t hi,
 }
 
 extern "C" int
+vpq_iceberg_init(const char *root, const char *path, const char *uuid, int64_t ms,
+				 const vpq_schema_field *fields, int count, bool sync)
+{
+	ENGINE_TRY
+	{
+		vpq::create_iceberg(root, path, uuid, ms, fields, count, sync);
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+extern "C" int
 vpq_iceberg_commit(vpq_iceberg *snapshot, const vpq_change *change)
 {
 	ENGINE_TRY

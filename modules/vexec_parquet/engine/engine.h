@@ -175,6 +175,14 @@ typedef struct vpq_change
 extern const char *vpq_iceberg_root(const vpq_iceberg *snapshot);
 extern const char *vpq_iceberg_type(const vpq_iceberg *snapshot, int id, bool *required);
 extern int	vpq_iceberg_commit(vpq_iceberg *snapshot, const vpq_change *change);
+typedef struct vpq_schema_field
+{
+	const char *name;
+	const char *type;
+	bool		required;
+} vpq_schema_field;
+extern int	vpq_iceberg_init(const char *root, const char *path, const char *uuid, int64_t ms,
+							 const vpq_schema_field *fields, int count, bool sync);
 
 extern int	vpq_list(const char *location, vpq_entry **entries, int64_t *n);
 extern void vpq_list_free(vpq_entry *entries, int64_t n);

@@ -49,6 +49,7 @@
 #include "pgstat.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
+#include "utils/fmgrprotos.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
@@ -966,7 +967,7 @@ iceberg_path(WriteBuffer *b, const char *dir, const char *suffix)
 	path = psprintf("%s/%016llx%016llx%s", dir, (unsigned long long) nonce[0],
 					(unsigned long long) nonce[1], suffix);
 	vpq_pending_delete(path, false, false);
-	if (b->rest)
+	if (b && b->rest)
 	{
 		/* Staged JSON is private. The catalog generates its own metadata
 		 * and references our immutable data, delete and manifest files. */
@@ -975,6 +976,39 @@ iceberg_path(WriteBuffer *b, const char *dir, const char *suffix)
 		else
 			((PendingDelete *) llast(pending))->rest = true;
 	}
+	return path;
+}
+
+char *
+vpq_create_iceberg(Relation rel, const char *location)
+{
+	VpqTable   *t = vpq_table_for_desc(rel, RelationGetDescr(rel));
+	vpq_schema_field *fields = palloc_array(vpq_schema_field, t->natts);
+	char	   *root = pstrdup(location);
+	size_t		len = strlen(root);
+	char	   *path;
+	char	   *uuid;
+
+	if (!t->utf8 || !t->natts)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("Iceberg creation requires columns and UTF8")));
+	for (int i = 0; i < t->natts; i++)
+	{
+		VpqColumn  *c = &t->cols[i];
+		const char *type = iceberg_type(c);
+
+		if (!type)
+			ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH),
+							errmsg("column \"%s\" has no Iceberg write type", c->name)));
+		fields[i] = (vpq_schema_field) {c->name, type, c->notnull};
+	}
+	while (len && root[len - 1] == '/')
+		root[--len] = '\0';
+	vpq_engine_ready();
+	path = iceberg_path(NULL, psprintf("%s/metadata", root), ".metadata.json");
+	uuid = DatumGetCString(DirectFunctionCall1(uuid_out, DirectFunctionCall1(gen_random_uuid, 0)));
+	VPQ_CHECK(vpq_iceberg_init(root, path, uuid, (GetCurrentTimestamp() + VPQ_EPOCH_USECS) / 1000,
+							   fields, t->natts, vpq_sync), "creating Iceberg table");
 	return path;
 }
 

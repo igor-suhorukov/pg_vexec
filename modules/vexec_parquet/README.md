@@ -171,6 +171,19 @@ Counts with deletes include the work of resolving the affected rows.
 
 **Publishing a snapshot through PostgreSQL**
 
+To create a v2 table, reserve a fresh local directory or S3 prefix for
+one PostgreSQL table. Use the creation option on its own.
+
+```sql
+CREATE TABLE events (id bigint NOT NULL, event_day date, label text)
+  USING vexec_parquet WITH (iceberg_create = 's3://warehouse/events');
+```
+
+PostgreSQL assigns field IDs in declaration order and stores the new
+metadata location and write flag in the table options. Creation rejects
+an occupied metadata directory. Rollback removes the new metadata file.
+DROP TABLE leaves the Iceberg files in place.
+
 To take over an existing unpartitioned v2 table as its sole catalog,
 register the current metadata file with writes enabled. Include every
 field with the corresponding PostgreSQL type. This example assumes a

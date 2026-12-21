@@ -93,6 +93,7 @@ typedef struct OptionName
 static const OptionName option_names[] = {
 	{"location", true},
 	{"iceberg_metadata", true},
+	{"iceberg_create", true},
 	{"iceberg_location", true},
 	{"iceberg_table", true},
 	{"iceberg_snapshot_id", true},
@@ -228,6 +229,7 @@ static bool
 location_option(const char *name)
 {
 	return strcmp(name, "location") == 0 || strcmp(name, "iceberg_metadata") == 0 ||
+		strcmp(name, "iceberg_create") == 0 ||
 		strcmp(name, "iceberg_location") == 0 || strcmp(name, "iceberg_table") == 0;
 }
 
@@ -244,6 +246,15 @@ validate_options(List *defs, bool creating, bool *external)
 
 		if (def->defaction == DEFELEM_DROP)
 			continue;
+		if (strcmp(def->defname, "iceberg_create") == 0)
+		{
+			if (!creating || list_length(defs) != 1)
+				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+								errmsg("iceberg_create must be the sole storage option on CREATE TABLE")));
+			if (!has_privs_of_role(GetUserId(), ROLE_PG_WRITE_SERVER_FILES))
+				ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+								errmsg("creating an Iceberg table requires pg_write_server_files")));
+		}
 		for (int i = 0; i < lengthof(option_names); i++)
 			if (strcmp(option_names[i].name, def->defname) == 0)
 			{
@@ -1196,10 +1207,19 @@ vpq_object_access(ObjectAccessType access, Oid classId, Oid objectId, int subId,
 			{
 				VpqOptions	opts;
 
-				bind_options(objectId, pending_defs);
-				vpq_relation_options(rel, &opts);
 				PG_TRY();
 				{
+					List	   *defs = pending_defs;
+
+					if (defs && strcmp(linitial_node(DefElem, defs)->defname, "iceberg_create") == 0)
+					{
+						char *path = vpq_create_iceberg(rel, def_string(linitial_node(DefElem, defs)));
+
+						defs = list_make2(makeDefElem("iceberg_metadata", (Node *) makeString(path), -1),
+										  makeDefElem("iceberg_writable", (Node *) makeString("true"), -1));
+					}
+					bind_options(objectId, defs);
+					vpq_relation_options(rel, &opts);
 					if (opts.location != NULL)
 					{
 						if (!opts.hive_partitioning)

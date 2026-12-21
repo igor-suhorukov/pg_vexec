@@ -62,6 +62,8 @@ struct MetadataFile
 
 void apply_deletes(vpq_iceberg &snapshot, IcebergFile &data);
 void commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change);
+void create_iceberg(const std::string &root, const char *path, const char *uuid, int64_t ms,
+					const vpq_schema_field *fields, int count, bool sync);
 void write_metadata(const std::string &path, const std::string &data, bool sync);
 void read_metadata(MetadataFile *files, int count);
 std::string hadoop_metadata(const std::string &location);
