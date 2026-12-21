@@ -236,6 +236,26 @@ a commit to refresh authentication. The live test accepts
 `VPQ_ICEBERG_TEST_OAUTH_URL`, `VPQ_ICEBERG_TEST_CLIENT_ID`,
 `VPQ_ICEBERG_TEST_CLIENT_SECRET` and `VPQ_ICEBERG_TEST_SCOPE`.
 
+**Import a table schema**
+
+With the 1.4 library installed and preloaded, update older installations
+with `ALTER EXTENSION vexec_parquet UPDATE`. Configure REST as above.
+
+```sql
+SELECT vexec_parquet.iceberg_column_list('sales.daily');
+SELECT vexec_parquet.import_iceberg('sales.daily', 'public', 'daily');
+SELECT * FROM public.daily LIMIT 10;
+```
+
+The import creates a read-only local binding in the named schema. It
+reads the current Iceberg schema, including required fields, through the
+transaction's authenticated catalog pin. Both functions require EXECUTE
+and `pg_read_server_files`. The caller needs CREATE on the destination
+schema. No existing relation is replaced. Column names stay fixed until
+the binding is recreated. Supported fields include primitive numbers,
+decimal up to 38 digits, strings, binary, UUID, boolean, dates, times,
+timestamps and lists of integers. Unsupported types fail the import.
+
 **Discover a Lakekeeper warehouse**
 
 Supply the API root through `/v1` and set the logical warehouse separately.

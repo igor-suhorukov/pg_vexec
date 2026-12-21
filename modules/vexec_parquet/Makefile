@@ -52,7 +52,7 @@ OBJS = \
 PGFILEDESC = "vexec_parquet - Parquet tables through Apache Arrow C++"
 
 EXTENSION = vexec_parquet
-DATA = vexec_parquet--1.0.sql vexec_parquet--1.0--1.1.sql vexec_parquet--1.1--1.2.sql vexec_parquet--1.2--1.3.sql
+DATA = vexec_parquet--1.0.sql vexec_parquet--1.0--1.1.sql vexec_parquet--1.1--1.2.sql vexec_parquet--1.2--1.3.sql vexec_parquet--1.3--1.4.sql
 
 REGRESS = setup types dml mvcc options external vexec fetch footers cpu
 REGRESS_OPTS = --inputdir=test --outputdir=test

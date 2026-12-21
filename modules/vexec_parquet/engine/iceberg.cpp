@@ -1182,6 +1182,13 @@ vpq::load_iceberg(const std::string &metadata, const char *policy, int64_t snaps
 		{
 			int id = number(f.at("id"));
 			const auto &t = f.at("type");
+			if (!ncols)
+			{
+				const auto &name = f.at("name").get_ref<const std::string &>();
+				require(name.find('\0') == std::string::npos && t.dump().find("\\u0000") == std::string::npos,
+						"invalid Iceberg schema string");
+				out->fields.emplace_back(id, name);
+			}
 			if (t.is_string())
 				out->types[id] = t.get<std::string>();
 			else if (t.is_object() && t.at("type") == "list" &&
@@ -1356,4 +1363,14 @@ extern "C" int64_t
 vpq_snapshot_id(const vpq_iceberg *snapshot)
 {
 	return snapshot->snapshot_id;
+}
+
+extern "C" const char *
+vpq_iceberg_field(const vpq_iceberg *snapshot, size_t index, int *id)
+{
+	if (index >= snapshot->fields.size())
+		return nullptr;
+	auto &field = snapshot->fields[index];
+	*id = field.first;
+	return field.second.c_str();
 }

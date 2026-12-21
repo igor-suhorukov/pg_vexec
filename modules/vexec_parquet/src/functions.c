@@ -22,6 +22,8 @@
 #include "utils/lsyscache.h"
 #include "funcapi.h"
 #include "miscadmin.h"
+#include "mb/pg_wchar.h"
+#include "utils/memutils.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/rel.h"
@@ -581,4 +583,74 @@ vexec_parquet_compact_leaf(PG_FUNCTION_ARGS)
 	cluster_rel(REPACK_COMMAND_REPACK, rel, InvalidOid, &params, false);
 	PopActiveSnapshot();
 	PG_RETURN_BOOL(true);
+}
+
+/* Only mapped, schema-qualified builtins may appear in generated DDL. */
+static const char *
+iceberg_sql_type(const char *type)
+{
+	static const struct { const char *iceberg; const char *sql; } types[] = {
+		{"int", "int4"}, {"long", "int8"}, {"float", "float4"}, {"double", "float8"},
+		{"boolean", "bool"}, {"string", "text"}, {"binary", "bytea"}, {"uuid", "uuid"},
+		{"date", "date"}, {"time", "time"}, {"timestamp", "timestamp"},
+		{"timestamptz", "timestamptz"}, {"list<int>", "int4[]"}, {"list<long>", "int8[]"}
+	};
+	int			precision;
+	int			scale;
+	char		extra;
+
+	for (int i = 0; i < lengthof(types); i++)
+		if (strcmp(type, types[i].iceberg) == 0)
+			return types[i].sql;
+	if (sscanf(type, "decimal(%2d, %2d%c", &precision, &scale, &extra) == 3 &&
+		extra == ')' && strchr(type, ')')[1] == '\0' &&
+		precision > 0 && precision <= 38 && scale >= 0 && scale <= precision)
+		return psprintf("numeric(%d,%d)", precision, scale);
+	ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("unsupported Iceberg type for automatic schema import")));
+}
+
+PG_FUNCTION_INFO_V1(vexec_parquet_iceberg_column_list);
+
+Datum
+vexec_parquet_iceberg_column_list(PG_FUNCTION_ARGS)
+{
+	VpqTable   *t = palloc0(sizeof(*t));
+	StringInfoData ddl;
+	VpqListing *listing;
+
+	check_file_access();
+	if (GetDatabaseEncoding() != PG_UTF8)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("Iceberg schema import requires UTF8")));
+	t->cxt = AllocSetContextCreate(CurrentMemoryContext, "Iceberg schema", ALLOCSET_SMALL_SIZES);
+	t->external = t->opts.iceberg = t->opts.iceberg_table = true;
+	t->opts.iceberg_snapshot_id = -1;
+	t->opts.location = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	/* Use the regular LoadTable pin, including storage credentials and
+	 * policy checks. CREATE in the same transaction sees the same schema. */
+	listing = vpq_iceberg_listing(t);
+	vpq_listing_release(listing);
+	initStringInfo(&ddl);
+	for (int i = 0; ; i++)
+	{
+		int			id;
+		const char *name = vpq_iceberg_field(t->iceberg, i, &id);
+		bool		required;
+		const char *type;
+
+		if (!name)
+			break;
+		if (!*name || strlen(name) >= NAMEDATALEN)
+			ereport(ERROR, (errcode(ERRCODE_INVALID_NAME),
+							errmsg("Iceberg field name is empty or too long for PostgreSQL")));
+		type = vpq_iceberg_type(t->iceberg, id, &required);
+		appendStringInfo(&ddl, "%s%s pg_catalog.%s%s", i ? ", " : "",
+						 quote_identifier(name), iceberg_sql_type(type), required ? " NOT NULL" : "");
+	}
+	MemoryContextDelete(t->cxt);
+	if (!ddl.len)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+						errmsg("cannot infer an empty Iceberg schema")));
+	PG_RETURN_TEXT_P(cstring_to_text(ddl.data));
 }

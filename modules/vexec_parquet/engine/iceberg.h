@@ -73,6 +73,7 @@ struct vpq_iceberg
 	std::vector<IcebergFile> files;
 	std::vector<DeleteFile> deletes;
 	std::unordered_map<int, std::string> types;
+	std::vector<std::pair<int, std::string>> fields;
 	struct Children
 	{
 		int key;

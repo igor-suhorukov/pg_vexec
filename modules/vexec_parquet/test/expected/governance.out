@@ -82,3 +82,20 @@ count|max
 23|22
 (1 row)
 DROP TABLE partial_policy;
+SELECT vexec_parquet.iceberg_column_list('org.sales.versions');
+iceberg_column_list
+new_key pg_catalog.int8, label pg_catalog.text, d pg_catalog.date
+(1 row)
+SELECT vexec_parquet.import_iceberg('org.sales.policy', 'public', 'Imported Events');
+import_iceberg
+"Imported Events"
+(1 row)
+SELECT count(*), min(label), max(k) FROM "Imported Events";
+count|min|max
+23|XXXXXXXX|22
+(1 row)
+DROP TABLE "Imported Events";
+SET ROLE regress_vpq_user;
+SELECT vexec_parquet.iceberg_column_list('org.sales.versions');
+ERROR:  permission denied for function iceberg_column_list
+RESET ROLE;
