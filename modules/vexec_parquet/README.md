@@ -678,8 +678,9 @@ alone.
   exclusive lock, and visibility rules for snapshots older than the rewrite.
   Install this SQL API with `ALTER EXTENSION vexec_parquet UPDATE`.
 - **Refused:** CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY (a
-  concurrent build reads no consistent set of files); writes, indexes and
-  partitions of tables that read files (COPY TO of one returns no rows and
+  concurrent build reads no consistent set of files), writes to plain
+  `location` tables, indexes and partitions of external tables
+  (COPY TO of one returns no rows and
   names the query form; TRUNCATE of one leaves its files).
 - **No pages.**  No TOAST table, `pg_relation_size()` 0, no buffer reads or
   hits in `pg_statio_*` or `pg_stat_io`; TABLESAMPLE SYSTEM samples blocks
@@ -704,6 +705,24 @@ make PG_CONFIG=... installcheck                      # a server with vexec and v
 test/vexec/run.sh parquet                            # the leg, in docker/Dockerfile.parquet's image
 ```
 
+For an independent S3 round trip, use a disposable bucket with list,
+read, write and delete permissions. In the Parquet development image
+after building, use a Python environment with boto3, PyArrow and
+PyIceberg (tested with PyIceberg 0.12). This example targets LocalStack
+on the loopback interface with test credentials.
+
+```sh
+export AWS_ENDPOINT_URL_S3=http://127.0.0.1:4566 AWS_REGION=us-east-1
+export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
+VPQ_ICEBERG_TEST_BUCKET=vpq-test-roundtrip test/vexec/iceberg-s3.sh
+```
+
+`VPQ_PYTHON` selects the interpreter. The test starts its own PostgreSQL
+instance, writes under a unique prefix, checks rollback, reads every row
+of three snapshots with both engines, and deletes the test objects.
+Versioned buckets may retain old versions. The test is separate from the
+default Moto suite and runs only when explicitly invoked.
+
 `engine/` is the only C++, behind a C interface (`engine/engine.h`); it
 catches every exception and blocks signals while Arrow's and the AWS SDK's
 threads may start, so that they inherit masks PostgreSQL's handlers need.
@@ -727,7 +746,8 @@ The leg (`test/vexec/parquet.sh`):
   shapes refused, their operators, vexec's source in both formats), `s3`
   (moto's S3 server on the loopback), `iceberg` (the
   [pg_lake Spark fixture](test/data/pg_lake/README.md) on Moto and generated
-  local snapshots covering evolution, time travel, pruning and errors), and
+  local snapshots covering evolution, time travel, pruning, deletes, DML,
+  transaction rollback and REST refresh and commit errors), and
   the isolation specs (`test/specs`): concurrent updates, row locks,
   upserts and foreign keys, SERIALIZABLE.
 - `differential` -- the differential runner's sessions over tables of their
