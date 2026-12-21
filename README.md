@@ -12,8 +12,8 @@ and Lance, cluster embeddings, and query an RDF knowledge graph from SQL.
 [Try Lance and SPARQL together](#analyze-support-tickets-with-lance-and-sparql)
 
 In a local ClickBench comparison on a warm 10-million-row Parquet file,
-PostgreSQL with pg_vexec and `vexec_parquet` ran all 43 queries in **2.17 s**.
-ClickHouse Local took **2.56 s** on the same file, a **1.18×** speedup for
+PostgreSQL with pg_vexec and `vexec_parquet` ran all 43 queries in **2.055 s**.
+ClickHouse Local took **2.550 s** on the same file, a **1.24×** speedup for
 pg_vexec with 16 physical cores available to each engine.
 [Benchmark results and setup](#benchmark-totals)
 
@@ -155,14 +155,14 @@ These local measurements compare the same workloads with pg_vexec disabled
 | TPC-DS, SF1 with ORCA, all 99 queries | 43.11 s | 31.68 s | **1.36×** |
 | TPC-H, SF1 with ORCA, all 22 queries | 8.09 s | 3.86 s | **2.09×** |
 | CH-benCHmark, 10 warehouses, all 22 analytical queries | 6.081 s | 5.431 s | **1.12×** |
-| Join Order Benchmark (JOB), IMDb 74.19 million rows, all 113 queries | 94.210 s | 90.503 s | **1.04×** |
+| Join Order Benchmark (JOB), IMDb 74.19 million rows, all 113 queries | 59.213 s | 56.340 s | **1.05×** |
 | PostgreSQL 19, 243 regression tests | 9.21 s | 8.46 s | **1.09×** |
 | PostGIS 3.7.0, 137 core tests and 2 uninstall checks | 10.44 s | 9.56 s | **1.09×** |
 | MobilityDB 1.4.0, 190 regression tests | 306.76 s | 122.36 s | **2.51×** |
 | BerlinMOD/R, all 17 range queries on 154 trips | 2.698 s | 1.852 s | **1.46×** |
 | Apache Sedona SpatialBench, SF1, all 12 queries, heap | 21.018 s | 6.951 s | **3.02×** |
 | Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 32.071 s | 8.023 s | **4.00×** |
-| ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 218.00 s | 2.17 s | **100.55×** |
+| ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 214.515 s | 2.055 s | **104.41×** |
 | NYC Taxi, Direct Parquet, 41.17 million rows, all 4 queries | 21.125 s | 0.213 s | **99.07×** |
 | TSBS, 4,000 hosts and 4,000 trucks over seven days, all 45 cases | 224.721 s | 61.937 s | **3.63×** |
 | TSBS, DevOps and IoT, all 29 distinct query types | 212.033 s | 55.689 s | **3.81×** |
@@ -172,11 +172,39 @@ These local measurements compare the same workloads with pg_vexec disabled
 | H2O.ai `GROUP BY`, 14 of the 24 cases | 24.019 s | 9.294 s | **2.58×** |
 | H2O.ai `JOIN`, 10 of the 24 cases | 20.833 s | 18.088 s | **1.15×** |
 
-The ClickBench baseline uses the same `vexec_parquet` table. The timing
-includes changes in parallel worker selection and the use of Parquet
-metadata. The TPC totals use the project's distributed Apache Cloudberry
-port with ORCA. For queries on a single PostgreSQL server with ordinary
-tables, see the [single-node TPC measurements](doc/benchmarks/2026-12-15-local-batches/README.md).
+### Changes since `052b71a`
+
+The JOB and ClickBench rows above use `50d7c8c` for both modes. The
+[comparison between commits](https://github.com/igor-suhorukov/pg_vexec/compare/052b71a4d454677c3db96f59df0dc55bfda1ccee...50d7c8c0bfc4f569dacc9689833955071146468d)
+below keeps `auto` enabled on both builds. Each workload used identical
+inputs and the same PostgreSQL 19 `REL_19_STABLE` revision (`29552d60514`).
+
+| Workload | `052b71a` auto | `50d7c8c` auto | Time saved |
+| --- | ---: | ---: | ---: |
+| JOB, all 113 queries | 90.209 s | 56.340 s | **37.5%** |
+| ClickBench on Parquet, all 43 queries | 2.156 s | 2.055 s | **4.7%** |
+| Indexed ASOF, 1 million shuffled trades and 200,000 quotes | 252.348 ms | 30.019 ms | **88.1%** |
+
+The [ASOF test](doc/benchmarks/2026-12-21-readme/asof.csv) enabled the
+opt-in `vexec.enable_asof_join` on both builds. The [test harness](doc/benchmarks/2026-12-21-asof/compare.py)
+checked the full result against PostgreSQL and timed 20 alternating pairs
+after two warmups. The ASOF row reports median server execution times on
+one CPU with temporary tables, 8 MB `temp_buffers` and 32 MB `work_mem`.
+
+### Workload details
+
+The TPC totals use the project's distributed Apache Cloudberry port with
+ORCA. For queries on a single PostgreSQL server with ordinary tables, see
+the [single-node TPC measurements](doc/benchmarks/2026-12-15-local-batches/README.md).
+
+ClickBench used the same `vexec_parquet` table in both modes. The speedup
+over `off` includes changes in parallel worker selection and the use of
+Parquet metadata. In `auto`, [exact count pruning](doc/benchmarks/2026-12-21-topgroups/README.md)
+let workers skip groups that could no longer reach the top ten. On Q19,
+the new plan discarded 5.14 million partial groups. Median client time
+fell from 109.10 ms to 92.97 ms. Some queries took longer, including Q37
+(27.47 ms to 29.54 ms).
+[ClickBench timings and PostgreSQL answer hashes](doc/benchmarks/2026-12-21-readme/clickbench.csv)
 
 CH-benCHmark ran on a single PostgreSQL 19 `REL_19_STABLE` server using
 BenchBase's ten-warehouse heap fixture, 128 MB `work_mem`, and up to three
@@ -221,136 +249,145 @@ The OFF/AUTO sweep used pg_vexec `e3067e1` in AUTO. A follow-up on
 
 Join Order Benchmark (JOB) ran all 113 original queries on the May 2013
 IMDb snapshot, with 74,190,187 rows across 21 heap tables and all 44 standard
-indexes. Both modes used PostgreSQL 19 `REL_19_STABLE`, pg_vexec `4241ecd`,
-128 MB `work_mem`, 2 GB `shared_buffers`, JIT off, and up to three local
-workers per Gather. The total sums median server execution times from
-three timed pairs per query after an answer-check warmup pair. All 113
-answers matched in both modes and against the earlier DuckDB-verified
-answer set.
+indexes. Both builds used copies of the same analyzed database, 128 MB
+`work_mem`, 2 GB `shared_buffers`, JIT off and up to three workers per Gather.
+Reloading and analyzing the data changed some plans from the earlier run
+on `4241ecd`, so the comparison uses a fresh baseline for `052b71a`.
+All 113 answers matched the [DuckDB-verified reference](doc/benchmarks/2026-12-18-job-regression-fixes/03-off-auto-measurements.tar.gz)
+in `auto` on both builds and in `off` on `50d7c8c`. After the answer check,
+each query ran three times per configuration, rotating the order each round.
+Totals sum the median server execution times per query.
+
+Queries 20a–20c and 26a–26c accounted for 33.18 s of the 33.87 s saved in
+`auto`. On 26a, `052b71a` made 12.7 million index lookups on `keyword`.
+The [new join plan](doc/benchmarks/2026-12-21-single-node/README.md#reduce-a-filtered-bridge-to-matching-keys)
+finds the matching keywords once and joins on 21,046 distinct movie IDs.
+Median execution time fell from 7,886 ms to 123 ms. The largest saving
+was on 26c, which went from 25.425 s to 0.782 s.
 
 <details>
 <summary>Join Order Benchmark per-query timings</summary>
 
 | Query | pg_vexec off (ms) | pg_vexec auto (ms) | Speedup |
 | --- | ---: | ---: | ---: |
-| 1a | 16.237 | 9.176 | 1.77× |
-| 1b | 14.797 | 7.823 | 1.89× |
-| 1c | 15.356 | 9.404 | 1.63× |
-| 1d | 15.259 | 8.275 | 1.84× |
-| 2a | 168.029 | 167.071 | 1.01× |
-| 2b | 166.483 | 162.426 | 1.02× |
-| 2c | 157.235 | 156.763 | 1.00× |
-| 2d | 216.670 | 209.811 | 1.03× |
-| 3a | 44.115 | 50.861 | 0.87× |
-| 3b | 30.793 | 28.804 | 1.07× |
-| 3c | 95.667 | 99.590 | 0.96× |
-| 4a | 38.623 | 41.716 | 0.93× |
-| 4b | 29.432 | 14.470 | 2.03× |
-| 4c | 48.549 | 51.933 | 0.93× |
-| 5a | 36.727 | 23.445 | 1.57× |
-| 5b | 35.303 | 25.071 | 1.41× |
-| 5c | 45.740 | 23.195 | 1.97× |
-| 6a | 4.106 | 3.459 | 1.19× |
-| 6b | 84.361 | 77.331 | 1.09× |
-| 6c | 2.672 | 1.596 | 1.67× |
-| 6d | 1,796.458 | 1,761.136 | 1.02× |
-| 6e | 4.590 | 4.193 | 1.09× |
-| 6f | 1,897.639 | 2,026.651 | 0.94× |
-| 7a | 355.886 | 418.113 | 0.85× |
-| 7b | 123.567 | 120.257 | 1.03× |
-| 7c | 1,051.702 | 364.428 | 2.89× |
-| 8a | 275.719 | 314.015 | 0.88× |
-| 8b | 43.496 | 33.009 | 1.32× |
-| 8c | 1,132.076 | 994.434 | 1.14× |
-| 8d | 401.481 | 379.259 | 1.06× |
-| 9a | 70.950 | 53.184 | 1.33× |
-| 9b | 298.269 | 324.357 | 0.92× |
-| 9c | 109.420 | 99.191 | 1.10× |
-| 9d | 877.037 | 805.285 | 1.09× |
-| 10a | 100.134 | 87.692 | 1.14× |
-| 10b | 61.317 | 52.590 | 1.17× |
-| 10c | 1,869.131 | 1,979.249 | 0.94× |
-| 11a | 22.779 | 22.632 | 1.01× |
-| 11b | 14.412 | 15.522 | 0.93× |
-| 11c | 63.808 | 63.996 | 1.00× |
-| 11d | 62.606 | 61.176 | 1.02× |
-| 12a | 147.512 | 70.121 | 2.10× |
-| 12b | 20.706 | 12.227 | 1.69× |
-| 12c | 215.232 | 208.542 | 1.03× |
-| 13a | 432.256 | 436.556 | 0.99× |
-| 13b | 205.228 | 197.341 | 1.04× |
-| 13c | 194.082 | 187.386 | 1.04× |
-| 13d | 666.454 | 651.103 | 1.02× |
-| 14a | 152.802 | 148.940 | 1.03× |
-| 14b | 61.544 | 54.853 | 1.12× |
-| 14c | 267.234 | 255.403 | 1.05× |
-| 15a | 83.080 | 77.801 | 1.07× |
-| 15b | 12.856 | 14.207 | 0.90× |
-| 15c | 185.543 | 183.239 | 1.01× |
-| 15d | 198.401 | 203.560 | 0.97× |
-| 16a | 101.485 | 101.325 | 1.00× |
-| 16b | 6,029.980 | 6,077.928 | 0.99× |
-| 16c | 546.001 | 550.896 | 0.99× |
-| 16d | 455.870 | 446.828 | 1.02× |
-| 17a | 3,950.504 | 3,929.953 | 1.01× |
-| 17b | 2,920.203 | 2,878.510 | 1.01× |
-| 17c | 2,807.524 | 2,706.112 | 1.04× |
-| 17d | 2,836.176 | 2,839.510 | 1.00× |
-| 17e | 3,957.660 | 3,919.912 | 1.01× |
-| 17f | 3,735.183 | 3,728.377 | 1.00× |
-| 18a | 1,350.448 | 1,319.043 | 1.02× |
-| 18b | 63.698 | 62.489 | 1.02× |
-| 18c | 1,595.397 | 1,656.761 | 0.96× |
-| 19a | 84.586 | 70.208 | 1.20× |
-| 19b | 43.621 | 45.971 | 0.95× |
-| 19c | 674.922 | 718.127 | 0.94× |
-| 19d | 1,621.050 | 1,778.384 | 0.91× |
-| 20a | 997.290 | 1,030.400 | 0.97× |
-| 20b | 838.880 | 814.020 | 1.03× |
-| 20c | 462.785 | 445.449 | 1.04× |
-| 21a | 29.793 | 26.403 | 1.13× |
-| 21b | 24.802 | 22.858 | 1.09× |
-| 21c | 57.791 | 24.477 | 2.36× |
-| 22a | 172.389 | 177.859 | 0.97× |
-| 22b | 117.916 | 111.348 | 1.06× |
-| 22c | 587.491 | 580.025 | 1.01× |
-| 22d | 310.517 | 306.464 | 1.01× |
-| 23a | 64.615 | 113.969 | 0.57× |
-| 23b | 23.369 | 20.231 | 1.16× |
-| 23c | 88.307 | 66.060 | 1.34× |
-| 24a | 155.258 | 166.474 | 0.93× |
-| 24b | 9.165 | 9.862 | 0.93× |
-| 25a | 680.214 | 683.784 | 0.99× |
-| 25b | 104.670 | 82.370 | 1.27× |
-| 25c | 2,610.986 | 2,306.549 | 1.13× |
-| 26a | 8,006.256 | 7,974.494 | 1.00× |
-| 26b | 148.106 | 78.231 | 1.89× |
-| 26c | 25,597.612 | 25,342.767 | 1.01× |
-| 27a | 6.789 | 7.957 | 0.85× |
-| 27b | 4.223 | 3.806 | 1.11× |
-| 27c | 16.728 | 12.096 | 1.38× |
-| 28a | 473.374 | 293.646 | 1.61× |
-| 28b | 391.765 | 143.552 | 2.73× |
-| 28c | 346.213 | 165.483 | 2.09× |
-| 29a | 11.552 | 9.866 | 1.17× |
-| 29b | 11.475 | 10.622 | 1.08× |
-| 29c | 433.481 | 432.237 | 1.00× |
-| 30a | 1,815.888 | 291.144 | 6.24× |
-| 30b | 113.865 | 116.311 | 0.98× |
-| 30c | 864.132 | 899.702 | 0.96× |
-| 31a | 437.864 | 447.715 | 0.98× |
-| 31b | 123.776 | 47.068 | 2.63× |
-| 31c | 442.861 | 440.927 | 1.00× |
-| 32a | 2.982 | 2.199 | 1.36× |
-| 32b | 57.410 | 58.745 | 0.98× |
-| 33a | 14.143 | 13.540 | 1.04× |
-| 33b | 10.355 | 11.419 | 0.91× |
-| 33c | 26.631 | 27.008 | 0.99× |
-| **Total** | **94,209.588** | **90,503.339** | **1.04×** |
+| 1a | 16.080 | 9.150 | 1.76× |
+| 1b | 14.584 | 7.904 | 1.85× |
+| 1c | 15.964 | 8.766 | 1.82× |
+| 1d | 14.816 | 7.567 | 1.96× |
+| 2a | 160.647 | 157.853 | 1.02× |
+| 2b | 159.519 | 165.666 | 0.96× |
+| 2c | 153.434 | 154.747 | 0.99× |
+| 2d | 214.254 | 220.466 | 0.97× |
+| 3a | 53.469 | 45.945 | 1.16× |
+| 3b | 37.412 | 34.979 | 1.07× |
+| 3c | 99.586 | 97.406 | 1.02× |
+| 4a | 37.484 | 34.833 | 1.08× |
+| 4b | 26.781 | 12.910 | 2.07× |
+| 4c | 33.743 | 31.616 | 1.07× |
+| 5a | 32.247 | 20.705 | 1.56× |
+| 5b | 29.785 | 20.495 | 1.45× |
+| 5c | 40.795 | 20.188 | 2.02× |
+| 6a | 4.103 | 3.395 | 1.21× |
+| 6b | 70.049 | 66.857 | 1.05× |
+| 6c | 2.686 | 2.029 | 1.32× |
+| 6d | 1,726.451 | 1,813.338 | 0.95× |
+| 6e | 4.852 | 4.010 | 1.21× |
+| 6f | 1,733.116 | 1,773.855 | 0.98× |
+| 7a | 358.377 | 384.712 | 0.93× |
+| 7b | 107.388 | 109.853 | 0.98× |
+| 7c | 982.215 | 333.544 | 2.94× |
+| 8a | 231.894 | 251.134 | 0.92× |
+| 8b | 40.435 | 30.987 | 1.30× |
+| 8c | 1,075.829 | 889.931 | 1.21× |
+| 8d | 356.242 | 357.676 | 1.00× |
+| 9a | 68.237 | 51.901 | 1.31× |
+| 9b | 301.243 | 288.962 | 1.04× |
+| 9c | 110.775 | 97.057 | 1.14× |
+| 9d | 842.009 | 820.888 | 1.03× |
+| 10a | 88.876 | 77.966 | 1.14× |
+| 10b | 60.538 | 46.505 | 1.30× |
+| 10c | 1,877.700 | 1,831.836 | 1.03× |
+| 11a | 26.350 | 26.965 | 0.98× |
+| 11b | 12.462 | 15.778 | 0.79× |
+| 11c | 64.277 | 63.555 | 1.01× |
+| 11d | 58.703 | 59.546 | 0.99× |
+| 12a | 64.388 | 58.235 | 1.11× |
+| 12b | 20.606 | 11.462 | 1.80× |
+| 12c | 198.636 | 197.396 | 1.01× |
+| 13a | 451.086 | 416.062 | 1.08× |
+| 13b | 196.632 | 193.491 | 1.02× |
+| 13c | 185.787 | 178.575 | 1.04× |
+| 13d | 613.720 | 606.307 | 1.01× |
+| 14a | 148.994 | 147.121 | 1.01× |
+| 14b | 63.975 | 57.346 | 1.12× |
+| 14c | 243.128 | 247.322 | 0.98× |
+| 15a | 75.096 | 71.553 | 1.05× |
+| 15b | 11.608 | 12.335 | 0.94× |
+| 15c | 182.915 | 184.926 | 0.99× |
+| 15d | 195.357 | 194.520 | 1.00× |
+| 16a | 97.361 | 99.668 | 0.98× |
+| 16b | 5,993.160 | 5,976.905 | 1.00× |
+| 16c | 545.474 | 573.750 | 0.95× |
+| 16d | 436.648 | 438.273 | 1.00× |
+| 17a | 3,959.261 | 3,954.009 | 1.00× |
+| 17b | 2,688.813 | 2,467.738 | 1.09× |
+| 17c | 2,399.021 | 2,638.147 | 0.91× |
+| 17d | 2,743.932 | 2,388.120 | 1.15× |
+| 17e | 3,824.440 | 3,908.758 | 0.98× |
+| 17f | 3,749.252 | 3,731.564 | 1.00× |
+| 18a | 1,356.601 | 1,293.726 | 1.05× |
+| 18b | 61.711 | 56.327 | 1.10× |
+| 18c | 1,567.832 | 1,585.019 | 0.99× |
+| 19a | 78.612 | 63.115 | 1.25× |
+| 19b | 43.393 | 42.637 | 1.02× |
+| 19c | 743.825 | 669.865 | 1.11× |
+| 19d | 1,548.675 | 1,727.199 | 0.90× |
+| 20a | 837.447 | 563.219 | 1.49× |
+| 20b | 698.490 | 387.496 | 1.80× |
+| 20c | 388.660 | 230.065 | 1.69× |
+| 21a | 22.481 | 22.885 | 0.98× |
+| 21b | 20.328 | 21.458 | 0.95× |
+| 21c | 22.789 | 21.672 | 1.05× |
+| 22a | 160.891 | 157.562 | 1.02× |
+| 22b | 107.343 | 100.299 | 1.07× |
+| 22c | 558.673 | 560.004 | 1.00× |
+| 22d | 306.003 | 301.968 | 1.01× |
+| 23a | 60.533 | 105.822 | 0.57× |
+| 23b | 19.304 | 17.564 | 1.10× |
+| 23c | 80.432 | 61.593 | 1.31× |
+| 24a | 156.176 | 155.107 | 1.01× |
+| 24b | 8.788 | 9.181 | 0.96× |
+| 25a | 686.007 | 694.569 | 0.99× |
+| 25b | 72.698 | 73.716 | 0.99× |
+| 25c | 2,298.311 | 2,324.602 | 0.99× |
+| 26a | 615.804 | 122.608 | 5.02× |
+| 26b | 81.667 | 38.716 | 2.11× |
+| 26c | 2,322.651 | 782.272 | 2.97× |
+| 27a | 7.621 | 7.680 | 0.99× |
+| 27b | 3.552 | 3.465 | 1.03× |
+| 27c | 11.217 | 11.357 | 0.99× |
+| 28a | 288.160 | 295.972 | 0.97× |
+| 28b | 174.991 | 171.367 | 1.02× |
+| 28c | 623.370 | 351.133 | 1.78× |
+| 29a | 8.888 | 26.710 | 0.33× |
+| 29b | 8.663 | 7.235 | 1.20× |
+| 29c | 113.564 | 427.994 | 0.27× |
+| 30a | 495.750 | 851.548 | 0.58× |
+| 30b | 111.530 | 106.044 | 1.05× |
+| 30c | 983.428 | 1,724.061 | 0.57× |
+| 31a | 400.248 | 401.685 | 1.00× |
+| 31b | 106.158 | 46.787 | 2.27× |
+| 31c | 405.686 | 402.600 | 1.01× |
+| 32a | 3.105 | 2.113 | 1.47× |
+| 32b | 52.485 | 53.017 | 0.99× |
+| 33a | 11.232 | 10.488 | 1.07× |
+| 33b | 8.682 | 8.450 | 1.03× |
+| 33c | 34.317 | 32.892 | 1.04× |
+| **Total** | **59,213.469** | **56,339.923** | **1.05×** |
 
 </details>
 
-[JOB OFF/AUTO measurements](doc/benchmarks/2026-12-18-job-regression-fixes/03-off-auto-measurements.tar.gz) ·
+[JOB timings and answer hashes](doc/benchmarks/2026-12-21-readme/job.csv) ·
 [Streaming index driver study](doc/benchmarks/2026-12-18-job-optimizations/01-streaming-index-driver.md) ·
 [Indexed runtime-filter cost study](doc/benchmarks/2026-12-18-job-optimizations/02-indexed-runtime-filter-credit.md) ·
 [Parallel runtime-filter fix](doc/benchmarks/2026-12-18-job-regression-fixes/01-partial-star-probes.md) ·
@@ -444,9 +481,13 @@ runs per case. All 48 result checks matched. In `auto`, J1–J4 used direct
 heap-slot probes in both layouts and J5 used PostgreSQL Hash Join.
 [H2O.ai per-query timings, plans, and regression checks](doc/benchmarks/2026-12-15-h2o-db-benchmark/join-followup.md#full-h2oai-and-release-checks)
 
-In `auto`, upstream expected-output checks reported differences in 31
-PostgreSQL, 3 PostGIS, and 1 MobilityDB test files. The regression rows
-report elapsed time.
+The regression rows report elapsed time. In `auto`, output differed from
+upstream expectations in 31 PostgreSQL, 3 PostGIS, and 1 MobilityDB test
+files. In a [separate comparison of `17072ca` and `b623d60`](doc/benchmarks/2026-12-21-topgroups/README.md#regression-comparisons),
+PostgreSQL and PostGIS produced identical output across builds. In `auto`,
+the median change in wall time was +0.10% for PostgreSQL (seven pairs)
+and −0.81% for PostGIS (three pairs). These samples are too small to
+resolve changes below 1% reliably.
 
 <details>
 <summary>Selected queries and tests</summary>
@@ -460,18 +501,18 @@ report elapsed time.
 | MobilityDB `079_tgeo_deprecated_tbl` | 210.70 s | 33.49 s | 6.29× |
 | BerlinMOD/R Q4, vehicles passing query points | 320.31 ms | 38.00 ms | 8.43× |
 | BerlinMOD/R Q17, most-visited query points | 322.82 ms | 39.88 ms | 8.10× |
-| ClickBench Q21, count rows matching a URL substring | 1,575.11 ms | 64.11 ms | 24.57× |
-| ClickBench Q24, wide Parquet top 10 | 1,588.66 ms | 125.74 ms | 12.63× |
-| ClickBench Q27, first 10 nonempty search phrases by time | 1,497.30 ms | 21.77 ms | 68.77× |
+| ClickBench Q21, count rows matching a URL substring | 1,528.99 ms | 63.34 ms | 24.14× |
+| ClickBench Q24, wide Parquet top 10 | 1,515.40 ms | 113.86 ms | 13.31× |
+| ClickBench Q27, first 10 nonempty search phrases by time | 1,528.42 ms | 16.73 ms | 91.36× |
 | TSBS DevOps, hourly averages of ten CPU metrics per host | 3,563.85 ms | 569.14 ms | 6.26× |
 | TSBS DevOps, high CPU usage across all hosts | 460.52 ms | 301.20 ms | 1.53× |
 | TSBS IoT, average daily driving time | 61,824.09 ms | 9,177.18 ms | 6.74× |
 | TSBS IoT, long driving sessions | 4,018.85 ms | 4,331.38 ms | 0.93× |
 | TSBS IoT, latest truck locations | 16.25 ms | 8.20 ms | 1.98× |
 
-ClickHouse Local 26.9.13.15 took 124 ms on Q21, 172 ms on Q24, and 40 ms on
-Q27. Results matched on Q21 and Q27, and the ordered `WatchID` values
-matched on Q24.
+ClickHouse Local 26.9.13.15 took 126 ms on Q21, 158 ms on Q24 and
+44 ms on Q27. Results matched on Q21 and Q27, and the ordered
+`WatchID` values matched on Q24.
 
 </details>
 
@@ -491,14 +532,18 @@ matched on Q24.
   trips and uses the array form of MobilityDB's `minDistance` for Q5.
   Totals are medians from five timed sweeps per mode after a warmup, with
   128 MB `work_mem`. The result rows matched in both modes. [Fixture loader](doc/benchmarks/2026-12-15-berlinmod-executor/load-berlin.sql) · [BerlinMOD/R queries](https://github.com/MobilityDB/MobilityDB-BerlinMOD/blob/master/BerlinMOD/berlinmod_r_queries.sql)
-- ClickBench uses the same warm 10-million-row Parquet file and 16 physical
-  cores for both engines. PostgreSQL uses `vexec_parquet` with `ANALYZE hits`,
-  `parallel_workers=16` and `vexec.enable_agg_split=off`. ClickHouse Local
-  uses `File(Parquet)` with `max_threads=16`. Plans launched 16 workers on
-  35 queries in `off` and 41 in `auto`. The other `off` plans ran serially, and
-  `auto` answered Q01 and Q07 from Parquet metadata. The table uses one warm
-  `off` sweep and the median of three warm sweeps for `auto` and ClickHouse.
-  Each engine uses its local client timer and SQL dialect. [Parquet fixture and harness](doc/benchmarks/2026-12-14-clickbench-parquet/README.md#reproduction)
+- ClickBench used the same warm 10-million-row Parquet file and 16 physical
+  cores for both engines. PostgreSQL used `ANALYZE hits`, Arrow batches,
+  64 MB `work_mem`, `parallel_workers=16`, `vexec.pool_workers=16` and
+  `vexec.enable_agg_split=off`. PostgreSQL planned 16 workers for 35 queries
+  in `off`. In `auto`, 41 queries launched 16 workers each and Q01 and Q07
+  used Parquet metadata. A [separate check with deterministic tie breakers](doc/benchmarks/2026-12-21-topgroups/bench.py)
+  matched all 43 answers in `auto` on both builds and in `off` on `50d7c8c`.
+- ClickHouse Local used `File(Parquet)` with `max_threads=16`. Each engine
+  used its local client timer and SQL dialect. Totals use one warm `off`
+  sweep and the median of five warm sweeps for each `auto` build and
+  ClickHouse. The two PostgreSQL builds alternated which ran first.
+  [Parquet fixture and SQL](doc/benchmarks/2026-12-14-clickbench-parquet/README.md#reproduction)
 
 </details>
 
