@@ -564,6 +564,9 @@ vexec_planner_shutdown(PlannerGlobal *glob, Query *parse, const char *query_stri
 	if (ps != NULL)
 		vexec_insert_finish_plan(pstmt);
 
+	if (vexec_enable_adaptive_join && ps && ps->gate_open && ps->mode == VEXEC_MODE_AUTO)
+		vexec_adaptive_finish_plan(parse, pstmt);
+
 	if (vexec_enable_asof_join && ps && ps->gate_open &&
 		(ps->mode == VEXEC_MODE_AUTO || ps->mode == VEXEC_MODE_FORCE))
 		vexec_asof_finish_plan(glob, parse, pstmt);

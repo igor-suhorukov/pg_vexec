@@ -1,0 +1,62 @@
+"""Run with psql in PATH and PGHOST pointing at the candidate JOB server."""
+import csv, json, statistics, subprocess, sys, time
+from pathlib import Path
+
+p = subprocess.Popen(['psql','-XqAt','-vON_ERROR_STOP=1'], stdin=subprocess.PIPE,
+                     stdout=subprocess.PIPE, text=True)
+def sql(q):
+    p.stdin.write(q.rstrip(';') + ';\n\\echo _done_\n')
+    p.stdin.flush()
+    lines = []
+    for line in p.stdout:
+        if line == '_done_\n':
+            return ''.join(lines)
+        lines.append(line)
+    raise RuntimeError(q)
+
+def nodes(n):
+    yield n
+    for child in n.get('Plans', []):
+        yield from nodes(child)
+
+def compare(label, q, settings, pairs=7):
+    times = [[] for _ in settings]
+    answers = []
+    for setup in settings:
+        sql(setup)
+        answers.append(sql(q))
+    assert len(set(answers)) == 1, answers
+    for r in range(-1, pairs):
+        for arm in (range(len(settings)) if r%2 else reversed(range(len(settings)))):
+            sql(settings[arm])
+            plan = json.loads(sql('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '+q))[0]
+            ns = list(nodes(plan['Plan']))
+            a = next((x for x in ns if x.get('Custom Plan Provider')=='VecAdaptiveJoin'), {})
+            elapsed = plan['Execution Time']
+            writer.writerow([label, r, arm, elapsed, plan['Planning Time'],
+                a.get('Index Probes'), a.get('Hash Matches'), a.get('Batch Reuses'),
+                a.get('Strategy'), a.get('Build Abandoned'), a.get('SIMD Blocks')])
+            if r>=0:
+                times[arm].append(elapsed)
+    print(label, [statistics.median(t) for t in times], answers[0].strip(), flush=True)
+
+writer = csv.writer(open(sys.argv[2], 'w', buffering=1),lineterminator='\n')
+writer.writerow('case round arm ms plan_ms probes hash_matches reused strategy abandoned simd'.split())
+sql("""SET vexec.mode=off;
+SET max_parallel_workers_per_gather=0;
+SET work_mem='64MB';
+CREATE TEMP TABLE dim AS SELECT i AS k, i AS needle FROM generate_series(1,20000)i;
+CREATE TEMP TABLE links AS SELECT CASE WHEN i<=120000 THEN 1 ELSE i%19999+2 END AS k, i AS ref FROM generate_series(1,200000)i;
+CREATE INDEX ON links(k);
+CREATE TEMP TABLE facts AS SELECT i AS id,i AS v FROM generate_series(1,200000)i;
+CREATE UNIQUE INDEX ON facts(id);
+ANALYZE dim, links, facts;
+SET vexec.mode=auto""")
+join = 'SELECT sum(f.v) FROM dim d, links b, facts f WHERE d.k=b.k AND b.ref=f.id AND d.needle='
+old = 'SET vexec.enable_adaptive_join=off'
+new = 'SET vexec.enable_adaptive_join=on'
+if sys.argv[1]=='switch':
+    for key in ['1','2']:
+        compare('key'+key,join+key,[old,new])
+    sql("SET vexec.adaptive_join_memory='128kB'")
+    compare('abandon', join+'1 AND f.v>5',[old,new])

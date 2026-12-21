@@ -295,6 +295,7 @@ extern void vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel,
 									VexecPlanState *ps);
 extern const char *vexec_orca_hashjoin_refusal(HashJoin *hj);
 extern void vexec_asof_finish_plan(PlannerGlobal *glob, Query *parse, PlannedStmt *pstmt);
+extern void vexec_adaptive_finish_plan(Query *parse, PlannedStmt *stmt);
 extern void vexec_trajectory_finish_plan(PlannerGlobal *glob, Query *parse, PlannedStmt *pstmt);
 extern void vexec_infer_temporal_index_qual(Query *parse, PlannerGlobal *glob);
 extern Oid vexec_mobility_extension(void);

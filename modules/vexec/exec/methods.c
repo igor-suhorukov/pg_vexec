@@ -115,6 +115,7 @@ vexec_exec_install(void)
 	RegisterCustomScanMethods(vexec_table_methods());
 	RegisterCustomScanMethods(vexec_udf_window_methods());
 	RegisterCustomScanMethods(vexec_index_reuse_methods());
+	RegisterCustomScanMethods(vexec_adaptive_methods());
 	RegisterCustomScanMethods(vexec_trajectory_methods());
 	RegisterCustomScanMethods(vexec_stream_window_methods());
 }

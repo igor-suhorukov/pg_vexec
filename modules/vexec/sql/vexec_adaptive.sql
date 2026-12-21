@@ -1,0 +1,45 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The planner sees a 10-row join, but one key returns 120000 rows.
+SET vexec.mode=off;
+SET max_parallel_workers_per_gather=0;
+SET work_mem='64MB';
+CREATE TEMP TABLE dim AS SELECT i AS k, i AS needle FROM generate_series(1,20000)i;
+CREATE TEMP TABLE links AS SELECT CASE WHEN i<=120000 THEN 1 ELSE i%19999+2 END AS k,
+  CASE WHEN i%311=0 THEN NULL ELSE i END AS ref FROM generate_series(1,200000)i;
+CREATE INDEX ON links(k);
+CREATE TEMP TABLE facts AS SELECT i AS id,i AS v, i::text AS label FROM generate_series(1,200000)i;
+CREATE UNIQUE INDEX ON facts(id);
+ANALYZE dim, links, facts;
+SET vexec.mode=auto;
+SET vexec.enable_adaptive_join=on;
+DO $$
+DECLARE
+  q text := 'SELECT count(*), sum(b.ref), sum(f.v), max(f.label) FROM dim d, links b, facts f
+             WHERE d.k=b.k AND b.ref=f.id AND f.v>5 AND d.needle=';
+  plan json;
+  ref record;
+  got record;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE q||'1' INTO ref;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '||q||'1' INTO plan;
+  EXECUTE q||'1' INTO got;
+  IF got IS DISTINCT FROM ref OR plan::text !~ 'VecAdaptiveJoin' OR plan::text !~ '"Strategy": "Hash"' THEN
+    RAISE EXCEPTION 'wrong result after switching % % %', got, ref, plan;
+  END IF;
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '||q||'2' INTO plan;
+  IF plan::text !~ '"Strategy": "Index"' THEN
+    RAISE EXCEPTION 'built a hash for a small join %', plan;
+  END IF;
+  SET LOCAL vexec.adaptive_join_memory='128kB';
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '||q||'1' INTO plan;
+  EXECUTE q||'1' INTO got;
+  IF got IS DISTINCT FROM ref OR plan::text !~ '"Build Abandoned": true' THEN
+    RAISE EXCEPTION 'lost the index fallback % % %', got, ref, plan;
+  END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q||'1 AND f.v>random()' INTO plan;
+  IF plan::text ~ 'VecAdaptiveJoin' THEN
+    RAISE EXCEPTION 'volatile filter %', plan;
+  END IF;
+END $$;

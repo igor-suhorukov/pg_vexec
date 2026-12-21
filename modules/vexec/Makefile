@@ -30,6 +30,7 @@ OBJS = \
 	egress/routine.o \
 	egress/run.o \
 	egress/ctas.o \
+	exec/adaptive.o \
 	exec/aggsizes.o \
 	exec/condcache.o \
 	exec/devasked.o \
@@ -169,6 +170,7 @@ REGRESS += vexec_bridge
 REGRESS += vexec_feedback
 REGRESS += vexec_heap_cache
 REGRESS += vexec_rollup
+REGRESS += vexec_adaptive
 
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 OBJS += expr/k_fused.o

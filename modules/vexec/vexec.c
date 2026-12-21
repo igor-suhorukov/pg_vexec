@@ -90,6 +90,8 @@ bool		vexec_aggregate_statistics = true;
 bool		vexec_enable_asof_join = false;
 bool		vexec_enable_hashjoin = true;
 bool		vexec_enable_join_filter = true;
+bool		vexec_enable_adaptive_join = false;
+int			vexec_adaptive_join_memory = 65536;
 bool		vexec_join_feedback = false;
 bool		vexec_enable_sort = true;
 bool		vexec_prefer_vector_sort = true;
@@ -605,6 +607,14 @@ define_settings(void)
 							 "Enables vector hash joins.",
 							 NULL, &vexec_enable_hashjoin, true,
 							 PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec.enable_adaptive_join",
+							 "Switch repeated unique integer probes to a local hash table.",
+							 NULL, &vexec_enable_adaptive_join, false, PGC_USERSET, GUC_EXPLAIN,
+							 NULL, NULL, NULL);
+	DefineCustomIntVariable("vexec.adaptive_join_memory",
+							"Maximum memory for an adaptive inner build, also limited by work_mem.",
+							NULL, &vexec_adaptive_join_memory, 65536, 0, 1048576,
+							PGC_USERSET, GUC_UNIT_KB, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.join_feedback",
 							 "Use observed index probe counts when replanning local aggregates.",
 							 "Applies to fresh plans of repeated statements in the same session.",
