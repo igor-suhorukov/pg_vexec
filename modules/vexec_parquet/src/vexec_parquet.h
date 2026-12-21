@@ -36,6 +36,7 @@
 #include "executor/tuptable.h"
 #include "fmgr.h"
 #include "nodes/pg_list.h"
+#include "nodes/plannodes.h"
 #include "storage/itemptr.h"
 #include "storage/relfilelocator.h"
 #include "utils/rel.h"
@@ -96,6 +97,9 @@ extern char *vpq_s3_endpoint;
 extern char *vpq_catalog_url;
 extern bool vpq_vending;
 extern bool vpq_audit;
+extern char *vpq_lineage_namespace;
+extern void vpq_lineage(const PlannedStmt *stmt);
+extern int64 vpq_cached_snapshot(Oid relid);
 extern void vpq_begin_request(const vpq_catalog *catalog);
 extern void vpq_log_request(const char *operation, const char *table, const vpq_trace *trace,
 							int64 snapshot, bool ok);

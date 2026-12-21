@@ -114,6 +114,7 @@ for part in ${PARQUET_PARTS:-suite parquet differential}; do
 			r=$?
 			grep -E "^(ok|not ok)|^# (All|[0-9]+ of)" "$W/regress.out" | grep -E "not ok|^#"
 			[ $r -eq 0 ] || { rc=1; head -200 "$W/regress/regression.diffs"; }
+			"$PYTHON" -I "$MOD/test/data/check_lineage.py" "$W/regress/log/postmaster.log" || rc=1
 			for event in 'op=resolve .* snapshot_id=200 http=200 result=ok' 'op=load .* http=403 result=error'; do
 				grep -E "vexec_parquet catalog $event" "$W/regress/log/postmaster.log" |
 					grep -Eq 'query_id=-?[1-9][0-9]* request_id=[a-f0-9-]{36} table=org.sales.personal' ||

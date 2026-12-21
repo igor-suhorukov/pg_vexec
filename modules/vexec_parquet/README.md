@@ -201,6 +201,27 @@ events include planning and are not evidence of returned rows. A snapshot
 of -1 is absent, HTTP 0 means no response, query ID 0 means unavailable.
 A failed publication may have an unknown remote outcome.
 
+**Export logical dataset lineage**
+
+Configure `compute_query_id = on` and set
+`vexec_parquet.lineage_namespace = 'postgres://analytics.example.org:5432'`
+to emit [OpenLineage events](https://openlineage.io/docs/spec/examples/)
+for queries reaching ExecutorFinish. The empty default disables export.
+Use the PostgreSQL log collector to forward the JSON after
+`vexec_parquet lineage `. No outbound connection is made. Use a distinct
+namespace for each installation and catalog configuration. The setting
+applies to all executed SQL plans with relation permissions in that backend.
+
+Each COMPLETE event has a fresh run UUID and a job named `query.<query_id>`.
+Inputs and outputs are logical relations from the executed plan's SELECT
+and DML permissions, including views and possibly pruned relations. REST
+tables use catalog identifiers. Loaded Iceberg input versions use the
+[version facet](https://openlineage.io/docs/spec/facets/dataset-facets/version_facet/).
+Use the audit log and backend PID for request correlation. The event
+records statement execution before commit. A later rollback can discard
+writes. Utility commands, column mappings and row-level provenance are
+outside this export. Protect the log as sensitive metadata.
+
 **Authenticate as the PostgreSQL login**
 
 Set `vexec_parquet.iceberg_token_directory` to a trusted absolute directory

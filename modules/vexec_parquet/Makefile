@@ -38,6 +38,7 @@ OBJS = \
 	src/functions.o \
 	src/geo.o \
 	src/lakefs.o \
+	src/lineage.o \
 	src/listing.o \
 	src/module.o \
 	src/nested.o \

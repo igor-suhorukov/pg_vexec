@@ -26,6 +26,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "storage/proc.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -584,4 +585,15 @@ vpq_type_sql(const vpq_type *t)
 		default:
 			return NULL;
 	}
+}
+
+/* Never open a catalog or create a descriptor on behalf of a log record. */
+int64
+vpq_cached_snapshot(Oid relid)
+{
+	TableEntry *entry = tables ? hash_search(tables, &relid, HASH_FIND, NULL) : NULL;
+
+	if (entry && entry->table->iceberg && entry->table->iceberg_lxid == MyProc->vxid.lxid)
+		return vpq_snapshot_id(entry->table->iceberg);
+	return -1;
 }

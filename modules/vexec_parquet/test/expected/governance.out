@@ -94,6 +94,11 @@ SELECT count(*), min(label), max(k) FROM "Imported Events";
 count|min|max
 23|XXXXXXXX|22
 (1 row)
+CREATE TABLE "report""daily" (n bigint);
+SET vexec_parquet.lineage_namespace = 'postgres://demo';
+INSERT INTO "report""daily" SELECT count(*) FROM "Imported Events";
+RESET vexec_parquet.lineage_namespace;
+DROP TABLE "report""daily";
 DROP TABLE "Imported Events";
 SET ROLE regress_vpq_user;
 SELECT vexec_parquet.iceberg_column_list('org.sales.versions');

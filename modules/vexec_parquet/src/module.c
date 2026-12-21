@@ -53,6 +53,7 @@ bool		vpq_enable_text_marks = true;
 bool		vpq_enable_projected_footers = true;
 char	   *vpq_s3_endpoint = NULL;
 char	   *vpq_catalog_url = NULL;
+char	   *vpq_lineage_namespace = NULL;
 bool		vpq_audit = false;
 bool		vpq_vending = false;
 bool		vpq_catalog_discovery = false;
@@ -286,6 +287,9 @@ _PG_init(void)
 	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_url",
 							   "Iceberg REST catalog base URL including /v1 and optional prefix.",
 							   NULL, &vpq_catalog_url, "", PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("vexec_parquet.lineage_namespace",
+							   "OpenLineage job namespace for server log export (empty disables it).",
+							   NULL, &vpq_lineage_namespace, "", PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec_parquet.iceberg_audit",
 							 "Log Iceberg catalog request IDs, queries and selected snapshots.",
 							 NULL, &vpq_audit, false, PGC_SUSET, 0, NULL, NULL, NULL);

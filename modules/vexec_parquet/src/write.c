@@ -2078,6 +2078,8 @@ vpq_ExecutorFinish(QueryDesc *queryDesc)
 	/* the query's rows become files as it ends */
 	if (buffers != NIL)
 		vpq_buffer_flush_all();
+	if (*vpq_lineage_namespace && !(queryDesc->estate->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY))
+		vpq_lineage(queryDesc->plannedstmt);
 }
 
 void
