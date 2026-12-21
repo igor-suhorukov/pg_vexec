@@ -112,6 +112,10 @@
 #include "postgres.h"
 
 #include "access/parallel.h"
+#include "access/xact.h"
+#include "access/xlog.h"
+#include "catalog/catalog.h"
+#include "miscadmin.h"
 #include "access/relscan.h"
 #include "nodes/makefuncs.h"
 #include "nodes/tidbitmap.h"
@@ -180,6 +184,9 @@ typedef struct VexecScanState
 	const VexecSourceRoutine *src;	/* NULL: heap's pages or the slot path */
 	TableScanDesc scan;
 	void	   *srcstate;
+	struct CachedBatch *cached;
+	bool		cache_build;
+	bool		cache_hit;
 	bool		heap_pages;		/* heap's page reader, where it can */
 	VexecHeapReader *heap;		/* the page reader, once begun */
 	VexecJoinFilter *heap_join_filters; /* additional filters on fixed offsets */
@@ -374,6 +381,7 @@ static void dev_scan_setup(VexecScanState *s);
 static bool dev_scan_owner(VexecScanState *s);
 static void dev_scan_publish(VexecScanState *s);
 static void dev_scan_reset(VexecScanState *s);
+static void attach_projection(VexecScanState *s);
 static void dev_scan_explain(VexecScanState *s, ExplainState *es);
 static void scan_begin(CustomScanState *css, EState *estate, int eflags);
 static void cc_batch_done(VexecNode *node);
@@ -1480,6 +1488,8 @@ begin_scan(VexecScanState *s)
 		vexec_heap_reader_set_checks(s->heap, s->checks, s->nchecks);
 	bound_to_reader(s);
 	join_filter_to_reader(s);
+	if (vexec_heap_cache_kb && s->heap)
+		attach_projection(s);
 }
 
 /*
@@ -1550,12 +1560,189 @@ fetch_bitmap_slots(VexecScanState *s)
 	return in->nrows > 0;
 }
 
+/* A single immutable projection lives under TopTransactionContext. Other
+ * scans can only attach after EOF. Aborted, limited or oversized builders
+ * never publish a prefix. Each reader owns its position and scratch. */
+typedef struct CachedBatch
+{
+	struct CachedBatch *next;
+	int			rows;
+	char		data[FLEXIBLE_ARRAY_MEMBER];
+} CachedBatch;
+
+typedef struct HeapProjection
+{
+	MemoryContextCallback reset;
+	Oid			relid;
+	Oid			role;
+	int			room;
+	int			nattrs;
+	Size		used;
+	Size		budget;
+	CachedBatch *first;
+	CachedBatch *last;
+	bool		complete;
+	AttrNumber	attrs[FLEXIBLE_ARRAY_MEMBER];
+} HeapProjection;
+
+static HeapProjection *projection;
+
+static void
+clear_projection(void *arg)
+{
+	projection = NULL;
+}
+
+static void
+attach_projection(VexecScanState *s)
+{
+	PlanState  *ps = &s->node.css.ss.ps;
+	VexecBatch *in = s->node.in;
+	Size		budget = (Size) Min(work_mem, vexec_heap_cache_kb) * 1024;
+	Size		len = sizeof(AttrNumber) * s->nattrs;
+	HeapProjection *p = projection;
+
+	/* Read-only transactions can still change temp tables. A single
+	 * snapshot and a retained AccessShareLock protect persistent heaps. */
+	if (!XactReadOnly || !IsolationUsesXactSnapshot() || IsParallelWorker() ||
+		GetCurrentTransactionNestLevel() != 1 || RecoveryInProgress() ||
+		s->scan->rs_snapshot->snapshot_type != SNAPSHOT_MVCC ||
+		s->rel->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT ||
+		s->rel->rd_rel->relkind != RELKIND_RELATION || IsCatalogRelation(s->rel) ||
+		s->rel->rd_rel->relrowsecurity || s->pscan || ps->plan->parallel_aware ||
+		ps->state->es_plannedstmt->parallelModeNeeded ||
+		list_length(ps->state->es_plannedstmt->rtable) != 1 ||
+		s->nchecks || ps->plan->qual || s->need_tid || s->bitmap || !s->nattrs ||
+		s->node.bound || s->node.jfilter || s->heap_join_filters ||
+		s->batch_rows != vexec_batch_rows || sizeof(*p) + len > budget)
+		return;
+	for (int c = 0; c < s->nattrs; c++)
+		if (in->types[c]->tclass != VEXEC_TC_FIXED)
+			return;
+
+	if (p)
+	{
+		if (p->complete && p->relid == RelationGetRelid(s->rel) && p->role == GetUserId() &&
+			p->nattrs == s->nattrs && p->room == s->batch_rows && p->used <= budget &&
+			memcmp(p->attrs, s->attrs, len) == 0)
+		{
+			s->cache_hit = true;
+			s->cached = p->first;
+		}
+		return;
+	}
+	p = MemoryContextAllocZero(TopTransactionContext, sizeof(*p) + len);
+	p->reset.func = clear_projection;
+	MemoryContextRegisterResetCallback(TopTransactionContext, &p->reset);
+	p->used = sizeof(*p) + len;
+	p->budget = budget;
+	p->relid = RelationGetRelid(s->rel);
+	p->role = GetUserId();
+	p->room = s->batch_rows;
+	p->nattrs = s->nattrs;
+	memcpy(p->attrs, s->attrs, len);
+	projection = p;
+	s->cache_build = true;
+}
+
+static void
+cache_batch(VexecScanState *s)
+{
+	HeapProjection *p = projection;
+	VexecBatch *in = s->node.in;
+	Size		mask = sizeof(uint64) * ((in->nrows + 63) / 64);
+	Size		bytes = sizeof(CachedBatch);
+	CachedBatch *b;
+	char	   *ptr;
+
+	for (int c = 0; c < in->ncols; c++)
+	{
+		VexecVec   *v = &in->cols[c];
+
+		Assert(v->shape.layout == VEXEC_FIXED);
+		bytes += 1 + (v->validity ? mask : 0) + (Size) in->nrows * v->shape.stride;
+	}
+	if (bytes > p->budget - p->used || !AllocSizeIsValid(bytes))
+	{
+		s->cache_build = false;
+		return;
+	}
+	b = MemoryContextAlloc(TopTransactionContext, bytes);
+	p->used += bytes;
+	b->rows = in->nrows;
+	b->next = NULL;
+	ptr = b->data;
+	for (int c = 0; c < in->ncols; c++)
+	{
+		VexecVec   *v = &in->cols[c];
+		Size		size = (Size) b->rows * v->shape.stride;
+
+		*ptr++ = v->validity != NULL;
+		if (v->validity)
+		{
+			memcpy(ptr, v->validity, mask);
+			ptr += mask;
+		}
+		memcpy(ptr, v->values, size);
+		ptr += size;
+	}
+	if (p->last)
+		p->last->next = b;
+	else
+		p->first = b;
+	p->last = b;
+}
+
+static bool
+read_projection(VexecScanState *s)
+{
+	VexecBatch *in = s->node.in;
+	CachedBatch *b = s->cached;
+	const char *ptr;
+
+	CHECK_FOR_INTERRUPTS();
+	vexec_batch_reset(in);
+	if (!b)
+		return false;
+	vexec_batch_begin_rows_limit(in, projection->room);
+	ptr = b->data;
+	in->nrows = b->rows;
+	for (int c = 0; c < in->ncols; c++)
+	{
+		VexecVec   *v = &in->cols[c];
+		Size		size = (Size) b->rows * v->shape.stride;
+
+		if (*ptr++)
+		{
+			Size		mask = sizeof(uint64) * ((b->rows + 63) / 64);
+
+			v->validity = vexec_batch_alloc(in, mask);
+			memcpy(v->validity, ptr, mask);
+			ptr += mask;
+		}
+		memcpy(v->values, ptr, size);
+		ptr += size;
+		v->nvalues = b->rows;
+	}
+	s->cached = b->next;
+	return true;
+}
+
 /* Heap's page reader: the next batch, deformed from the scan's pages. */
 static bool
 fetch_heap(VexecScanState *s)
 {
 	VexecBatch *in = s->node.in;
-	bool		ok = vexec_heap_reader_next(s->heap, in, s->batch_rows);
+	bool		ok = s->cache_hit ? read_projection(s) :
+		vexec_heap_reader_next(s->heap, in, s->batch_rows);
+
+	if (s->cache_build)
+	{
+		if (ok)
+			cache_batch(s);
+		else
+			projection->complete = true;
+	}
 
 	/* the rows the reader's checks dropped, which the quals remove (X3) */
 	if (s->nchecks > 0)
@@ -3807,6 +3994,7 @@ scan_rescan(CustomScanState *css)
 {
 	VexecScanState *s = (VexecScanState *) css;
 
+	s->cache_build = s->cache_hit = false;
 	s->batch_rows = s->initial_batch_rows;
 	s->batch_started = false;
 
@@ -3931,6 +4119,8 @@ scan_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		}
 	}
 	vexec_node_explain_properties(&s->node, ancestors, es);
+	if (es->analyze && s->cache_hit)
+		ExplainPropertyText("Heap Projection Cache", "hit", es);
 	if (es->verbose)
 	{
 		const char *how;
