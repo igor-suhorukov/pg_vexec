@@ -32,6 +32,7 @@ OBJS = \
 	egress/ctas.o \
 	exec/adaptive.o \
 	exec/aggsizes.o \
+	exec/frequent.o \
 	exec/condcache.o \
 	exec/devasked.o \
 	exec/exchange.o \
@@ -132,7 +133,7 @@ OBJS = \
 PGFILEDESC = "vexec - a vectorized planner and executor for PostgreSQL 19"
 
 EXTENSION = vexec
-DATA = vexec--1.0.sql vexec--1.0--1.1.sql vexec--1.1--1.2.sql vexec--1.2--1.3.sql vexec--1.3--1.4.sql vexec--1.4--1.5.sql vexec--1.5--1.6.sql vexec--1.6--1.7.sql vexec--1.7--1.8.sql
+DATA = vexec--1.0.sql vexec--1.0--1.1.sql vexec--1.1--1.2.sql vexec--1.2--1.3.sql vexec--1.3--1.4.sql vexec--1.4--1.5.sql vexec--1.5--1.6.sql vexec--1.6--1.7.sql vexec--1.7--1.8.sql vexec--1.8--1.9.sql
 
 # The batch-source contract, for storage modules built elsewhere, the
 # kernel packs' registry, for packs built elsewhere, and the egress API, for

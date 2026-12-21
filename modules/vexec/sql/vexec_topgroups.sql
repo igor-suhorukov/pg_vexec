@@ -57,4 +57,39 @@ BEGIN
              (TABLE ref EXCEPT ALL TABLE tg_counts) UNION ALL (TABLE tg_counts EXCEPT ALL TABLE ref))
     THEN RAISE EXCEPTION 'shared counters differ'; END IF;
 END $$;
+-- Approximate summaries and parallel serialization. The hot keys recur
+-- more often than all possible cancellations of their counters.
+SET vexec.mode=off;
+DO $$
+DECLARE x text[]; y text[]; z bytea;
+BEGIN
+  SELECT vexec.approx_top_k(t,2) INTO x FROM (VALUES ('b'),('a'),('a'),('c'),(NULL)) s(t);
+  IF x IS DISTINCT FROM ARRAY['a','b'] THEN RAISE EXCEPTION 'ties %',x; END IF;
+  SELECT vexec.merge_frequent_items(summary) INTO z
+    FROM (SELECT vexec.frequent_items(CASE WHEN k<80 THEN 'key-' || (k/2) ELSE t END,10) summary FROM tg_input GROUP BY i%7) s;
+  SELECT vexec.approx_top_k(CASE WHEN k<80 THEN 'key-' || (k/2) ELSE t END,10), vexec.frequent_top_k(z) INTO x,y FROM tg_input;
+  IF cardinality(x) IS DISTINCT FROM 10 OR cardinality(y) IS DISTINCT FROM 10
+     OR EXISTS (SELECT FROM generate_series(0,36,4) i
+                WHERE NOT ('key-' || i = ANY(x) AND 'key-' || i = ANY(y)))
+    THEN RAISE EXCEPTION 'lost heavy keys % %',x,y; END IF;
+  IF (SELECT vexec.approx_top_k(NULL::text,2)) IS DISTINCT FROM '{}'::text[] OR
+     (SELECT vexec.approx_top_k(t,2) FROM tg_input WHERE false) IS NOT NULL
+    THEN RAISE EXCEPTION 'empty inputs'; END IF;
+  BEGIN
+    PERFORM vexec.approx_top_k('x',0);
+    RAISE EXCEPTION 'accepted zero k';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+  BEGIN
+    PERFORM vexec.approx_top_k('x',i) FROM generate_series(1,2) i;
+    RAISE EXCEPTION 'accepted changing k';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+  BEGIN
+    PERFORM vexec.frequent_top_k(set_byte(z,0,0));
+    RAISE EXCEPTION 'accepted invalid header';
+  EXCEPTION WHEN invalid_binary_representation THEN NULL; END;
+  BEGIN
+    PERFORM vexec.merge_frequent_items(s) FROM (VALUES (z),(set_byte(z,11,3))) q(s);
+    RAISE EXCEPTION 'accepted mismatched k';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+END $$;
 DROP TABLE tg_counts, tg_input;
