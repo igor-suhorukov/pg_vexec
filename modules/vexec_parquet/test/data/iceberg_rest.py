@@ -81,6 +81,8 @@ class Catalog(BaseHTTPRequestHandler):
             if self.headers.get("Authorization") != "Bearer personal-token":
                 return self.send_error(403)
             return self.respond(meta / "refs.metadata.json")
+        if self.path == prefix + "policy" and self.headers.get("Authorization") == "Bearer personal-token":
+            return self.respond(meta / "table.metadata.json")
         if self.headers.get("Authorization") != "Bearer test-token":
             return self.send_error(401)
         if self.path.startswith(lakekeeper.replace("/catalog/", "/lakekeeper/") +

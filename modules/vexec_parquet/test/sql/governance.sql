@@ -44,6 +44,27 @@ SET parallel_tuple_cost = 0;
 SET max_parallel_workers_per_gather = 2;
 ALTER TABLE secured SET (parallel_workers=2);
 SELECT count(*), sum(k), count(d), max(label) FROM secured;
+-- Reuse the same plans and physical files after credential rotation.
+-- Only a new transaction may observe the updated policy.
+RESET vexec_parquet.iceberg_catalog_token;
+SET vexec_parquet.iceberg_token_directory = :'data';
+PREPARE totals AS SELECT count(*), min(label), max(k) FROM secured;
+PREPARE point AS SELECT k, label FROM secured WHERE ctid = '(0,24)';
+BEGIN;
+EXECUTE totals;
+EXECUTE point;
+COPY (SELECT 'test-token') TO :'login_path';
+EXECUTE totals;
+COMMIT;
+EXECUTE totals;
+EXECUTE point;
+COPY (SELECT 'personal-token') TO :'login_path';
+EXECUTE totals;
+EXECUTE point;
+DEALLOCATE totals;
+DEALLOCATE point;
+RESET vexec_parquet.iceberg_token_directory;
+SET vexec_parquet.iceberg_catalog_token = 'test-token';
 CREATE TABLE none_visible (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.policynone');
 SELECT count(*) FROM none_visible;
 CREATE TABLE duplicate_mask (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.policyduplicate');

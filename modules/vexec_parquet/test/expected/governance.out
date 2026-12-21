@@ -68,6 +68,47 @@ SELECT count(*), sum(k), count(d), max(label) FROM secured;
 count|sum|count|max
 23|253|0|XXXXXXXX
 (1 row)
+-- Reuse the same plans and physical files after credential rotation.
+-- Only a new transaction may observe the updated policy.
+RESET vexec_parquet.iceberg_catalog_token;
+SET vexec_parquet.iceberg_token_directory = :'data';
+PREPARE totals AS SELECT count(*), min(label), max(k) FROM secured;
+PREPARE point AS SELECT k, label FROM secured WHERE ctid = '(0,24)';
+BEGIN;
+EXECUTE totals;
+count|min|max
+32768|row-1|28671
+(1 row)
+EXECUTE point;
+k|label
+-4073|
+(1 row)
+COPY (SELECT 'test-token') TO :'login_path';
+EXECUTE totals;
+count|min|max
+32768|row-1|28671
+(1 row)
+COMMIT;
+EXECUTE totals;
+count|min|max
+23|XXXXXXXX|22
+(1 row)
+EXECUTE point;
+k|label
+(0 rows)
+COPY (SELECT 'personal-token') TO :'login_path';
+EXECUTE totals;
+count|min|max
+32768|row-1|28671
+(1 row)
+EXECUTE point;
+k|label
+-4073|
+(1 row)
+DEALLOCATE totals;
+DEALLOCATE point;
+RESET vexec_parquet.iceberg_token_directory;
+SET vexec_parquet.iceberg_catalog_token = 'test-token';
 CREATE TABLE none_visible (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.policynone');
 SELECT count(*) FROM none_visible;
 count
