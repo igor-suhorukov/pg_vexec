@@ -43,3 +43,24 @@ BEGIN
     RAISE EXCEPTION 'volatile filter %', plan;
   END IF;
 END $$;
+-- Repeated keys, including misses and a partial last batch.
+SET vexec.enable_batch_lookup=on;
+UPDATE links SET ref=((ref-1)/512)*512+1+ref%16;
+ANALYZE links;
+DO $$
+DECLARE
+  q text := 'SELECT count(*), sum(f.v), sum(b.ref) FROM dim d, links b, facts f
+             WHERE d.k=b.k AND b.ref=f.id AND d.needle=1 AND f.v>700';
+  plan json;
+  ref record;
+  got record;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE q INTO ref;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE q INTO got;
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '||q INTO plan;
+  IF got IS DISTINCT FROM ref OR plan::text !~ '"Batch Reuses": [1-9][0-9]{4,5}' THEN
+    RAISE EXCEPTION 'index batch % % %', got, ref, plan;
+  END IF;
+END $$;

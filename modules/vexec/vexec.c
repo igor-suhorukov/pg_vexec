@@ -91,6 +91,7 @@ bool		vexec_enable_asof_join = false;
 bool		vexec_enable_hashjoin = true;
 bool		vexec_enable_join_filter = true;
 bool		vexec_enable_adaptive_join = false;
+bool			vexec_enable_batch_lookup = false;
 int			vexec_adaptive_join_memory = 65536;
 bool		vexec_join_feedback = false;
 bool		vexec_enable_sort = true;
@@ -610,6 +611,10 @@ define_settings(void)
 	DefineCustomBoolVariable("vexec.enable_adaptive_join",
 							 "Switch repeated unique integer probes to a local hash table.",
 							 NULL, &vexec_enable_adaptive_join, false, PGC_USERSET, GUC_EXPLAIN,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec.enable_batch_lookup",
+							 "Reuse repeated keys within adaptive index batches.",
+							 NULL, &vexec_enable_batch_lookup, false, PGC_USERSET, GUC_EXPLAIN,
 							 NULL, NULL, NULL);
 	DefineCustomIntVariable("vexec.adaptive_join_memory",
 							"Maximum memory for an adaptive inner build, also limited by work_mem.",

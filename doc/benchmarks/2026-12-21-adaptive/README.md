@@ -42,3 +42,18 @@ disposable database and vexec preloaded. The [seven-pair fixture](switch.csv)
 checks equal answers. A 10-row estimate with 120,000 actual rows took
 49.27 → 30.78 ms. The rare key took 0.092 → 0.094 ms. Deliberately
 abandoning a build at 128 kB cost 49.21 → 50.24 ms.
+
+## P0. Deduplicate index batches
+
+Enable `vexec.enable_batch_lookup` alongside the adaptive join when keys
+repeat locally. Each batch holds up to 512 int4 keys and at most eight
+by-value outputs per row. Cache misses as well as hits, restore input
+order, and stop batching after a sample with under 1/16 duplicates.
+Other outer columns or by-reference outputs keep the streaming path.
+
+`python3 local.py batch batch21.csv` compares this switch off/on.
+In the [first sample](batch4.csv), distinct keys took 28.76 → 34.19 ms.
+A [21-pair repeat](batch21.csv) gave 30.77 → 31.14 ms for distinct keys,
+31.20 → 9.99 ms for 16 keys per 512 rows and 28.64 → 9.69 ms for those
+keys with Memoize disabled. There were 3,760 probes and 116,240 reuses,
+avoiding the full build. The distinct control is why this is opt-in.

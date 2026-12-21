@@ -42,6 +42,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.enable_agg_split                | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_append                   | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_asof_join                | off                       |      | user       | bool    |         |              |                             | t
+ vexec.enable_batch_lookup             | off                       |      | user       | bool    |         |              |                             | t
  vexec.enable_bitmapscan               | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_bypass_over_runs         | on                        |      | user       | bool    |         |              |                             | f
  vexec.enable_condition_cache          | on                        |      | user       | bool    |         |              |                             | t
@@ -118,7 +119,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.scan_row_bytes                  | 32                        |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.scan_rows_per_worker            | 163840                    |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.trust_source_text               | on                        |      | user       | bool    |         |              |                             | f
-(105 rows)
+(106 rows)
 
 -- the modes
 SET vexec.mode = explain;

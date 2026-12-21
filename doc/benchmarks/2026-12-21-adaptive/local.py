@@ -19,7 +19,7 @@ def nodes(n):
     for child in n.get('Plans', []):
         yield from nodes(child)
 
-def compare(label, q, settings, pairs=7):
+def compare(label, q, settings, pairs=21 if sys.argv[1]=="batch" else 7):
     times = [[] for _ in settings]
     answers = []
     for setup in settings:
@@ -60,3 +60,11 @@ if sys.argv[1]=='switch':
         compare('key'+key,join+key,[old,new])
     sql("SET vexec.adaptive_join_memory='128kB'")
     compare('abandon', join+'1 AND f.v>5',[old,new])
+if sys.argv[1]=='batch':
+    sql(new)
+    options = ['SET vexec.enable_batch_lookup=off','SET vexec.enable_batch_lookup=on']
+    compare('distinct',join+'1',options)
+    sql('UPDATE links SET ref=((ref-1)/512)*512+1+ref%16; ANALYZE links')
+    compare('repeated',join+'1',options)
+    sql('SET enable_memoize=off')
+    compare('repeated_no_memo',join+'1',options)
