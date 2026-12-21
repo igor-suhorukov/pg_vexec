@@ -46,11 +46,11 @@ pg_vexec with 16 physical cores available to each engine.
 
 ## Quick start with Docker
 
-Start PostgreSQL 19 with pg_vexec preinstalled. Replace the example password
-before running these commands.
+Start PostgreSQL 19 with pg_vexec [v0.7.0](https://github.com/igor-suhorukov/pg_vexec/releases/tag/v0.7.0)
+preinstalled. Replace the example password before running these commands.
 
 ```sh
-image=ghcr.io/igor-suhorukov/pg_vexec:19
+image=ghcr.io/igor-suhorukov/pg_vexec:v0.7.0
 docker pull "$image"
 docker run -d --name vexec \
   -e POSTGRES_PASSWORD='replace-with-your-password' \
@@ -118,29 +118,25 @@ your own. Type `\q` when you are ready to leave `psql`.
 
 ### Docker image tags
 
-The quick start uses the base image. The table describes builds from this
-checkout for Linux on AMD64 and ARM64.
+The quick start pins the base image to `v0.7.0`. To use another
+[published image](https://github.com/igor-suhorukov/pg_vexec/pkgs/container/pg_vexec),
+replace `v0.7.0` in the quick start with a tag from the table. All five
+images support Linux on AMD64 and ARM64.
 
-| Image tag | What's included |
-| --- | --- |
-| `19` | Run analytical queries on ordinary PostgreSQL tables. |
-| `19-parquet` | Adds the `pgvexec` CLI and `vexec_parquet` for local and S3 Parquet files, Iceberg tables and lakeFS exports. |
-| `19-full` | Everything in `19-parquet`, plus `vexec_cluster`, pgvector 1.0.0, PostGIS, pg_trgm, hstore and pgcrypto. |
-| `19-mobilitydb` | Everything in `19-full`, plus MobilityDB 1.3.3 for moving-object trajectories. |
-| `19-ml` | Everything in `19-parquet`, plus `vexec_cluster`, `lance_tam`, `pg_knowledge_base`, PL/Python, NumPy, SciPy, scikit-learn and joblib. |
+| Pinned tag | Latest stable tags | What's included |
+| --- | --- | --- |
+| `v0.7.0` | `19`, `latest` | PostgreSQL 19 with pg_vexec for analytics on ordinary tables. |
+| `v0.7.0-parquet` | `19-parquet`, `latest-parquet` | Base image plus the `pgvexec` CLI and `vexec_parquet` for local and S3 Parquet files, Iceberg tables and lakeFS exports. |
+| `v0.7.0-full` | `19-full`, `latest-full` | Parquet image plus `vexec_cluster`, pgvector 1.0.0, PostGIS, pg_trgm, hstore and pgcrypto. |
+| `v0.7.0-mobilitydb` | `19-mobilitydb`, `latest-mobilitydb` | Full image plus MobilityDB 1.3.3 for moving-object trajectories. |
+| `v0.7.0-ml` | `19-ml`, `latest-ml` | Parquet image plus `vexec_cluster`, `lance_tam`, `pg_knowledge_base`, PL/Python, NumPy, SciPy, scikit-learn and joblib. |
 
-The [release workflow](.github/workflows/publish-image.yml) updates the `19`
-tags when it publishes the latest stable release. To pin a release, use its
-Git tag with the corresponding suffix, such as `-ml`.
-
-[Published images](https://github.com/igor-suhorukov/pg_vexec/pkgs/container/pg_vexec)
-built from [`46691e9`](https://github.com/igor-suhorukov/pg_vexec/commit/46691e9a7053c94f69a931c469bdc6c023b35c2f)
-predate Iceberg, lakeFS, Lance and SPARQL support. To use these features
-from `main`, [build the images locally](cli/pgvexec/README.md#build-the-docker-images).
-You can check the revision of the image you pulled with this command.
+When publishing images, the [release workflow](.github/workflows/publish-image.yml)
+updates `19`, `latest` and their variants only if GitHub lists that release
+as the latest stable version. To check the Git revision in an image, run this command.
 
 ```sh
-docker run --rm --entrypoint cat ghcr.io/igor-suhorukov/pg_vexec:19-ml \
+docker run --rm --entrypoint cat ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-ml \
   /usr/share/postgresql/19/pg_vexec.commit
 ```
 
@@ -574,7 +570,7 @@ selection in this mode so that selective index probes remain available.
 
 ## Work with Parquet and other integrations
 
-With the `19-parquet` image, enable Parquet once in each database where you
+With the `v0.7.0-parquet` image, enable Parquet once in each database where you
 want to use it. This example stores two temperature readings and calculates
 their average, 21 °C.
 
@@ -598,7 +594,7 @@ SELECT avg(temperature_c) FROM readings;
 | Cluster numeric arrays, pgvector or Lance columns | [HDBSCAN and local or distributed K-means](modules/vexec_cluster/README.md) are **experimental**. The SQL API may change in future releases. |
 | Use batch execution for PostGIS spatial queries | [Supported PostGIS versions and functions](modules/vexec_postgis/README.md) |
 
-The `19-full` and `19-mobilitydb` images include pgvector 1.0.0 and PostGIS.
+The `v0.7.0-full` and `v0.7.0-mobilitydb` images include pgvector 1.0.0 and PostGIS.
 With the other image tags, install the extension files separately. To enable
 pgvector in a database, run `CREATE EXTENSION vector;`.
 [Upgrade instructions for existing databases](modules/vexec_pgvector/README.md#upgrading-to-pgvector-100)
@@ -611,7 +607,7 @@ Lance, then cluster the matching tickets by embedding. An AI agent can
 use the counts and one representative subject per cluster to summarize
 the results. The agent and any MCP server run outside pg_vexec.
 
-This example uses the [locally built ML image](cli/pgvexec/README.md#ml-docker-image)
+This example uses the [ML image](cli/pgvexec/README.md#ml-docker-image)
 and a temporary PostgreSQL database. The two-dimensional embeddings are
 illustrative. With your own data, supply embeddings from your model.
 Clustering works on `real[]` without pgvector. For
@@ -620,7 +616,8 @@ on `vector(n)` or `halfvec(n)` columns, install pgvector separately in the ML im
 
 ```sh
 docker run --rm -i --network none --user postgres --entrypoint pgvexec \
-  pg_vexec:19-ml --profile ml --preload lance_tam --extension lance_tam \
+  ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-ml --profile ml \
+  --preload lance_tam --extension lance_tam \
   --extension pg_knowledge_base -bail -csv <<'SQL'
 SELECT kb.sparql_update('INSERT DATA { <urn:enterprise> <urn:customerId> 101, 102 }');
 
@@ -668,18 +665,18 @@ the input matrix in memory. The query excludes tickets it labels as noise
 
 GitHub Actions builds `vexec_cluster` with `HDBSCAN_VULKAN=1` for amd64 and arm64
 using the [pinned HDBSCAN sources](modules/vexec_cluster/README.md#build-and-install).
-The `19` and `19-parquet` images build and run without `vexec_cluster`.
-The `19-full`, `19-ml` and `19-mobilitydb` images include it and support
-CPU execution without GPU drivers. The
-[CLI profiles](cli/pgvexec/README.md#extensions-and-profiles)
-`--profile full` in `19-full` and `--profile ml` in `19-ml` enable it automatically.
+The `v0.7.0-full`, `v0.7.0-ml` and `v0.7.0-mobilitydb` images include
+`vexec_cluster` and support CPU execution without GPU drivers. The base and
+Parquet images omit it. The [CLI profiles](cli/pgvexec/README.md#extensions-and-profiles)
+`--profile full` and `--profile ml` enable it automatically in their respective images.
 
 Start a disposable PostgreSQL server with the ML image and check when it
 accepts connections.
 
 ```sh
 docker run -d --rm --network none --name vexec-cluster \
-  -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" ghcr.io/igor-suhorukov/pg_vexec:19-ml
+  -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" \
+  ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-ml
 docker exec vexec-cluster pg_isready -h 127.0.0.1 -U postgres
 ```
 
@@ -709,17 +706,14 @@ needs access to the GPU when its container starts. Run
 
 ### Build and run the MobilityDB image
 
-From the repository root, build on the published full image.
+Run the published MobilityDB image directly.
 
 ```sh
-docker build --build-arg BASE_IMAGE=ghcr.io/igor-suhorukov/pg_vexec:19-full \
-  -t pg_vexec:19-mobilitydb - < docker/simple/Dockerfile.mobilitydb
-
 docker run -d --name vexec-mobilitydb \
   -e POSTGRES_PASSWORD='replace-with-your-password' \
   -p 127.0.0.1:5434:5432 \
   -v vexec-mobilitydb-data:/var/lib/postgresql \
-  pg_vexec:19-mobilitydb
+  ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-mobilitydb
 ```
 
 The image preloads PostGIS alongside pg_vexec and enables PostGIS and MobilityDB
@@ -735,6 +729,14 @@ For an existing PostgreSQL 19 volume, add `postgis-3` to your existing
 `shared_preload_libraries`, restart PostgreSQL, then run
 `CREATE EXTENSION IF NOT EXISTS postgis;` and
 `CREATE EXTENSION IF NOT EXISTS mobilitydb;` in each database that needs them.
+
+To build the image locally, run this command from the repository root and
+use `pg_vexec:local-mobilitydb` in the `docker run` command above.
+
+```sh
+docker build --build-arg BASE_IMAGE=ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-full \
+  -t pg_vexec:local-mobilitydb - < docker/simple/Dockerfile.mobilitydb
+```
 
 ## Run SQL from the shell
 
