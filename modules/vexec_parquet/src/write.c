@@ -66,6 +66,7 @@ typedef struct ColBuf
 	VpqColumn	col;			/* a copy: the buffer outlives no relcache entry it needs */
 	int			width;			/* fixed: bytes a value; 0: offsets and bytes; -1: bits */
 	bool		image;			/* a numeric(p,s) of this file kept as its values' images: a NaN came */
+	int			iceberg_width;	/* target integer width, independent of the SQL column */
 	uint8	   *validity;
 	char	   *values;
 	Size		values_cap;
@@ -285,6 +286,7 @@ iceberg_type(VpqColumn *col)
 {
 	switch (col->kind)
 	{
+		case VPQ_K_INT2:
 		case VPQ_K_INT4: return "int";
 		case VPQ_K_INT8: return "long";
 		case VPQ_K_FLOAT4: return "float";
@@ -389,7 +391,10 @@ make_buffer(Relation rel, CommandId cid)
 			const char *type = iceberg_type(&c->col);
 			const char *expected = vpq_iceberg_type(b->iceberg, c->col.iceberg_id, &c->col.notnull);
 
-			if (!type || (strcmp(type, expected) != 0 &&
+			if ((c->col.kind == VPQ_K_INT2 || c->col.kind == VPQ_K_INT4 || c->col.kind == VPQ_K_INT8) &&
+				(strcmp(expected, "int") == 0 || strcmp(expected, "long") == 0))
+				c->iceberg_width = strcmp(expected, "int") == 0 ? 4 : 8;
+			else if (!type || (strcmp(type, expected) != 0 &&
 						  !(c->col.kind == VPQ_K_NUMERIC &&
 							strcmp(expected, psprintf("decimal(%d,%d)", c->col.precision, c->col.scale)) == 0)))
 				ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH),
@@ -1023,6 +1028,48 @@ vpq_create_iceberg(Relation rel, const char *location)
 	return path;
 }
 
+static inline int64
+iceberg_integer(ColBuf *c, int64 row)
+{
+	if (c->width == 2)
+		return ((int16 *) c->values)[row];
+	if (c->width == 4)
+		return ((int32 *) c->values)[row];
+	return ((int64 *) c->values)[row];
+}
+
+/* Convert only when necessary, leaving the SQL buffers intact for statistics. */
+static void
+iceberg_convert_integers(ColBuf *c, int64 rows, vpq_column_spec *spec, vpq_column_data *data)
+{
+	int			width = c->iceberg_width;
+	uint8	   *values;
+
+	if (!width || width == c->width)
+		return;
+	values = palloc0_array(uint8, rows * width);
+	for (int64 r = 0; r < rows; r++)
+	{
+		int64		v;
+
+		if (c->nulls && !(c->validity[r >> 3] & (1 << (r & 7))))
+			continue;
+		v = iceberg_integer(c, r);
+		if (width == 8)
+			((int64 *) values)[r] = v;
+		else
+		{
+			if (v < PG_INT32_MIN || v > PG_INT32_MAX)
+				ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+								errmsg("value out of range for Iceberg int column \"%s\"", c->col.name)));
+			((int32 *) values)[r] = (int32) v;
+		}
+	}
+	spec->type.id = width == 4 ? VPQ_T_INT32 : VPQ_T_INT64;
+	data->values = values;
+	data->values_size = rows * width;
+}
+
 static void
 iceberg_add_file(WriteBuffer *b, char *path, int64 written, VpqRawStat *raw, int nrg,
 				 const vpq_partition *part)
@@ -1050,7 +1097,9 @@ iceberg_add_file(WriteBuffer *b, char *path, int64 written, VpqRawStat *raw, int
 		int64		hi = PG_INT64_MIN;
 		int			offset = col->kind == VPQ_K_DATE ? VPQ_EPOCH_DAYS : 0;
 
-		if (col->kind != VPQ_K_INT4 && col->kind != VPQ_K_INT8 && col->kind != VPQ_K_DATE)
+		int			width = col->kind == VPQ_K_DATE ? 4 : b->cols[i].iceberg_width;
+
+		if (!width)
 			continue;
 		if (part && part->count != b->nrows)
 		{
@@ -1063,7 +1112,7 @@ iceberg_add_file(WriteBuffer *b, char *path, int64 written, VpqRawStat *raw, int
 
 				if (c->nulls && !(c->validity[r >> 3] & (1 << (r & 7))))
 					continue;
-				v = c->width == 4 ? ((int32 *) c->values)[r] : ((int64 *) c->values)[r];
+				v = iceberg_integer(c, r);
 				lo = Min(lo, v);
 				hi = Max(hi, v);
 			}
@@ -1083,7 +1132,7 @@ iceberg_add_file(WriteBuffer *b, char *path, int64 written, VpqRawStat *raw, int
 			}
 		}
 		if (lo <= hi)
-			bounds[file->nbounds++] = (vpq_bound) {col->iceberg_id, b->cols[i].width, lo + offset, hi + offset};
+			bounds[file->nbounds++] = (vpq_bound) {col->iceberg_id, width, lo + offset, hi + offset};
 	}
 	b->files = lappend(b->files, file);
 	MemoryContextSwitchTo(old);
@@ -1246,6 +1295,8 @@ buffer_flush(WriteBuffer *b)
 			c->width < 0 ? (nrows + 7) / 8 : (nrows + 1) * (int64) sizeof(int32);
 		data[i].data = (const uint8_t *) c->data;
 		data[i].data_size = (int64) c->data_len;
+		if (b->iceberg)
+			iceberg_convert_integers(c, nrows, &specs[i], &data[i]);
 		if (vpq_write_nested || b->iceberg)
 			vpq_nested_write(&c->col, nrows, &specs[i], &data[i]);
 		if (b->iceberg && c->col.kind == VPQ_K_VARLENA)

@@ -582,3 +582,30 @@ k
 100001
 (2 rows)
 DROP TABLE ice_v1;
+-- Widen smallint to Iceberg int, and write a range-checked bigint into that int.
+SELECT :'data' || '/integers' AS integers \gset
+CREATE TABLE ice_small (k smallint) USING vexec_parquet WITH (iceberg_create = :'integers');
+INSERT INTO ice_small VALUES (-32768), (NULL), (32767);
+SELECT option_value AS intmeta FROM pg_options_to_table(
+  (SELECT reloptions FROM pg_class WHERE oid = 'ice_small'::regclass))
+  WHERE option_name = 'iceberg_metadata' \gset
+DROP TABLE ice_small;
+CREATE TABLE ice_large (k bigint) USING vexec_parquet
+  WITH (iceberg_metadata = :'intmeta', iceberg_writable = true);
+INSERT INTO ice_large VALUES (2147483647);
+INSERT INTO ice_large VALUES (1), (2147483648);
+ERROR:  value out of range for Iceberg int column "k"
+SELECT count(*), sum(k), max(k) FROM ice_large;
+count|sum|max
+4|2147483646|2147483647
+(1 row)
+DROP TABLE ice_large;
+CREATE TABLE ice_promote (k int) USING vexec_parquet
+  WITH (iceberg_metadata = :'initial', iceberg_writable = true);
+INSERT INTO ice_promote VALUES (-2147483648), (2147483647);
+SELECT * FROM ice_promote ORDER BY k;
+k
+-2147483648
+2147483647
+(2 rows)
+DROP TABLE ice_promote;
