@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "postgres.h"
 
+#include "access/xact.h"
 #include "common/string.h"
+#include "mb/pg_wchar.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
 #include "vexec_parquet.h"
@@ -102,4 +105,112 @@ vpq_lakefs_location(const VpqOptions *opts)
 						errmsg("invalid lakeFS object path")));
 	repo = pnstrdup(start, path - start);
 	return psprintf("s3://%s/%s%s", repo, pin_commit(repo, opts->lakefs_ref), path);
+}
+
+/* Access to these functions is granted separately from table SELECT.
+ * A pinned ref is retained across statements just as for a table scan. */
+PG_FUNCTION_INFO_V1(vexec_parquet_lakefs_resolve);
+
+Datum
+vexec_parquet_lakefs_resolve(PG_FUNCTION_ARGS)
+{
+	const char *repo = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *ref = text_to_cstring(PG_GETARG_TEXT_PP(1));
+
+	vpq_engine_ready();
+	PG_RETURN_TEXT_P(cstring_to_text(pin_commit(repo, ref)));
+}
+
+static Datum
+lakefs_run(FunctionCallInfo fcinfo, vpq_lakefs_op op)
+{
+	vpq_lakefs	api = {api_url, api_token, api_access, api_secret};
+	const char *repo = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *first = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	const char *second = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	const char *after = op == VPQ_LAKEFS_DIFF ? text_to_cstring(PG_GETARG_TEXT_PP(3)) : "";
+	int			parent = op == VPQ_LAKEFS_REVERT ? PG_GETARG_INT32(3) : 1;
+	bool		uncertain = false;
+	char	   *out = NULL;
+	Datum		result = (Datum) 0;
+	int			rc;
+
+	if (op != VPQ_LAKEFS_DIFF && (XactReadOnly || IsTransactionBlock() || IsSubTransaction()))
+		ereport(ERROR, (errcode(ERRCODE_ACTIVE_SQL_TRANSACTION),
+						errmsg("run lakeFS mutations outside a transaction block in a writable session")));
+	if (GetDatabaseEncoding() != PG_UTF8)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("lakeFS repository operations require UTF8")));
+	vpq_engine_ready();
+	rc = vpq_lakefs_run(&api, op, repo, first, second, after, parent, &out, &uncertain);
+	if (rc != VPQ_OK && uncertain)
+		ereport(ERROR, (errcode(ERRCODE_T_R_STATEMENT_COMPLETION_UNKNOWN),
+						errmsg("lakeFS mutation outcome is unknown"),
+						errhint("Check the repository before retrying.")));
+	if (rc != VPQ_OK)
+		vpq_engine_error(rc, "calling lakeFS API");
+	PG_TRY();
+	{
+		if (op == VPQ_LAKEFS_DIFF)
+		{
+			pg_verify_mbstr(PG_UTF8, out, strlen(out), false);
+			result = DirectFunctionCall1(jsonb_in, CStringGetDatum(out));
+		}
+		else if (op != VPQ_LAKEFS_REVERT)
+			result = CStringGetTextDatum(out);
+	}
+	PG_FINALLY();
+	{
+		free(out);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+PG_FUNCTION_INFO_V1(vexec_parquet_lakefs_create_branch);
+
+Datum
+vexec_parquet_lakefs_create_branch(PG_FUNCTION_ARGS)
+{
+	return lakefs_run(fcinfo, VPQ_LAKEFS_BRANCH);
+}
+
+PG_FUNCTION_INFO_V1(vexec_parquet_lakefs_create_tag);
+
+Datum
+vexec_parquet_lakefs_create_tag(PG_FUNCTION_ARGS)
+{
+	return lakefs_run(fcinfo, VPQ_LAKEFS_TAG);
+}
+
+PG_FUNCTION_INFO_V1(vexec_parquet_lakefs_commit);
+
+Datum
+vexec_parquet_lakefs_commit(PG_FUNCTION_ARGS)
+{
+	return lakefs_run(fcinfo, VPQ_LAKEFS_COMMIT);
+}
+
+PG_FUNCTION_INFO_V1(vexec_parquet_lakefs_merge);
+
+Datum
+vexec_parquet_lakefs_merge(PG_FUNCTION_ARGS)
+{
+	return lakefs_run(fcinfo, VPQ_LAKEFS_MERGE);
+}
+
+PG_FUNCTION_INFO_V1(vexec_parquet_lakefs_revert);
+
+Datum
+vexec_parquet_lakefs_revert(PG_FUNCTION_ARGS)
+{
+	return lakefs_run(fcinfo, VPQ_LAKEFS_REVERT);
+}
+
+PG_FUNCTION_INFO_V1(vexec_parquet_lakefs_diff);
+
+Datum
+vexec_parquet_lakefs_diff(PG_FUNCTION_ARGS)
+{
+	return lakefs_run(fcinfo, VPQ_LAKEFS_DIFF);
 }

@@ -42,3 +42,23 @@ SELECT 'commit:' || repeat('b', 64) AS commit_ref \gset
 ALTER TABLE lf_events SET (lakefs_ref=:'commit_ref');
 SELECT min(old_key) FROM lf_events;
 DROP TABLE lf_events, lf_other;
+
+-- Only explicitly granted operations can use the configured API identity.
+SET vexec_parquet.lakefs_api_url = :'lakefs';
+SET vexec_parquet.lakefs_token = 'lakefs-test';
+SET ROLE regress_vpq_user;
+SELECT vexec_parquet.lakefs_merge('vpq-repo', 'test', 'main');
+RESET ROLE;
+SELECT left(vexec_parquet.lakefs_resolve('vpq-repo', 'branch:main'), 4);
+BEGIN;
+SELECT vexec_parquet.lakefs_create_branch('vpq-repo', 'test', 'main');
+ROLLBACK;
+SELECT left(vexec_parquet.lakefs_create_branch('vpq-repo', 'test', 'main'), 4);
+SELECT left(vexec_parquet.lakefs_commit('vpq-repo', 'test', 'stage one'), 4);
+SELECT left(vexec_parquet.lakefs_create_tag('vpq-repo', 'v1', 'test'), 4);
+SELECT vexec_parquet.lakefs_diff('vpq-repo', 'main', 'test') #>> '{results,0,path}';
+SELECT vexec_parquet.lakefs_diff('vpq-repo', 'main', 'test', 'events/1') #>> '{pagination,has_more}';
+SELECT left(vexec_parquet.lakefs_merge('vpq-repo', 'test', 'main'), 4);
+SELECT vexec_parquet.lakefs_revert('vpq-repo', 'main', 'v1');
+SELECT vexec_parquet.lakefs_merge('vpq-repo', 'conflict', 'main');
+SELECT vexec_parquet.lakefs_merge('vpq-repo', 'uncertain', 'main');

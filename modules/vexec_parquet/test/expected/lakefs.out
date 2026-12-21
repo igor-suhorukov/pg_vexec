@@ -65,3 +65,51 @@ min
 4096
 (1 row)
 DROP TABLE lf_events, lf_other;
+-- Only explicitly granted operations can use the configured API identity.
+SET vexec_parquet.lakefs_api_url = :'lakefs';
+SET vexec_parquet.lakefs_token = 'lakefs-test';
+SET ROLE regress_vpq_user;
+SELECT vexec_parquet.lakefs_merge('vpq-repo', 'test', 'main');
+ERROR:  permission denied for function lakefs_merge
+RESET ROLE;
+SELECT left(vexec_parquet.lakefs_resolve('vpq-repo', 'branch:main'), 4);
+left
+bbbb
+(1 row)
+BEGIN;
+SELECT vexec_parquet.lakefs_create_branch('vpq-repo', 'test', 'main');
+ERROR:  run lakeFS mutations outside a transaction block in a writable session
+ROLLBACK;
+SELECT left(vexec_parquet.lakefs_create_branch('vpq-repo', 'test', 'main'), 4);
+left
+bbbb
+(1 row)
+SELECT left(vexec_parquet.lakefs_commit('vpq-repo', 'test', 'stage one'), 4);
+left
+cccc
+(1 row)
+SELECT left(vexec_parquet.lakefs_create_tag('vpq-repo', 'v1', 'test'), 4);
+left
+cccc
+(1 row)
+SELECT vexec_parquet.lakefs_diff('vpq-repo', 'main', 'test') #>> '{results,0,path}';
+?column?
+events/1
+(1 row)
+SELECT vexec_parquet.lakefs_diff('vpq-repo', 'main', 'test', 'events/1') #>> '{pagination,has_more}';
+?column?
+false
+(1 row)
+SELECT left(vexec_parquet.lakefs_merge('vpq-repo', 'test', 'main'), 4);
+left
+dddd
+(1 row)
+SELECT vexec_parquet.lakefs_revert('vpq-repo', 'main', 'v1');
+lakefs_revert
+
+(1 row)
+SELECT vexec_parquet.lakefs_merge('vpq-repo', 'conflict', 'main');
+ERROR:  vexec_parquet: calling lakeFS API: lakeFS API returned HTTP 409
+SELECT vexec_parquet.lakefs_merge('vpq-repo', 'uncertain', 'main');
+ERROR:  lakeFS mutation outcome is unknown
+HINT:  Check the repository before retrying.

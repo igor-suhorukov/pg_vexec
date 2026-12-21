@@ -75,6 +75,38 @@ exports and excludes Hive partition inference and Iceberg metadata. For
 Iceberg tables, use the catalog and `iceberg_ref` so manifests and deletes
 determine the live rows.
 
+### lakeFS repository operations
+
+After installing the new library and restarting PostgreSQL, run
+`ALTER EXTENSION vexec_parquet UPDATE` in existing databases to install
+the 1.3 SQL functions. Each function uses the configured lakeFS API
+identity. EXECUTE is revoked from PUBLIC. Grant only individual functions
+to roles trusted for **every repository that identity can access**.
+
+```sql
+SELECT vexec_parquet.lakefs_resolve('analytics', 'branch:main');
+SELECT vexec_parquet.lakefs_create_branch('analytics', 'review', 'main');
+-- Stage the files on review through the lakeFS gateway before committing.
+SELECT vexec_parquet.lakefs_commit('analytics', 'review', 'Publish reviewed exports');
+SELECT vexec_parquet.lakefs_create_tag('analytics', 'release', 'review');
+SELECT vexec_parquet.lakefs_diff('analytics', 'main', 'review');
+SELECT vexec_parquet.lakefs_merge('analytics', 'review', 'main');
+```
+
+Resolution uses the same transaction pin as table reads. Diff returns
+one JSONB page of the lakeFS two-dot comparison. When `pagination.has_more`
+is true, pass `pagination.next_offset` as the fourth argument. Use commit
+IDs for stable comparisons. Branch creation, tag creation, commit and
+merge return the resulting commit ID. `lakefs_revert(repo, branch, ref,
+parent_number)` creates a revert on the branch and returns void. The
+parent number defaults to 1.
+
+Mutations take effect immediately in lakeFS. Run each once as a standalone
+statement in a writable session outside an explicit transaction block.
+A PostgreSQL error cannot undo the API call. No automatic retries or
+forced merges are performed. If SQLSTATE `40003` reports an unknown
+outcome, inspect the repository before retrying.
+
 ## Iceberg snapshots
 
 For automatic refresh from an Iceberg REST catalog, configure the URL
@@ -931,7 +963,9 @@ The leg (`test/vexec/parquet.sh`):
   (moto's S3 server on the loopback), `iceberg` (the
   [pg_lake Spark fixture](test/data/pg_lake/README.md) on Moto and generated
   local snapshots covering evolution, time travel, pruning, deletes, DML,
-  transaction rollback and REST refresh and commit errors), and
+  transaction rollback and REST refresh and commit errors), `catalogs`
+  (Lakekeeper, Polaris and Gravitino routing and Iceberg refs), `lakefs`
+  (loopback repository API and Moto gateway paths), and
   the isolation specs (`test/specs`): concurrent updates, row locks,
   upserts and foreign keys, SERIALIZABLE.
 - `differential` -- the differential runner's sessions over tables of their

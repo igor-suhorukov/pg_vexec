@@ -117,6 +117,20 @@ typedef struct vpq_lakefs
 	const char *secret;
 } vpq_lakefs;
 
+typedef enum vpq_lakefs_op
+{
+	VPQ_LAKEFS_BRANCH,
+	VPQ_LAKEFS_TAG,
+	VPQ_LAKEFS_COMMIT,
+	VPQ_LAKEFS_MERGE,
+	VPQ_LAKEFS_REVERT,
+	VPQ_LAKEFS_DIFF
+} vpq_lakefs_op;
+
+/* On success the caller frees the result with free(). */
+extern int	vpq_lakefs_run(const vpq_lakefs *api, vpq_lakefs_op op, const char *repo,
+						   const char *first, const char *second, const char *after, int parent,
+						   char **out, bool *uncertain);
 extern int	vpq_lakefs_resolve(const vpq_lakefs *api, const char *repo, const char *ref, char commit[65]);
 
 /* Immutable Iceberg snapshot. The file paths and bounds live until close. */

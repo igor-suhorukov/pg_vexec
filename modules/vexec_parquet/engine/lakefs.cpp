@@ -67,7 +67,8 @@ receive(char *data, size_t size, size_t n, void *arg) noexcept
 }
 
 std::string
-request(const vpq_lakefs &api, const std::string &url)
+request(const vpq_lakefs &api, const std::string &url, const std::string &post = {},
+		bool *uncertain = nullptr)
 {
 	std::string body;
 	std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
@@ -86,12 +87,23 @@ request(const vpq_lakefs &api, const std::string &url)
 		require(*api.access && *api.secret && !curl_easy_setopt(handle, CURLOPT_HTTPAUTH, long(CURLAUTH_BASIC)) &&
 				!curl_easy_setopt(handle, CURLOPT_USERNAME, api.access) &&
 				!curl_easy_setopt(handle, CURLOPT_PASSWORD, api.secret), "configure lakeFS API credentials");
+	std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr, curl_slist_free_all);
+	if (!post.empty())
+	{
+		headers.reset(curl_slist_append(nullptr, "Content-Type: application/json"));
+		require(headers && !curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.get()) &&
+				!curl_easy_setopt(handle, CURLOPT_POSTFIELDS, post.c_str()), "cannot configure lakeFS mutation");
+		// A lost response to a mutation may mean the server committed it.
+		*uncertain = true;
+	}
 	auto rc = curl_easy_perform(handle);
 	if (rc != CURLE_OK)
 		throw std::runtime_error(std::string("lakeFS request failed: ") + curl_easy_strerror(rc));
 	long status = 0;
 	curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
-	if (status != 200)
+	if (uncertain && status >= 400 && status < 500 && status != 408)
+		*uncertain = false;
+	if (status != 200 && (post.empty() || (status != 201 && status != 204)))
 		throw std::runtime_error("lakeFS API returned HTTP " + std::to_string(status));
 	return body;
 }
@@ -135,4 +147,68 @@ vpq::lakefs_resolve(const vpq_lakefs &api, const std::string &repo, const std::s
 	require(result.contains("id") && result.at("id") == name && result.contains("commit_id") &&
 			result.at("commit_id").is_string(), "invalid lakeFS reference response");
 	return commit_id(result.at("commit_id").get<std::string>());
+}
+
+std::string
+vpq::lakefs_run(const vpq_lakefs &api, vpq_lakefs_op op, const std::string &repo,
+				const std::string &first, const std::string &second, const char *after,
+				int parent, bool *uncertain)
+{
+	check_repo(repo);
+	auto url = repository_url(api, repo);
+	auto name = segment(first);
+	Json body;
+	std::string field;
+	switch (op)
+	{
+		case VPQ_LAKEFS_BRANCH:
+			url += "branches";
+			body = {{"name", first}, {"source", second}};
+			break;
+		case VPQ_LAKEFS_TAG:
+			url += "tags";
+			body = {{"id", first}, {"ref", second}};
+			field = "commit_id";
+			break;
+		case VPQ_LAKEFS_COMMIT:
+			url += "branches/" + name + "/commits";
+			body = {{"message", second}};
+			field = "id";
+			break;
+		case VPQ_LAKEFS_MERGE:
+			url += "refs/" + name + "/merge/" + segment(second);
+			body = Json::object();
+			field = "reference";
+			break;
+		case VPQ_LAKEFS_REVERT:
+			require(parent > 0, "lakeFS parent number must be positive");
+			url += "branches/" + name + "/revert";
+			body = {{"ref", second}, {"parent_number", parent}};
+			break;
+		case VPQ_LAKEFS_DIFF:
+		{
+			url += "refs/" + name + "/diff/" + segment(second) + "?type=two_dot";
+			if (*after)
+			{
+				std::unique_ptr<char, decltype(&curl_free)> cursor(curl_easy_escape(nullptr, after, 0), curl_free);
+				require(cursor != nullptr, "cannot encode lakeFS diff cursor");
+				url += std::string("&after=") + cursor.get();
+			}
+			auto page = request(api, url);
+			auto result = response(page);
+			require(result.contains("results") && result.at("results").is_array() &&
+					result.contains("pagination") && result.at("pagination").is_object(), "invalid lakeFS diff");
+			return page;
+		}
+		default:
+			throw std::runtime_error("invalid lakeFS operation");
+	}
+	auto reply = request(api, url, body.dump(), uncertain);
+	if (op == VPQ_LAKEFS_REVERT)
+		return {};
+	if (op == VPQ_LAKEFS_BRANCH)
+		return commit_id(reply); // CreateBranch returns plain text.
+	auto result = response(reply);
+	require(result.contains(field) && result.at(field).is_string(), "missing lakeFS commit ID");
+	return commit_id(result.at(field).get<std::string>());
 }

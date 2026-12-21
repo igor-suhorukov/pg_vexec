@@ -24,9 +24,9 @@ class Catalog(BaseHTTPRequestHandler):
     def respond(self, path, **extra):
         self.json_reply({"metadata-location": path.as_uri(), "metadata": read_table(path), **extra})
 
-    def json_reply(self, content):
+    def json_reply(self, content, status=200):
         body = json.dumps(content).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -51,6 +51,11 @@ class Catalog(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Bearer lakefs-test":
             return self.send_error(401)
         path = self.path.removeprefix("/api/v1/repositories/vpq-repo/")
+        if path == "refs/main/diff/test?type=two_dot":
+            return self.json_reply({"pagination": {"has_more": True, "next_offset": "events/1"},
+                                    "results": [{"type": "added", "path": "events/1"}]})
+        if path == "refs/main/diff/test?type=two_dot&after=events%2F1":
+            return self.json_reply({"pagination": {"has_more": False}, "results": []})
         if path == "branches/main":
             commit = self.server.branch
             self.server.branch = "b" * 64
@@ -103,7 +108,33 @@ class Catalog(BaseHTTPRequestHandler):
         self.server.version = "latest.metadata.json"
         self.respond(path)
 
+    def lakefs_post(self):
+        if self.headers.get("Authorization") != "Bearer lakefs-test":
+            return self.send_error(401)
+        path = self.path.removeprefix("/api/v1/repositories/vpq-repo/")
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if path == "branches" and body == {"name": "test", "source": "main"}:
+            self.send_response(201)
+            self.end_headers()
+            return self.wfile.write(b"b" * 64)
+        if path == "tags" and body == {"id": "v1", "ref": "test"}:
+            return self.json_reply({"id": "v1", "commit_id": "c" * 64}, 201)
+        if path == "branches/test/commits" and body == {"message": "stage one"}:
+            return self.json_reply({"id": "c" * 64}, 201)
+        if path == "refs/test/merge/main" and body == {}:
+            return self.json_reply({"reference": "d" * 64})
+        if path == "branches/main/revert" and body == {"parent_number": 1, "ref": "v1"}:
+            self.send_response(204)
+            return self.end_headers()
+        if path == "refs/conflict/merge/main":
+            return self.send_error(409)
+        if path == "refs/uncertain/merge/main":
+            return self.send_error(503)
+        return self.send_error(400)
+
     def do_POST(self):
+        if self.path.startswith("/api/v1/repositories/"):
+            return self.lakefs_post()
         if self.headers.get("Authorization") != "Bearer test-token":
             return self.send_error(401)
         if self.headers.get_content_type() != "application/json":

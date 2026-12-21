@@ -2492,6 +2492,22 @@ vpq_iceberg_publish(const vpq_catalog *catalog, const vpq_rest_change *changes, 
 }
 
 extern "C" int
+vpq_lakefs_run(const vpq_lakefs *api, vpq_lakefs_op op, const char *repo,
+			   const char *first, const char *second, const char *after, int parent,
+			   char **out, bool *uncertain)
+{
+	ENGINE_TRY
+	{
+		auto result = vpq::lakefs_run(*api, op, repo, first, second, after, parent, uncertain);
+		*out = strdup(result.c_str());
+		if (!*out)
+			return fail("out of memory for lakeFS result");
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+extern "C" int
 vpq_lakefs_resolve(const vpq_lakefs *api, const char *repo, const char *ref, char commit[65])
 {
 	ENGINE_TRY
