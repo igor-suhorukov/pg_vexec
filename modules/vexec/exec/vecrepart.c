@@ -374,6 +374,7 @@ struct VexecPackSink
 	Size		remaining;
 	bool		buffering;
 	bool		sampled;
+	bool		filtered;
 	bool		prefetch;		/* F34: vexec.enable_pack_prefetch, as it began */
 };
 
@@ -989,7 +990,7 @@ vexec_pack_batch_end(VexecPackSink *k)
 
 /* The k largest witnesses, at most one per bin, in decreasing order. */
 static void
-count_publish(VexecPackSink *k, CountShared *cs)
+count_publish(VexecPackSink *k, CountShared *cs, char **groups, int64 ngroups)
 {
 	uint64		best[64] = {0};
 	uint32		keys[64] = {0};
@@ -998,17 +999,21 @@ count_publish(VexecPackSink *k, CountShared *cs)
 	uint64		old;
 	uint64		records = 0;
 
-	for (CountBlock *b = k->blocks; b; b = b->next)
+	/* The final pass (b == NULL) visits the producer's stable groups. */
+	for (CountBlock *b = k->blocks;; b = b->next)
 	{
+		Size		pos = b ? MAXALIGN(offsetof(CountBlock, data)) : 0;
+		Size		end = b ? b->used : (Size) ngroups;
+
 		CHECK_FOR_INTERRUPTS();
-		for (Size pos = MAXALIGN(offsetof(CountBlock, data)); pos < b->used;)
+		while (pos < end)
 		{
-			const char *g = (const char *) b + pos;
+			const char *g = b ? (const char *) b + pos : groups[pos];
 			uint32		bin = *(const uint32 *) g & (COUNT_BINS - 1);
 			uint64		n = *(const uint64 *) (g + cs->stateoff);
 			int			i;
 
-			pos += ((const uint32 *) g)[1];
+			pos += b ? ((const uint32 *) g)[1] : 1;
 			totals[bin] += n;
 			records++;
 			if (n <= best[last])
@@ -1026,6 +1031,8 @@ count_publish(VexecPackSink *k, CountShared *cs)
 			best[i] = n;
 			keys[i] = bin;
 		}
+		if (!b)
+			break;
 	}
 	for (int i = 0; i < COUNT_BINS; i++)
 		if (totals[i])
@@ -1049,19 +1056,27 @@ count_refine(CountShared *cs, uint64 cut)
 		cut > records / COUNT_FINE_BINS;
 }
 
-static void
-count_finish(VexecPackSink *k)
+/* Consume the staging log and compact the terminal group list in place.
+ * NULL is also used by writers that packed all their keys eagerly. */
+int64
+vexec_pack_count_filter(VexecPackSink *k, char **groups, int64 n)
 {
 	VexecRepartState *s = k->s;
-	CountShared *cs = count_shared(s->shared);
+	CountShared *cs;
+	int64		kept = 0;
 	uint64		skipped = 0;
 	uint64		cut;
-	pg_atomic_uint64 *bins = cs->bins;
+	pg_atomic_uint64 *bins;
 	uint32		mask = COUNT_BINS - 1;
 
+	if (!s->shared->count_off || k->filtered)
+		return n;
+	k->filtered = true;
+	cs = count_shared(s->shared);
+	bins = cs->bins;
 	k->buffering = false;
 	if (!pg_atomic_read_u32(&cs->failed))
-		count_publish(k, cs);
+		count_publish(k, cs, groups, n);
 	/* Late participants cannot have any unscanned input. As in the
 	 * normal packed path they detach when they see phase > 0. */
 	BarrierArriveAndWait(&s->shared->barrier, repart_wait_event);
@@ -1082,6 +1097,9 @@ count_finish(VexecPackSink *k)
 				pos += ((const uint32 *) g)[1];
 			}
 		}
+		for (int64 i = 0; i < n; i++)
+			pg_atomic_fetch_add_u64(&bins[*(uint32 *) groups[i] & mask],
+									*(uint64 *) (groups[i] + cs->stateoff));
 		BarrierArriveAndWait(&s->shared->barrier, repart_wait_event);
 	}
 	while (k->blocks)
@@ -1105,7 +1123,15 @@ count_finish(VexecPackSink *k)
 		k->blocks = b->next;
 		pfree(b);
 	}
+	for (int64 i = 0; i < n; i++)
+	{
+		if (cut > 1 && pg_atomic_read_u64(&bins[*(uint32 *) groups[i] & mask]) < cut)
+			skipped++;
+		else
+			groups[kept++] = groups[i];
+	}
 	pg_atomic_fetch_add_u64(&cs->skipped, skipped);
+	return kept;
 }
 
 /*
@@ -1149,7 +1175,7 @@ write_packed(VexecRepartState *s)
 	vexec_agg_pack((VexecNode *) s->child, k, sh->npartitions, deal_partition, s);
 	vexec_agg_pack_all((VexecNode *) s->child);
 	if (sh->count_off)
-		count_finish(k);
+		(void) vexec_pack_count_filter(k, NULL, 0);
 
 	for (p = 0; p < sh->npartitions; p++)
 		if (k->cur[p] != NULL)

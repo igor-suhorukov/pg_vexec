@@ -8324,6 +8324,13 @@ vexec_agg_pack_all(VexecNode *node)
 	{
 		if (!s->filled)
 			agg_fill(s);
+		/* A frozen partial keeps its table until we finish the exchange.
+		 * Consume its final list only once, after the last input batch.
+		 * Never borrow batch, sorted, device or spill storage. */
+		if (vexec_enable_deferred_count_keys && s->may_freeze && !s->sorted &&
+			!s->counts && !s->pending && !s->reading && !s->next_made &&
+			s->nkeys == 1 && s->keys[0].kind == KEY_BYTES)
+			s->nmade = vexec_pack_count_filter(s->sink, s->made, s->nmade);
 		while ((g = next_group(s)) != NULL)
 		{
 			MemoryContext old = MemoryContextSwitchTo(s->tmpcontext->ecxt_per_tuple_memory);
