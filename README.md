@@ -36,8 +36,8 @@ pg_vexec with 16 physical cores available to each engine.
   support issue](#analyze-support-tickets-with-lance-and-sparql). PostgreSQL
   can process the full set of tickets while the agent reads just the summary.
   Use the [pgvexec skill](cli/pgvexec/README.md#agent-skill) for local files
-  or the [read-only DBHub MCP configuration](mcp/README.md) for an existing
-  PostgreSQL server.
+  in Codex, Claude Code, Qwen Code CLI, OpenCode or Antigravity. For an
+  existing PostgreSQL server, use the [read-only DBHub MCP configuration](mcp/README.md).
 - **GIS.** Speed up supported spatial joins and proximity queries with
   PostGIS. [Supported spatial operations](modules/vexec_postgis/README.md#spatial-joins)
 - **Spatiotemporal analytics.** Find where vehicles were at a given time or

@@ -31,18 +31,32 @@ agent through choosing a workspace, inspecting files, checking results,
 exporting Parquet and interpreting `EXPLAIN (VEXEC)`. It needs access to
 the CLI or a Docker image that includes it.
 
-For Codex, run these commands from the repository root to install a copy
-for your user. The copy step skips an existing `pgvexec` skill directory.
+Run the command for your client from the repository root. The
+[installer](../../skills/install.sh) copies `skills/pgvexec` into the
+selected skills directory and stops if `pgvexec` already exists.
+
+| Client | Install for your user | Default skills directory | Invoke in chat |
+| --- | --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/skills/) | `skills/install.sh codex` | `~/.agents/skills/` | `$pgvexec` |
+| [Claude Code](https://code.claude.com/docs/en/skills) | `skills/install.sh claude-code` | `~/.claude/skills/` | `/pgvexec` |
+| [Qwen Code CLI](https://qwenlm.github.io/qwen-code-docs/en/users/features/skills/) | `skills/install.sh qwen-code` | `~/.qwen/skills/` | `/pgvexec` |
+| [OpenCode](https://opencode.ai/docs/skills/) | `skills/install.sh opencode` | `~/.config/opencode/skills/` | Ask to use the `pgvexec` skill |
+| [Antigravity](https://antigravity.google/docs/skills/) | `skills/install.sh antigravity` | `~/.gemini/config/skills/` | `/pgvexec` in the app or CLI |
+
+To install for just one project, append `--project DIR` with the path to
+its root. For example, to enable Claude Code in the current checkout, run
 
 ```sh
-mkdir -p "$HOME/.agents/skills"
-mkdir "$HOME/.agents/skills/pgvexec" && \
-  cp -R skills/pgvexec/. "$HOME/.agents/skills/pgvexec/"
+skills/install.sh claude-code --project .
 ```
 
-In a new session, try `$pgvexec Inspect the Parquet files in ./reports,
-check the reporting period and summarize sales by region.` Other clients
-that support Agent Skills can use the same `skills/pgvexec` directory.
+For projects, Claude Code uses `.claude/skills/`, Qwen Code uses
+`.qwen/skills/` and OpenCode uses `.opencode/skills/`. Codex and
+Antigravity share `.agents/skills/`. Qwen Code and OpenCode also read
+that directory, so one project copy there can serve all four clients.
+
+In a new session, try “Use the pgvexec skill to inspect the Parquet files
+in `./reports`, check the reporting period and summarize sales by region.”
 
 ## Build and install
 
