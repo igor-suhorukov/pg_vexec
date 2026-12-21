@@ -661,6 +661,7 @@ struct VexecAggState
 	int			dealt_out;		/* the partition of the batch handed up last,
 								 * or -1 */
 	int			deal_rest;		/* at the end: the next partition to hand up */
+	bool		deal_direct;
 	Datum	   *dealvals;
 	bool	   *dealnulls;
 
@@ -9124,16 +9125,11 @@ next_dealt_batch(VexecAggState *s)
 		uint32		hash;
 		int			p;
 		VexecBatch *b;
-		TupleTableSlot *slot;
+		char	   *g;
 
 		ResetExprContext(econtext);
-		{
-			char *g = next_out_group(s);
-
-			slot = g ? group_output(s, g) : NULL;
-			hash = g ? *(uint32 *) g : 0;
-		}
-		if (!slot)
+		g = next_out_group(s);
+		if (!g)
 		{
 			while (s->deal_rest < s->ndeal)
 			{
@@ -9146,17 +9142,42 @@ next_dealt_batch(VexecAggState *s)
 			}
 			return NULL;
 		}
+		hash = *(uint32 *) g;
 		p = s->deal(s->deal_arg, hash);
 		b = s->dealt[p];
 		if (b == NULL)
 			b = s->dealt[p] = vexec_batch_create(s->node.mcxt, ncols + 1, s->dealtypes);
 		if (b->nrows == 0 && !b->filling)
 			vexec_batch_begin_rows(b);
-		memcpy(s->dealvals, slot->tts_values, sizeof(Datum) * ncols);
-		memcpy(s->dealnulls, slot->tts_isnull, sizeof(bool) * ncols);
-		s->dealvals[ncols] = Int32GetDatum((int32) hash);
-		s->dealnulls[ncols] = false;
-		vexec_batch_add_values(b, s->dealvals, s->dealnulls);
+		if (s->deal_direct)
+		{
+			int			row = b->nrows;
+
+			/* Copy each result before the next group can retire its table.
+			 * The final column is always a flat, non-null int4 hash. */
+			for (int c = 0; c < ncols; c++)
+			{
+				Datum		value = (Datum) 0;
+				bool		isnull = true;
+				VexecVec   *v = &b->cols[c];
+
+				group_column(s, g, c, &value, &isnull);
+				vexec_vec_write_build(b, v, row, &value, isnull);
+				v->nvalues = row + 1;
+			}
+			((uint32 *) b->cols[ncols].values)[row] = hash;
+			b->cols[ncols].nvalues = ++b->nrows;
+		}
+		else
+		{
+			TupleTableSlot *slot = group_output(s, g);
+
+			memcpy(s->dealvals, slot->tts_values, sizeof(Datum) * ncols);
+			memcpy(s->dealnulls, slot->tts_isnull, sizeof(bool) * ncols);
+			s->dealvals[ncols] = Int32GetDatum((int32) hash);
+			s->dealnulls[ncols] = false;
+			vexec_batch_add_values(b, s->dealvals, s->dealnulls);
+		}
 		if (b->nrows == b->room)
 		{
 			s->dealt_out = p;
@@ -9172,7 +9193,7 @@ next_dealt_batch(VexecAggState *s)
  * in their build shapes, and an int4 of each group's hash -- whose number
  * vexec_agg_dealt_partition() then gives.  Before the node's first batch.
  */
-void
+bool
 vexec_agg_deal(VexecNode *node, int npartitions, int (*deal) (void *arg, uint32 hash),
 			   void *arg)
 {
@@ -9185,6 +9206,21 @@ vexec_agg_deal(VexecNode *node, int npartitions, int (*deal) (void *arg, uint32 
 		s->dealtypes = palloc(sizeof(VexecType *) * (s->noutcols + 1));
 		memcpy(s->dealtypes, s->outb->types, sizeof(VexecType *) * s->noutcols);
 		s->dealtypes[s->noutcols] = vexec_type_make(INT4OID, -1, InvalidOid);
+		/* Ordered-set finals can evaluate direct arguments against a
+		 * virtual slot. Bypass that slot only for simple partial states. */
+		s->deal_direct = true;
+		for (int c = 0; c < s->noutcols; c++)
+		{
+			if (s->dealtypes[c]->tclass != VEXEC_TC_FIXED)
+				s->deal_direct = false;
+			if (s->outkind[c] == VEXEC_AGGCOL_AGG)
+			{
+				Aggref	   *agg = s->aggstate->peragg[s->outsrc[c]].aggref;
+
+				if (!DO_AGGSPLIT_SKIPFINAL(agg->aggsplit) || agg->aggdirectargs)
+					s->deal_direct = false;
+			}
+		}
 		s->dealvals = palloc(sizeof(Datum) * (s->noutcols + 1));
 		s->dealnulls = palloc(sizeof(bool) * (s->noutcols + 1));
 	}
@@ -9203,6 +9239,7 @@ vexec_agg_deal(VexecNode *node, int npartitions, int (*deal) (void *arg, uint32 
 	s->dealt_out = -1;
 	s->deal_rest = 0;
 	MemoryContextSwitchTo(old);
+	return s->deal_direct;
 }
 
 /* A direct state producer has fixed output shapes for the lifetime of the

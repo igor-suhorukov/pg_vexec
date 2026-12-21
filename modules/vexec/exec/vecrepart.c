@@ -992,8 +992,10 @@ write_frames(VexecRepartState *s)
 	VexecNode  *child = (VexecNode *) s->child;
 	VexecBatch *b;
 
+	bool		direct = false;
+
 	if (!s->direct_frame)
-		vexec_agg_deal(child, s->shared->npartitions, deal_partition, s);
+		direct = vexec_agg_deal(child, s->shared->npartitions, deal_partition, s);
 	while ((b = vexec_next_batch(s->child)) != NULL)
 	{
 		MemoryContext old = MemoryContextSwitchTo(s->framecxt);
@@ -1004,7 +1006,8 @@ write_frames(VexecRepartState *s)
 			write_state_frames(s, b);
 		else
 		{
-			s->frame_slot_rows += b->nrows;
+			if (!direct)
+				s->frame_slot_rows += b->nrows;
 			vexec_frame_begin(s->fw, b, &schema, &schema_frame);
 			write_frame_rows(s, vexec_agg_dealt_partition(child), 0, b->nrows);
 		}

@@ -896,6 +896,16 @@ SELECT agg_packed();
 RESET vexec.enable_exchange_area;
 SELECT free = blocks AS all_free FROM vexec.exchange_area();
 SET vexec.enable_packed_groups = off;
+DO $$
+DECLARE p json;
+BEGIN
+  SET LOCAL vexec.mode = force;
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,TIMING OFF,FORMAT JSON)
+           SELECT k,count(*),sum(id) FROM ap GROUP BY k' INTO p;
+  IF p::text !~ '"Frame Preparation Slot Rows": 0' THEN
+    RAISE EXCEPTION 'expected slot-free partial states %', p;
+  END IF;
+END $$;
 SELECT agg_explain('SELECT k, count(*), sum(id) FROM ap GROUP BY k', 'Input|Partition Format');
 SELECT agg_packed();
 RESET vexec.enable_packed_groups;
