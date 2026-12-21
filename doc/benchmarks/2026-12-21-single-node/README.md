@@ -95,3 +95,41 @@ The first partition fixture reused the ordinary Iceberg snapshot's physical file
 ## Parallel worker lifetime
 
 In the Parquet governance test a parallel worker intermittently exited with SIGSEGV. The same repeated two-worker restricted Iceberg aggregate crashed the original and modified builds. Both worker traces ended in Arrow 26.0.0's thread pool. Explicitly shutting down the private fetch pool at backend exit waits for the last tasks before static destructors run. The reproducer completed 301 parallel reads with a diagnostic signal handler and 501 with the ordinary executable. The standalone [worker.sql](worker.sql) then completed 300 more, each returning 23, 253, 0 and XXXXXXXX. Run it with psql in a fresh test database with vexec and vexec_parquet preloaded, vexec_parquet installed, and the Parquet harness's REST fixture active.
+
+## Performance and result checks
+
+The comparison used independent installations on the same machine. Both used PostgreSQL REL_19_STABLE at `29552d60514c85a069245110f3754f21ea8be32e`, matching the local tracking branch and the archive embedded commit ID. The test binaries isolate these changes from concurrent ASOF development. Run [summarize.py](summarize.py) to recalculate the percentages. Positive values mean more time. The timings describe these runs, with no assumed tolerance for a slowdown.
+
+### PostgreSQL and PostGIS
+
+The [paired samples](suites.csv) use warmup round zero and alternate execution order. For each suite and mode, take the median of candidate/baseline time ratios for measured pairs. The [PostgreSQL driver](../2026-12-13-duckdb-in/postgres.py) runs parallel_schedule in a fresh instance. The [PostGIS driver](../2026-12-13-duckdb-comparisons/active.py) runs PostGIS 3.7.0 core, including installation and removal, with query parallelism off. It samples database active time before database removal. Raster, topology, SFCGAL and interrupt tests were disabled in the PostGIS build.
+
+| Suite | Metric | OFF | AUTO | FORCE |
+|---|---|---:|---:|---:|
+| PostgreSQL, 3 pairs | wall | −0.61% | −0.77% | −0.52% |
+| PostGIS, first 3 pairs | wall | −0.28% | +8.25% | −14.27% |
+| PostGIS, first 3 pairs | active | −0.13% | +6.57% | −12.15% |
+| PostGIS, 4 pairs run separately | wall | — | +0.29% | +0.54% |
+| PostGIS, 4 pairs run separately | active | — | +0.05% | +0.66% |
+
+During the initial PostGIS AUTO and FORCE runs, a second ClickBench series overlapped on separate CPU sets. The much smaller variation in a follow-up with no other benchmark scheduled makes that the more useful comparison. In that follow-up two of four FORCE active-time ratios were within 0.02% or negative. The data cannot rule out small slowdowns.
+
+All 243 PostgreSQL result files were byte-identical between builds in all 12 comparisons. Each PostGIS run reported 139 tests, with the same 137 core output files between arms. Upstream expected-output differences on both builds were 0/31/86 for PostgreSQL and 0/3/9 for PostGIS in OFF/AUTO/FORCE. They remain open. A baseline match only establishes that the changes introduced no new differences in those suites.
+
+### ClickBench
+
+Both clusters used the same analyzed 10,000,000-row hits Parquet file, Arrow batches, 16 workers allowed, 2 GB shared buffers and 64 MB work_mem. For each of 43 queries, compare answers first, using stable secondary ordering for tied LIMIT results, then time the original SQL with EXPLAIN (ANALYZE, VERBOSE, TIMING OFF, SUMMARY, FORMAT JSON). Alternate server order. Sum the 43 per-query execution medians after excluding round −1. [Paired samples](clickbench.csv) include worker counts. [Answer checks](answers.csv) record a common digest of the sorted CSV results after equality testing. All signatures matched on node type, provider, strategy, partial mode and planned workers.
+
+| Series | Pairs | AUTO before | AUTO after | Change | FORCE before | FORCE after | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| First (final) | 5 | 3041.050 | 2987.231 | −1.77% | 2951.558 | 2969.106 | +0.59% |
+| Overlapping PostGIS (repeat) | 10 | 3274.276 | 3275.308 | +0.03% | 3156.861 | 3179.308 | +0.71% |
+| Separate run after the Arrow fix (quiet) | 8 | 2912.944 | 2917.007 | +0.14% | 2939.715 | 2938.354 | −0.05% |
+
+There is no material suite-wide gain on this Parquet workload. The new join rules target multi-table queries, the heap cache is disabled, the feedback setting is off, and the new exchange path applies only to eligible non-packed partial states. For example, Q33 runs with packed groups.
+
+Ten mode/query pairs had positive median paired changes in each full series. Retest those cases for [20 more pairs](followup.csv), reversing the server order. Six of those paired medians changed sign, including Q33 FORCE at −3.17%. Q12 AUTO and Q36 FORCE had the largest remaining increases across their 43 pairs at +2.49% and +4.11%. Both used packed groups. In [100 additional pairs](long.csv) Q12 AUTO measured −0.28% with 51 wins and Q36 FORCE measured −1.56% with 54 wins. The earlier apparent slowdowns did not persist. Keep these selected retests separate from the full-suite totals.
+
+### Final verification
+
+Rechecked the complete set of 113 IMDb AUTO answers after the remaining changes. Every value matched the saved OFF reference. The same six queries in the bridge experiment changed estimated plan structure. Both the isolated build and a fresh build including the separately committed ASOF work at `f30c0b5` passed all 59 vexec tests. The final Parquet build passed 22 regression and 5 isolation tests twice. Later working-tree changes to ASOF are outside these comparisons.
