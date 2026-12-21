@@ -38,6 +38,15 @@ typedef struct AsOfQuote
 	bool		isnull;
 } AsOfQuote;
 
+/* For compact integer keys the index scan gives one contiguous run per
+ * symbol. An absent key has an empty [first, end) range. */
+typedef struct AsOfRange
+{
+	int			first;
+	int			end;
+	int			next;			/* previous upper bound, in [first, end] */
+} AsOfRange;
+
 typedef struct AsOfState
 {
 	CustomScanState css;
@@ -49,10 +58,14 @@ typedef struct AsOfState
 	AsOfQuote  *quotes;
 	int			capacity;
 	int			count;
+	AsOfRange  *ranges;
+	int32		min_key;
+	uint32		span;
 	VexecBatch *batch;
 	int			next;
 	int			match[VEXEC_BATCH_ROWS];
 	int64		batches;
+	int64		range_probes;
 } AsOfState;
 
 static int
@@ -250,15 +263,17 @@ vexec_asof_finish_plan(PlannerGlobal *glob, Query *parse, PlannedStmt *stmt)
 	if (!check_inputs(stmt, loop, scan, (Var *) time->expr, &keycol, &timecol, &rows))
 		return;
 
-	/* Same columns, plus the grouping key. A forward scan is lexicographic
-	 * ascending. These are plain Vars, with no functions to evaluate early. */
+	/* Request (key, time, value) so core can skip projection when that is
+	 * also the physical layout. These are plain Vars in either case. */
 	build = copyObject(scan);
 	key = linitial_node(Var, linitial_node(OpExpr, scan->indexqualorig)->args);
 	build->indexqual = build->indexqualorig = NIL;
 	build->indexorderdir = ForwardScanDirection;
 	build->scan.plan.extParam = build->scan.plan.allParam = NULL;
-	build->scan.plan.targetlist = lappend(build->scan.plan.targetlist,
-										 makeTargetEntry((Expr *) copyObject(key), 3, NULL, true));
+	build->scan.plan.targetlist = list_make3(
+		makeTargetEntry((Expr *) copyObject(key), 1, NULL, false),
+		makeTargetEntry(copyObject(time->expr), 2, NULL, false),
+		makeTargetEntry(copyObject(value->expr), 3, NULL, false));
 	build->scan.plan.plan_node_id = glob->lastPlanNodeId++;
 	build->scan.plan.plan_rows = rows;
 	build->scan.plan.plan_width += sizeof(int32);
@@ -309,6 +324,41 @@ asof_begin(CustomScanState *css, EState *estate, int flags)
 	}
 }
 
+/* Use only the budget left after reserving the quote array. Sparse keys or
+ * too little room just mean searching the entire array as before. */
+static void
+build_ranges(AsOfState *s)
+{
+	int64		span;
+	int64		budget = (int64) work_mem * 1024 - (int64) sizeof(AsOfQuote) * s->capacity;
+
+	if (!s->count)
+		return;
+	s->min_key = s->quotes[0].key;
+	span = (int64) s->quotes[s->count - 1].key - s->min_key + 1;
+	if (span > s->count || span * (int64) sizeof(AsOfRange) > budget)
+		return;
+
+	s->span = (uint32) span;
+	s->ranges = MemoryContextAllocZero(s->css.ss.ps.state->es_query_cxt,
+									   sizeof(AsOfRange) * s->span);
+	for (int i = 0; i < s->count;)
+	{
+		int32		key = s->quotes[i].key;
+		AsOfRange  *r = &s->ranges[key - s->min_key];
+
+		r->first = r->next = i;
+		do
+		{
+			i++;
+			if ((i & 0xffff) == 0)
+				CHECK_FOR_INTERRUPTS();
+		}
+		while (i < s->count && s->quotes[i].key == key);
+		r->end = i;
+	}
+}
+
 /* Check work_mem again at execution, including on a cached plan. The
  * estimate is never a bound on the number of visible rows. */
 static bool
@@ -327,7 +377,6 @@ load_quotes(AsOfState *s)
 	for (;;)
 	{
 		AsOfQuote  *q;
-		bool		isnull;
 
 		slot = ExecProcNode(build);
 		if (TupIsNull(slot))
@@ -345,11 +394,59 @@ load_quotes(AsOfState *s)
 			s->quotes = repalloc(s->quotes, sizeof(AsOfQuote) * s->capacity);
 		}
 		q = &s->quotes[s->count++];
-		q->value = slot_getattr(slot, 1, &q->isnull);
-		q->ts = DatumGetInt64(slot_getattr(slot, 2, &isnull));
-		q->key = DatumGetInt32(slot_getattr(slot, 3, &isnull));
+		slot_getallattrs(slot);
+		q->key = DatumGetInt32(slot->tts_values[0]);
+		q->ts = DatumGetInt64(slot->tts_values[1]);
+		q->isnull = slot->tts_isnull[2];
+		q->value = q->isnull ? (Datum) 0 : slot->tts_values[2];
 	}
+	build_ranges(s);
 	return true;
+}
+
+/* Long, random searches benefit from interleaving independent probes.
+ * Short runs stay cheap even when the cursor misses. See the ASOF benchmarks
+ * in doc/benchmarks/2026-12-21-asof for the crossover experiments. */
+#define ASOF_LONG_RUN 512
+#define ASOF_MIN_SAMPLE 64
+
+/* The cursor is a hint, even on rescan. Check both sides of its interval
+ * before reusing it or advancing one step. Jumps in either direction cost
+ * at most a binary search within the symbol, regardless of probe order. */
+static inline int
+range_match(AsOfState *s, int32 key, int64 ts, int *long_searches)
+{
+	uint32		idx = (uint32) key - (uint32) s->min_key;
+	AsOfRange  *r;
+	int			pos;
+
+	/* Unsigned subtraction rejects keys below min_key without overflow. */
+	if (idx >= s->span)
+		return -1;
+	r = &s->ranges[idx];
+	pos = r->next;
+	if (pos == r->first || s->quotes[pos - 1].ts <= ts)
+	{
+		if (pos == r->end || s->quotes[pos].ts > ts)
+			return pos == r->first ? -1 : pos - 1;
+		if (pos + 1 == r->end || s->quotes[pos + 1].ts > ts)
+		{
+			r->next = pos + 1;
+			return pos;
+		}
+	}
+
+	if (r->end - r->first >= ASOF_LONG_RUN)
+		(*long_searches)++;
+	pos = r->first;
+	for (int width = r->end - r->first; width > 0; width /= 2)
+	{
+		int			mid = pos + (width + 1) / 2;
+
+		pos = s->quotes[mid - 1].ts <= ts ? mid : pos;
+	}
+	r->next = pos;
+	return pos == r->first ? -1 : pos - 1;
 }
 
 /* Advance independent upper-bound searches together. A predecessor from
@@ -361,21 +458,54 @@ static void
 probe_batch(AsOfState *s)
 {
 	VexecBatch *b = s->batch;
+	const VexecVec *keys = &b->cols[s->keycol];
+	const VexecVec *times = &b->cols[s->timecol];
+	bool		use_ranges = s->ranges != NULL;
+	int			long_searches = 0;
+	bool		direct = keys->encoding == VEXEC_FLAT && times->encoding == VEXEC_FLAT &&
+		keys->shape.layout == VEXEC_FIXED && times->shape.layout == VEXEC_FIXED &&
+		keys->shape.stride == sizeof(int32) && times->shape.stride == sizeof(int64) &&
+		!times->shape.arrow_values;
 
 	for (int base = 0; base < b->nrows; base += ASOF_LANES)
 	{
 		int			n = Min(ASOF_LANES, b->nrows - base);
-		int32		key[ASOF_LANES];
-		int64		ts[ASOF_LANES];
+		int32		decoded_keys[ASOF_LANES];
+		int64		decoded_times[ASOF_LANES];
+		const int32 *key = decoded_keys;
+		const int64 *ts = decoded_times;
 		int			pos[ASOF_LANES] = {0};
 
-		for (int i = 0; i < n; i++)
+		/* Both Vars are NOT NULL. Leave epoch conversion and non-flat
+		 * encodings to the normal batch reader. */
+		if (direct)
 		{
-			bool		isnull;
-
-			key[i] = DatumGetInt32(vexec_vec_datum(b, &b->cols[s->keycol], base + i, &isnull));
-			ts[i] = DatumGetInt64(vexec_vec_datum(b, &b->cols[s->timecol], base + i, &isnull));
+			key = (const int32 *) keys->values + base;
+			ts = (const int64 *) times->values + base;
 		}
+		else
+		{
+			for (int i = 0; i < n; i++)
+			{
+				bool		isnull;
+
+				decoded_keys[i] = DatumGetInt32(vexec_vec_datum(b, keys, base + i, &isnull));
+				decoded_times[i] = DatumGetInt64(vexec_vec_datum(b, times, base + i, &isnull));
+			}
+		}
+		if (use_ranges)
+		{
+			for (int i = 0; i < n; i++)
+				s->match[base + i] = range_match(s, key[i], ts[i], &long_searches);
+			s->range_probes += n;
+			/* If at least half needed long searches, interleave the rest
+			 * of this batch. Reconsider locality at the next batch. */
+			if (base + n >= ASOF_MIN_SAMPLE && 2 * long_searches >= base + n)
+				use_ranges = false;
+			continue;
+		}
+		/* pos + width <= count throughout, since step + width/2 = width.
+		 * Evaluate both comparisons to avoid branching on random keys. */
 		for (int width = s->count; width > 0; width /= 2)
 		{
 			int			step = (width + 1) / 2;
@@ -383,14 +513,10 @@ probe_batch(AsOfState *s)
 			for (int i = 0; i < n; i++)
 			{
 				int			mid = pos[i] + step;
+				AsOfQuote  *q = &s->quotes[mid - 1];
+				bool		take = (q->key < key[i]) | ((q->key == key[i]) & (q->ts <= ts[i]));
 
-				if (mid <= s->count)
-				{
-					AsOfQuote  *q = &s->quotes[mid - 1];
-
-					if (q->key < key[i] || (q->key == key[i] && q->ts <= ts[i]))
-						pos[i] = mid;
-				}
+				pos[i] = take ? mid : pos[i];
 			}
 		}
 		for (int i = 0; i < n; i++)
@@ -433,8 +559,20 @@ asof_exec(CustomScanState *css)
 		int			col = s->output[i];
 
 		if (col >= 0)
-			out->tts_values[i] = vexec_vec_datum(s->batch, &s->batch->cols[col], row,
-												&out->tts_isnull[i]);
+		{
+			const VexecVec *v = &s->batch->cols[col];
+
+			if (v->encoding == VEXEC_FLAT && !v->validity &&
+				v->shape.layout == VEXEC_FIXED && v->type->tclass == VEXEC_TC_FIXED)
+			{
+				const char *p = (const char *) v->values + (Size) row * v->shape.stride;
+
+				out->tts_values[i] = fetch_att(p, true, v->type->typlen);
+				out->tts_isnull[i] = false;
+			}
+			else
+				out->tts_values[i] = vexec_vec_datum(s->batch, v, row, &out->tts_isnull[i]);
+		}
 		else
 		{
 			out->tts_isnull[i] = match < 0 || s->quotes[match].isnull;
@@ -460,6 +598,8 @@ asof_end(CustomScanState *css)
 {
 	AsOfState  *s = (AsOfState *) css;
 
+	if (s->ranges)
+		pfree(s->ranges);
 	if (s->quotes)
 		pfree(s->quotes);
 	ExecEndNode(outerPlanState(css));
@@ -477,6 +617,8 @@ asof_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	{
 		ExplainPropertyInteger("Quotes Read", NULL, s->count, es);
 		ExplainPropertyInteger("Quote Array Bytes", NULL, sizeof(AsOfQuote) * s->capacity, es);
+		ExplainPropertyInteger("ASOF Range Bytes", NULL, sizeof(AsOfRange) * s->span, es);
+		ExplainPropertyInteger("ASOF Range Probes", NULL, s->range_probes, es);
 		ExplainPropertyInteger("Probe Batches", NULL, s->batches, es);
 	}
 }
@@ -491,6 +633,8 @@ asof_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
 	attrs->add_bool(attrs, "vexec.asof.index_fallback", s->fallback);
 	attrs->add_int(attrs, "vexec.asof.quotes_read", s->count);
 	attrs->add_int(attrs, "vexec.asof.quote_array_bytes", sizeof(AsOfQuote) * (int64) s->capacity);
+	attrs->add_int(attrs, "vexec.asof.range_bytes", sizeof(AsOfRange) * (int64) s->span);
+	attrs->add_int(attrs, "vexec.asof.range_probes", s->range_probes);
 	attrs->add_int(attrs, "vexec.asof.probe_batches", s->batches);
 }
 

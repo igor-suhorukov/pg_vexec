@@ -17,7 +17,8 @@ INSERT INTO quotes VALUES (-17,'-9223372036854775808',100), (17,'922337203685477
 CREATE UNIQUE INDEX quotes_idx ON quotes(sym,ts);
 ANALYZE quotes;
 ANALYZE trades;
-CREATE FUNCTION pg_temp.check_asof(q text, expected text) RETURNS void LANGUAGE plpgsql AS $$
+CREATE FUNCTION pg_temp.check_asof(q text, expected text, ranges bool DEFAULT NULL)
+RETURNS void LANGUAGE plpgsql AS $$
 DECLARE p jsonb;
 BEGIN
   SET LOCAL vexec.mode=off;
@@ -26,6 +27,12 @@ BEGIN
   EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '||q INTO p;
   IF p#>>'{0,Plan,ASOF Search}' IS DISTINCT FROM expected THEN
     RAISE EXCEPTION 'unexpected ASOF plan for %: %',q,p;
+  END IF;
+  IF ranges IS NOT NULL AND
+     (((p#>>'{0,Plan,ASOF Range Bytes}')::bigint > 0) IS DISTINCT FROM ranges
+      OR (p#>>'{0,Plan,ASOF Range Bytes}')::bigint + (p#>>'{0,Plan,Quote Array Bytes}')::bigint
+         > pg_size_bytes(current_setting('work_mem'))) THEN
+    RAISE EXCEPTION 'unexpected ASOF memory for %: %',q,p;
   END IF;
   EXECUTE 'CREATE TEMP TABLE got AS '||q;
   SET LOCAL vexec.mode=off;
@@ -46,7 +53,7 @@ BEGIN
   SET LOCAL vexec.enable_asof_join=on;
   FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
     PERFORM set_config('vexec.batch_format',fmt,true);
-    PERFORM pg_temp.check_asof(q,'batched upper bound');
+    PERFORM pg_temp.check_asof(q,'batched upper bound',true);
     PERFORM pg_temp.check_asof(replace(q,'t.*, q.price','q.price, t.id, q.price AS again'),
                                'batched upper bound');
   END LOOP;
@@ -97,7 +104,53 @@ BEGIN
   DROP INDEX quotes_idx;
   CREATE UNIQUE INDEX quotes_idx ON quotes(sym,ts);
   SET LOCAL enable_sort=off;
-  PERFORM pg_temp.check_asof(q,'batched upper bound');
+  PERFORM pg_temp.check_asof(q,'batched upper bound',false);
+END $$;
+-- Gaps, extreme key differences, backwards jumps, and a non-physical build
+-- projection. The same query must work with and without room for ranges.
+DO $$
+DECLARE
+  q text := 'SELECT t.sym, t.ts, t.id, q.price FROM probes t LEFT JOIN LATERAL
+    (SELECT price FROM prices q WHERE q.sym=t.sym AND q.ts<=t.ts ORDER BY q.ts DESC LIMIT 1) q ON true';
+  p jsonb;
+BEGIN
+  SET LOCAL vexec.enable_asof_join=on;
+  SET LOCAL vexec.batch_rows=1024;
+  CREATE TEMP TABLE prices(price float8, extra text, ts bigint NOT NULL, sym int NOT NULL);
+  CREATE TEMP TABLE probes(sym int NOT NULL, ts bigint NOT NULL, id int2, d date);
+  INSERT INTO prices SELECT CASE WHEN i%7<>0 THEN i*0.5 END, 'a', i, -2147483648+(i%5)*2
+    FROM generate_series(1,4096) i;
+  INSERT INTO probes SELECT -2147483648+i%10, (i*7919)%5000,
+      CASE WHEN i%11<>0 THEN -i END, date '1999-10-01'+i
+    FROM generate_series(1,20003) i;
+  INSERT INTO probes VALUES (2147483647,1,NULL,NULL), (-2147483648,5,NULL,date '1970-01-01'),
+    (-2147483648,4096,0,date 'infinity'), (-2147483648,0,0,date '-infinity'), (-2147483648,10,1,NULL);
+  CREATE UNIQUE INDEX prices_idx ON prices(sym,ts);
+  ANALYZE prices;
+  ANALYZE probes;
+  PERFORM pg_temp.check_asof(q,'batched upper bound',true);
+  SET LOCAL vexec.batch_format=arrow;
+  PERFORM pg_temp.check_asof(replace(q,'t.id','t.d'),'batched upper bound',true);
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '||q INTO p;
+  PERFORM set_config('work_mem', ((p#>>'{0,Plan,Quote Array Bytes}')::int/1024)||'kB',true);
+  PERFORM pg_temp.check_asof(q,'batched upper bound',false);
+  SET LOCAL work_mem='16MB';
+  -- Force repeated long jumps on one symbol, then widen the key span.
+  -- The interleaved search and the cursor share each batch's output array.
+  UPDATE probes SET sym=-2147483648;
+  ANALYZE probes;
+  PERFORM pg_temp.check_asof(q,'batched upper bound',true);
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '||q INTO p;
+  IF ((p#>>'{0,Plan,ASOF Range Probes}')::int BETWEEN 1 AND
+       (p#>>'{0,Plan,Actual Rows}')::numeric-1) IS NOT TRUE THEN
+    RAISE EXCEPTION 'expected both ASOF search paths: %',p;
+  END IF;
+  UPDATE probes SET sym=2147483647 WHERE ts=1;
+  INSERT INTO prices VALUES (99,'b',1,2147483647);
+  ANALYZE prices;
+  PERFORM pg_temp.check_asof(q,'batched upper bound',false);
 END $$;
 -- Timestamps retain PostgreSQL ordering across the Arrow epoch and infinities.
 DO $$
@@ -120,7 +173,7 @@ BEGIN
     EXECUTE 'ALTER TABLE quotes ALTER COLUMN ts TYPE '||typ;
     ANALYZE trades;
     ANALYZE quotes;
-    PERFORM pg_temp.check_asof(q,'batched upper bound');
+    PERFORM pg_temp.check_asof(q,'batched upper bound',true);
   END LOOP;
 END $$;
 RESET ALL;

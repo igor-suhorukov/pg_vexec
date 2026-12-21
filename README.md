@@ -818,7 +818,7 @@ Clients that expect text can select `embedding::text` or set
 
 ## Further reading
 
-- Try the opt-in [ASOF join for indexed time-series lookups](doc/benchmarks/2026-12-14-asof/README.md#using-the-experimental-operator) and review its measurements and limitations.
+- Try the opt-in [ASOF join for indexed time-series lookups](doc/benchmarks/2026-12-14-asof/README.md#using-the-experimental-operator) and see [how per-symbol searches performed against the original operator](doc/benchmarks/2026-12-21-asof/README.md).
 - See how the extension works with PostgreSQL and the Apache Cloudberry port in the [architecture overview](doc/vectorized-postgresql-extension.md).
 - Compare query timings across configurations in the [ClickBench and TPC-H measurements](doc/vectorized-postgresql-extension.md#measurements).
 - To build a Docker image yourself, see the [base image Dockerfile](docker/simple/Dockerfile.base), [Parquet, full and ML build instructions](cli/pgvexec/README.md#build-the-docker-images), or [MobilityDB image Dockerfile](docker/simple/Dockerfile.mobilitydb).
