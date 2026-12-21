@@ -756,6 +756,25 @@ of three snapshots with both engines, and deletes the test objects.
 Versioned buckets may retain old versions. The test is separate from the
 default Moto suite and runs only when explicitly invoked.
 
+For a live REST catalog test, provision a disposable v2 table with
+`k long`, `d date` and `label string`. Supply a bearer token through
+`VPQ_ICEBERG_TEST_TOKEN` if required and provide the usual storage
+credentials in the environment. For example, in the same build image.
+
+```sh
+export VPQ_ICEBERG_TEST_REST_URL=https://catalog.example/v1/warehouse
+export VPQ_ICEBERG_TEST_WAREHOUSE=s3://scratch/warehouse
+export VPQ_ICEBERG_TEST_TABLE=tests.first
+# Optional second scratch table exercises atomic multi-table commits.
+export VPQ_ICEBERG_TEST_SECOND=tests.second
+test/vexec/iceberg-rest.sh
+```
+
+The test uses an isolated PostgreSQL cluster and commits INSERT, UPDATE
+and DELETE. It prints a unique label to identify test rows if interrupted.
+On success it removes the rows. Snapshots and their files remain in the
+scratch catalog. Neither external test runs as part of normal regression.
+
 `engine/` is the only C++, behind a C interface (`engine/engine.h`); it
 catches every exception and blocks signals while Arrow's and the AWS SDK's
 threads may start, so that they inherit masks PostgreSQL's handlers need.
