@@ -268,6 +268,7 @@ vpq_iceberg_listing(VpqTable *t)
 			l->ids[i] = t->cols[i].iceberg_id;
 
 	l->nfiles = vpq_iceberg_count(t->iceberg);
+	l->any_dead = vpq_iceberg_has_deletes(t->iceberg);
 	l->files = palloc0_array(VpqFileEntry, Max(1, l->nfiles));
 	for (int i = 0; i < l->nfiles; i++)
 	{
@@ -700,7 +701,7 @@ vpq_listing_serialized_size(VpqListing *l)
 	Size		size = sizeof(int32) + sizeof(int) * l->nids;
 
 	if (l->ids)
-		size += strlen(l->metadata) + 1;
+		size += strlen(l->metadata) + 2;
 	for (int i = 0; i < l->nfiles; i++)
 		size += sizeof(int32) + strlen(l->files[i].path) + 1 + sizeof(int64) * 4 + sizeof(int32) +
 			(l->ids ? sizeof(int64) + sizeof(vpq_bound) * l->files[i].nbounds :
@@ -722,6 +723,7 @@ vpq_listing_serialize(VpqListing *l, char *out)
 
 		memcpy(p, l->metadata, len);
 		p += len;
+		*p++ = l->any_dead;
 		memcpy(p, l->ids, sizeof(int) * l->nids);
 		p += sizeof(int) * l->nids;
 	}
@@ -770,6 +772,11 @@ vpq_listing_deserialize(Relation rel, VpqTable *t, const char *in, Snapshot snap
 	{
 		l->metadata = pin_metadata(t, p);
 		p += strlen(p) + 1;
+		l->any_dead = *p++;
+		/* Only snapshots with deletes need local indexes in a worker.
+		 * Read the pinned version, never a newer catalog pointer. */
+		if (l->any_dead)
+			vpq_listing_release(vpq_iceberg_listing(t));
 		l->nids = t->natts;
 		l->ids = palloc_array(int, Max(1, l->nids));
 		memcpy(l->ids, p, sizeof(int) * l->nids);

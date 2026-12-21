@@ -26,6 +26,7 @@ MODULE_big = vexec_parquet
 OBJS = \
 	engine/engine.o \
 	engine/iceberg.o \
+	engine/deletes.o \
 	src/am.o \
 	src/catalog.o \
 	src/convert.o \
@@ -68,8 +69,8 @@ PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
 # Arrow's headers need C++20; the engine names no PostgreSQL header
-engine/engine.o engine/iceberg.o: CXXFLAGS += -std=c++20 $(ARROW_CFLAGS)
-engine/engine.o engine/iceberg.o: engine/iceberg.h engine/engine.h
+$(filter engine/%.o,$(OBJS)): CXXFLAGS += -std=c++20 $(ARROW_CFLAGS)
+$(filter engine/%.o,$(OBJS)): engine/iceberg.h engine/engine.h
 engine/engine.o: engine/range_cost.h
 $(filter src/%.o,$(OBJS)): src/vexec_parquet.h engine/engine.h
 src/geo.o: $(VEXEC_INCLUDE)/vexec_geo_bounds.h

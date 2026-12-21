@@ -2,7 +2,41 @@
 #pragma once
 
 #include "engine.h"
+#include <map>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+struct IcebergFile
+{
+	std::string path;
+	std::string uri;
+	int64_t size = -1;
+	int64_t rows = -1;
+	int64_t sequence = -1;
+	int64_t spec = 0;
+	int64_t content = 0;
+	std::map<int, std::string> partition;
+	std::vector<vpq_bound> bounds;
+	std::vector<int> equality_ids;
+	std::vector<int64_t> dead;
+	bool loaded = false;
+};
+
+struct DeleteFile : IcebergFile
+{
+	std::unordered_map<std::string, std::vector<int64_t>> positions;
+	std::unordered_set<std::string> keys;
+};
+
+struct vpq_iceberg
+{
+	std::string metadata;
+	std::vector<IcebergFile> files;
+	std::vector<DeleteFile> deletes;
+	std::unordered_map<int, std::string> types;
+};
 
 namespace vpq
 {
@@ -12,8 +46,12 @@ struct MetadataFile
 	std::string path;
 	int64_t size = -1;
 	std::string data;
+	int64_t sequence = 0;
+	int64_t spec = 0;
+	bool deletes = false;
 };
 
+void apply_deletes(vpq_iceberg &snapshot, IcebergFile &data);
 void read_metadata(MetadataFile *files, int count);
 std::string hadoop_metadata(const std::string &location);
 std::string rest_metadata(const vpq_catalog &catalog, const std::string &table);

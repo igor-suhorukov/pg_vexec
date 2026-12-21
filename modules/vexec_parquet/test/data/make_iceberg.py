@@ -53,7 +53,7 @@ def field(name, typ, field_id):
     return pa.field(name, typ, metadata={"PARQUET:field_id": str(field_id)})
 
 
-def entry(index, status=1, path=None, content=0, fmt="PARQUET", metrics=True):
+def entry(index, status=1, path=None, content=0, fmt="PARQUET", metrics=True, sequence=None):
     low = (index - 1) * rows
     high = low + rows - 1
     day = 19000 + index
@@ -76,13 +76,15 @@ def entry(index, status=1, path=None, content=0, fmt="PARQUET", metrics=True):
                 + integer(6) + blob(struct.pack("<i", day)) + integer(0))
 
     # Spark manifest_entry, with an empty partition and optional metrics.
-    return (integer(status) + integer(1) + integer(100) + b"\x00" * 2 + integer(content)
+    return (integer(status) + integer(1) + integer(100)
+            + (integer(0) if sequence is None else integer(1) + integer(sequence))
+            + integer(0) + integer(content)
             + blob(path or local.as_uri()) + blob(fmt) + integer(rows)
             + integer(local.stat().st_size) + b"\x00" * 4 + bounds(low) + bounds(high)
             + b"\x00" * 4)
 
 
-def snapshot(name, entries, snapshot_id=200, codec="null", deletes=False, corrupt=False):
+def snapshot(name, entries, snapshot_id=200, codec="null", deletes=False, corrupt=False, delete_entries=None):
     listing = meta / f"snap-{name}.avro"
     records = []
     for i in range(0, len(entries), 4):
@@ -96,6 +98,13 @@ def snapshot(name, entries, snapshot_id=200, codec="null", deletes=False, corrup
         records.append(blob(manifest.as_uri()) + integer(len(data)) + integer(0) + integer(int(deletes))
                        + integer(2) + integer(1) + integer(snapshot_id)
                        + integer(len(part)) + integer(0) * 5 + integer(0))
+    if delete_entries:
+        path = meta / f"{name}-deletes.avro"
+        data = container(next(spark.glob("*-m0.avro")), delete_entries, "snappy")
+        path.write_bytes(data)
+        records.append(blob(path.as_uri()) + integer(len(data)) + integer(0) + integer(1)
+                       + integer(3) + integer(2) + integer(snapshot_id)
+                       + integer(len(delete_entries)) + integer(0) * 6)
     listing.write_bytes(container(next(spark.glob("snap-*.avro")), records, "deflate"))
     return {"snapshot-id": snapshot_id, "schema-id": 0, "manifest-list": listing.as_uri()}
 
@@ -124,7 +133,7 @@ write("table", [old, current])
 write("empty", [])
 write("legacy", [{"snapshot-id": 100, "manifests": [(meta / "old.avro").as_uri()]}], 1)
 write("unknown", [snapshot("unknown", [entry(0, metrics=False)])])
-write("deletes", [snapshot("deletes", [entry(0, content=1)], deletes=True)])
+write("deletes", [snapshot("deletes", [entry(0, content=2)], deletes=True)])
 write("equality", [snapshot("equality", [entry(0, content=2)])])
 write("outside", [snapshot("outside", [entry(0, path=(root.parent / "outside.parquet").as_uri())])])
 write("corrupt", [snapshot("corrupt", [entry(0)], corrupt=True)])
@@ -135,3 +144,27 @@ write("future", [current], 3)
 write("v1", [old])
 write("v2", [old, current])
 (meta / "version-hint.text").write_text("1\n")
+
+
+# Adapted from pg_lake's test_iceberg_equality_delete.py. The physical
+# order and names of the keys are independent of the manifest's ID order.
+def delete_file(name, content, arrays, fields, ids=(), sequence=3):
+    path = root / "data" / f"{name}.parquet"
+    pq.write_table(pa.Table.from_arrays(arrays, schema=pa.schema(fields)), path)
+    keys = (integer(1) + integer(len(ids)) + b"".join(map(integer, ids))
+            + integer(0)) if ids else integer(0)
+    return (integer(1) + integer(1) + integer(200) + integer(1) + integer(sequence)
+            + integer(0) + integer(content) + blob(path.as_uri()) + blob("PARQUET")
+            + integer(len(arrays[0])) + integer(path.stat().st_size)
+            + integer(0) * 8 + keys + integer(0))
+
+
+uri = (root / "data/part-1.parquet").as_uri()
+positions = delete_file("positions", 1, [[uri] * 3, [7, 7, 1030]],
+                        [field("file_path", pa.string(), 2147483546),
+                         field("pos", pa.int64(), 2147483545)], sequence=2)
+equality = delete_file("keys", 2,
+                       [[7, 42, 4096, -4096, 8], ["row-1", "row-1", "row-2", None, "other"]],
+                       [field("x", pa.int64(), 9), field("y", pa.string(), 2)], (2, 9))
+write("mixed", [snapshot("mixed", [entry(0), entry(1), entry(2, sequence=3)],
+                         delete_entries=[positions, equality])])

@@ -156,14 +156,27 @@ number of footers read from 128 to one. These counts measure file selection
 on a local dataset with disjoint key ranges. They exclude Iceberg metadata
 reads.
 
+**Merge-on-read deletes**
+
+Iceberg v2 Parquet position and equality delete files are applied to
+vector, PostgreSQL, parallel and TID scans. Position deletes use physical
+offsets and apply even at the same data sequence number. Equality deletes
+apply only to older data. The reader matches partition spec and tuple,
+including the global scope of unpartitioned equality deletes. It reads
+key columns by field ID even when omitted from the SQL projection,
+matches NULLs, and deduplicates overlapping deletes. Delete indexes and
+matching positions are built lazily and cached in each backend for the
+snapshot. Allow memory for the delete keys and matching positions.
+Counts with deletes include the work of resolving the affected rows.
+
 **Scope and limits**
 
 - Read-only Iceberg v1 and v2 snapshots with Parquet data files, including
   partitioned data whose selected columns are present in the files. There
   is no commit or partition-transform pruning. Hive directory inference is a separate mode.
-- The reader rejects delete manifests, position and equality delete files,
-  other data formats and newer table versions. Use a snapshot that has
-  materialized deletes in its data files. Parquet field IDs are required.
+- Delete keys must be top-level integers, booleans, strings, binary, fixed,
+  UUID, date, microsecond time or timestamps, or decimal128. Other file
+  formats and newer table versions are rejected. Parquet field IDs are required.
   Name mappings and nested schema evolution are unsupported.
 - The metadata file must be directly under the table's `metadata/`
   directory. Manifest lists, manifests and data must remain under that

@@ -141,6 +141,9 @@ extern int	vpq_iceberg_open(const char *metadata,
 							 const char *const *names, int *ids, int threads, vpq_iceberg **out);
 extern void vpq_iceberg_close(vpq_iceberg *snapshot);
 extern int	vpq_iceberg_count(const vpq_iceberg *snapshot);
+extern bool vpq_iceberg_has_deletes(const vpq_iceberg *snapshot);
+extern int	vpq_iceberg_dead(vpq_iceberg *snapshot, int index, int64_t lo, int64_t hi,
+							const int64_t **positions, int *count);
 extern vpq_data_file vpq_iceberg_get(const vpq_iceberg *snapshot, int index);
 
 extern int	vpq_list(const char *location, vpq_entry **entries, int64_t *n);

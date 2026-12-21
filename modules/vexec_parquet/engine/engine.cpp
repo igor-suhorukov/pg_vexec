@@ -2403,6 +2403,26 @@ vpq::read_metadata(MetadataFile *files, int count)
 }
 
 extern "C" int
+vpq_iceberg_dead(vpq_iceberg *snapshot, int index, int64_t lo, int64_t hi,
+				 const int64_t **positions, int *count)
+{
+	ENGINE_TRY
+	{
+		auto &data = snapshot->files.at(index);
+		if (!data.loaded)
+			vpq::apply_deletes(*snapshot, data);
+		auto first = std::lower_bound(data.dead.begin(), data.dead.end(), lo);
+		auto last = std::upper_bound(first, data.dead.end(), hi);
+		if (last - first > INT32_MAX)
+			return fail("too many Iceberg deletes in one row group");
+		*count = last - first;
+		*positions = first == last ? nullptr : &*first;
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+extern "C" int
 vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, char *out, size_t size)
 {
 	ENGINE_TRY

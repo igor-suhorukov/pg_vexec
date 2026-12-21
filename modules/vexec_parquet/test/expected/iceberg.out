@@ -182,13 +182,13 @@ SELECT sum(k) FROM ice WHERE k IN (-7, 123);
 sum
 -7
 (1 row)
--- Fail closed on live delete files, invalid paths, damaged Avro and unsupported formats.
+-- Fail closed on malformed delete entries, invalid paths, damaged Avro and unsupported formats.
 SELECT name, vpq_error(format('ALTER TABLE ice SET (iceberg_metadata = %L)', :'meta' || name || '.metadata.json'))
 FROM unnest(ARRAY['deletes','equality','outside','corrupt','orc','future']) AS name ORDER BY name;
 name|vpq_error
 corrupt|vexec_parquet: reading Iceberg snapshot: invalid Avro length or truncated container
-deletes|vexec_parquet: reading Iceberg snapshot: Iceberg delete manifests are not supported
-equality|vexec_parquet: reading Iceberg snapshot: Iceberg delete files are not supported
+deletes|vexec_parquet: reading Iceberg snapshot: invalid Iceberg equality IDs
+equality|vexec_parquet: reading Iceberg snapshot: Iceberg manifest and file content disagree
 future|vexec_parquet: reading Iceberg snapshot: only Iceberg format versions 1 and 2 are supported
 orc|vexec_parquet: reading Iceberg snapshot: only Iceberg Parquet data files are supported
 outside|vexec_parquet: reading Iceberg snapshot: Iceberg path outside the table root
@@ -238,3 +238,56 @@ count|sum
 (1 row)
 DEALLOCATE totals;
 DROP TABLE ice_rest;
+-- Matching position and equality deletes, same-sequence applicability,
+-- NULL keys in older files, projection and duplicate physical offsets.
+SELECT :'meta' || 'mixed.metadata.json' AS mixed \gset
+CREATE TABLE ice_mor (k bigint) USING vexec_parquet WITH (iceberg_metadata = :'mixed');
+SET max_parallel_workers_per_gather = 0;
+SELECT count(*) FROM ice_mor;
+count
+12284
+(1 row)
+SELECT count(*), sum(k), min(k) FROM ice_mor;
+count|sum|min
+12284|25162697|-4095
+(1 row)
+SELECT k FROM ice_mor WHERE k IN (-4096, 7, 8, 42, 1030, 4096) ORDER BY k;
+k
+8
+4096
+(2 rows)
+SELECT * FROM ice_mor WHERE ctid = '(14,30)';
+k
+(0 rows)
+SET vexec.batch_format = arrow;
+SELECT count(*) FROM (SELECT 1 FROM ice_mor LIMIT 13000) t;
+count
+12284
+(1 row)
+SELECT count(*) FROM ice_mor WHERE k >= 0 AND k < 4096;
+count
+4093
+(1 row)
+RESET vexec.batch_format;
+SET vexec.mode = off;
+SELECT count(*), sum(k), min(k) FROM ice_mor;
+count|sum|min
+12284|25162697|-4095
+(1 row)
+SELECT * FROM ice_mor WHERE ctid = '(14,30)';
+k
+(0 rows)
+SET max_parallel_workers_per_gather = 2;
+SET min_parallel_table_scan_size = 0;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SELECT count(*), sum(k) FROM ice_mor;
+count|sum
+12284|25162697
+(1 row)
+SET vexec.mode = force;
+SELECT count(*), sum(k) FROM ice_mor;
+count|sum
+12284|25162697
+(1 row)
+DROP TABLE ice_mor;

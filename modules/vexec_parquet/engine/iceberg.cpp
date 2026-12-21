@@ -22,20 +22,6 @@
 #include <unordered_set>
 #include <vector>
 
-struct IcebergFile
-{
-	std::string path;
-	int64_t size = -1;
-	int64_t rows = -1;
-	std::vector<vpq_bound> bounds;
-};
-
-struct vpq_iceberg
-{
-	std::string metadata;
-	std::vector<IcebergFile> files;
-};
-
 namespace
 {
 using Json = nlohmann::json;
@@ -280,7 +266,7 @@ struct Type
 
 template<class F>
 void
-records(Bytes container, F visit)
+records(Bytes container, F visit, bool deletes = false)
 {
 	Cursor in{container};
 	require(in.take(4) == "Obj\x01", "invalid Avro container");
@@ -294,7 +280,7 @@ records(Bytes container, F visit)
 		else if (key == "avro.codec")
 			codec = value;
 		else if (key == "content")
-			require(value == "data", "Iceberg delete manifests are not supported");
+			require(value == (deletes ? "deletes" : "data"), "wrong Iceberg manifest content");
 	});
 	auto sync = in.take(16);
 	Type record(parse_json(schema));
@@ -371,31 +357,54 @@ read_bounds(const Type &map, Cursor &in, const Widths &widths, bool lower,
 }
 
 void
-read_manifest(Bytes bytes, const std::string &root, const Widths &widths,
+read_manifest(const vpq::MetadataFile &manifest, const std::string &root, const Widths &widths,
 			  std::unordered_set<std::string> &seen, vpq_iceberg &result)
 {
-	records(bytes, [&](const Type &entry, Cursor &in) {
+	records(manifest.data, [&](const Type &entry, Cursor &in) {
 		int64_t status = -1;
 		IcebergFile file;
+		file.spec = manifest.spec;
 		Bytes format;
 		std::unordered_map<int, int64_t> lower, upper;
 
 		entry.fields(in, [&](int id, const Type &field) {
 			if (id == 0)
 				status = field.integer(in);
+			else if (id == 3)
+			{
+				file.sequence = field.integer(in);
+				require(file.sequence >= 0, "invalid Iceberg data sequence number");
+			}
 			else if (id == 2)
 				field.fields(in, [&](int key, const Type &t) {
 					switch (key)
 					{
-						case 134:
-							require(t.integer(in) == 0, "Iceberg delete files are not supported");
-							break;
-						case 100: file.path = t.bytes(in); break;
+						case 134: file.content = t.integer(in); break;
+						case 100: file.uri = t.bytes(in); break;
 						case 101: format = t.bytes(in); break;
+						case 102:
+							// Match by field ID even for reordered partition tuples.
+							require(t.kind == Type::Record, "invalid Iceberg partition");
+							for (auto &part : t.children)
+							{
+								const auto &type = part.branch(in);
+								auto start = in.rest;
+								type.skip(in);
+								file.partition[part.id] = start.substr(0, start.size() - in.rest.size());
+							}
+							break;
 						case 103: file.rows = t.integer(in); break;
 						case 104: file.size = t.integer(in); break;
 						case 125: read_bounds(t, in, widths, true, lower); break;
 						case 128: read_bounds(t, in, widths, false, upper); break;
+						case 135:
+							require(t.kind == Type::Array, "invalid Iceberg equality IDs");
+							in.array([&](Cursor &c) {
+								auto id = t.children.front().integer(c);
+								require(id > 0 && id <= INT32_MAX, "invalid Iceberg equality ID");
+								file.equality_ids.push_back(id);
+							});
+							break;
 						default: t.skip(in); break;
 					}
 				});
@@ -407,7 +416,11 @@ read_manifest(Bytes bytes, const std::string &root, const Widths &widths,
 		require(status == 0 || status == 1, "invalid Iceberg manifest entry status");
 		require(format == "PARQUET" || format == "parquet", "only Iceberg Parquet data files are supported");
 		require(file.rows >= 0 && file.size > 0, "invalid Iceberg data file counts");
-		file.path = checked_path(file.path, root);
+		if (file.sequence == -1)
+			file.sequence = manifest.sequence;
+		require(manifest.deletes ? file.content == 1 || file.content == 2 : file.content == 0,
+				"Iceberg manifest and file content disagree");
+		file.path = checked_path(file.uri, root);
 		require(seen.insert(file.path).second, "duplicate live Iceberg file");
 		for (auto [id, lo] : lower)
 		{
@@ -415,9 +428,22 @@ read_manifest(Bytes bytes, const std::string &root, const Widths &widths,
 			if (hi != upper.end() && hi->second >= lo)
 				file.bounds.push_back({id, widths.at(id), lo, hi->second});
 		}
-		require(result.files.size() < INT32_MAX, "too many Iceberg files");
-		result.files.push_back(std::move(file));
-	});
+		if (manifest.deletes)
+		{
+			auto &ids = file.equality_ids;
+			std::sort(ids.begin(), ids.end());
+			require((file.content == 2) == !ids.empty() &&
+					std::adjacent_find(ids.begin(), ids.end()) == ids.end(), "invalid Iceberg equality IDs");
+			for (int id : ids)
+				require(result.types.contains(id), "unknown or nested Iceberg equality field");
+			static_cast<IcebergFile &>(result.deletes.emplace_back()) = std::move(file);
+		}
+		else
+		{
+			require(result.files.size() < INT32_MAX, "too many Iceberg files");
+			result.files.push_back(std::move(file));
+		}
+	}, manifest.deletes);
 }
 
 const Json &
@@ -654,6 +680,14 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 		by_id(table.at("schemas"), "schema-id", number(historical && snapshot->contains("schema-id") ?
 													  snapshot->at("schema-id") : table.at("current-schema-id")));
 	auto widths = bind_schema(schema, ncols, names, ids);
+	if (version == 2)
+	{
+		// Dropping a key from the current schema does not undo old deletes.
+		for (auto &s : table.at("schemas"))
+			for (auto &f : s.at("fields"))
+				if (f.at("type").is_string())
+					out->types[number(f.at("id"))] = f.at("type").get<std::string>();
+	}
 	if (!snapshot)
 		return out.release();
 
@@ -670,28 +704,31 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 				return;
 			read_metadata(batch.data(), batch.size());
 			for (auto &file : batch)
-				read_manifest(file.data, root, widths, seen, *out);
+				read_manifest(file, root, widths, seen, *out);
 			batch.clear();
 			bytes = 0;
 		};
 		records(read(list), [&](const Type &entry, Cursor &in) {
 			std::string manifest;
 			int64_t length = -1;
+			int64_t sequence = 0, spec = 0, content = 0;
 			entry.fields(in, [&](int id, const Type &field) {
 				switch (id)
 				{
 					case 500: manifest = field.bytes(in); break;
 					case 501: length = field.integer(in); break;
-					case 517:
-						require(field.integer(in) == 0, "Iceberg delete manifests are not supported");
-						break;
+					case 502: spec = field.integer(in); break;
+					case 515: sequence = field.integer(in); break;
+					case 517: content = field.integer(in); break;
 					default: field.skip(in); break;
 				}
 			});
 			require(length > 0 && length <= max_metadata_bytes, "invalid Iceberg manifest length");
 			if (batch.size() >= size_t(threads) || bytes + length > 32 * 1024 * 1024)
 				flush();
-			batch.push_back({checked_path(manifest, root), length, {}});
+			require(spec >= 0 && sequence >= 0 && (content == 0 || (version == 2 && content == 1)),
+					"invalid Iceberg manifest attributes");
+			batch.push_back({checked_path(manifest, root), length, {}, sequence, spec, content == 1});
 			bytes += length;
 		});
 		flush();
@@ -700,9 +737,28 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 	{
 		require(version == 1 && snapshot->at("manifests").is_array(), "missing Iceberg manifest list");
 		for (auto &manifest : snapshot->at("manifests"))
-			read_manifest(read(checked_path(manifest.get<std::string>(), root)), root, widths, seen, *out);
+			read_manifest({"", -1, read(checked_path(manifest.get<std::string>(), root))}, root, widths, seen, *out);
+	}
+	if (!out->deletes.empty())
+	{
+		auto check_partition = [&](const IcebergFile &file) {
+			auto &fields = by_id(table.at("partition-specs"), "spec-id", file.spec).at("fields");
+			require(fields.size() == file.partition.size(), "invalid Iceberg delete partition");
+			for (auto &field : fields)
+				require(file.partition.contains(number(field.at("field-id"))), "unknown partition field");
+		};
+		for (auto &file : out->files)
+			check_partition(file);
+		for (auto &file : out->deletes)
+			check_partition(file);
 	}
 	return out.release();
+}
+
+extern "C" bool
+vpq_iceberg_has_deletes(const vpq_iceberg *snapshot)
+{
+	return !snapshot->deletes.empty();
 }
 
 extern "C" void

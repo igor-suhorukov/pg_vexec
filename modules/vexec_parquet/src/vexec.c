@@ -781,7 +781,7 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi, bool indexed)
 	st->first_rowid = f->first_rowid + (uint64) f->unit_first[ref->rg] + (uint64) lo;
 	st->pos = 0;
 	if (st->manifest_counts)
-		return;
+		goto visibility;
 	/* PQ14: each column's text, whether a reader found its chunk UTF-8 whole before */
 	for (int i = 0; i < st->ncols; i++)
 	{
@@ -814,6 +814,7 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi, bool indexed)
 	}
 	else if (st->chunks[0] == NULL)
 		read_step(st, 0);
+visibility:
 	old = MemoryContextSwitchTo(st->unit_cxt);
 	st->dead = vpq_scan_dead_rows(st->scan, f, st->first_rowid, st->first_rowid + (uint64) st->rows - 1,
 								  &st->ndead);

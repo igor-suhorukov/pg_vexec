@@ -359,6 +359,20 @@ vpq_scan_dead_rows(TableScanDesc scan, VpqFileEntry *f, uint64 lo, uint64 hi, in
 	Snapshot	snapshot = scan->rs_snapshot;
 
 	*n = 0;
+	if (s->t->opts.iceberg && s->listing->any_dead)
+	{
+		const int64_t *positions;
+		uint64	   *dead;
+
+		VPQ_CHECK(vpq_iceberg_dead(s->t->iceberg, f->file_id, lo - f->first_rowid,
+								   hi - f->first_rowid, &positions, n), "applying Iceberg deletes");
+		if (*n == 0)
+			return NULL;
+		dead = palloc_array(uint64, *n);
+		for (int i = 0; i < *n; i++)
+			dead[i] = f->first_rowid + positions[i];
+		return dead;
+	}
 	if (s->t->external || !s->listing->any_dead)
 		return NULL;
 	if (snapshot == NULL || snapshot->snapshot_type == SNAPSHOT_ANY)
@@ -1271,6 +1285,19 @@ vpq_fetch_row(Relation rel, ItemPointer tid, Snapshot snapshot, TupleTableSlot *
 			return false;
 		}
 		f = &l->files[fi];
+		if (t->opts.iceberg && l->any_dead)
+		{
+			int64		pos = rowid - f->first_rowid;
+			const int64_t *positions;
+			int			n;
+
+			VPQ_CHECK(vpq_iceberg_dead(t->iceberg, fi, pos, pos, &positions, &n), "checking Iceberg TID");
+			if (n)
+			{
+				vpq_listing_release(l);
+				return false;
+			}
+		}
 		if (t->opts.iceberg && !f->unit_rows)
 			vpq_iceberg_fetch_groups(l, f);
 	}
