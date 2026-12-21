@@ -86,3 +86,24 @@ sum
 CREATE TABLE grav_policy (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.restricted');
 ERROR:  vexec_parquet: resolving Iceberg snapshot: unsupported Iceberg read restrictions
 DROP TABLE grav, grav_other;
+-- Iceberg refs share a catalog pin but resolve their own snapshot and schema.
+CREATE TABLE release (k bigint) USING vexec_parquet
+  WITH (iceberg_table='org.sales.versions', iceberg_ref='release');
+CREATE TABLE review (new_key bigint) USING vexec_parquet
+  WITH (iceberg_table='org.sales.versions', iceberg_ref='review');
+SELECT (SELECT sum(k) FROM release), (SELECT sum(new_key) FROM review);
+sum|sum
+-8390656|-8390656
+(1 row)
+ALTER TABLE review SET (iceberg_ref='missing');
+ERROR:  vexec_parquet: reading Iceberg snapshot: Iceberg reference not found
+ALTER TABLE review SET (iceberg_snapshot_id=100);
+ERROR:  iceberg_ref requires a read-only Iceberg table without iceberg_snapshot_id
+ALTER TABLE review SET (iceberg_writable=true);
+ERROR:  iceberg_ref requires a read-only Iceberg table without iceberg_snapshot_id
+ALTER TABLE review RESET (iceberg_ref);
+SELECT count(*) FROM review;
+count
+32768
+(1 row)
+DROP TABLE release, review;

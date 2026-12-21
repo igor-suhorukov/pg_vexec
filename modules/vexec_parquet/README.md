@@ -156,10 +156,19 @@ WHERE event_day >= DATE '2026-12-01';
 ALTER TABLE lake_events SET (iceberg_snapshot_id = '1852021276567276625');
 ALTER TABLE lake_events RESET (iceberg_snapshot_id);
 
+-- Select a named Iceberg branch or tag recorded in this metadata.
+ALTER TABLE lake_events SET (iceberg_ref = 'release');
+ALTER TABLE lake_events RESET (iceberg_ref);
+
 -- Advance to a newly committed metadata file.
 ALTER TABLE lake_events SET
   (iceberg_metadata = 's3://warehouse/events/metadata/v43.metadata.json');
 ```
+
+Named refs are read-only and mutually exclusive with `iceberg_snapshot_id`.
+A branch uses the current schema. A tag uses the snapshot schema when
+available. A missing ref raises an error. REST and Hadoop tables resolve
+the ref against the metadata pinned for each transaction.
 
 Use the snapshot ID from your own metadata. Setting either option requires
 `pg_read_server_files` privileges. Changing table options requires
@@ -533,6 +542,7 @@ pg_vector_executor.md §3.37 (PQ8, PQ9, PQ12 to PQ14):
 | `iceberg_location` | a Hadoop Iceberg table | root with numbered metadata files |
 | `iceberg_table` | a REST Iceberg table | namespace and table name |
 | `iceberg_writable` | a current unpartitioned v2 table | enable writes, default off |
+| `iceberg_ref` | an external Iceberg table | read a branch or tag from the pinned metadata |
 | `iceberg_snapshot_id` | an external Iceberg table | optional snapshot ID from the metadata, reset for the current snapshot |
 | `storage` | a table of its own files | the root of its files: a directory or an `s3://` URI; changed only while the table has no file |
 | `codec` | " | `lz4` (default), `zstd`, `snappy`, `gzip`, `brotli`, `none` |

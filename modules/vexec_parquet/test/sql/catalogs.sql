@@ -62,3 +62,16 @@ INSERT INTO grav (k) VALUES (13);
 SELECT sum(k) FROM grav;
 CREATE TABLE grav_policy (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.restricted');
 DROP TABLE grav, grav_other;
+
+-- Iceberg refs share a catalog pin but resolve their own snapshot and schema.
+CREATE TABLE release (k bigint) USING vexec_parquet
+  WITH (iceberg_table='org.sales.versions', iceberg_ref='release');
+CREATE TABLE review (new_key bigint) USING vexec_parquet
+  WITH (iceberg_table='org.sales.versions', iceberg_ref='review');
+SELECT (SELECT sum(k) FROM release), (SELECT sum(new_key) FROM review);
+ALTER TABLE review SET (iceberg_ref='missing');
+ALTER TABLE review SET (iceberg_snapshot_id=100);
+ALTER TABLE review SET (iceberg_writable=true);
+ALTER TABLE review RESET (iceberg_ref);
+SELECT count(*) FROM review;
+DROP TABLE release, review;

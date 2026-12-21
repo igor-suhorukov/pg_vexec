@@ -98,6 +98,7 @@ static const OptionName option_names[] = {
 	{"iceberg_location", true},
 	{"iceberg_table", true},
 	{"iceberg_snapshot_id", true},
+	{"iceberg_ref", true},
 	{"iceberg_writable", true},
 	{"hive_partitioning", true},
 	{"storage", false},
@@ -267,7 +268,7 @@ validate_options(List *defs, bool creating, bool *external)
 					has_own = true;
 			}
 		/* the server's files and its S3 credentials, as file_fdw guards its filename */
-		if (location_option(def->defname) ||
+		if (location_option(def->defname) || strcmp(def->defname, "iceberg_ref") == 0 ||
 			strcmp(def->defname, "iceberg_snapshot_id") == 0)
 		{
 			if (strcmp(def->defname, "iceberg_snapshot_id") == 0)
@@ -275,6 +276,12 @@ validate_options(List *defs, bool creating, bool *external)
 				if (pg_strtoint64(def_string(def)) < 0)
 					ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 									errmsg("iceberg_snapshot_id must be nonnegative")));
+			}
+			else if (strcmp(def->defname, "iceberg_ref") == 0)
+			{
+				if (!*def_string(def))
+					ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+									errmsg("iceberg_ref cannot be empty")));
 			}
 			else if (strcmp(def->defname, "iceberg_table") != 0)
 				check_location(def_string(def), def->defname);
@@ -354,6 +361,8 @@ apply_option(VpqOptions *opts, const char *name, const char *value)
 		opts->iceberg_location = strcmp(name, "iceberg_location") == 0;
 		opts->iceberg_table = strcmp(name, "iceberg_table") == 0;
 	}
+	else if (strcmp(name, "iceberg_ref") == 0)
+		opts->iceberg_ref = pstrdup(value);
 	else if (strcmp(name, "iceberg_snapshot_id") == 0)
 		opts->iceberg_snapshot_id = pg_strtoint64(value);
 	else if (strcmp(name, "iceberg_writable") == 0)
@@ -430,6 +439,9 @@ vpq_relation_options(Relation rel, VpqOptions *opts)
 	if (opts->iceberg_snapshot_id >= 0 && !opts->iceberg)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("iceberg_snapshot_id requires an Iceberg table")));
+	if (opts->iceberg_ref && (!opts->iceberg || opts->iceberg_snapshot_id >= 0 || opts->iceberg_writable))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("iceberg_ref requires a read-only Iceberg table without iceberg_snapshot_id")));
 	if (opts->iceberg && opts->hive_partitioning)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("Iceberg cannot be combined with hive_partitioning")));
@@ -672,7 +684,7 @@ alter_table_options(Oid relid, AlterTableCmd *cmd)
 		{
 			DefElem    *def = lfirst_node(DefElem, lc);
 
-			if (strcmp(def->defname, "iceberg_snapshot_id") == 0)
+			if (strcmp(def->defname, "iceberg_snapshot_id") == 0 || strcmp(def->defname, "iceberg_ref") == 0)
 			{
 				if (!has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES))
 					ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
@@ -697,7 +709,7 @@ alter_table_options(Oid relid, AlterTableCmd *cmd)
 
 			if (strcmp(name, "storage") == 0)
 				storage_changes = true;
-			if (location_option(name) ||
+			if (location_option(name) || strcmp(name, "iceberg_ref") == 0 ||
 				strcmp(name, "iceberg_writable") == 0 ||
 				strcmp(name, "iceberg_snapshot_id") == 0 || strcmp(name, "hive_partitioning") == 0)
 				location_set = true;

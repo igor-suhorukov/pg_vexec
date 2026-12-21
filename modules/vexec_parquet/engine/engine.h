@@ -156,7 +156,7 @@ extern int	vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, ch
 extern int	vpq_iceberg_publish(const vpq_catalog *catalog, const vpq_rest_change *changes, int count,
 								 bool *preserve, bool *conflict);
 extern int	vpq_iceberg_open(const char *metadata,
-							 int64_t snapshot_id, int ncols,
+							 int64_t snapshot_id, const char *ref, int ncols,
 							 const char *const *names, int *ids, int threads, vpq_iceberg **out);
 extern void vpq_iceberg_close(vpq_iceberg *snapshot);
 extern int	vpq_iceberg_count(const vpq_iceberg *snapshot);

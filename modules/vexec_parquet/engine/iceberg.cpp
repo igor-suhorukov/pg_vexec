@@ -948,7 +948,7 @@ vpq::create_iceberg(const std::string &root, const char *path, const char *uuid,
 }
 
 vpq_iceberg *
-vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
+vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, const char *ref, int ncols,
 				  const char *const *names, int *ids, int threads)
 {
 	auto read = [](const std::string &location) {
@@ -982,7 +982,18 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 	require(declared == root, "Iceberg location does not match metadata directory");
 
 	bool historical = snapshot_id >= 0;
-	if (!historical && table.contains("current-snapshot-id") && !table.at("current-snapshot-id").is_null())
+	if (ref)
+	{
+		// A branch follows the current schema. A tag, like an explicit
+		// snapshot ID, uses the schema at the referenced snapshot.
+		require(table.contains("refs") && table.at("refs").contains(ref), "Iceberg reference not found");
+		const auto &entry = table.at("refs").at(ref);
+		require(entry.at("type") == "tag" || entry.at("type") == "branch", "invalid Iceberg reference type");
+		historical = entry.at("type") == "tag";
+		snapshot_id = number(entry.at("snapshot-id"));
+		require(snapshot_id >= 0, "invalid Iceberg reference snapshot");
+	}
+	else if (!historical && table.contains("current-snapshot-id") && !table.at("current-snapshot-id").is_null())
 		snapshot_id = number(table.at("current-snapshot-id"));
 	require(snapshot_id >= -1, "invalid Iceberg snapshot ID");
 	const Json *snapshot = snapshot_id < 0 ? nullptr :
@@ -992,7 +1003,7 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 													  snapshot->at("schema-id") : table.at("current-schema-id")));
 	auto widths = bind_schema(schema, ncols, names, ids);
 	// Unbound optional fields are null on append. A replacement must preserve them.
-	if (!historical && (table.contains("partition-specs") || version == 1))
+	if (!ref && !historical && (table.contains("partition-specs") || version == 1))
 	{
 		out->spec = version == 1 ? table.value("default-spec-id", 0) : table.at("default-spec-id").get<int>();
 		auto &spec = table.contains("partition-specs") ?

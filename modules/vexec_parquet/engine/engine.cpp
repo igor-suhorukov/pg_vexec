@@ -2516,7 +2516,7 @@ vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, char *out, si
 }
 
 extern "C" int
-vpq_iceberg_open(const char *metadata, int64_t snapshot_id, int ncols,
+vpq_iceberg_open(const char *metadata, int64_t snapshot_id, const char *ref, int ncols,
 				 const char *const *names, int *ids, int threads, vpq_iceberg **out)
 {
 	ENGINE_TRY
@@ -2524,7 +2524,7 @@ vpq_iceberg_open(const char *metadata, int64_t snapshot_id, int ncols,
 		std::string path(metadata);
 		if (!vpq::same_metadata(*out, path))
 		{
-			auto next = vpq::load_iceberg(path, snapshot_id, ncols, names, ids, threads);
+			auto next = vpq::load_iceberg(path, snapshot_id, ref, ncols, names, ids, threads);
 			vpq_iceberg_close(*out);
 			*out = next;
 		}

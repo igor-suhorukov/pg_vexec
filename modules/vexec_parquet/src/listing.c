@@ -333,7 +333,7 @@ vpq_iceberg_listing(VpqTable *t)
 				l->ids[i] = t->cols[i].iceberg_id;
 			}
 		vpq_engine_ready();
-		VPQ_CHECK(vpq_iceberg_open(l->metadata, t->opts.iceberg_snapshot_id,
+		VPQ_CHECK(vpq_iceberg_open(l->metadata, t->opts.iceberg_snapshot_id, t->opts.iceberg_ref,
 								   t->natts, names, l->ids, vpq_footer_threads, &t->iceberg), "reading Iceberg snapshot");
 		t->iceberg_cleanup.func = close_iceberg;
 		t->iceberg_cleanup.arg = t->iceberg;

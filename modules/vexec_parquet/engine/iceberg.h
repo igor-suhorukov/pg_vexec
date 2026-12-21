@@ -106,6 +106,6 @@ void publish(const vpq_catalog &catalog, const vpq_rest_change *changes, int cou
 			  bool *preserve, bool *conflict);
 bool same_metadata(const vpq_iceberg *snapshot, const std::string &metadata);
 
-vpq_iceberg *load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
+vpq_iceberg *load_iceberg(const std::string &metadata, int64_t snapshot_id, const char *ref, int ncols,
 						  const char *const *names, int *ids, int threads);
 }

@@ -152,6 +152,7 @@ typedef struct VpqOptions
 	bool		iceberg_location;
 	bool		iceberg_table;
 	bool		iceberg_writable;
+	char	   *iceberg_ref;		/* named branch or tag, read-only */
 	int64		iceberg_snapshot_id; /* -1 for current */
 	char	   *location;		/* external: where it reads */
 	char	   *storage;		/* own: the files' root, NULL for the default */

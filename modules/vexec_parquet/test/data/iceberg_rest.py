@@ -69,6 +69,8 @@ class Catalog(BaseHTTPRequestHandler):
                                     "endpoints": endpoints})
         if self.path == "/api/catalog/v1/config?warehouse=invalid":
             return self.json_reply({"overrides": {"prefix": "%2E%2e"}})
+        if self.path == prefix + "versions":
+            return self.respond(meta / "refs.metadata.json")
         if self.path == prefix + "restricted":
             return self.respond(self.server.other, **{"read-restrictions": {"required-row-filter": False}})
         if self.path == prefix + "discovered":

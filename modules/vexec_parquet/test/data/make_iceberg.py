@@ -131,6 +131,15 @@ old = snapshot("old", [entry(0)], 100, "snappy")
 current = snapshot("current", [entry(0, 0)] + [entry(i) for i in range(1, count)]
                    + [entry(count, 2)], codec="zstandard")
 write("table", [old, current])
+refs = json.loads((meta / "table.metadata.json").read_text())
+refs["refs"] = {"release": {"type": "tag", "snapshot-id": 100},
+                "review": {"type": "branch", "snapshot-id": 100}}
+refs["current-schema-id"] = 1
+schema = json.loads(json.dumps(refs["schemas"][0]))
+schema["schema-id"] = 1
+schema["fields"][0]["name"] = "new_key"
+refs["schemas"].append(schema)
+(meta / "refs.metadata.json").write_text(json.dumps(refs))
 write("empty", [])
 write("legacy", [{"snapshot-id": 100, "manifests": [(meta / "old.avro").as_uri()]}], 1)
 write("unknown", [snapshot("unknown", [entry(0, metrics=False)])])
