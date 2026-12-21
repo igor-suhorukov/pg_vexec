@@ -63,6 +63,7 @@ import json
 empty = json.loads((pathlib.Path(sys.argv[1]) / 'iceberg/metadata/empty.metadata.json').read_text())
 empty['location'] = 's3://vpq-test/warehouse/example'
 s3.put_object(Bucket='vpq-test', Key='warehouse/example/metadata/empty.metadata.json', Body=json.dumps(empty))
+s3.upload_file(sys.argv[1] + '/iceberg/data/part-1.parquet', 'vpq-test', 'warehouse/export/part.parquet')
 s3.create_bucket(Bucket='vpq-repo')
 for version, part in [('a', 1), ('b', 2)]:
     source = pathlib.Path(sys.argv[1]) / 'iceberg' / 'data' / f'part-{part}.parquet'

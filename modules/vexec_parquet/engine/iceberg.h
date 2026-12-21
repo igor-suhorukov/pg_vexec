@@ -111,6 +111,7 @@ void write_metadata(const std::string &path, const std::string &data, bool sync)
 void read_metadata(MetadataFile *files, int count, const vpq_grant *grant = nullptr);
 std::string hadoop_metadata(const std::string &location);
 void discover(vpq_catalog &catalog);
+void load_generic(const vpq_catalog &catalog, const char *table, vpq_grant &grant);
 std::string rest_metadata(const vpq_catalog &catalog, const std::string &table, vpq_grant *grant, char *policy);
 void publish(const vpq_catalog &catalog, vpq_rest_change *changes, int count,
 			  bool *preserve, bool *conflict);

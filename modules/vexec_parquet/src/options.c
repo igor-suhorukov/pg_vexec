@@ -100,6 +100,7 @@ static const OptionName option_names[] = {
 	{"iceberg_partition_by", true},
 	{"iceberg_location", true},
 	{"iceberg_table", true},
+	{"lakekeeper_table", true},
 	{"iceberg_snapshot_id", true},
 	{"iceberg_ref", true},
 	{"iceberg_writable", true},
@@ -234,7 +235,7 @@ static bool
 location_option(const char *name)
 {
 	return strcmp(name, "location") == 0 || strcmp(name, "iceberg_metadata") == 0 ||
-		strcmp(name, "iceberg_create") == 0 ||
+		strcmp(name, "iceberg_create") == 0 || strcmp(name, "lakekeeper_table") == 0 ||
 		strcmp(name, "iceberg_location") == 0 || strcmp(name, "iceberg_table") == 0;
 }
 
@@ -293,7 +294,8 @@ validate_options(List *defs, bool creating, bool *external)
 					ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 									errmsg("iceberg_ref cannot be empty")));
 			}
-			else if (strcmp(def->defname, "iceberg_table") != 0)
+			else if (strcmp(def->defname, "iceberg_table") != 0 &&
+					 strcmp(def->defname, "lakekeeper_table") != 0)
 				check_location(def_string(def), def->defname);
 			if (!has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES))
 				ereport(ERROR,
@@ -373,7 +375,8 @@ apply_option(VpqOptions *opts, const char *name, const char *value)
 			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 							errmsg("specify only one vexec_parquet location option")));
 		opts->location = pstrdup(value);
-		opts->iceberg = strcmp(name, "location") != 0;
+		opts->lakekeeper_table = strcmp(name, "lakekeeper_table") == 0;
+		opts->iceberg = !opts->lakekeeper_table && strcmp(name, "location") != 0;
 		opts->iceberg_location = strcmp(name, "iceberg_location") == 0;
 		opts->iceberg_table = strcmp(name, "iceberg_table") == 0;
 	}
@@ -470,6 +473,9 @@ vpq_relation_options(Relation rel, VpqOptions *opts)
 	if (opts->iceberg_ref && (!opts->iceberg || opts->iceberg_snapshot_id >= 0 || opts->iceberg_writable))
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("iceberg_ref requires a read-only Iceberg table without iceberg_snapshot_id")));
+	if (opts->lakekeeper_table && opts->hive_partitioning)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("generic tables cannot use hive_partitioning")));
 	if (opts->iceberg && opts->hive_partitioning)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("Iceberg cannot be combined with hive_partitioning")));

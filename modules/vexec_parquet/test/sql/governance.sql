@@ -58,3 +58,17 @@ DROP TABLE "Imported Events";
 SET ROLE regress_vpq_user;
 SELECT vexec_parquet.iceberg_column_list('org.sales.versions');
 RESET ROLE;
+SELECT replace(:'catalog', '/v1/warehouse', '/catalog/v1') AS root \gset
+SET vexec_parquet.iceberg_catalog_url = :'root';
+SET vexec_parquet.iceberg_catalog_name = 'project/my warehouse';
+SET vexec_parquet.iceberg_warehouse = 's3://vpq-test/warehouse';
+SET vexec_parquet.s3_endpoint = 'http://127.0.0.1:9000';
+SET vexec_parquet.s3_region = 'us-east-1';
+SET vexec_parquet.s3_anonymous = on;
+CREATE TABLE generic (old_key bigint) USING vexec_parquet WITH (lakekeeper_table='org.sales.parquet');
+SET vexec_parquet.iceberg_vending = on;
+CREATE TABLE generic (old_key bigint) USING vexec_parquet WITH (lakekeeper_table='org.sales.parquet');
+ALTER TABLE generic SET (parallel_workers=2);
+SELECT count(*), sum(old_key) FROM generic;
+CREATE TABLE wrong_format (old_key bigint) USING vexec_parquet WITH (lakekeeper_table='org.sales.lance');
+DROP TABLE generic;

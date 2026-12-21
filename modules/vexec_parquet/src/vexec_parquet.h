@@ -161,6 +161,7 @@ typedef struct VpqOptions
 	bool		iceberg;
 	bool		iceberg_location;
 	bool		iceberg_table;
+	bool		lakekeeper_table;
 	bool		iceberg_writable;
 	bool		lakefs_writable;
 	char	   *lakefs_ref;			/* branch:, tag: or commit: for an S3 export */
@@ -357,6 +358,7 @@ typedef struct VpqListing
 	int			refs;
 	int			nfiles;
 	int			nids;			/* Iceberg field IDs for parallel workers */
+	const vpq_catalog *generic_catalog;
 	const char *policy;
 	char	   *metadata;		/* resolved Iceberg metadata of the leader */
 	int		   *ids;

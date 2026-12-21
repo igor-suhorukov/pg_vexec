@@ -83,6 +83,17 @@ class Catalog(BaseHTTPRequestHandler):
             return self.respond(meta / "refs.metadata.json")
         if self.headers.get("Authorization") != "Bearer test-token":
             return self.send_error(401)
+        if self.path.startswith(lakekeeper.replace("/catalog/", "/lakekeeper/") +
+                                "/namespaces/org%1Fsales/generic-tables/"):
+            if self.headers.get("X-Iceberg-Access-Delegation") != "vended-credentials":
+                return self.send_error(403)
+            name = self.path.rsplit("/", 1)[1]
+            path = "s3://vpq-test/warehouse/export"
+            config = {"s3.access-key-id": "delegated", "s3.secret-access-key": "secret",
+                      "s3.session-token": "temporary"}
+            return self.json_reply({
+                "table": {"name": name, "format": name, "base-location": path},
+                "storage-credentials": [{"prefix": path, "config": config}]})
         if self.path == "/catalog/v1/config?warehouse=project%2Fmy%20warehouse":
             return self.json_reply({"defaults": {"prefix": lakekeeper.split("/")[-1]},
                                     "overrides": {"uri": "https://ignored.invalid/catalog"},

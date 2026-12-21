@@ -811,3 +811,27 @@ With `pyarrow` installed it also checks independent Parquet fixtures,
 typed and empty exports, multiple batches, stdout, and atomic publication
 on query failure. These export tests require the output module built with
 `WITH_PARQUET=1`. No network is needed.
+
+## Lakekeeper Lance tables
+
+`pgvexec-lance` needs Python 3, `pgvexec` on PATH and the Lance extension
+from the ML image. Supply one bearer token on stdin from a secret provider
+or set `LAKEKEEPER_TOKEN` in a private environment. Use a warehouse UUID
+and a trusted S3 root. For S3-compatible storage pass `--endpoint` as
+an HTTPS origin. Loopback HTTP is available for local tests.
+
+```sh
+pgvexec-lance --catalog https://catalog.example.org \
+  --warehouse 3bb017d9-103f-4147-9e11-b08b403817d0 \
+  --root s3://analytics/warehouse --region us-east-1 \
+  support.embeddings -c 'SELECT count(*) FROM dataset'
+```
+
+Each invocation loads the registered table through the Generic Table API,
+requires a single matching S3 session and launches an ephemeral PostgreSQL
+cluster. The Lance table `dataset` is read-only. The child receives temporary
+AWS credentials in its environment, never the catalog bearer or credentials
+in SQL. Run trusted SQL only as a dedicated OS user. This local CLI provides
+no SQL sandbox and the session is not refreshed. To run the isolated live
+test, set `VPQ_OPENFGA=1` and `VPQ_LANCE_IMAGE` to a local ML image when
+running `test/vexec/catalogs-live.sh`.

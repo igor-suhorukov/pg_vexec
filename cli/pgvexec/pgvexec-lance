@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Query one Lakekeeper Lance generic table in a private pgvexec process."""
+import argparse
+import http.client
+import json
+import os
+import re
+import sys
+import time
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def origin(value):
+    url = urlsplit(value)
+    require(url.hostname and not url.username and not url.password and
+            url.path in ("", "/") and not url.query and not url.fragment and
+            (url.scheme == "https" or (url.scheme == "http" and url.hostname == "127.0.0.1")),
+            "expected an HTTPS origin or loopback HTTP")
+    return url
+
+
+def session(args):
+    url = origin(args.catalog)
+    require(re.fullmatch(r"[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+", args.table),
+            "expected namespace.table")
+    *namespace, name = args.table.split(".")
+    path = (f"/lakekeeper/v1/{args.warehouse}/namespaces/"
+            + "%1F".join(namespace) + "/generic-tables/" + name)
+    token = os.environ.pop("LAKEKEEPER_TOKEN", None) or sys.stdin.readline().strip()
+    require(token and re.fullmatch(r"[!-~]+", token), "missing or invalid bearer token")
+    client = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    conn = client(url.hostname, url.port, timeout=30)
+    try:
+        conn.request("GET", path, headers={"Authorization": "Bearer " + token,
+                                         "X-Iceberg-Access-Delegation": "vended-credentials",
+                                         "X-Request-ID": str(uuid4())})
+        response = conn.getresponse()
+        require(response.status == 200, f"catalog returned HTTP {response.status}")
+        raw = response.read(4 * 1024 * 1024)
+        require(len(raw) < 4 * 1024 * 1024, "catalog response too large")
+        data = json.loads(raw)
+    finally:
+        conn.close()
+    table = data["table"]
+    require(table["name"] == name and table["format"] == "lance" and
+            "read-restrictions" not in data, "expected an unrestricted Lance generic table")
+    uri = table["base-location"].rstrip("/")
+    require(re.fullmatch(r"s3://[a-z0-9.-]+/[A-Za-z0-9._/-]+", uri) and
+            not set(uri[5:].split("/")).intersection(("", ".", "..")) and
+            uri.startswith(args.root.rstrip("/") + "/"), "invalid or out-of-scope Lance location")
+    grants = [g["config"] for g in data["storage-credentials"] if g["prefix"].rstrip("/") == uri]
+    require(len(grants) == 1, "expected one table-scoped storage grant")
+    grant = grants[0]
+    expiry = grant.get("s3.session-token-expires-at-ms")
+    require(expiry is None or int(expiry) > time.time() * 1000, "expired storage grant")
+    credentials = {key: grant[field] for key, field in (
+        ("AWS_ACCESS_KEY_ID", "s3.access-key-id"),
+        ("AWS_SECRET_ACCESS_KEY", "s3.secret-access-key"),
+        ("AWS_SESSION_TOKEN", "s3.session-token"))}
+    require(all(re.fullmatch(r"[!-~]+", value) for value in credentials.values()),
+            "invalid storage grant")
+    return uri, credentials
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--catalog", required=True)
+    parser.add_argument("--warehouse", type=UUID, required=True)
+    parser.add_argument("--root", required=True, help="trusted S3 warehouse root")
+    parser.add_argument("--region", required=True)
+    parser.add_argument("--endpoint", help="trusted S3 endpoint")
+    parser.add_argument("table")
+    parser.add_argument("-c", required=True, help="SQL over the relation dataset")
+    args = parser.parse_args()
+    uri, credentials = session(args)
+    require(re.fullmatch(r"[a-z0-9-]+", args.region), "invalid S3 region")
+    options = [f"aws_region '{args.region}'"]
+    if args.endpoint:
+        endpoint = origin(args.endpoint)
+        require(re.fullmatch(r"[a-zA-Z0-9.:/-]+", args.endpoint), "invalid S3 endpoint")
+        options.append(f"aws_endpoint '{args.endpoint}'")
+        if endpoint.scheme == "http":
+            options.append("allow_http 'true'")
+    setup = ("CREATE SERVER storage FOREIGN DATA WRAPPER lance_storage OPTIONS ("
+             + ", ".join(options) + "); CREATE TABLE dataset () USING lance WITH "
+             + f"(uri='{uri}', server='storage', read_only=true);")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}
+    env.update(credentials, AWS_REGION=args.region, AWS_EC2_METADATA_DISABLED="true")
+    os.execvpe("pgvexec", ["pgvexec", "--no-init", "--no-stdin", "--bail", "--preload", "lance_tam",
+                          "--extension", "lance_tam", "-c", setup, "-c", args.c], env)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, ValueError, TypeError, AttributeError, OSError, http.client.HTTPException):
+        sys.exit("could not load generic table or start pgvexec")

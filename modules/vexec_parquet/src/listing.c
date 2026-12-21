@@ -716,7 +716,17 @@ list_external(Relation rel, VpqTable *t)
 	vpq_engine_ready();
 	if (t->opts.lakefs_ref)
 		staged = vpq_lakefs_files(&t->opts);
-	rc = vpq_list(t->opts.lakefs_ref ? vpq_lakefs_location(&t->opts) : t->opts.location, &entries, &n);
+	l = new_listing();
+	if (t->opts.lakekeeper_table)
+	{
+		l->generic_catalog = pin_catalog(false);
+		l->grant = MemoryContextAllocZero(TopTransactionContext, sizeof(vpq_grant));
+		vpq_begin_request(l->generic_catalog);
+		rc = vpq_generic_list(l->generic_catalog, t->opts.location, l->grant, &entries, &n);
+		vpq_log_request("generic", t->opts.location, l->generic_catalog->trace, -1, rc == VPQ_OK);
+	}
+	else
+		rc = vpq_list(t->opts.lakefs_ref ? vpq_lakefs_location(&t->opts) : t->opts.location, &entries, &n);
 	if (rc == VPQ_NOT_FOUND)
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_FILE),
@@ -725,7 +735,6 @@ list_external(Relation rel, VpqTable *t)
 	if (rc != VPQ_OK)
 		vpq_engine_error(rc, psprintf("listing \"%s\"", t->opts.location));
 
-	l = new_listing();
 	old = MemoryContextSwitchTo(l->cxt);
 	PG_TRY();
 	{
@@ -738,6 +747,7 @@ list_external(Relation rel, VpqTable *t)
 		{
 			VpqFileEntry *f = &l->files[i];
 
+			f->grant = l->grant;
 			f->path = pstrdup(entries[i].path);
 			f->size = entries[i].size;
 			f->mtime = entries[i].mtime_ns;
@@ -901,6 +911,8 @@ vpq_listing(Relation rel, VpqTable *t, Snapshot snapshot)
 	{
 		if (t->opts.iceberg_table)
 			(void) vpq_check_rest_pin(t->opts.location);
+		if (cache.listing->generic_catalog && !same_catalog(cache.listing->generic_catalog))
+			elog(ERROR, "cannot change catalog identity within a generic table scan");
 		cache.listing->refs++;
 		return cache.listing;
 	}
@@ -949,6 +961,8 @@ vpq_listing_serialized_size(VpqListing *l)
 {
 	Size		size = sizeof(int32) + sizeof(int) * l->nids;
 
+	if (!l->ids && l->grant)
+		size += sizeof(vpq_grant);
 	if (l->ids)
 		size += strlen(l->metadata) + strlen(l->policy) + 4 + (l->grant ? sizeof(vpq_grant) : 0);
 	for (int i = 0; i < l->nfiles; i++)
@@ -966,6 +980,11 @@ vpq_listing_serialize(VpqListing *l, char *out)
 
 	memcpy(p, &n, sizeof(n));
 	p += sizeof(n);
+	if (!l->ids && l->grant)
+	{
+		memcpy(p, l->grant, sizeof(vpq_grant));
+		p += sizeof(vpq_grant);
+	}
 	if (l->ids)
 	{
 		size_t		len = strlen(l->metadata) + 1;
@@ -1025,6 +1044,12 @@ vpq_listing_deserialize(Relation rel, VpqTable *t, const char *in, Snapshot snap
 
 	memcpy(&n, p, sizeof(n));
 	p += sizeof(n);
+	if (t->opts.lakekeeper_table)
+	{
+		l->grant = MemoryContextAlloc(TopTransactionContext, sizeof(vpq_grant));
+		memcpy(l->grant, p, sizeof(vpq_grant));
+		p += sizeof(vpq_grant);
+	}
 	if (t->opts.iceberg)
 	{
 		if (*p++)

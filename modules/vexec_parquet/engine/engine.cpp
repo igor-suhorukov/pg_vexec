@@ -2582,18 +2582,39 @@ vpq_catalog_discover(vpq_catalog *catalog)
 	ENGINE_CATCH
 }
 
+static void
+grant_endpoint(vpq_grant *grant)
+{
+	if (config.endpoint.size() >= sizeof(grant->endpoint) || config.scheme.size() >= sizeof(grant->scheme))
+		throw std::runtime_error("invalid Iceberg S3 endpoint");
+	std::copy(config.endpoint.begin(), config.endpoint.end(), grant->endpoint);
+	std::copy(config.scheme.begin(), config.scheme.end(), grant->scheme);
+}
+
+extern "C" int
+vpq_generic_list(const vpq_catalog *catalog, const char *table, vpq_grant *grant,
+				 vpq_entry **entries, int64_t *n)
+{
+	ENGINE_TRY
+	{
+		grant_endpoint(grant);
+		vpq::load_generic(*catalog, table, *grant);
+		GrantScope scope(grant);
+		// A prefix-scoped session may list objects below the directory
+		// without permission to HEAD the directory key itself.
+		auto pattern = std::string(grant->root) + "**/*.parquet";
+		return vpq_list(pattern.c_str(), entries, n);
+	}
+	ENGINE_CATCH
+}
+
 extern "C" int
 vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, vpq_grant *grant, char *policy, char *out, size_t size)
 {
 	ENGINE_TRY
 	{
 		if (grant)
-		{
-			if (config.endpoint.size() >= sizeof(grant->endpoint) || config.scheme.size() >= sizeof(grant->scheme))
-				return fail("invalid Iceberg S3 endpoint");
-			std::copy(config.endpoint.begin(), config.endpoint.end(), grant->endpoint);
-			std::copy(config.scheme.begin(), config.scheme.end(), grant->scheme);
-		}
+			grant_endpoint(grant);
 		std::string path = catalog ? vpq::rest_metadata(*catalog, table, grant, policy) : vpq::hadoop_metadata(table);
 		if (path.size() >= size)
 			return fail("Iceberg metadata path too long");

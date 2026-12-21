@@ -277,6 +277,26 @@ The configured origin and storage root stay fixed. To use a manually
 configured prefix again, reset `iceberg_catalog_name` and include the
 prefix in `iceberg_catalog_url`.
 
+**Read a Lakekeeper generic Parquet table**
+
+Configure warehouse discovery as above, with an S3 root and the trusted
+endpoint and region. A registered directory of Parquet files can be read
+using the same PostgreSQL login credentials as Iceberg.
+
+```sql
+SET vexec_parquet.iceberg_vending = on;
+CREATE TABLE daily_export (k bigint) USING vexec_parquet
+  WITH (lakekeeper_table = 'sales.daily');
+SELECT sum(k) FROM daily_export;
+```
+
+This read-only binding uses the separate `/lakekeeper/v1` Generic Table API
+and requires format `parquet` and a temporary S3 grant. It recursively
+lists Parquet files under the registered directory. It has no snapshot
+or delete-file semantics. Use `iceberg_table` for Iceberg and the
+[private CLI process](../../cli/pgvexec/README.md#lakekeeper-lance-tables)
+for a registered Lance dataset.
+
 **Connect to Apache Polaris**
 
 Use the catalog name as the logical warehouse. If the server requires a

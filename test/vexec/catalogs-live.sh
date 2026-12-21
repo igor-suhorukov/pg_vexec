@@ -81,6 +81,24 @@ server_start /tmp/fga || { cat /tmp/fga/log; exit 1; }
 /opt/arrow/bin/python -I /src/test/vexec/catalogs-live.py fga
 server_stop /tmp/fga
 CHECK
+	if [[ -n ${VPQ_LANCE_IMAGE:-} ]]; then
+		ml=(docker run --rm -i --network "container:$pg" --user postgres)
+		"${ml[@]}" -e AWS_ACCESS_KEY_ID=localtest -e AWS_SECRET_ACCESS_KEY=localpassword \
+			--entrypoint pgvexec "$VPQ_LANCE_IMAGE" --no-init --bail --preload lance_tam --extension lance_tam <<'SQL'
+CREATE SERVER storage FOREIGN DATA WRAPPER lance_storage OPTIONS
+  (aws_endpoint 'http://127.0.0.1:9300', aws_region 'us-east-1', allow_http 'true');
+CREATE TABLE seed(k bigint) USING lance WITH (uri='s3://vpq-fga/data/vectors.lance', server='storage');
+INSERT INTO seed VALUES (41), (42);
+SQL
+		warehouse="$(docker exec "$pg" cat /tmp/fga/warehouse)"
+		result="$(docker exec "$pg" cat /tmp/fga/10 | "${ml[@]}" \
+			-v "$src/cli/pgvexec/pgvexec-lance:/tmp/pgvexec-lance:ro" \
+			--entrypoint python3 "$VPQ_LANCE_IMAGE" /tmp/pgvexec-lance \
+			--catalog http://127.0.0.1:8181 --warehouse "$warehouse" --root s3://vpq-fga/data \
+			--endpoint http://127.0.0.1:9300 --region us-east-1 sales.vectors -c 'SELECT sum(k) FROM dataset')"
+		grep -qw 83 <<< "$result"
+		echo "Generic Lance read with a vended S3 session passed."
+	fi
 	exit 0
 fi
 check_iceberg keeper -e VPQ_ICEBERG_TEST_REST_URL=http://127.0.0.1:8181/catalog/v1 \

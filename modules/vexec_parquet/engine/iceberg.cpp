@@ -830,12 +830,8 @@ vpq::discover(vpq_catalog &catalog)
 }
 
 static void
-storage_grant(const Json &response, const std::string &path, vpq_grant &grant)
+storage_grant(const Json &response, const std::string &root, vpq_grant &grant)
 {
-	auto dir = path.substr(0, path.rfind('/') + 1);
-	require(path.starts_with("s3://") && dir.ends_with("/metadata/"),
-			"Iceberg vending requires an S3 metadata location");
-	auto root = dir.substr(0, dir.size() - Bytes("metadata/").size());
 	require(root.size() < sizeof(grant.root), "Iceberg table root too long");
 	std::copy(root.begin(), root.end(), grant.root);
 	const Json *props = nullptr;
@@ -919,8 +915,45 @@ vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table, vpq_gra
 			"missing Iceberg metadata-location");
 	auto path = checked_path(response["metadata-location"].get<std::string>(), root);
 	if (grant)
-		storage_grant(response, path, *grant);
+	{
+		auto dir = path.substr(0, path.rfind('/') + 1);
+		require(path.starts_with("s3://") && dir.ends_with("/metadata/"),
+				"Iceberg vending requires an S3 metadata location");
+		storage_grant(response, dir.substr(0, dir.size() - Bytes("metadata/").size()), *grant);
+	}
 	return path;
+}
+
+// The generic API shares the discovered warehouse and authentication,
+// but has its own endpoint and no Iceberg snapshot or commit protocol.
+void
+vpq::load_generic(const vpq_catalog &catalog, const char *table, vpq_grant &grant)
+{
+	constexpr Bytes api = "/catalog/v1/";
+	constexpr Bytes route = "/tables/";
+	auto base = catalog_base(catalog);
+	require(catalog.vending && *catalog.prefix && base.ends_with(api) && *table,
+			"generic tables require /catalog/v1, warehouse discovery and vending");
+	std::string identifier(table);
+	auto url = table_url(catalog, identifier);
+	url.replace(url.rfind(route), route.size(), "/generic-tables/");
+	url.replace(base.size() - api.size(), api.size(), "/lakekeeper/v1/");
+	auto reply = catalog_request(catalog, url, {}, nullptr, nullptr, false, true);
+	require(reply.contains("table") && !reply.contains("read-restrictions"),
+			"invalid or restricted generic table");
+	auto &info = reply.at("table");
+	require(info.at("format") == "parquet" && info.at("name") == identifier.substr(identifier.rfind('.') + 1),
+			"expected a Parquet generic table");
+	std::string root(catalog.warehouse);
+	require(root.starts_with("s3://"), "generic tables require an S3 warehouse");
+	if (!root.ends_with('/'))
+		root += '/';
+	auto path = checked_path(info.at("base-location").get<std::string>(), checked_path(root));
+	require(path.size() > root.size() && path.find_first_of("*[") == std::string::npos,
+			"expected a generic table directory inside the warehouse");
+	if (!path.ends_with('/'))
+		path += '/';
+	storage_grant(reply, path, grant);
 }
 
 // As in pg_lake's external_rest_catalog_table.c, the request checks

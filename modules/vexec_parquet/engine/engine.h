@@ -275,6 +275,8 @@ typedef struct vpq_schema_field
 extern int	vpq_iceberg_init(const char *root, const char *path, const char *uuid, int64_t ms,
 							 const vpq_schema_field *fields, int count, const char *partition, bool sync);
 
+extern int	vpq_generic_list(const vpq_catalog *catalog, const char *table, vpq_grant *grant,
+							 vpq_entry **entries, int64_t *n);
 extern int	vpq_list(const char *location, vpq_entry **entries, int64_t *n);
 extern void vpq_list_free(vpq_entry *entries, int64_t n);
 extern int	vpq_stat(const char *path, vpq_entry *entry);	/* VPQ_NOT_FOUND */

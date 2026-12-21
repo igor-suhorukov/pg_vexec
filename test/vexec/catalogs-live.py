@@ -141,6 +141,26 @@ if provider == "fga":
     grant = [{"type": "select", "user": uid}]
     call(assignments, {"writes": grant})
     assert sql(read) == "42"
+    # Generic Parquet tables share the same namespace policy, using the
+    # data API and fresh storage grants instead of Iceberg LoadTable.
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path = root + "/data/export"
+    call(host + f"/lakekeeper/v1/{prefix}/namespaces/sales/generic-tables",
+         {"name": "daily", "format": "parquet", "base-location": path})
+    buf = pa.BufferOutputStream()
+    pq.write_table(pa.table({"k": [3, 8]}), buf)
+    client.put_object(Bucket=bucket, Key="data/export/part.parquet", Body=buf.getvalue().to_pybytes())
+    config = f"SET vexec_parquet.iceberg_catalog_url='{url}'; SET vexec_parquet.iceberg_catalog_name='demo'; "
+    sql(config + "CREATE TABLE daily(k bigint) USING vexec_parquet WITH (lakekeeper_table='sales.daily'); "
+        "GRANT SELECT ON daily TO reader")
+    generic = config + "SET SESSION AUTHORIZATION reader; SELECT sum(k) FROM daily"
+    assert sql(generic) == "11"
+    call(host + f"/lakekeeper/v1/{prefix}/namespaces/sales/generic-tables",
+         {"name": "vectors", "format": "lance", "base-location": root + "/data/vectors.lance"})
+    Path("/tmp/fga/warehouse").write_text(prefix)
     call(assignments, {"deletes": grant})
     sql(read, deny=True)
-    print("OpenFGA denial, grant, vended S3 read and revocation passed.")
+    sql(generic, deny=True)
+    print("OpenFGA denial, grant, Iceberg and generic Parquet reads and revocation passed.")

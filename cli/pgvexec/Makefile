@@ -25,10 +25,11 @@ pgvexec_parquet.so: parquet_writer.cpp parquet_api.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -shared $(shell pkg-config --cflags arrow parquet) -o $@ parquet_writer.cpp $(LDFLAGS) $(shell pkg-config --libs arrow parquet) -lpq
 install: all
 	install -d '$(DESTDIR)$(bindir)'
+	install -m 755 pgvexec-lance '$(DESTDIR)$(bindir)/pgvexec-lance'
 	install -m 755 pgvexec '$(DESTDIR)$(bindir)/pgvexec'
 	$(if $(PARQUET_TARGET),install -d '$(DESTDIR)$(shell $(PG_CONFIG) --pkglibdir)' && install -m 755 pgvexec_parquet.so '$(DESTDIR)$(shell $(PG_CONFIG) --pkglibdir)/pgvexec_parquet.so',@true)
 uninstall:
-	$(RM) '$(DESTDIR)$(bindir)/pgvexec'
+	$(RM) '$(DESTDIR)$(bindir)/pgvexec' '$(DESTDIR)$(bindir)/pgvexec-lance'
 	$(RM) '$(DESTDIR)$(shell $(PG_CONFIG) --pkglibdir)/pgvexec_parquet.so'
 clean:
 	$(RM) $(OBJECTS) pgvexec pgvexec_parquet.so
