@@ -1,13 +1,15 @@
 # pg_vexec
 
-**Faster analytics on standard PostgreSQL 19.**
+**Vectorized analytics, machine learning and knowledge graphs on PostgreSQL 19.**
 
-pg_vexec is an extension that speeds up analytical queries by processing
-rows in batches. Run reports directly on your existing tables and keep the
-SQL, drivers, and tools your team already knows.
+pg_vexec speeds up analytical SQL on standard PostgreSQL by processing rows
+in batches. Run reports on your existing tables with the same SQL and drivers.
+Optional extensions let you join those tables with data in Parquet, Iceberg
+and Lance, cluster embeddings, and query an RDF knowledge graph from SQL.
 
 [Try it with Docker](#quick-start-with-docker) ·
-[Install on PostgreSQL 19](#use-an-existing-postgresql-19-server)
+[Install on PostgreSQL 19](#use-an-existing-postgresql-19-server) ·
+[Try Lance and SPARQL together](#analyze-support-tickets-with-lance-and-sparql)
 
 In a local ClickBench comparison on a warm 10-million-row Parquet file,
 PostgreSQL with pg_vexec and `vexec_parquet` ran all 43 queries in **2.17 s**.
@@ -17,23 +19,27 @@ pg_vexec with 16 physical cores available to each engine.
 
 ## What you can use it for
 
-- **Product analytics.** Summarize events and orders for product reports and
-  customer-facing dashboards.
+- **Reporting and lakehouse analytics.** Join orders in PostgreSQL with
+  [Iceberg snapshots](modules/vexec_parquet/README.md#iceberg-snapshots)
+  or Parquet files on S3. Pin a snapshot to reproduce a report.
+- **Search and clustering.** Find the nearest matches for several query
+  vectors in one scan with [`batch_topk`](modules/vexec_pgvector/README.md#exact-batch-nearest-neighbors).
+  Use [HDBSCAN](modules/vexec_cluster/README.md#hdbscan) to group similar
+  documents and pick one representative from each group.
+- **Machine learning.** [Score rows in batches](examples/batch_udf/README.md#scikit-learn)
+  with a trained Python model, or [stream embeddings to PyTorch](#stream-embeddings-to-ml-frameworks)
+  and write predictions back to PostgreSQL.
+- **Knowledge graphs.** Query relationships with SPARQL and join the results
+  to SQL tables. [R2RML mappings](https://github.com/igor-suhorukov/pg_knowledge_base#r2rml)
+  let you expose existing tables as RDF without copying their rows.
+- **AI agents.** Give an agent [a count and an example for each recurring
+  support issue](#analyze-support-tickets-with-lance-and-sparql). PostgreSQL
+  can process the full set of tickets while the agent reads just the summary.
 - **GIS.** Speed up supported spatial joins and proximity queries with
   PostGIS. [Supported spatial operations](modules/vexec_postgis/README.md#spatial-joins)
 - **Spatiotemporal analytics.** Find where vehicles were at a given time or
   which locations they passed with MobilityDB.
   [BerlinMOD measurements](doc/benchmarks/2026-12-15-berlinmod-executor/README.md)
-- **BI and ML.** Run reporting joins and rollups, prepare model features with
-  SQL, or score rows in batches with a trained Python model.
-  [Batch inference examples](examples/batch_udf/README.md#scikit-learn)
-
-We believe modern LLMs understand and work with PostgreSQL's SQL dialect
-better than they do with the dialect of any other production OLTP or OLAP
-database.
-
-Use a schema-aware assistant to draft and refine queries faster. Your team
-can review and test each change in the PostgreSQL tools it already knows.
 
 ## Quick start with Docker
 
@@ -109,20 +115,31 @@ your own. Type `\q` when you are ready to leave `psql`.
 
 ### Docker image tags
 
-The quick start uses the base image. Choose another tag for additional
-integrations. All tags support Linux on AMD64 and ARM64.
+The quick start uses the base image. The table describes builds from this
+checkout for Linux on AMD64 and ARM64.
 
-| Image tag | When to use it |
+| Image tag | What's included |
 | --- | --- |
 | `19` | Run analytical queries on ordinary PostgreSQL tables. |
-| `19-parquet` | Also read or write Parquet data on local storage or Amazon S3. |
-| `19-full` | Parquet, `vexec_cluster`, pgvector 1.0.0, PostGIS, pg_trgm, hstore and pgcrypto. |
+| `19-parquet` | Adds the `pgvexec` CLI and `vexec_parquet` for local and S3 Parquet files, Iceberg tables and lakeFS exports. |
+| `19-full` | Everything in `19-parquet`, plus `vexec_cluster`, pgvector 1.0.0, PostGIS, pg_trgm, hstore and pgcrypto. |
 | `19-mobilitydb` | Everything in `19-full`, plus MobilityDB 1.3.3 for moving-object trajectories. |
-| `19-ml` | Parquet, `vexec_cluster`, PL/Python, NumPy, SciPy, scikit-learn and joblib for batch inference, [`pg_knowledge_base`](https://github.com/igor-suhorukov/pg_knowledge_base) for RDF and SPARQL, and [`lance_tam`](https://github.com/igor-suhorukov/pg_lance_tam) for Lance tables. |
+| `19-ml` | Everything in `19-parquet`, plus `vexec_cluster`, `lance_tam`, `pg_knowledge_base`, PL/Python, NumPy, SciPy, scikit-learn and joblib. |
 
-These tags follow the project's `main` branch. To keep a deployment on a
-specific release, use its Git tag and add `-parquet`, `-full`, `-mobilitydb`,
-or `-ml` for the corresponding image.
+The [release workflow](.github/workflows/publish-image.yml) updates the `19`
+tags when it publishes the latest stable release. To pin a release, use its
+Git tag with the corresponding suffix, such as `-ml`.
+
+[Published images](https://github.com/igor-suhorukov/pg_vexec/pkgs/container/pg_vexec)
+built from [`46691e9`](https://github.com/igor-suhorukov/pg_vexec/commit/46691e9a7053c94f69a931c469bdc6c023b35c2f)
+predate Iceberg, lakeFS, Lance and SPARQL support. To use these features
+from `main`, [build the images locally](cli/pgvexec/README.md#build-the-docker-images).
+You can check the revision of the image you pulled with this command.
+
+```sh
+docker run --rm --entrypoint cat ghcr.io/igor-suhorukov/pg_vexec:19-ml \
+  /usr/share/postgresql/19/pg_vexec.commit
+```
 
 ## Benchmark totals
 
@@ -522,7 +539,11 @@ SELECT avg(temperature_c) FROM readings;
 
 | If you want to… | Guide |
 | --- | --- |
-| Query Parquet files or Iceberg snapshots, or configure S3 storage | [Parquet tables](modules/vexec_parquet/README.md) |
+| Read and write Parquet locally or on S3 | [Parquet tables](modules/vexec_parquet/README.md) |
+| Query Iceberg snapshots or publish changes through a REST catalog | [Iceberg, Lakekeeper, Polaris and Gravitino](modules/vexec_parquet/README.md#iceberg-snapshots) |
+| Version Parquet exports on S3 | [lakeFS branches, tags and commits](modules/vexec_parquet/README.md#lakefs-versions-of-parquet-exports) |
+| Attach an existing Lance dataset or create a table with `USING lance` | [Lance tables and indexes](https://github.com/igor-suhorukov/pg_lance_tam#using-it) |
+| Read and update RDF from SQL | [SPARQL queries, updates and mappings](https://github.com/igor-suhorukov/pg_knowledge_base#using-it) |
 | Store tables in native DuckDB columnar storage | [DuckDB tables and ClickBench comparison](modules/vexec_duckdb/README.md) (experimental, separate build) |
 | Send or receive Arrow data with a Flight SQL client | [Arrow Flight SQL setup](modules/vexec_flight/README.md#settings) |
 | Use batch execution for pgvector distance calculations | [Supported pgvector versions and functions](modules/vexec_pgvector/README.md) |
@@ -533,6 +554,67 @@ The `19-full` and `19-mobilitydb` images include pgvector 1.0.0 and PostGIS.
 With the other image tags, install the extension files separately. To enable
 pgvector in a database, run `CREATE EXTENSION vector;`.
 [Upgrade instructions for existing databases](modules/vexec_pgvector/README.md#upgrading-to-pgvector-100)
+
+### Analyze support tickets with Lance and SPARQL
+
+Which issues do enterprise customers report most often? Use SPARQL to
+select customers from a knowledge graph, join their IDs to tickets in
+Lance, then cluster the matching tickets by embedding. An AI agent can
+use the counts and one representative subject per cluster to summarize
+the results. The agent and any MCP server run outside pg_vexec.
+
+This example uses the [locally built ML image](cli/pgvexec/README.md#ml-docker-image)
+and a temporary PostgreSQL database. The two-dimensional embeddings are
+illustrative. With your own data, supply embeddings from your model.
+Clustering works on `real[]` without pgvector. For
+[Lance nearest-neighbor search](https://github.com/igor-suhorukov/pg_lance_tam#vector-search)
+on `vector(n)` or `halfvec(n)` columns, install pgvector separately in the ML image.
+
+```sh
+docker run --rm -i --network none --user postgres --entrypoint pgvexec \
+  pg_vexec:19-ml --profile ml --preload lance_tam --extension lance_tam \
+  --extension pg_knowledge_base -bail -csv <<'SQL'
+SELECT kb.sparql_update('INSERT DATA { <urn:enterprise> <urn:customerId> 101, 102 }');
+
+CREATE TABLE tickets (id int, customer_id int, subject text, embedding real[]) USING lance;
+INSERT INTO tickets VALUES
+  (1, 101, 'Invoice missing',       '{0,0}'),
+  (2, 102, 'Cannot find invoice',   '{0,1}'),
+  (3, 101, 'No invoice for March',  '{0,2}'),
+  (4, 102, 'Sign-in takes forever', '{10,0}'),
+  (5, 101, 'Slow sign-in',          '{10,1}'),
+  (6, 102, 'Login is slow',         '{10,2}'),
+  (7, 101, 'Delay after sign-in',   '{10,3}'),
+  (8, 102, 'Login stalls',          '{10,4}'),
+  (9, 103, 'Login timed out',       '{10,5}');
+
+CREATE TEMP TABLE selected AS
+SELECT id, subject, embedding
+FROM tickets
+JOIN kb.sparql('SELECT ?customer_id WHERE { <urn:enterprise> <urn:customerId> ?customer_id }')
+  AS customers(customer_id int) USING (customer_id);
+
+SELECT count(*) AS tickets, max(subject) FILTER (WHERE is_medoid) AS example
+FROM vexec_cluster.hdbscan_with_medoids('selected', 'id', 'embedding', 3, 2, 'cpu')
+JOIN selected USING (id)
+WHERE cluster_id >= 0
+GROUP BY cluster_id
+ORDER BY tickets DESC, example;
+SQL
+```
+
+The join excludes customer 103. The final query counts the members of
+each cluster and returns the subject of its medoid, the ticket with the
+smallest sum of distances to the others in its cluster.
+
+| tickets | example |
+| ---: | --- |
+| 5 | Login is slow |
+| 3 | Cannot find invoice |
+
+[HDBSCAN](modules/vexec_cluster/README.md#hdbscan) is experimental. It keeps
+the input matrix in memory. The query excludes tickets it labels as noise
+(`cluster_id = -1`).
 
 ### Cluster vectors in Docker
 
