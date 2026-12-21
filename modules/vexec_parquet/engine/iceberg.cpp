@@ -672,7 +672,9 @@ catalog_request(const vpq_catalog &catalog, const std::string &url,
 		*preserve = false;
 		*conflict = status == 409;
 	}
-	if (status == 204 && preserve)
+	// Some Lakekeeper releases acknowledge an atomic batch with an
+	// empty HTTP 200. A single CommitTable still requires its result.
+	if (preserve && (status == 204 || (status == 200 && body.empty() && url.ends_with("/transactions/commit"))))
 		return nullptr;
 	if (status != 200)
 		throw std::runtime_error("Iceberg REST catalog returned HTTP " + std::to_string(status));
@@ -888,7 +890,10 @@ std::string
 vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table, vpq_grant *grant)
 {
 	require(*catalog.warehouse, "set vexec_parquet.iceberg_warehouse for REST tables");
-	auto root = checked_path(catalog.warehouse);
+	std::string root(catalog.warehouse);
+	if (root.starts_with("s3://") && root.find('/', 5) == std::string::npos)
+		root += '/';
+	root = checked_path(root);
 	if (!root.ends_with('/'))
 		root += '/';
 	require(!table.empty(), "expected Iceberg namespace.table");

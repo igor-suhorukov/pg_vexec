@@ -198,7 +198,7 @@ class Catalog(BaseHTTPRequestHandler):
             else:
                 self.server.head = path
         if batch:
-            self.send_response(204)
+            self.send_response(200)
             self.end_headers()
         elif self.path == prefix + "uncertain":
             self.send_error(503)  # catalog published, response lost at gateway

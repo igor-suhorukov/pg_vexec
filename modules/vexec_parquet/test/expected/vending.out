@@ -2,7 +2,7 @@
 \getenv catalog VPQ_TEST_REST
 SET vexec_parquet.iceberg_catalog_url = :'catalog';
 SET vexec_parquet.iceberg_catalog_token = 'test-token';
-SET vexec_parquet.iceberg_warehouse = 's3://vpq-test/warehouse';
+SET vexec_parquet.iceberg_warehouse = 's3://vpq-test';
 SET vexec_parquet.iceberg_vending = on;
 SET vexec_parquet.s3_endpoint = 'http://127.0.0.1:9000';
 SET vexec_parquet.s3_region = 'us-east-1';
