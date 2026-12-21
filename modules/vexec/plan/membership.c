@@ -134,7 +134,7 @@ many_probes(Oid relid, AttrNumber key, AttrNumber time, int keys,
 	double rows, distinct;
 	bool enough = false;
 
-	if (object_aclcheck(RelationRelationId, relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+	if (pg_class_aclcheck(relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
 		return false;
 	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
 	if (!HeapTupleIsValid(tuple))
