@@ -27,9 +27,11 @@ BEGIN
     FOREACH budget IN ARRAY ARRAY['64MB','768kB'] LOOP
       PERFORM set_config('vexec.repartition_shared_memory',budget,true);
       EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ' || q INTO plan;
-      IF budget='64MB' AND plan::text !~ '"Partial Groups Pruned": [1-9]' THEN
+      IF budget='64MB' AND (plan::text !~ '"Partial Groups Pruned": [1-9]' OR
+          plan::text !~ '"Packed Bytes Pruned": [1-9]' OR
+          (key='t' AND plan::text !~ '"Text Groups Never Packed": [1-9]')) THEN
         RAISE EXCEPTION 'no pruning for % %',key,plan;
-      ELSIF budget='768kB' AND plan::text NOT LIKE '%"Count Buffer Full": true%' THEN
+      ELSIF budget='768kB' AND plan::text NOT LIKE '%staging memory exhausted%' THEN
         RAISE EXCEPTION 'expected fallback for %',key;
       END IF;
       got := '{}';

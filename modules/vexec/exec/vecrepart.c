@@ -220,6 +220,9 @@ typedef struct CountShared
 	pg_atomic_uint64 floor;
 	pg_atomic_uint64 skipped;
 	pg_atomic_uint64 records;
+	pg_atomic_uint64 avoided;
+	pg_atomic_uint64 deferred;
+	pg_atomic_uint64 peak;
 	pg_atomic_uint64 bins[COUNT_BINS];
 	pg_atomic_uint64 fine[COUNT_FINE_BINS];
 } CountShared;
@@ -348,6 +351,11 @@ typedef struct VexecRepartState
 	Size		count_stateoff;
 	uint64		count_floor;
 	uint64		count_skipped;
+	uint64		count_records;
+	uint64		count_avoided;
+	uint64		count_deferred;
+	uint64		count_peak;
+	bool		count_refined;
 	uint32		count_failed;
 	int64		pk_chunks_read;
 } VexecRepartState;
@@ -372,6 +380,7 @@ struct VexecPackSink
 	bool		no_segments;	/* none to be had: local chunks from now */
 	CountBlock *blocks;
 	Size		remaining;
+	Size		buffer_bytes;
 	bool		buffering;
 	bool		sampled;
 	bool		filtered;
@@ -748,6 +757,9 @@ count_init(RepartShared *sh, VexecRepartState *s)
 	pg_atomic_init_u64(&cs->floor, 0);
 	pg_atomic_init_u64(&cs->skipped, 0);
 	pg_atomic_init_u64(&cs->records, 0);
+	pg_atomic_init_u64(&cs->avoided, 0);
+	pg_atomic_init_u64(&cs->deferred, 0);
+	pg_atomic_init_u64(&cs->peak, 0);
 	for (int i = 0; i < COUNT_FINE_BINS; i++)
 		pg_atomic_init_u64(&cs->fine[i], 0);
 	for (int i = 0; i < COUNT_BINS; i++)
@@ -796,6 +808,7 @@ count_alloc(VexecPackSink *k, Size len)
 		b->used = MAXALIGN(offsetof(CountBlock, data));
 		k->blocks = b;
 		k->remaining -= COUNT_BLOCK;
+		k->buffer_bytes += COUNT_BLOCK;
 	}
 	b->used += len;
 	return (char *) b + b->used - len;
@@ -1065,6 +1078,8 @@ vexec_pack_count_filter(VexecPackSink *k, char **groups, int64 n)
 	CountShared *cs;
 	int64		kept = 0;
 	uint64		skipped = 0;
+	uint64		avoided = 0;
+	uint64		peak;
 	uint64		cut;
 	pg_atomic_uint64 *bins;
 	uint32		mask = COUNT_BINS - 1;
@@ -1076,7 +1091,14 @@ vexec_pack_count_filter(VexecPackSink *k, char **groups, int64 n)
 	bins = cs->bins;
 	k->buffering = false;
 	if (!pg_atomic_read_u32(&cs->failed))
+	{
 		count_publish(k, cs, groups, n);
+		k->buffer_bytes += COUNT_BINS * sizeof(uint64);
+	}
+	peak = pg_atomic_read_u64(&cs->peak);
+	while (peak < k->buffer_bytes &&
+		   !pg_atomic_compare_exchange_u64(&cs->peak, &peak, k->buffer_bytes))
+		;
 	/* Late participants cannot have any unscanned input. As in the
 	 * normal packed path they detach when they see phase > 0. */
 	BarrierArriveAndWait(&s->shared->barrier, repart_wait_event);
@@ -1114,7 +1136,10 @@ vexec_pack_count_filter(VexecPackSink *k, char **groups, int64 n)
 			uint32		len = ((const uint32 *) g)[1];
 
 			if (cut > 1 && pg_atomic_read_u64(&bins[hash & mask]) < cut)
+			{
 				skipped++;
+				avoided += len;
+			}
 			else
 				memcpy(vexec_pack_alloc(k, hash_partition(s, hash), len), g, len);
 			pos += len;
@@ -1131,6 +1156,8 @@ vexec_pack_count_filter(VexecPackSink *k, char **groups, int64 n)
 			groups[kept++] = groups[i];
 	}
 	pg_atomic_fetch_add_u64(&cs->skipped, skipped);
+	pg_atomic_fetch_add_u64(&cs->avoided, avoided);
+	pg_atomic_fetch_add_u64(&cs->deferred, n - kept);
 	return kept;
 }
 
@@ -2200,6 +2227,11 @@ repart_shutdown(CustomScanState *css)
 		s->count_floor = pg_atomic_read_u64(&cs->floor);
 		s->count_skipped = pg_atomic_read_u64(&cs->skipped);
 		s->count_failed = pg_atomic_read_u32(&cs->failed);
+		s->count_records = pg_atomic_read_u64(&cs->records);
+		s->count_avoided = pg_atomic_read_u64(&cs->avoided);
+		s->count_deferred = pg_atomic_read_u64(&cs->deferred);
+		s->count_peak = pg_atomic_read_u64(&cs->peak);
+		s->count_refined = !s->count_failed && count_refine(cs, s->count_floor);
 	}
 	pack_unmap_all(s);
 	s->shared = NULL;
@@ -2256,7 +2288,20 @@ repart_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyInteger("Partitions", NULL, s->npartitions, es);
 	if (es->analyze && s->count_bound)
 	{
-		ExplainPropertyUInteger("Count Lower Bound", NULL, s->count_floor, es);
+		const char *reason = s->count_failed == 1 ? "staging memory exhausted" :
+			s->count_failed == 2 ? "almost all sampled keys distinct" :
+			s->count_floor <= 1 ? "insufficient repeated groups" :
+			!s->count_skipped ? "no bin below cutoff" : NULL;
+
+		ExplainPropertyUInteger("Count Groups Examined", NULL, s->count_records, es);
+		ExplainPropertyUInteger("Count Peak Staging per Writer", "kB", s->count_peak / 1024, es);
+		ExplainPropertyUInteger("Count Lower Bound", NULL, s->count_failed ? 0 : s->count_floor, es);
+		ExplainPropertyInteger("Count Hash Bins", NULL,
+							   s->count_refined ? COUNT_FINE_BINS : COUNT_BINS, es);
+		ExplainPropertyUInteger("Packed Bytes Pruned", NULL, s->count_avoided, es);
+		ExplainPropertyUInteger("Text Groups Never Packed", NULL, s->count_deferred, es);
+		if (reason)
+			ExplainPropertyText("Count Pruning Fallback", reason, es);
 		ExplainPropertyUInteger("Partial Groups Pruned", NULL, s->count_skipped, es);
 		ExplainPropertyBool("Count Buffer Full", s->count_failed == 1, es);
 		ExplainPropertyBool("Count High Cardinality Bypass", s->count_failed == 2, es);
