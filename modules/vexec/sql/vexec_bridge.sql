@@ -35,3 +35,27 @@ BEGIN
     IF before_ IS DISTINCT FROM after_ THEN RAISE EXCEPTION '%: % vs %',agg,before_,after_; END IF;
   END LOOP;
 END $$;
+
+-- A unique indexed leaf already tests membership without a second path.
+SET max_parallel_workers_per_gather = 0;
+CREATE TEMP TABLE links AS SELECT CASE WHEN i<=8000 THEN 1 ELSE i%1999+2 END AS k,
+                                  i AS ref FROM generate_series(1,20000)i;
+CREATE INDEX ON links(k);
+CREATE TEMP TABLE leaf AS SELECT i AS id FROM generate_series(1,20000)i;
+CREATE UNIQUE INDEX ON leaf(id);
+ANALYZE links, leaf;
+SET vexec.mode = auto;
+DO $$
+DECLARE
+  q text := 'SELECT min(f.id) FROM dim d, links b, leaf f
+             WHERE d.k=b.k AND b.ref=f.id AND d.label=''tag1''';
+  p json;
+  got int;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF regexp_count(p::text, '"Relation Name": "links"') <> 1 THEN
+    RAISE EXCEPTION 'redundant membership check %',p;
+  END IF;
+  EXECUTE q INTO got;
+  IF got IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'wrong minimum'; END IF;
+END $$;

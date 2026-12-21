@@ -16,3 +16,7 @@ The 113 IMDb queries, data and indexes follow the [JOB study](../2026-12-18-job-
 | 26c | 25991.273 | 301.531 |
 
 In the initial SQL screen on 26c, an IN subquery took 1449 ms, a DISTINCT subquery 531 ms, and OFFSET 0 on the filtered join 233 ms. The last variant kept duplicate keys and needed more downstream work. On 26a and 26b DISTINCT took 100 and 33 ms, comparable with OFFSET 0 at 103 and 34 ms. A broader DISTINCT rule worsened 11c from 61 to 224 ms. Requiring at least eight estimated rows per key on both sides excludes that case (about five on the company side, versus 39 on the cast side). Single equality lookups in 16b and 17a did not benefit consistently. The rule targets a selective constant list on a dimension joined to a bridge by integer equality. The other bridge key is its only contribution to the remaining inner joins. The query must observe only built-in extrema or distinct counts. The original equalities, ACL checks and NULL semantics remain. Disable with `vexec.enable_join_filter = off` to investigate a plan.
+
+## Avoid transferring a predicate back to a unique index
+
+Reproduce with the setup in [vexec_feedback.sql](../../../modules/vexec/sql/vexec_feedback.sql), replacing 120000 with 8000, leaving feedback off and running the first SELECT twice with EXPLAIN (ANALYZE, TIMING OFF). The old plan discarded 31,996,000 pairs at a semi join and took 613.526 and 605.923 ms. AUTO now keeps the unique index probe (3.890 and 3.254 ms). The original 120,000-key case was cancelled. FORCE retains the old rewrite for coverage.

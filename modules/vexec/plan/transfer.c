@@ -203,6 +203,14 @@ transfer_to_leaf(JoinGraph *g, int leaf, int anchor, int *parent)
 	Param *param = makeNode(Param);
 	SubLink *link = makeNode(SubLink);
 
+	/* An indexed leaf already has a direct membership probe. Copying the
+	 * path to it can introduce a quadratic nested-loop semi join when
+	 * the filtered anchor's keys are skewed. Keep FORCE for coverage. */
+	if (vexec_mode == VEXEC_MODE_AUTO &&
+		vexec_lookup_index(rt_fetch(leaf, g->query->rtable)->relid, key->varattno,
+						   edge->opno, InvalidOid, InvalidAttrNumber, InvalidOid))
+		return;
+
 	sub->commandType = CMD_SELECT;
 	sub->querySource = QSRC_ORIGINAL;
 	sub->canSetTag = true;
