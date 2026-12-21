@@ -2403,12 +2403,18 @@ vpq::read_metadata(MetadataFile *files, int count)
 }
 
 extern "C" int
-vpq_iceberg_open(const char *metadata, int64_t snapshot_id, int ncols,
+vpq_iceberg_open(const char *metadata, bool discover, int64_t snapshot_id, int ncols,
 				 const char *const *names, int *ids, int threads, vpq_iceberg **out)
 {
 	ENGINE_TRY
 	{
-		*out = vpq::load_iceberg(metadata, snapshot_id, ncols, names, ids, threads);
+		std::string path = discover ? vpq::hadoop_metadata(metadata) : metadata;
+		if (!vpq::same_metadata(*out, path))
+		{
+			auto next = vpq::load_iceberg(path, snapshot_id, ncols, names, ids, threads);
+			vpq_iceberg_close(*out);
+			*out = next;
+		}
 		return VPQ_OK;
 	}
 	ENGINE_CATCH

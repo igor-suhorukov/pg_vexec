@@ -90,3 +90,11 @@ SELECT name, vpq_error(format('ALTER TABLE ice SET (iceberg_metadata = %L)', :'m
 FROM unnest(ARRAY['deletes','equality','outside','corrupt','orc','future']) AS name ORDER BY name;
 SELECT count(*) FROM ice;
 DROP TABLE ice;
+
+-- Hadoop version discovery follows the contiguous versions past a stale hint.
+SELECT :'data' || '/iceberg' AS root \gset
+CREATE TABLE ice_root (k bigint) USING vexec_parquet WITH (iceberg_location = :'root');
+SELECT count(*), sum(k) FROM ice_root;
+ALTER TABLE ice_root SET (iceberg_snapshot_id = 100);
+SELECT count(*) FROM ice_root;
+DROP TABLE ice_root;

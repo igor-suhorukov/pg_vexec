@@ -11,6 +11,7 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -30,6 +31,7 @@ struct IcebergFile
 
 struct vpq_iceberg
 {
+	std::string metadata;
 	std::vector<IcebergFile> files;
 };
 
@@ -466,6 +468,56 @@ bind_schema(const Json &schema, int ncols, const char *const *names, int *ids)
 }
 } // namespace
 
+// Only the Hadoop convention publishes by atomically creating the next
+// numbered file. Never guess at the latest UUID-named catalog metadata.
+std::string
+vpq::hadoop_metadata(const std::string &location)
+{
+	auto root = checked_path(location);
+	if (!root.ends_with('/'))
+		root += '/';
+	auto dir = checked_path(root + "metadata", root) + "/";
+	MetadataFile hint{dir + "version-hint.text", -1, {}};
+	vpq_entry info{};
+	int version = 1;
+	int rc = vpq_stat(hint.path.c_str(), &info);
+	if (rc == VPQ_OK)
+	{
+		require(info.size > 0 && info.size <= 32, "invalid Iceberg version hint");
+		hint.size = info.size;
+		read_metadata(&hint, 1);
+		auto &s = hint.data;
+		while (!s.empty() && (s.back() == '\r' || s.back() == '\n'))
+			s.pop_back();
+		auto end = s.data() + s.size();
+		auto parsed = std::from_chars(s.data(), end, version);
+		require(parsed.ec == std::errc() && parsed.ptr == end && version >= 1,
+				"invalid Iceberg version hint");
+	}
+	else
+		require(rc == VPQ_NOT_FOUND, "could not check Iceberg version hint");
+	std::string last;
+	for (;;)
+	{
+		auto path = checked_path(dir + "v" + std::to_string(version) + ".metadata.json", root);
+		rc = vpq_stat(path.c_str(), &info);
+		if (rc == VPQ_NOT_FOUND)
+		{
+			require(!last.empty(), "Iceberg versioned metadata not found");
+			return last;
+		}
+		require(rc == VPQ_OK && version < INT32_MAX, "could not check Iceberg metadata version");
+		last = std::move(path);
+		++version;
+	}
+}
+
+bool
+vpq::same_metadata(const vpq_iceberg *snapshot, const std::string &metadata)
+{
+	return snapshot && snapshot->metadata == metadata;
+}
+
 vpq_iceberg *
 vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 				  const char *const *names, int *ids, int threads)
@@ -476,6 +528,7 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 		return std::move(file.data);
 	};
 	auto out = std::make_unique<vpq_iceberg>();
+	out->metadata = metadata;
 	auto path = checked_path(metadata);
 	auto table = parse_json(read(path));
 	auto version = number(table.at("format-version"));

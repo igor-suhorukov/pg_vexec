@@ -19,6 +19,7 @@
  *	location			external: a file, a directory or a glob, local or
  *						s3://; set again at any time, never reset
  *	iceberg_metadata	external: pinned Iceberg table metadata
+ *	iceberg_location	external: Hadoop table root with versioned metadata
  *	iceberg_snapshot_id	optional snapshot in that metadata
  *	storage				own: the files' root, a local directory or an s3://
  *						URI, the database's own directory where none (and
@@ -91,6 +92,7 @@ typedef struct OptionName
 static const OptionName option_names[] = {
 	{"location", true},
 	{"iceberg_metadata", true},
+	{"iceberg_location", true},
 	{"iceberg_snapshot_id", true},
 	{"hive_partitioning", true},
 	{"storage", false},
@@ -219,6 +221,13 @@ def_string(DefElem *def)
  * The options of a CREATE, or of an ALTER ... SET (external: whether the
  * table is an external one; creating: a CREATE's, whose location makes it so)
  */
+static bool
+location_option(const char *name)
+{
+	return strcmp(name, "location") == 0 || strcmp(name, "iceberg_metadata") == 0 ||
+		strcmp(name, "iceberg_location") == 0;
+}
+
 static void
 validate_options(List *defs, bool creating, bool *external)
 {
@@ -236,13 +245,12 @@ validate_options(List *defs, bool creating, bool *external)
 			if (strcmp(option_names[i].name, def->defname) == 0)
 			{
 				if (option_names[i].external)
-					has_location |= strcmp(def->defname, "location") == 0 ||
-						strcmp(def->defname, "iceberg_metadata") == 0;
+					has_location |= location_option(def->defname);
 				else
 					has_own = true;
 			}
 		/* the server's files and its S3 credentials, as file_fdw guards its filename */
-		if (strcmp(def->defname, "location") == 0 || strcmp(def->defname, "iceberg_metadata") == 0 ||
+		if (location_option(def->defname) ||
 			strcmp(def->defname, "iceberg_snapshot_id") == 0)
 		{
 			if (strcmp(def->defname, "iceberg_snapshot_id") == 0)
@@ -309,13 +317,14 @@ set_defaults(VpqOptions *opts)
 static void
 apply_option(VpqOptions *opts, const char *name, const char *value)
 {
-	if (strcmp(name, "location") == 0 || strcmp(name, "iceberg_metadata") == 0)
+	if (location_option(name))
 	{
 		if (opts->location)
 			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-							errmsg("specify only one of location and iceberg_metadata")));
+							errmsg("specify only one vexec_parquet location option")));
 		opts->location = pstrdup(value);
-		opts->iceberg = strcmp(name, "iceberg_metadata") == 0;
+		opts->iceberg = strcmp(name, "location") != 0;
+		opts->iceberg_location = strcmp(name, "iceberg_location") == 0;
 	}
 	else if (strcmp(name, "iceberg_snapshot_id") == 0)
 		opts->iceberg_snapshot_id = pg_strtoint64(value);
@@ -390,10 +399,10 @@ vpq_relation_options(Relation rel, VpqOptions *opts)
 	}
 	if (opts->iceberg_snapshot_id >= 0 && !opts->iceberg)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						errmsg("iceberg_snapshot_id requires iceberg_metadata")));
+						errmsg("iceberg_snapshot_id requires an Iceberg table")));
 	if (opts->iceberg && opts->hive_partitioning)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						errmsg("iceberg_metadata cannot be combined with hive_partitioning")));
+						errmsg("Iceberg cannot be combined with hive_partitioning")));
 }
 
 static void
@@ -617,7 +626,7 @@ alter_table_options(Oid relid, AlterTableCmd *cmd)
 									errmsg("permission denied to change the Iceberg snapshot")));
 				location_set = true;
 			}
-			if (strcmp(def->defname, "location") == 0 || strcmp(def->defname, "iceberg_metadata") == 0)
+			if (location_option(def->defname))
 				ereport(ERROR,
 						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						 errmsg("the location of a vexec_parquet table is set again, never reset")));
@@ -635,7 +644,7 @@ alter_table_options(Oid relid, AlterTableCmd *cmd)
 
 			if (strcmp(name, "storage") == 0)
 				storage_changes = true;
-			if (strcmp(name, "location") == 0 || strcmp(name, "iceberg_metadata") == 0 ||
+			if (location_option(name) ||
 				strcmp(name, "iceberg_snapshot_id") == 0 || strcmp(name, "hive_partitioning") == 0)
 				location_set = true;
 		}

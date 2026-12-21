@@ -155,7 +155,7 @@ ERROR:  vexec_parquet: reading Iceberg snapshot: Iceberg snapshot-id not found
 ALTER TABLE ice RESET (iceberg_metadata);
 ERROR:  the location of a vexec_parquet table is set again, never reset
 ALTER TABLE ice SET (location = :'data');
-ERROR:  specify only one of location and iceberg_metadata
+ERROR:  specify only one vexec_parquet location option
 INSERT INTO ice VALUES (1, NULL, NULL);
 ERROR:  a vexec_parquet table that reads files is read-only: "ice"
 HINT:  Make a table of its own files, without location, to write into.
@@ -169,7 +169,7 @@ RESET ROLE;
 CREATE TABLE ice_bad (typo int) USING vexec_parquet WITH (iceberg_metadata = :'path');
 ERROR:  vexec_parquet: reading Iceberg snapshot: column "typo" is not in the Iceberg schema
 CREATE TABLE ice_bad (k bigint) USING vexec_parquet WITH (iceberg_snapshot_id = 100);
-ERROR:  iceberg_snapshot_id requires iceberg_metadata
+ERROR:  iceberg_snapshot_id requires an Iceberg table
 -- An older direct manifest list, and a file with no bounds.
 SELECT :'meta' || 'legacy.metadata.json' AS legacy, :'meta' || 'unknown.metadata.json' AS unknown \gset
 ALTER TABLE ice SET (iceberg_metadata = :'legacy');
@@ -198,3 +198,16 @@ count
 4096
 (1 row)
 DROP TABLE ice;
+-- Hadoop version discovery follows the contiguous versions past a stale hint.
+SELECT :'data' || '/iceberg' AS root \gset
+CREATE TABLE ice_root (k bigint) USING vexec_parquet WITH (iceberg_location = :'root');
+SELECT count(*), sum(k) FROM ice_root;
+count|sum
+32768|402636800
+(1 row)
+ALTER TABLE ice_root SET (iceberg_snapshot_id = 100);
+SELECT count(*) FROM ice_root;
+count
+4096
+(1 row)
+DROP TABLE ice_root;

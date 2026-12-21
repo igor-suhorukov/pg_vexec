@@ -15,6 +15,8 @@ struct MetadataFile
 };
 
 void read_metadata(MetadataFile *files, int count);
+std::string hadoop_metadata(const std::string &location);
+bool same_metadata(const vpq_iceberg *snapshot, const std::string &metadata);
 
 vpq_iceberg *load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 						  const char *const *names, int *ids, int threads);

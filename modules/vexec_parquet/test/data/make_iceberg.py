@@ -130,3 +130,8 @@ write("outside", [snapshot("outside", [entry(0, path=(root.parent / "outside.par
 write("corrupt", [snapshot("corrupt", [entry(0)], corrupt=True)])
 write("orc", [snapshot("orc", [entry(0, fmt="ORC")])])
 write("future", [current], 3)
+# A stale Hadoop hint must advance to v2 without considering UUID-named
+# metadata or the unrelated files under data/.
+write("v1", [old])
+write("v2", [old, current])
+(meta / "version-hint.text").write_text("1\n")

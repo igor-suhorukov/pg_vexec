@@ -43,7 +43,21 @@ library's hooks.
 
 ## Iceberg snapshots
 
-Use the **committed metadata JSON path** from the catalog of the Iceberg
+For a Hadoop table with numbered metadata, use the table root.
+
+```sql
+CREATE TABLE events (id bigint) USING vexec_parquet
+  WITH (iceberg_location = 's3://warehouse/events');
+```
+
+The reader checks `metadata/version-hint.text` on first use in each
+transaction, starting at version 1 if missing. It follows consecutive
+`vN.metadata.json` files beyond a stale hint. It keeps that version until
+transaction end and reuses the parsed manifests while the version stays
+unchanged. Use this only for tables published with Hadoop's numbered-file
+protocol. Listing UUID-named metadata can expose uncommitted snapshots.
+
+For an explicit version use the **committed metadata JSON path** from the catalog of the Iceberg
 table. Pointing `location` at the data directory would also scan old,
 uncommitted and orphan files. The same SQL works with an absolute local
 path, a `file:///` URI or an `s3://` URI and the existing S3 settings.

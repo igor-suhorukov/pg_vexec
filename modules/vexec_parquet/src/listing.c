@@ -190,19 +190,27 @@ vpq_iceberg_listing(VpqTable *t)
 
 	l->nids = t->natts;
 	l->ids = palloc0_array(int, Max(1, t->natts));
-	if (!t->iceberg)
+	/* Keep one version across a transaction, including repeated planning,
+	 * self joins and TID fetches. Reuse decoded immutable metadata on a hit. */
+	if (!t->iceberg || (t->opts.iceberg_location && t->iceberg_lxid != MyProc->vxid.lxid))
 	{
 		const char **names = palloc0_array(const char *, Max(1, t->natts));
+		bool		first = !t->iceberg;
 
 		for (int i = 0; i < t->natts; i++)
 			if (t->cols[i].kind != VPQ_K_DROPPED)
+			{
 				names[i] = t->cols[i].name;
+				l->ids[i] = t->cols[i].iceberg_id;
+			}
 		vpq_engine_ready();
-		VPQ_CHECK(vpq_iceberg_open(t->opts.location, t->opts.iceberg_snapshot_id,
+		VPQ_CHECK(vpq_iceberg_open(t->opts.location, t->opts.iceberg_location, t->opts.iceberg_snapshot_id,
 								   t->natts, names, l->ids, vpq_footer_threads, &t->iceberg), "reading Iceberg snapshot");
 		t->iceberg_cleanup.func = close_iceberg;
 		t->iceberg_cleanup.arg = t->iceberg;
-		MemoryContextRegisterResetCallback(t->cxt, &t->iceberg_cleanup);
+		if (first)
+			MemoryContextRegisterResetCallback(t->cxt, &t->iceberg_cleanup);
+		t->iceberg_lxid = MyProc->vxid.lxid;
 		for (int i = 0; i < t->natts; i++)
 			t->cols[i].iceberg_id = l->ids[i];
 	}

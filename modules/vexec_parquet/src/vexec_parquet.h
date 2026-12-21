@@ -143,6 +143,7 @@ typedef struct VpqOptions
 {
 	bool		hive_partitioning;
 	bool		iceberg;
+	bool		iceberg_location;
 	int64		iceberg_snapshot_id; /* -1 for current */
 	char	   *location;		/* external: where it reads */
 	char	   *storage;		/* own: the files' root, NULL for the default */
@@ -230,6 +231,7 @@ typedef struct VpqTable
 	bool		external;
 	VpqOptions	opts;
 	vpq_iceberg *iceberg;		/* immutable snapshot, loaded on first listing */
+	LocalTransactionId iceberg_lxid;
 	MemoryContextCallback iceberg_cleanup;
 	VpqStorage	storage;		/* own */
 	char	   *dir;			/* own: the storage's directory, a location */
