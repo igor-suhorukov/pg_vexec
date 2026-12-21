@@ -8,6 +8,8 @@ profile=${3:-}
 expected_preload=vexec,vexec_pgvector,vexec_postgis,vexec_flight${extra_extension:+,$extra_extension}
 if [[ "$profile" == mobilitydb ]]; then
   expected_preload=postgis-3,$expected_preload
+elif [[ "$profile" == ml || "$profile" == vulkan ]]; then
+  expected_preload+=,lance_tam
 fi
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
 container=$(docker run -d --network none -e POSTGRES_HOST_AUTH_METHOD=trust "$image" -c vexec.mode=auto)
@@ -99,6 +101,10 @@ if [[ "$extra_extension" == vexec_parquet ]]; then
   test "$parquet_sum" = 42
 fi
 if [[ "$profile" == ml ]]; then
+  "${psql[@]}" -c 'CREATE EXTENSION lance_tam' \
+    -c 'CREATE TABLE lance_points (LIKE cluster_points) USING lance' \
+    -c 'INSERT INTO lance_points SELECT * FROM cluster_points'
+  test "$("${psql[@]}" -Atc "SELECT count(*) FROM vexec_cluster.kmeans('lance_points','id','v',2) WHERE cluster_id = id/5")" = 10
   "${psql[@]}" -c 'CREATE EXTENSION pg_knowledge_base' \
     -c "SELECT kb.sparql_update('INSERT DATA { <urn:model> <urn:score> 42 }')"
   score=$("${psql[@]}" -Atc "SELECT * FROM kb.sparql('SELECT ?score WHERE { <urn:model> <urn:score> ?score }') AS t(score int)")

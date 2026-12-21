@@ -118,7 +118,7 @@ integrations. All tags support Linux on AMD64 and ARM64.
 | `19-parquet` | Also read or write Parquet data on local storage or Amazon S3. |
 | `19-full` | Parquet, `vexec_cluster`, pgvector 1.0.0, PostGIS, pg_trgm, hstore and pgcrypto. |
 | `19-mobilitydb` | Everything in `19-full`, plus MobilityDB 1.3.3 for moving-object trajectories. |
-| `19-ml` | Parquet, `vexec_cluster`, PL/Python, NumPy, SciPy, scikit-learn and joblib for batch inference, plus [`pg_knowledge_base`](https://github.com/igor-suhorukov/pg_knowledge_base) for RDF and SPARQL. |
+| `19-ml` | Parquet, `vexec_cluster`, PL/Python, NumPy, SciPy, scikit-learn and joblib for batch inference, [`pg_knowledge_base`](https://github.com/igor-suhorukov/pg_knowledge_base) for RDF and SPARQL, and [`lance_tam`](https://github.com/igor-suhorukov/pg_lance_tam) for Lance tables. |
 
 These tags follow the project's `main` branch. To keep a deployment on a
 specific release, use its Git tag and add `-parquet`, `-full`, `-mobilitydb`,

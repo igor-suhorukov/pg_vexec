@@ -14,17 +14,35 @@ RUN git init -q \
  && git checkout -q --detach FETCH_HEAD
 RUN cargo build --locked --release --manifest-path engine/Cargo.toml --target-dir /target
 
+# Build from engine/ so Cargo picks up Lance's target-specific compiler flags.
+FROM rust:1.99-trixie AS lance-engine
+RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/* \
+ && apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        protobuf-compiler libprotobuf-dev cmake clang libclang-dev pkg-config
+ARG PG_LANCE_TAM_COMMIT=fe935457c3a412d15c696deb2ce6acedcc6f0ae0
+WORKDIR /src
+RUN git init -q \
+ && git fetch -q --depth 1 https://github.com/igor-suhorukov/pg_lance_tam.git "$PG_LANCE_TAM_COMMIT" \
+ && git checkout -q --detach FETCH_HEAD
+RUN cd engine && cargo build --locked --release --target-dir /target
+
 FROM ${BASE_IMAGE} AS build
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential libssl-dev libkrb5-dev \
         "postgresql-server-dev-$PG_MAJOR=$PG_VERSION"
 WORKDIR /src
-COPY --from=kb-engine /src/ ./
+COPY --from=kb-engine /src/ pg_knowledge_base/
+COPY --from=lance-engine /src/ lance_tam/
 COPY --from=kb-engine /target/release/libkb_engine.so /engine/
-RUN pg_config="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
- && make -j"$(nproc)" PG_CONFIG="$pg_config" with_llvm=no \
- && make PG_CONFIG="$pg_config" with_llvm=no DESTDIR=/out install install-engine
+COPY --from=lance-engine /target/release/liblance_engine.so /engine/
+RUN set -e; \
+    pg_config="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config"; \
+    for extension in pg_knowledge_base lance_tam; do \
+        make -C "$extension" -j"$(nproc)" PG_CONFIG="$pg_config" with_llvm=no; \
+        make -C "$extension" PG_CONFIG="$pg_config" with_llvm=no DESTDIR=/out install install-engine; \
+    done
 
 FROM ${BASE_IMAGE}
 RUN apt-get update \
@@ -43,4 +61,9 @@ RUN python3 -c 'import numpy, scipy, sklearn, joblib; print("ML versions:", nump
  && test -f "$(pg_config --sharedir)/extension/plpython3u.control" \
  && test -f "$(pg_config --sharedir)/extension/pg_knowledge_base.control" \
  && test -f "$(pg_config --pkglibdir)/pg_knowledge_base.so" \
- && test -f "$(pg_config --pkglibdir)/libkb_engine.so"
+ && test -f "$(pg_config --pkglibdir)/libkb_engine.so" \
+ && test -f "$(pg_config --sharedir)/extension/lance_tam.control" \
+ && test -f "$(pg_config --pkglibdir)/lance_tam.so" \
+ && test -f "$(pg_config --pkglibdir)/liblance_engine.so" \
+ && sed -Ei --follow-symlinks "/^shared_preload_libraries[[:space:]]*=/s/'$/,lance_tam'/" \
+        "$(pg_config --sharedir)/postgresql.conf.sample"

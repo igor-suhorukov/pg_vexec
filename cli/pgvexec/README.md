@@ -326,6 +326,14 @@ and its Rust SPARQL engine. To query RDF, add `--extension pg_knowledge_base`
 to your `pgvexec` command or run `CREATE EXTENSION pg_knowledge_base;` in
 the target database. The SQL functions work without preloading the extension.
 
+To work with [Lance datasets](https://github.com/igor-suhorukov/pg_lance_tam),
+run `pgvexec --preload lance_tam --extension lance_tam` and create tables
+with `USING lance`. On a PostgreSQL server, run `CREATE EXTENSION lance_tam;`
+in the target database. New clusters initialized by the ML image preload
+`lance_tam` for vexec batch reads and writes. For existing clusters, append
+`lance_tam` to `shared_preload_libraries` and restart PostgreSQL.
+On AMD64 the Lance engine targets Haswell-compatible CPUs.
+
 ```sh
 docker build -f docker/simple/Dockerfile.ml -t pg_vexec:19-ml .
 
