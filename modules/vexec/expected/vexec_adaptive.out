@@ -64,3 +64,30 @@ BEGIN
     RAISE EXCEPTION 'index batch % % %', got, ref, plan;
   END IF;
 END $$;
+-- Same generic plan, different outer cardinalities and inner predicates.
+SET vexec.enable_batch_lookup=off;
+SET plan_cache_mode=force_generic_plan;
+PREPARE adaptive_test(int,int) AS SELECT sum(f.v) FROM dim d, links b, facts f
+  WHERE d.k=b.k AND b.ref=f.id AND d.needle=$1 AND f.v >= $2;
+DO $$
+DECLARE
+  args text;
+  got bigint;
+  ref bigint;
+  plan json;
+BEGIN
+  FOREACH args IN ARRAY ARRAY['2,1','1,1','1,100000','1,NULL','2,1'] LOOP
+    EXECUTE 'EXECUTE adaptive_test('||args||')' INTO got;
+    EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE adaptive_test('||args||')' INTO plan;
+    SET LOCAL vexec.mode=off;
+    EXECUTE 'SELECT sum(f.v) FROM dim d, links b, facts f WHERE d.k=b.k AND b.ref=f.id AND d.needle='||
+            split_part(args,',',1)||' AND f.v>='||split_part(args,',',2) INTO ref;
+    SET LOCAL vexec.mode=auto;
+    IF got IS DISTINCT FROM ref OR plan::text !~ 'VecAdaptiveJoin' OR
+       (plan::text ~ '"Strategy": "Hash"') <> (left(args,1)='1') THEN
+      RAISE EXCEPTION 'generic plan % % % %',args,ref,got,plan;
+    END IF;
+  END LOOP;
+END $$;
+DEALLOCATE adaptive_test;
+RESET plan_cache_mode;

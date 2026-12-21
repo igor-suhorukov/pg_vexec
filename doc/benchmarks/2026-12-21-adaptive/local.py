@@ -22,14 +22,14 @@ def nodes(n):
 def compare(label, q, settings, pairs=21 if sys.argv[1]=="batch" else 7):
     times = [[] for _ in settings]
     answers = []
-    for setup in settings:
+    for arm,setup in enumerate(settings):
         sql(setup)
-        answers.append(sql(q))
+        answers.append(sql(q.format(arm=arm)))
     assert len(set(answers)) == 1, answers
     for r in range(-1, pairs):
         for arm in (range(len(settings)) if r%2 else reversed(range(len(settings)))):
             sql(settings[arm])
-            plan = json.loads(sql('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '+q))[0]
+            plan = json.loads(sql('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '+q.format(arm=arm)))[0]
             ns = list(nodes(plan['Plan']))
             a = next((x for x in ns if x.get('Custom Plan Provider')=='VecAdaptiveJoin'), {})
             elapsed = plan['Execution Time']
@@ -68,3 +68,11 @@ if sys.argv[1]=='batch':
     compare('repeated',join+'1',options)
     sql('SET enable_memoize=off')
     compare('repeated_no_memo',join+'1',options)
+if sys.argv[1]=='prepared':
+    sql('SET plan_cache_mode=force_generic_plan')
+    for i,setup in enumerate([old,new]):
+        sql(setup)
+        sql(f'PREPARE p{i}(int,int) AS '+join+'$1 AND f.v >= $2')
+        sql(f'EXECUTE p{i}(2,1)')
+    for key,bound in [(1,1),(2,1),(1,100000),(1,'NULL'),(2,1)]:
+        compare(f'{key}_{bound}',f'EXECUTE p{{arm}}({key},{bound})',[old,new])

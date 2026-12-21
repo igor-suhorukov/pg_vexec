@@ -75,7 +75,7 @@ typedef struct AdaptiveState
 } AdaptiveState;
 
 /* A full scan may evaluate the dimension filter on additional rows.
- * Admit only a bare column and a constant under a total built-in test. */
+ * Admit only a bare column and a constant or an external integer parameter. */
 static bool
 safe_filters(Plan *p)
 {
@@ -91,13 +91,28 @@ safe_filters(Plan *p)
 		if (!IsA(n, OpExpr))
 			return false;
 		op = (OpExpr *) n;
-		if (list_length(op->args) != 2 || !IsA(lsecond(op->args), Const))
+		if (list_length(op->args) != 2)
 			return false;
 		v = linitial(op->args);
 		if (IsA(v, RelabelType))
 			v = (Node *) ((RelabelType *) v)->arg;
-		arg = lsecond_node(Const, op->args);
-		if (!IsA(v, Var) || ((Var *) v)->varattno <= 0 || arg->constisnull)
+		if (!IsA(v, Var) || ((Var *) v)->varattno <= 0)
+			return false;
+		/* Generic plans bind PARAM_EXTERN anew in each EState. Never use
+		 * a per-probe PARAM_EXEC filter to build a shared dimension. */
+		if (IsA(lsecond(op->args), Param))
+		{
+			Param	   *param = lsecond_node(Param, op->args);
+
+			if (param->paramkind != PARAM_EXTERN || param->paramtype != INT4OID)
+				return false;
+			arg = NULL;
+		}
+		else if (IsA(lsecond(op->args), Const))
+			arg = lsecond_node(Const, op->args);
+		else
+			return false;
+		if (arg && arg->constisnull)
 			return false;
 		switch (get_opcode(op->opno))
 		{
@@ -110,7 +125,11 @@ safe_filters(Plan *p)
 				break;
 			case F_TEXTLIKE:
 				{
-					text	   *pat = DatumGetTextPP(arg->constvalue);
+					text	   *pat;
+
+					if (!arg)
+						return false;
+					pat = DatumGetTextPP(arg->constvalue);
 
 					if (!get_collation_isdeterministic(op->inputcollid) ||
 						memchr(VARDATA_ANY(pat), '\\', VARSIZE_ANY_EXHDR(pat)))

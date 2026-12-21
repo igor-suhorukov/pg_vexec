@@ -57,3 +57,14 @@ A [21-pair repeat](batch21.csv) gave 30.77 → 31.14 ms for distinct keys,
 31.20 → 9.99 ms for 16 keys per 512 rows and 28.64 → 9.69 ms for those
 keys with Memoize disabled. There were 3,760 probes and 116,240 reuses,
 avoiding the full build. The distinct control is why this is opt-in.
+
+## P1. Generic prepared plans
+
+The inner filter may use an external int4 parameter with a built-in
+integer comparison. Each execution has separate counters and storage.
+`python3 local.py prepared prepared.csv` forces generic plans, primes
+one statement per arm, then varies the join key and inner bound.
+[Seven pairs](prepared.csv) gave 49.61 → 29.68 ms for the common key,
+49.99 → 23.09 ms after raising the bound to 100,000, and 49.01 → 12.10 ms
+for NULL. The rare key used four probes both before and after the common
+executions (0.049 → 0.049 and 0.046 → 0.046 ms).
