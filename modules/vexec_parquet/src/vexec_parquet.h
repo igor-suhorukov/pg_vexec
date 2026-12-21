@@ -565,6 +565,7 @@ extern bool vpq_counters_pending(void);
 extern bool vpq_tombstones_pending(void);
 extern bool vpq_write_pending(void);
 extern const char *vpq_rest_staged(const char *identifier);
+extern void vpq_check_rest_pin(const char *identifier);
 extern void vpq_rest_publish(XactEvent event);
 extern List *vpq_files_visible(const VpqStorage *st, Snapshot snapshot);
 extern List *vpq_files_all(const VpqStorage *st, bool retain_for_readers);

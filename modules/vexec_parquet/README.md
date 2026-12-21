@@ -259,7 +259,8 @@ spec and assigned field IDs. HTTP 409 raises SQLSTATE `40001`. If the
 outcome is unknown (`40003`), check the catalog before retrying. Files
 that could be visible are retained and may need orphan cleanup.
 
-Use a single catalog and identity across writes. Multiple tables require a
+The first access pins the URL, warehouse and token for that table until
+transaction end. Use a single catalog and identity across writes. Multiple tables require a
 catalog with atomic transactions. A rejected batch aborts all changes. The
 extension never falls back to individual table commits. PREPARE TRANSACTION is
 unsupported. The REST protocol has no PostgreSQL prepare phase. REST writes

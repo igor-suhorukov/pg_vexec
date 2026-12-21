@@ -249,6 +249,22 @@ INSERT INTO ice_other (k) VALUES (33);
 INSERT INTO local_guard VALUES (2);
 COMMIT;
 SELECT (SELECT count(*) FROM local_guard), (SELECT sum(k) FROM ice_other);
+-- A read must pin the catalog identity before staging any writes.
+BEGIN;
+SELECT sum(k) FROM ice_other;
+SET LOCAL vexec_parquet.iceberg_catalog_token = 'different';
+INSERT INTO ice_other (k) VALUES (100);
+ROLLBACK;
+BEGIN;
+INSERT INTO ice_other (k) VALUES (101);
+SET LOCAL vexec_parquet.iceberg_warehouse = '/different';
+SELECT sum(k) FROM ice_other;
+ROLLBACK;
+BEGIN;
+INSERT INTO ice_other (k,label) VALUES (100,'first'),
+  (101,set_config('vexec_parquet.iceberg_catalog_url', 'http://127.0.0.1:1/v1', true));
+ROLLBACK;
+SELECT sum(k) FROM ice_other;
 DROP TABLE local_guard, ice_rw, ice_conflict, ice_uncertain, ice_other;
 
 -- An aborted CREATE leaves no table metadata. Reusing a live root fails.

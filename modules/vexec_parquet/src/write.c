@@ -158,6 +158,7 @@ stage_rest(WriteBuffer *b, const char *path)
 
 	RestVersion *last = latest_rest(b->rest);
 
+	vpq_check_rest_pin(b->rest);
 	if (rest_head && (strcmp(rest_head->catalog.url, vpq_catalog_url) != 0 ||
 					  strcmp(rest_head->catalog.warehouse, vpq_warehouse) != 0 ||
 					  strcmp(rest_head->catalog.token, vpq_catalog_token) != 0))

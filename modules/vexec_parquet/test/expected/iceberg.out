@@ -476,6 +476,31 @@ SELECT (SELECT count(*) FROM local_guard), (SELECT sum(k) FROM ice_other);
 count|sum
 0|20
 (1 row)
+-- A read must pin the catalog identity before staging any writes.
+BEGIN;
+SELECT sum(k) FROM ice_other;
+sum
+20
+(1 row)
+SET LOCAL vexec_parquet.iceberg_catalog_token = 'different';
+INSERT INTO ice_other (k) VALUES (100);
+ERROR:  cannot change Iceberg REST catalog or identity for a pinned table
+ROLLBACK;
+BEGIN;
+INSERT INTO ice_other (k) VALUES (101);
+SET LOCAL vexec_parquet.iceberg_warehouse = '/different';
+SELECT sum(k) FROM ice_other;
+ERROR:  cannot change Iceberg REST catalog or identity for a pinned table
+ROLLBACK;
+BEGIN;
+INSERT INTO ice_other (k,label) VALUES (100,'first'),
+  (101,set_config('vexec_parquet.iceberg_catalog_url', 'http://127.0.0.1:1/v1', true));
+ERROR:  cannot change Iceberg REST catalog or identity for a pinned table
+ROLLBACK;
+SELECT sum(k) FROM ice_other;
+sum
+20
+(1 row)
 DROP TABLE local_guard, ice_rw, ice_conflict, ice_uncertain, ice_other;
 -- An aborted CREATE leaves no table metadata. Reusing a live root fails.
 SELECT :'data' || '/new-table' AS fresh \gset

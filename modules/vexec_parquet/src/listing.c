@@ -54,10 +54,41 @@ typedef struct IcebergPin
 {
 	char	   *location;
 	bool		rest;
+	vpq_catalog catalog;
 	char	   *path;
 } IcebergPin;
 
 static List *pins = NIL;
+
+static void
+check_identity(const IcebergPin *pin)
+{
+	if (strcmp(pin->catalog.url, vpq_catalog_url) != 0 ||
+		strcmp(pin->catalog.warehouse, vpq_warehouse) != 0 ||
+		strcmp(pin->catalog.token, vpq_catalog_token) != 0)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot change Iceberg REST catalog or identity for a pinned table")));
+}
+
+/* A volatile expression or a trigger can also change the session settings
+ * between the first buffered row and staging the statement's result. */
+void
+vpq_check_rest_pin(const char *identifier)
+{
+	ListCell   *lc;
+
+	foreach(lc, pins)
+	{
+		IcebergPin *pin = lfirst(lc);
+
+		if (pin->rest && strcmp(pin->location, identifier) == 0)
+		{
+			check_identity(pin);
+			return;
+		}
+	}
+	elog(ERROR, "no pinned Iceberg REST table for write");
+}
 
 static char *
 pin_metadata(VpqTable *t, const char *leader_path)
@@ -70,13 +101,17 @@ pin_metadata(VpqTable *t, const char *leader_path)
 
 	if (!t->opts.iceberg_location && !t->opts.iceberg_table)
 		return t->opts.location;
-	if (t->staged && *t->staged)
-		return t->staged;
 	foreach(lc, pins)
 	{
 		pin = lfirst(lc);
 		if (pin->rest == t->opts.iceberg_table && strcmp(pin->location, t->opts.location) == 0)
 		{
+			/* Never publish a base resolved by a different catalog or identity,
+			 * even if the first access was a read, before any staged write. */
+			if (pin->rest)
+				check_identity(pin);
+			if (t->staged && *t->staged)
+				return t->staged;
 			if (leader_path && strcmp(leader_path, pin->path) != 0)
 				elog(ERROR, "inconsistent Iceberg snapshots in parallel scan");
 			return pin->path;
@@ -92,6 +127,12 @@ pin_metadata(VpqTable *t, const char *leader_path)
 	pin = palloc(sizeof(IcebergPin));
 	pin->location = pstrdup(t->opts.location);
 	pin->rest = t->opts.iceberg_table;
+	if (pin->rest)
+	{
+		pin->catalog.url = pstrdup(catalog.url);
+		pin->catalog.warehouse = pstrdup(catalog.warehouse);
+		pin->catalog.token = pstrdup(catalog.token);
+	}
 	pin->path = pstrdup(leader_path ? leader_path : path);
 	pins = lappend(pins, pin);
 	MemoryContextSwitchTo(old);
