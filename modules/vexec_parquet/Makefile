@@ -26,6 +26,7 @@ MODULE_big = vexec_parquet
 OBJS = \
 	engine/engine.o \
 	engine/iceberg.o \
+	engine/lakefs.o \
 	engine/deletes.o \
 	engine/commit.o \
 	src/am.o \
@@ -36,6 +37,7 @@ OBJS = \
 	src/footers.o \
 	src/functions.o \
 	src/geo.o \
+	src/lakefs.o \
 	src/listing.o \
 	src/module.o \
 	src/nested.o \
@@ -73,5 +75,6 @@ include $(PGXS)
 $(filter engine/%.o,$(OBJS)): CXXFLAGS += -std=c++20 $(ARROW_CFLAGS)
 $(filter engine/%.o,$(OBJS)): engine/iceberg.h engine/engine.h
 engine/engine.o: engine/range_cost.h
+engine/engine.o engine/lakefs.o: engine/lakefs.h
 $(filter src/%.o,$(OBJS)): src/vexec_parquet.h engine/engine.h
 src/geo.o: $(VEXEC_INCLUDE)/vexec_geo_bounds.h

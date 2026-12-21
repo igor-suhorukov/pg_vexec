@@ -337,6 +337,7 @@ _PG_init(void)
 	DefineCustomBoolVariable("vexec_parquet.enable_footer_cache",
 							 "Whether a scan reads and fills the shared footer cache.",
 							 NULL, &vpq_enable_footer_cache, true, PGC_USERSET, 0, NULL, NULL, NULL);
+	vpq_lakefs_init();
 	MarkGUCPrefixReserved("vexec_parquet");
 
 	vpq_table_init();

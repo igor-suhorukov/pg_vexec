@@ -108,6 +108,17 @@ typedef struct vpq_entry
 	int64_t		mtime_ns;		/* nanoseconds since 1970 */
 } vpq_entry;
 
+/* lakeFS uses its own API identity, independent of the S3 gateway. */
+typedef struct vpq_lakefs
+{
+	const char *url;
+	const char *token;
+	const char *access;
+	const char *secret;
+} vpq_lakefs;
+
+extern int	vpq_lakefs_resolve(const vpq_lakefs *api, const char *repo, const char *ref, char commit[65]);
+
 /* Immutable Iceberg snapshot. The file paths and bounds live until close. */
 typedef struct vpq_iceberg vpq_iceberg;
 

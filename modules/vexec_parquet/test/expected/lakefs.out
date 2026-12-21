@@ -1,0 +1,67 @@
+\pset format unaligned
+\getenv catalog VPQ_TEST_REST
+SELECT replace(:'catalog', '/v1/warehouse', '/api/v1') AS lakefs \gset
+SET vexec_parquet.lakefs_api_url = :'lakefs';
+SET vexec_parquet.lakefs_token = 'lakefs-test';
+SET vexec_parquet.s3_endpoint = 'http://127.0.0.1:9000';
+SET vexec_parquet.s3_access_key_id = 'test';
+SET vexec_parquet.s3_secret_access_key = 'test';
+SET vexec_parquet.s3_region = 'us-east-1';
+-- The branch moves on the first lookup. Both tables must share the commit.
+BEGIN;
+CREATE TABLE lf_events (old_key bigint) USING vexec_parquet
+  WITH (location='s3://vpq-repo/events/*.parquet', lakefs_ref='branch:main');
+CREATE TABLE lf_other (old_key bigint) USING vexec_parquet
+  WITH (location='s3://vpq-repo/other/part.parquet', lakefs_ref='branch:main');
+PREPARE versions AS SELECT (SELECT min(old_key) FROM lf_events), (SELECT min(old_key) FROM lf_other);
+SET LOCAL vexec.mode = force;
+EXECUTE versions;
+min|min
+0|0
+(1 row)
+SET LOCAL vexec.mode = off;
+EXECUTE versions;
+min|min
+0|0
+(1 row)
+COMMIT;
+EXECUTE versions;
+min|min
+4096|4096
+(1 row)
+DEALLOCATE versions;
+ALTER TABLE lf_events SET (lakefs_ref='tag:release');
+SELECT min(old_key) FROM lf_events;
+min
+0
+(1 row)
+BEGIN;
+SELECT min(old_key) FROM lf_events;
+min
+0
+(1 row)
+SET LOCAL vexec_parquet.lakefs_token = 'changed';
+SELECT min(old_key) FROM lf_events;
+ERROR:  cannot change the lakeFS endpoint or identity for a pinned reference
+ROLLBACK;
+ALTER TABLE lf_events SET (lakefs_ref='branch:bad');
+ERROR:  vexec_parquet: resolving lakeFS reference: invalid lakeFS commit ID
+ALTER TABLE lf_events SET (lakefs_ref='branch:missing');
+ERROR:  vexec_parquet: resolving lakeFS reference: lakeFS API returned HTTP 404
+ALTER TABLE lf_events SET (location='s3://vpq-repo/../unsafe');
+ERROR:  invalid lakeFS object path
+SET ROLE regress_vpq_user;
+CREATE TABLE lf_denied (k bigint) USING vexec_parquet
+  WITH (location='s3://vpq-repo/events', lakefs_ref='branch:main');
+ERROR:  permission denied to set the location of a vexec_parquet table
+DETAIL:  Only roles with privileges of the "pg_read_server_files" role may read files of the server.
+RESET ROLE;
+RESET vexec_parquet.lakefs_token;
+RESET vexec_parquet.lakefs_api_url;
+SELECT 'commit:' || repeat('b', 64) AS commit_ref \gset
+ALTER TABLE lf_events SET (lakefs_ref=:'commit_ref');
+SELECT min(old_key) FROM lf_events;
+min
+4096
+(1 row)
+DROP TABLE lf_events, lf_other;

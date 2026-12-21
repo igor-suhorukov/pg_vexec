@@ -12,6 +12,7 @@
 #include "engine.h"
 #include "range_cost.h"
 #include "iceberg.h"
+#include "lakefs.h"
 
 #include <pthread.h>
 #include <signal.h>
@@ -2485,6 +2486,18 @@ vpq_iceberg_publish(const vpq_catalog *catalog, const vpq_rest_change *changes, 
 	ENGINE_TRY
 	{
 		vpq::publish(*catalog, changes, count, preserve, conflict);
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+extern "C" int
+vpq_lakefs_resolve(const vpq_lakefs *api, const char *repo, const char *ref, char commit[65])
+{
+	ENGINE_TRY
+	{
+		auto id = vpq::lakefs_resolve(*api, repo, ref);
+		memcpy(commit, id.c_str(), id.size() + 1);
 		return VPQ_OK;
 	}
 	ENGINE_CATCH

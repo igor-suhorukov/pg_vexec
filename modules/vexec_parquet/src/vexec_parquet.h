@@ -152,6 +152,7 @@ typedef struct VpqOptions
 	bool		iceberg_location;
 	bool		iceberg_table;
 	bool		iceberg_writable;
+	char	   *lakefs_ref;			/* branch:, tag: or commit: for an S3 export */
 	char	   *iceberg_ref;		/* named branch or tag, read-only */
 	int64		iceberg_snapshot_id; /* -1 for current */
 	char	   *location;		/* external: where it reads */
@@ -161,6 +162,10 @@ typedef struct VpqOptions
 	int			row_group_rows;
 	int			page_bytes;		/* 0: VPQ_PAGE_BYTES */
 } VpqOptions;
+
+extern void vpq_lakefs_init(void);
+extern void vpq_lakefs_xact_end(void);
+extern const char *vpq_lakefs_location(const VpqOptions *opts);
 
 extern void vpq_options_init(void);
 extern void vpq_relation_options(Relation rel, VpqOptions *opts);

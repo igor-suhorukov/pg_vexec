@@ -41,6 +41,40 @@ reach no parser of PostgreSQL's (19 has none for a table access method's
 options), and the end of a statement writes its buffered rows: both are the
 library's hooks.
 
+## lakeFS versions of Parquet exports
+
+Use the gateway credentials in the normal S3 settings. Configure the
+lakeFS HTTP API separately, with either `vexec_parquet.lakefs_token`
+or the pair `vexec_parquet.lakefs_access_key` and
+`vexec_parquet.lakefs_secret_key` supplied securely on the server.
+The API requires HTTPS except on 127.0.0.1. The S3 endpoint must be
+set explicitly. The bucket is the repository and the path after it
+omits the ref.
+
+```sql
+SET vexec_parquet.s3_endpoint = 'https://s3.lakefs.example';
+SET vexec_parquet.s3_virtual_addressing = off;
+SET vexec_parquet.lakefs_api_url = 'https://lakefs.example/api/v1';
+
+CREATE TABLE events_export (id bigint) USING vexec_parquet
+  WITH (location = 's3://analytics/exports/events/*.parquet',
+        lakefs_ref = 'branch:main');
+SELECT count(*) FROM events_export;
+ALTER TABLE events_export SET (lakefs_ref = 'tag:release');
+```
+
+A branch or tag resolves to its committed head once per repository and
+ref per transaction, shared by all tables. Workers use the leader's file
+paths. A new transaction observes a moved branch. Uncommitted changes
+are excluded. With `commit:<64 lowercase hex digits>` only the gateway
+is needed. Keep the referenced objects available until readers finish.
+
+Setting or changing the ref requires `pg_read_server_files`. Use
+`ALTER TABLE ... SET` to change it. This option is for read-only Parquet
+exports and excludes Hive partition inference and Iceberg metadata. For
+Iceberg tables, use the catalog and `iceberg_ref` so manifests and deletes
+determine the live rows.
+
 ## Iceberg snapshots
 
 For automatic refresh from an Iceberg REST catalog, configure the URL
@@ -542,6 +576,7 @@ pg_vector_executor.md §3.37 (PQ8, PQ9, PQ12 to PQ14):
 | `iceberg_location` | a Hadoop Iceberg table | root with numbered metadata files |
 | `iceberg_table` | a REST Iceberg table | namespace and table name |
 | `iceberg_writable` | a current unpartitioned v2 table | enable writes, default off |
+| `lakefs_ref` | an external S3 Parquet table | `branch:name`, `tag:name` or `commit:id` in the lakeFS repository |
 | `iceberg_ref` | an external Iceberg table | read a branch or tag from the pinned metadata |
 | `iceberg_snapshot_id` | an external Iceberg table | optional snapshot ID from the metadata, reset for the current snapshot |
 | `storage` | a table of its own files | the root of its files: a directory or an `s3://` URI; changed only while the table has no file |

@@ -563,7 +563,7 @@ list_external(Relation rel, VpqTable *t)
 	MemoryContext old;
 
 	vpq_engine_ready();
-	rc = vpq_list(t->opts.location, &entries, &n);
+	rc = vpq_list(t->opts.lakefs_ref ? vpq_lakefs_location(&t->opts) : t->opts.location, &entries, &n);
 	if (rc == VPQ_NOT_FOUND)
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_FILE),
@@ -765,6 +765,7 @@ void
 vpq_listings_xact_end(void)
 {
 	pins = NIL;
+	vpq_lakefs_xact_end();
 	memset(&cache, 0, sizeof(cache));
 	memset(own_cache, 0, sizeof(own_cache));
 	own_next = 0;

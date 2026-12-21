@@ -59,6 +59,11 @@ if 'vpq-test' not in [b['Name'] for b in s3.list_buckets()['Buckets']]:
     s3.create_bucket(Bucket='vpq-test')
 for name in ('bloom.parquet', 'page_bounds.parquet'):
     s3.upload_file(sys.argv[1] + '/' + name, 'vpq-test', name)
+s3.create_bucket(Bucket='vpq-repo')
+for version, part in [('a', 1), ('b', 2)]:
+    source = pathlib.Path(sys.argv[1]) / 'iceberg' / 'data' / f'part-{part}.parquet'
+    for folder in ('events', 'other'):
+        s3.upload_file(str(source), 'vpq-repo', version * 64 + '/' + folder + '/part.parquet')
 root = pathlib.Path(sys.argv[2])
 s3.create_bucket(Bucket='testbucketcdw')
 for path in root.rglob('*'):
@@ -100,7 +105,7 @@ for part in ${PARQUET_PARTS:-suite parquet differential}; do
 				--temp-instance="$W/instance" --temp-config="$MOD/test/regress.conf" --bindir="$BINDIR" \
 				--inputdir="$MOD/test" --expecteddir="$MOD/test" --outputdir="$W/regress" \
 				--encoding=UTF8 --no-locale \
-				setup types dml mvcc options external vexec otel fetch footers cpu external_arrow bloom encodings $geo nested s3 iceberg catalogs ) > "$W/regress.out" 2>&1
+				setup types dml mvcc options external vexec otel fetch footers cpu external_arrow bloom encodings $geo nested s3 iceberg catalogs lakefs ) > "$W/regress.out" 2>&1
 			r=$?
 			grep -E "^(ok|not ok)|^# (All|[0-9]+ of)" "$W/regress.out" | grep -E "not ok|^#"
 			[ $r -eq 0 ] || { rc=1; head -200 "$W/regress/regression.diffs"; }

@@ -47,7 +47,23 @@ class Catalog(BaseHTTPRequestHandler):
             self.path = self.path.replace(lakekeeper, "/v1/warehouse", 1)
         return True
 
+    def lakefs_get(self):
+        if self.headers.get("Authorization") != "Bearer lakefs-test":
+            return self.send_error(401)
+        path = self.path.removeprefix("/api/v1/repositories/vpq-repo/")
+        if path == "branches/main":
+            commit = self.server.branch
+            self.server.branch = "b" * 64
+            return self.json_reply({"id": "main", "commit_id": commit})
+        if path == "tags/release":
+            return self.json_reply({"id": "release", "commit_id": "a" * 64})
+        if path == "branches/bad":
+            return self.json_reply({"id": "bad", "commit_id": "../main"})
+        return self.send_error(404)
+
     def do_GET(self):
+        if self.path.startswith("/api/v1/repositories/"):
+            return self.lakefs_get()
         if self.headers.get("Authorization") != "Bearer test-token":
             return self.send_error(401)
         if self.path == "/catalog/v1/config?warehouse=project%2Fmy%20warehouse":
@@ -155,6 +171,7 @@ class Catalog(BaseHTTPRequestHandler):
 
 
 with HTTPServer(("127.0.0.1", 0), Catalog) as server:
+    server.branch = "a" * 64
     server.version = "v1.metadata.json"
     server.head = meta / "empty.metadata.json"
     server.discovered = meta / "compressed.metadata.json"
