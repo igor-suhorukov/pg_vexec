@@ -238,4 +238,15 @@ INSERT INTO ice_conflict (k) VALUES (1);
 INSERT INTO ice_other (k) VALUES (999);
 COMMIT;
 SELECT (SELECT sum(k) FROM ice_rw), (SELECT sum(k) FROM ice_other);
-DROP TABLE ice_rw, ice_conflict, ice_uncertain, ice_other;
+-- Neither ordering may let one transaction commit to two authorities.
+CREATE TABLE local_guard (k int);
+BEGIN;
+INSERT INTO local_guard VALUES (1);
+DELETE FROM ice_other;
+COMMIT;
+BEGIN;
+INSERT INTO ice_other (k) VALUES (33);
+INSERT INTO local_guard VALUES (2);
+COMMIT;
+SELECT (SELECT count(*) FROM local_guard), (SELECT sum(k) FROM ice_other);
+DROP TABLE local_guard, ice_rw, ice_conflict, ice_uncertain, ice_other;

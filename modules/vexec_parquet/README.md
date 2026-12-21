@@ -196,7 +196,7 @@ version hints do not advance. Do not use multiple writable registrations
 for the same table. Retain historical files as long as readers need them.
 
 Writers require `pg_read_server_files` and `pg_write_server_files` and
-take an exclusive table lock through transaction end. Retry a conflicting
+take an exclusive table lock for PostgreSQL catalog writes through transaction end. REST catalog writers use optimistic concurrency. Retry a conflicting
 write in a new transaction. Use UTF8 and primitive columns with matching
 types. Nested writes and writes to historical snapshots are unsupported.
 
@@ -226,9 +226,12 @@ that could be visible are retained and may need orphan cleanup.
 Use a single catalog and identity across writes. Multiple tables require a
 catalog with atomic transactions. A rejected batch aborts all changes. The
 extension never falls back to individual table commits. PREPARE TRANSACTION is
-unsupported. A catalog commit cannot be undone by PostgreSQL if a later
-local commit step fails. Keep independent PostgreSQL changes in a separate
-transaction when atomicity is required.
+unsupported. The REST protocol has no PostgreSQL prepare phase. REST writes
+use only a virtual transaction ID. Before publishing, the extension rejects
+transactions that acquired a PostgreSQL XID, including local writes, DDL,
+temporary table writes or an explicit `pg_current_xact_id()` call. Use
+`pg_current_xact_id_if_assigned()` for inspection. Use PostgreSQL as the
+catalog when changes to Iceberg and local tables must commit together.
 
 **Scope and limits**
 

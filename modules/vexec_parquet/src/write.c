@@ -194,6 +194,14 @@ vpq_rest_publish(XactEvent event)
 	if (event == XACT_EVENT_PRE_PREPARE)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("cannot prepare an Iceberg REST commit")));
+	/* Only the REST catalog can atomically publish a REST transaction.
+	 * REST writes need no PostgreSQL XID. A real XID could also mean a
+	 * local effect from a trigger, COPY, DDL or an extension that would
+	 * still have to commit after the POST. Fail before sending it. */
+	if (TransactionIdIsValid(GetTopTransactionIdIfAny()))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot combine an Iceberg REST commit with a PostgreSQL transaction ID"),
+						errhint("Keep PostgreSQL writes and explicit transaction ID allocation in a separate transaction.")));
 	for (RestVersion *p = v; p; p = p->prev)
 		n++;
 	changes = palloc_array(vpq_rest_change, n);
@@ -305,7 +313,7 @@ iceberg_begin(WriteBuffer *b, VpqTable *t, Relation rel)
 						errmsg("Iceberg writes require pg_read_server_files and pg_write_server_files")));
 	/* Never wait in a lock upgrade behind a concurrent writer with the
 	 * same snapshot. Readers and writers can retry the whole transaction. */
-	if (!ConditionalLockRelation(rel, AccessExclusiveLock))
+	if (!t->opts.iceberg_table && !ConditionalLockRelation(rel, AccessExclusiveLock))
 		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 						errmsg("Iceberg table is in use, retry the write")));
 	l = vpq_iceberg_listing(t);
@@ -753,7 +761,7 @@ vpq_iceberg_delete(Relation rel, ItemPointer tid, CommandId cid, TM_FailureData 
 	if (!found)
 		return TM_Ok;
 	tmfd->ctid = *tid;
-	tmfd->xmax = GetCurrentTransactionId();
+	tmfd->xmax = b->rest ? InvalidTransactionId : GetCurrentTransactionId();
 	tmfd->cmax = cid;
 	return TM_SelfModified;
 }
@@ -803,7 +811,7 @@ vpq_buffer_insert(Relation rel, TupleTableSlot *slot, CommandId cid, bool counte
 	vpq_set_tid(&slot->tts_tid, rowid);
 	slot->tts_tableOid = RelationGetRelid(rel);
 	/* RETURNING's xmin: the inserting (sub)transaction's, as heap's tuple has it */
-	vpq_slot_set_xmin(slot, GetCurrentTransactionId());
+	vpq_slot_set_xmin(slot, b->rest ? InvalidTransactionId : GetCurrentTransactionId());
 	vpq_slot_set_xmax(slot, InvalidTransactionId);
 	if (counted)
 		pgstat_count_heap_insert(rel, 1);
