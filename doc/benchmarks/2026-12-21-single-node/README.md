@@ -76,3 +76,7 @@ Start with one million rows `(i%1000, nullif(i%13,0))`, with i from one. Compare
 | INSERT including trigger | 1.292 | 5.685 |
 
 The extra 4.39 ms per batch cost less than one full report saved on this workload. EXPLAIN (ANALYZE, TIMING OFF) excludes client result transfer. Single-row writes and other cardinalities can have very different economics.
+
+### Avoid cross-test footer hits
+
+The first partition fixture reused the ordinary Iceberg snapshot's physical files. Running both tests in the same session changed a subsequent cold-footer count from 1 to 0. The partition fixture now writes separate files. The original cold-footer assertion is unchanged.

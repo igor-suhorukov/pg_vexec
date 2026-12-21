@@ -62,7 +62,8 @@ def entry(index, status=1, path=None, content=0, fmt="PARQUET", metrics=True, se
     low = (index - 1) * rows
     high = low + rows - 1
     day = 19000 + index
-    local = root / "data" / f"part-{index}.parquet"
+    prefix = "byday" if partition else "part"
+    local = root / "data" / f"{prefix}-{index}.parquet"
     if not local.exists():
         # Reuse the logical name for a different ID, and add a nullable column.
         schema = [field("k", pa.int32(), 1), field("old_key", pa.int64(), 9),
