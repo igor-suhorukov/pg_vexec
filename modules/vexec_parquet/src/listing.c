@@ -580,11 +580,14 @@ list_external(Relation rel, VpqTable *t)
 {
 	VpqListing *l;
 	vpq_entry  *entries = NULL;
+	List	   *staged = NIL;
 	int64		n = 0;
 	int			rc;
 	MemoryContext old;
 
 	vpq_engine_ready();
+	if (t->opts.lakefs_ref)
+		staged = vpq_lakefs_files(&t->opts);
 	rc = vpq_list(t->opts.lakefs_ref ? vpq_lakefs_location(&t->opts) : t->opts.location, &entries, &n);
 	if (rc == VPQ_NOT_FOUND)
 		ereport(ERROR,
@@ -598,8 +601,11 @@ list_external(Relation rel, VpqTable *t)
 	old = MemoryContextSwitchTo(l->cxt);
 	PG_TRY();
 	{
-		l->nfiles = (int) n;
-		l->files = palloc0(sizeof(VpqFileEntry) * Max(n, 1));
+		ListCell   *lc;
+		int			j = n;
+
+		l->nfiles = (int) n + list_length(staged);
+		l->files = palloc0_array(VpqFileEntry, Max(l->nfiles, 1));
 		for (int i = 0; i < n; i++)
 		{
 			VpqFileEntry *f = &l->files[i];
@@ -608,6 +614,16 @@ list_external(Relation rel, VpqTable *t)
 			f->size = entries[i].size;
 			f->mtime = entries[i].mtime_ns;
 			f->file_id = i;
+		}
+		foreach(lc, staged)
+		{
+			const vpq_entry *entry = lfirst(lc);
+			VpqFileEntry *f = &l->files[j];
+
+			f->path = pstrdup(entry->path);
+			f->size = entry->size;
+			f->mtime = entry->mtime_ns;
+			f->file_id = j++;
 		}
 		read_footers(l, t, NULL);
 	}

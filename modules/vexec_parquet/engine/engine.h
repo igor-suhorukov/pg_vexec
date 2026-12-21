@@ -124,7 +124,8 @@ typedef enum vpq_lakefs_op
 	VPQ_LAKEFS_COMMIT,
 	VPQ_LAKEFS_MERGE,
 	VPQ_LAKEFS_REVERT,
-	VPQ_LAKEFS_DIFF
+	VPQ_LAKEFS_DIFF,
+	VPQ_LAKEFS_DROP_STAGE
 } vpq_lakefs_op;
 
 /* On success the caller frees the result with free(). */

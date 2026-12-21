@@ -65,9 +65,40 @@ min
 4096
 (1 row)
 DROP TABLE lf_events, lf_other;
--- Only explicitly granted operations can use the configured API identity.
 SET vexec_parquet.lakefs_api_url = :'lakefs';
 SET vexec_parquet.lakefs_token = 'lakefs-test';
+-- A writable export stages Parquet locally. Savepoints and abort discard files.
+CREATE TABLE lf_append (k bigint) USING vexec_parquet
+  WITH (location='s3://vpq-repo/new/*.parquet', lakefs_ref='branch:main', lakefs_writable=true);
+BEGIN;
+INSERT INTO lf_append VALUES (1), (2);
+SAVEPOINT s;
+COPY lf_append FROM STDIN;
+SELECT sum(k) FROM lf_append;
+sum
+7
+(1 row)
+ROLLBACK TO s;
+SELECT sum(k) FROM lf_append;
+sum
+3
+(1 row)
+ROLLBACK;
+SELECT count(*) FROM lf_append;
+count
+0
+(1 row)
+ALTER TABLE lf_append SET (lakefs_ref='tag:release');
+ERROR:  lakeFS writes require a branch and a location ending in /*.parquet
+ALTER TABLE lf_append SET (location='s3://vpq-repo/file.parquet');
+ERROR:  lakeFS writes require a branch and a location ending in /*.parquet
+ALTER TABLE lf_append SET (lakefs_ref='branch:moving');
+BEGIN;
+INSERT INTO lf_append VALUES (10);
+COMMIT;
+ERROR:  lakeFS branch moved, retry the transaction
+DROP TABLE lf_append;
+-- Only explicitly granted operations can use the configured API identity.
 SET ROLE regress_vpq_user;
 SELECT vexec_parquet.lakefs_merge('vpq-repo', 'test', 'main');
 ERROR:  permission denied for function lakefs_merge

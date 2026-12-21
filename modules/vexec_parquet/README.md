@@ -70,10 +70,39 @@ are excluded. With `commit:<64 lowercase hex digits>` only the gateway
 is needed. Keep the referenced objects available until readers finish.
 
 Setting or changing the ref requires `pg_read_server_files`. Use
-`ALTER TABLE ... SET` to change it. This option is for read-only Parquet
-exports and excludes Hive partition inference and Iceberg metadata. For
+`ALTER TABLE ... SET` to change it. Parquet exports exclude Hive
+partition inference and Iceberg metadata. For
 Iceberg tables, use the catalog and `iceberg_ref` so manifests and deletes
 determine the live rows.
+
+### Append to a lakeFS branch
+
+Enable `lakefs_writable` on a branch with a directory ending in
+`/*.parquet`. Writers need both `pg_read_server_files` and
+`pg_write_server_files`. The lakeFS identity needs permission to create,
+commit, merge and delete temporary branches and upload objects.
+
+```sql
+ALTER TABLE events_export SET (lakefs_ref = 'branch:main', lakefs_writable = true);
+BEGIN;
+INSERT INTO events_export VALUES (42);
+SELECT count(*) FROM events_export;
+COMMIT;
+```
+
+INSERT and COPY stage new files in the PostgreSQL temporary directory.
+Reads of the same export include staged files. Rollback to a savepoint
+discards files written after that savepoint. At pre-commit the extension
+checks the branch head, uploads to a temporary `vpq-...` branch, commits
+the files, merges into the destination and removes the temporary branch.
+A changed head at the check raises `40001`. Concurrent changes after
+that check use lakeFS merge semantics. A crash can leave a staging branch.
+
+One transaction can append to multiple exports on the same repository
+and branch. Keep repository operations and local database writes separate.
+The same pre-commit limits apply as for deferred repository operations.
+Tags and commit IDs are read-only. UPDATE and DELETE require an Iceberg
+table or a table of its own files.
 
 ### lakeFS repository operations
 

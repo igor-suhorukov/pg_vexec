@@ -269,7 +269,7 @@ static void
 vpq_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid, uint32 options,
 				 BulkInsertStateData *bistate)
 {
-	if (!vpq_table(rel)->opts.iceberg_writable)
+	if (!vpq_table(rel)->opts.iceberg_writable && !vpq_table(rel)->opts.lakefs_writable)
 		refuse_write(rel);
 	vpq_buffer_insert(rel, slot, cid, true);
 }
@@ -302,7 +302,7 @@ static void
 vpq_multi_insert(Relation rel, TupleTableSlot **slots, int nslots, CommandId cid, uint32 options,
 				 BulkInsertStateData *bistate)
 {
-	if (!vpq_table(rel)->opts.iceberg_writable)
+	if (!vpq_table(rel)->opts.iceberg_writable && !vpq_table(rel)->opts.lakefs_writable)
 		refuse_write(rel);
 	for (int i = 0; i < nslots; i++)
 		vpq_buffer_insert(rel, slots[i], cid, true);

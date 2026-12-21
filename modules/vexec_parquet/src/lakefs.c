@@ -3,6 +3,7 @@
 
 #include "access/xact.h"
 #include "common/string.h"
+#include "miscadmin.h"
 #include "mb/pg_wchar.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -40,9 +41,32 @@ typedef struct LakefsMutation
 
 static LakefsMutation *mutation;
 
+typedef struct LakefsFile
+{
+	LakefsPin  *pin;
+	char	   *location;
+	vpq_entry	entry;
+	SubTransactionId subid;
+} LakefsFile;
+
+static List *staged = NIL;
+
 static void
 lakefs_subxact(SubXactEvent event, SubTransactionId subid, SubTransactionId parent, void *arg)
 {
+	ListCell   *lc;
+
+	foreach(lc, staged)
+	{
+		LakefsFile *file = lfirst(lc);
+
+		if (file->subid != subid)
+			continue;
+		if (event == SUBXACT_EVENT_ABORT_SUB)
+			staged = foreach_delete_current(staged, lc);
+		else if (event == SUBXACT_EVENT_COMMIT_SUB)
+			file->subid = parent;
+	}
 	if (mutation && mutation->subid == subid)
 	{
 		if (event == SUBXACT_EVENT_ABORT_SUB)
@@ -82,12 +106,13 @@ void
 vpq_lakefs_xact_end(void)
 {
 	pins = NIL;
+	staged = NIL;
 	mutation = NULL;
 }
 
 /* A repository commit spans tables. Never resolve a moving branch per file,
  * worker or statement. Workers receive the leader's immutable file paths. */
-static const char *
+static LakefsPin *
 pin_commit(const char *repo, const char *ref)
 {
 	ListCell   *lc;
@@ -106,7 +131,7 @@ pin_commit(const char *repo, const char *ref)
 			strcmp(pin->api.access, api_access) != 0 || strcmp(pin->api.secret, api_secret) != 0)
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("cannot change the lakeFS endpoint or identity for a pinned reference")));
-		return pin->commit;
+		return pin;
 	}
 	VPQ_CHECK(vpq_lakefs_resolve(&api, repo, ref, commit), "resolving lakeFS reference");
 	old = MemoryContextSwitchTo(TopTransactionContext);
@@ -118,7 +143,7 @@ pin_commit(const char *repo, const char *ref)
 	memcpy(pin->commit, commit, sizeof(commit));
 	pins = lappend(pins, pin);
 	MemoryContextSwitchTo(old);
-	return pin->commit;
+	return pin;
 }
 
 const char *
@@ -136,7 +161,7 @@ vpq_lakefs_location(const VpqOptions *opts)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("invalid lakeFS object path")));
 	repo = pnstrdup(start, path - start);
-	return psprintf("s3://%s/%s%s", repo, pin_commit(repo, opts->lakefs_ref), path);
+	return psprintf("s3://%s/%s%s", repo, pin_commit(repo, opts->lakefs_ref)->commit, path);
 }
 
 /* Access to these functions is granted separately from table SELECT.
@@ -150,7 +175,7 @@ vexec_parquet_lakefs_resolve(PG_FUNCTION_ARGS)
 	const char *ref = text_to_cstring(PG_GETARG_TEXT_PP(1));
 
 	vpq_engine_ready();
-	PG_RETURN_TEXT_P(cstring_to_text(pin_commit(repo, ref)));
+	PG_RETURN_TEXT_P(cstring_to_text(pin_commit(repo, ref)->commit));
 }
 
 static void
@@ -164,6 +189,110 @@ check_lakefs(int rc, bool uncertain)
 		vpq_engine_error(rc, "calling lakeFS API");
 }
 
+/* Staged files stay on PostgreSQL's temporary storage until pre-commit.
+ * A second table on the same branch participates in the same merge. */
+void
+vpq_lakefs_stage(const VpqOptions *opts, const char *path, int64 size)
+{
+	const char *start = opts->location + strlen("s3://");
+	char	   *repo = pnstrdup(start, strchr(start, '/') - start);
+	LakefsPin  *pin = pin_commit(repo, opts->lakefs_ref);
+	LakefsFile *file;
+	MemoryContext old;
+
+	if (mutation || (staged && ((LakefsFile *) linitial(staged))->pin != pin))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("lakeFS appends require one repository and branch without other mutations")));
+	old = MemoryContextSwitchTo(TopTransactionContext);
+	file = palloc(sizeof(*file));
+	file->pin = pin;
+	file->location = pstrdup(opts->location);
+	file->entry = (vpq_entry) {pstrdup(path), size, -1};
+	file->subid = GetCurrentSubTransactionId();
+	staged = lappend(staged, file);
+	MemoryContextSwitchTo(old);
+}
+
+List *
+vpq_lakefs_files(const VpqOptions *opts)
+{
+	List	   *files = NIL;
+	ListCell   *lc;
+
+	foreach(lc, staged)
+	{
+		LakefsFile *file = lfirst(lc);
+
+		if (strcmp(file->location, opts->location) == 0 && strcmp(file->pin->ref, opts->lakefs_ref) == 0)
+			files = lappend(files, &file->entry);
+	}
+	return files;
+}
+
+static void
+stage_request(LakefsPin *pin, vpq_lakefs_op op, const char *first, const char *second)
+{
+	bool		uncertain = false;
+	char	   *out = NULL;
+	int			rc;
+
+	rc = vpq_lakefs_run(&pin->api, op, pin->repo, first, second, "", 1, &out, &uncertain);
+	free(out);
+	if (op == VPQ_LAKEFS_DROP_STAGE)
+	{
+		if (rc != VPQ_OK)
+			ereport(WARNING, (errmsg("could not drop lakeFS staging branch \"%s\"", first)));
+		return;
+	}
+	check_lakefs(rc, uncertain);
+}
+
+static void
+publish_files(void)
+{
+	LakefsPin  *pin = ((LakefsFile *) linitial(staged))->pin;
+	char		current[65];
+	uint64		nonce[2];
+	char	   *branch;
+
+	vpq_engine_ready();
+	(void) pin_commit(pin->repo, pin->ref);
+	VPQ_CHECK(vpq_lakefs_resolve(&pin->api, pin->repo, pin->ref, current), "checking lakeFS branch");
+	if (strcmp(pin->commit, current) != 0)
+		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						errmsg("lakeFS branch moved, retry the transaction")));
+	if (!pg_strong_random(nonce, sizeof(nonce)))
+		elog(ERROR, "could not generate a lakeFS staging branch");
+	branch = psprintf("vpq-%016llx%016llx", (unsigned long long) nonce[0], (unsigned long long) nonce[1]);
+	stage_request(pin, VPQ_LAKEFS_BRANCH, branch, pin->commit);
+	PG_TRY();
+	{
+		ListCell   *lc;
+		int			index = 0;
+
+		foreach(lc, staged)
+		{
+			LakefsFile *file = lfirst(lc);
+			const char *dir = strchr(file->location + strlen("s3://"), '/');
+			int			len = strlen(dir) - strlen("*.parquet");
+			char	   *dest = psprintf("s3://%s/%s%.*s%s-%d.parquet", pin->repo, branch,
+										len, dir, branch, index++);
+
+			CHECK_FOR_INTERRUPTS();
+			VPQ_CHECK(vpq_copy_file(file->entry.path, dest), "uploading lakeFS Parquet file");
+		}
+		stage_request(pin, VPQ_LAKEFS_COMMIT, branch, "Append Parquet files from PostgreSQL");
+		stage_request(pin, VPQ_LAKEFS_MERGE, branch, pin->ref + strlen("branch:"));
+	}
+	PG_FINALLY();
+	{
+		/* Never delete objects directly. A lost merge reply may mean
+		 * the destination already references the new commit. */
+		stage_request(pin, VPQ_LAKEFS_DROP_STAGE, branch, "");
+	}
+	PG_END_TRY();
+}
+
 void
 vpq_lakefs_publish(XactEvent event, bool iceberg)
 {
@@ -172,11 +301,16 @@ vpq_lakefs_publish(XactEvent event, bool iceberg)
 	char	   *out = NULL;
 	int			rc;
 
-	if (!m)
+	if (!m && !staged)
 		return;
 	if (event == XACT_EVENT_PRE_PREPARE || iceberg || TransactionIdIsValid(GetTopTransactionIdIfAny()))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("cannot combine lakeFS publication with PREPARE, Iceberg commits or a PostgreSQL transaction ID")));
+	if (staged)
+	{
+		publish_files();
+		return;
+	}
 	rc = vpq_lakefs_run(&m->api, m->op, m->repo, m->first, m->second, "", m->parent, &out, &uncertain);
 	free(out);
 	check_lakefs(rc, uncertain);
@@ -208,7 +342,7 @@ lakefs_run(FunctionCallInfo fcinfo, vpq_lakefs_op op)
 		MemoryContext old;
 		LakefsMutation *m;
 
-		if (mutation)
+		if (mutation || staged)
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("only one lakeFS mutation can be deferred per transaction")));
 		old = MemoryContextSwitchTo(TopTransactionContext);

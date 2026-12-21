@@ -43,9 +43,30 @@ ALTER TABLE lf_events SET (lakefs_ref=:'commit_ref');
 SELECT min(old_key) FROM lf_events;
 DROP TABLE lf_events, lf_other;
 
--- Only explicitly granted operations can use the configured API identity.
 SET vexec_parquet.lakefs_api_url = :'lakefs';
 SET vexec_parquet.lakefs_token = 'lakefs-test';
+-- A writable export stages Parquet locally. Savepoints and abort discard files.
+CREATE TABLE lf_append (k bigint) USING vexec_parquet
+  WITH (location='s3://vpq-repo/new/*.parquet', lakefs_ref='branch:main', lakefs_writable=true);
+BEGIN;
+INSERT INTO lf_append VALUES (1), (2);
+SAVEPOINT s;
+COPY lf_append FROM STDIN;
+4
+\.
+SELECT sum(k) FROM lf_append;
+ROLLBACK TO s;
+SELECT sum(k) FROM lf_append;
+ROLLBACK;
+SELECT count(*) FROM lf_append;
+ALTER TABLE lf_append SET (lakefs_ref='tag:release');
+ALTER TABLE lf_append SET (location='s3://vpq-repo/file.parquet');
+ALTER TABLE lf_append SET (lakefs_ref='branch:moving');
+BEGIN;
+INSERT INTO lf_append VALUES (10);
+COMMIT;
+DROP TABLE lf_append;
+-- Only explicitly granted operations can use the configured API identity.
 SET ROLE regress_vpq_user;
 SELECT vexec_parquet.lakefs_merge('vpq-repo', 'test', 'main');
 RESET ROLE;

@@ -39,6 +39,8 @@
 #include "access/detoast.h"
 #include "access/xact.h"
 #include "catalog/pg_authid.h"
+#include "common/file_utils.h"
+#include "storage/fd.h"
 #include "storage/lmgr.h"
 #include "utils/acl.h"
 #include "utils/hsearch.h"
@@ -99,6 +101,7 @@ typedef struct WriteBuffer
 	int			row_group_rows;
 	int			page_bytes;
 	bool		dir_made;
+	VpqOptions *lakefs;
 	vpq_iceberg *iceberg;
 	const vpq_grant *grant;
 	char	   *rest;
@@ -356,7 +359,7 @@ make_buffer(Relation rel, CommandId cid)
 	WriteBuffer *b;
 	int			n = 0;
 
-	if (t->external && !t->opts.iceberg_writable)
+	if (t->external && !t->opts.iceberg_writable && !t->opts.lakefs_writable)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("a vexec_parquet table that reads files is read-only: \"%s\"",
@@ -370,6 +373,23 @@ make_buffer(Relation rel, CommandId cid)
 	b->storage = t->storage;
 	if (t->opts.iceberg_writable)
 		iceberg_begin(b, t, rel);
+	else if (t->opts.lakefs_writable)
+	{
+		VpqListing *listing;
+
+		if (!has_privs_of_role(GetUserId(), ROLE_PG_WRITE_SERVER_FILES) ||
+			!has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES))
+			ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+							errmsg("lakeFS writes require pg_read_server_files and pg_write_server_files")));
+		listing = vpq_listing(rel, t, GetActiveSnapshot());
+		b->first_rowid = b->next_rowid = listing->rows;
+		b->end_rowid = VPQ_MAX_ROWID;
+		vpq_listing_release(listing);
+		b->lakefs = palloc0(sizeof(VpqOptions));
+		b->lakefs->location = pstrdup(t->opts.location);
+		b->lakefs->lakefs_ref = pstrdup(t->opts.lakefs_ref);
+		b->dir_made = true;
+	}
 	else
 		b->dir = pstrdup(t->dir);
 	b->s3 = vpq_is_s3(b->dir);
@@ -679,9 +699,9 @@ put_null(ColBuf *c, int64 row)
 static uint64
 take_rowids(WriteBuffer *b, int64 want)
 {
-	if (b->iceberg && (uint64) want > b->end_rowid - b->next_rowid)
+	if ((b->iceberg || b->lakefs) && (uint64) want > b->end_rowid - b->next_rowid)
 		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						errmsg("Iceberg snapshot exceeds vexec_parquet table size limit")));
+						errmsg("snapshot exceeds vexec_parquet table size limit")));
 	if (b->next_rowid == b->end_rowid)
 	{
 		uint64		first;
@@ -833,7 +853,7 @@ vpq_buffer_insert(Relation rel, TupleTableSlot *slot, CommandId cid, bool counte
 	vpq_set_tid(&slot->tts_tid, rowid);
 	slot->tts_tableOid = RelationGetRelid(rel);
 	/* RETURNING's xmin: the inserting (sub)transaction's, as heap's tuple has it */
-	vpq_slot_set_xmin(slot, b->rest ? InvalidTransactionId : GetCurrentTransactionId());
+	vpq_slot_set_xmin(slot, b->rest || b->lakefs ? InvalidTransactionId : GetCurrentTransactionId());
 	vpq_slot_set_xmax(slot, InvalidTransactionId);
 	if (counted)
 		pgstat_count_heap_insert(rel, 1);
@@ -1232,7 +1252,25 @@ buffer_flush(WriteBuffer *b)
 	old = MemoryContextSwitchTo(tmp);
 
 	vpq_engine_ready();
-	if (b->iceberg)
+	if (b->lakefs)
+	{
+		/* Arrow installs its own file by rename. Keep it through the
+		 * statement, with PostgreSQL's crash cleanup prefix and both
+		 * commit and abort cleanup registered before opening it. */
+		char		dir[MAXPGPATH];
+		uint64		nonce;
+
+		TempTablespacePath(dir, MyDatabaseTableSpace);
+		if (!pg_strong_random(&nonce, sizeof(nonce)))
+			elog(ERROR, "could not generate lakeFS temporary file name");
+		path = psprintf("%s/%s/" PG_TEMP_FILE_PREFIX "%d-vpq-%016llx.parquet",
+						DataDir, dir, MyProcPid, (unsigned long long) nonce);
+		VPQ_CHECK(vpq_make_dir(psprintf("%s/%s", DataDir, dir)), "making lakeFS temporary directory");
+		vpq_pending_delete(path, false, false);
+		vpq_pending_delete(path, false, true);
+		vpq_pending_delete(psprintf("%s.tmp", path), false, false);
+	}
+	else if (b->iceberg)
 	{
 		if (!b->dir_made && !b->s3)
 			VPQ_CHECK(vpq_make_dir(b->dir), "making Iceberg data directory");
@@ -1306,7 +1344,7 @@ buffer_flush(WriteBuffer *b)
 		data[i].data_size = (int64) c->data_len;
 		if (b->iceberg)
 			iceberg_convert_integers(c, nrows, &specs[i], &data[i]);
-		if (vpq_write_nested || b->iceberg)
+		if (vpq_write_nested || b->iceberg || b->lakefs)
 			vpq_nested_write(&c->col, nrows, &specs[i], &data[i]);
 		if (b->iceberg && c->col.kind == VPQ_K_VARLENA)
 		{
@@ -1353,6 +1391,14 @@ buffer_flush(WriteBuffer *b)
 	opts.dictionary = true;
 	opts.page_index = true;
 	opts.sync = vpq_sync;
+
+	if (b->lakefs)
+	{
+		VPQ_CHECK(vpq_write_file(path, Max(b->ncols, 1), specs, data, nrows, &opts, &written,
+								 NULL, NULL, NULL), "staging lakeFS Parquet file");
+		vpq_lakefs_stage(b->lakefs, path, written);
+		goto done;
+	}
 
 	/* where the transaction aborts, its file goes with it */
 	if (b->iceberg)
@@ -1976,7 +2022,7 @@ write_subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTransact
 				{
 					WriteBuffer *b = lfirst(lc);
 
-					if (b->subid == mySubid && b->iceberg)
+					if (b->subid == mySubid && (b->iceberg || b->lakefs))
 					{
 						b->finished = true;
 						b->nrows = 0;

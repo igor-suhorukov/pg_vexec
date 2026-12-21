@@ -68,7 +68,7 @@ receive(char *data, size_t size, size_t n, void *arg) noexcept
 
 std::string
 request(const vpq_lakefs &api, const std::string &url, const std::string &post = {},
-		bool *uncertain = nullptr)
+		bool *uncertain = nullptr, bool remove = false)
 {
 	std::string body;
 	std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
@@ -88,6 +88,8 @@ request(const vpq_lakefs &api, const std::string &url, const std::string &post =
 				!curl_easy_setopt(handle, CURLOPT_USERNAME, api.access) &&
 				!curl_easy_setopt(handle, CURLOPT_PASSWORD, api.secret), "configure lakeFS API credentials");
 	std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr, curl_slist_free_all);
+	if (remove)
+		require(!curl_easy_setopt(handle, CURLOPT_CUSTOMREQUEST, "DELETE"), "cannot configure lakeFS cleanup");
 	if (!post.empty())
 	{
 		headers.reset(curl_slist_append(nullptr, "Content-Type: application/json"));
@@ -103,7 +105,7 @@ request(const vpq_lakefs &api, const std::string &url, const std::string &post =
 	curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
 	if (uncertain && status >= 400 && status < 500 && status != 408)
 		*uncertain = false;
-	if (status != 200 && (post.empty() || (status != 201 && status != 204)))
+	if (status != 200 && !(remove && status == 204) && (post.empty() || (status != 201 && status != 204)))
 		throw std::runtime_error("lakeFS API returned HTTP " + std::to_string(status));
 	return body;
 }
@@ -161,6 +163,9 @@ vpq::lakefs_run(const vpq_lakefs &api, vpq_lakefs_op op, const std::string &repo
 	std::string field;
 	switch (op)
 	{
+		case VPQ_LAKEFS_DROP_STAGE:
+			require(first.starts_with("vpq-"), "invalid lakeFS staging branch");
+			return request(api, url + "branches/" + name, {}, nullptr, true);
 		case VPQ_LAKEFS_BRANCH:
 			url += "branches";
 			body = {{"name", first}, {"source", second}};

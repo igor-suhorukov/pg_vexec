@@ -38,6 +38,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "common/string.h"
 
 #include <limits.h>
 #include <sys/stat.h>
@@ -93,6 +94,7 @@ typedef struct OptionName
 static const OptionName option_names[] = {
 	{"location", true},
 	{"lakefs_ref", true},
+	{"lakefs_writable", true},
 	{"iceberg_metadata", true},
 	{"iceberg_create", true},
 	{"iceberg_partition_by", true},
@@ -300,6 +302,12 @@ validate_options(List *defs, bool creating, bool *external)
 						 errdetail("Only roles with privileges of the \"%s\" role may read files of the server.",
 								   "pg_read_server_files")));
 		}
+		else if (strcmp(def->defname, "lakefs_writable") == 0)
+		{
+			if (defGetBoolean(def) && !has_privs_of_role(GetUserId(), ROLE_PG_WRITE_SERVER_FILES))
+				ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+								errmsg("enabling lakeFS writes requires pg_write_server_files")));
+		}
 		else if (strcmp(def->defname, "iceberg_writable") == 0)
 		{
 			if (defGetBoolean(def) && !has_privs_of_role(GetUserId(), ROLE_PG_WRITE_SERVER_FILES))
@@ -369,6 +377,8 @@ apply_option(VpqOptions *opts, const char *name, const char *value)
 		opts->iceberg_location = strcmp(name, "iceberg_location") == 0;
 		opts->iceberg_table = strcmp(name, "iceberg_table") == 0;
 	}
+	else if (strcmp(name, "lakefs_writable") == 0)
+		(void) parse_bool(value, &opts->lakefs_writable);
 	else if (strcmp(name, "lakefs_ref") == 0)
 		opts->lakefs_ref = pstrdup(value);
 	else if (strcmp(name, "iceberg_ref") == 0)
@@ -452,6 +462,11 @@ vpq_relation_options(Relation rel, VpqOptions *opts)
 	if (opts->lakefs_ref && (!vpq_is_s3(opts->location) || opts->iceberg || opts->hive_partitioning))
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("lakefs_ref requires a plain s3:// Parquet location")));
+	if (opts->lakefs_writable && (!opts->lakefs_ref || strncmp(opts->lakefs_ref, "branch:", 7) != 0 ||
+								  !pg_str_endswith(opts->location, "/*.parquet") ||
+								  strpbrk(opts->location, "*[") != opts->location + strlen(opts->location) - strlen("*.parquet")))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("lakeFS writes require a branch and a location ending in /*.parquet")));
 	if (opts->iceberg_ref && (!opts->iceberg || opts->iceberg_snapshot_id >= 0 || opts->iceberg_writable))
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("iceberg_ref requires a read-only Iceberg table without iceberg_snapshot_id")));
@@ -722,7 +737,7 @@ alter_table_options(Oid relid, AlterTableCmd *cmd)
 
 			if (strcmp(name, "storage") == 0)
 				storage_changes = true;
-			if (location_option(name) || strcmp(name, "lakefs_ref") == 0 ||
+			if (location_option(name) || strcmp(name, "lakefs_ref") == 0 || strcmp(name, "lakefs_writable") == 0 ||
 				strcmp(name, "iceberg_ref") == 0 ||
 				strcmp(name, "iceberg_writable") == 0 ||
 				strcmp(name, "iceberg_snapshot_id") == 0 || strcmp(name, "hive_partitioning") == 0)

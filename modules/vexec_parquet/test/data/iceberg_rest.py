@@ -59,6 +59,9 @@ class Catalog(BaseHTTPRequestHandler):
             return self.json_reply({"pagination": {"has_more": False}, "results": []})
         if path == "branches/deferred" and self.server.deferred:
             return self.json_reply({"id": "deferred", "commit_id": "b" * 64})
+        if path == "branches/moving":
+            self.server.reads += 1
+            return self.json_reply({"id": "moving", "commit_id": ("a" if self.server.reads <= 2 else "b") * 64})
         if path == "branches/main":
             commit = self.server.branch
             self.server.branch = "b" * 64
@@ -242,6 +245,7 @@ class Catalog(BaseHTTPRequestHandler):
 
 
 with HTTPServer(("127.0.0.1", 0), Catalog) as server:
+    server.reads = 0
     server.deferred = False
     server.branch = "a" * 64
     server.version = "v1.metadata.json"
