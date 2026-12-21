@@ -8,6 +8,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${VPQ_ICEBERG_TEST_WAREHOUSE:?Set the warehouse root for this test}"
 : "${VPQ_ICEBERG_TEST_TABLE:?Set a disposable namespace.table with k bigint, d date, label string}"
 export VPQ_ICEBERG_TEST_CATALOG_NAME="${VPQ_ICEBERG_TEST_CATALOG_NAME:-}"
+export VPQ_ICEBERG_TEST_REALM="${VPQ_ICEBERG_TEST_REALM:-}"
 export VPQ_ICEBERG_TEST_TOKEN="${VPQ_ICEBERG_TEST_TOKEN:-}"
 export VPQ_ICEBERG_TEST_SECOND="${VPQ_ICEBERG_TEST_SECOND:-}"
 W="$(mktemp -d "${TMPDIR:-/tmp}/iceberg-rest-XXXXXX")"
@@ -19,12 +20,14 @@ trap 'server_stop "$W"' EXIT
 \getenv url VPQ_ICEBERG_TEST_REST_URL
 \getenv warehouse VPQ_ICEBERG_TEST_WAREHOUSE
 \getenv token VPQ_ICEBERG_TEST_TOKEN
+\getenv realm VPQ_ICEBERG_TEST_REALM
 \getenv logical VPQ_ICEBERG_TEST_CATALOG_NAME
 \getenv target VPQ_ICEBERG_TEST_TABLE
 \getenv second VPQ_ICEBERG_TEST_SECOND
 CREATE EXTENSION vexec_parquet;
 SET vexec_parquet.iceberg_catalog_url = :'url';
 SET vexec_parquet.iceberg_catalog_name = :'logical';
+SET vexec_parquet.iceberg_catalog_realm = :'realm';
 SET vexec_parquet.iceberg_warehouse = :'warehouse';
 SET vexec_parquet.iceberg_catalog_token = :'token';
 SET vexec.mode = force;

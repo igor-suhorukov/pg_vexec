@@ -31,3 +31,31 @@ SET vexec_parquet.iceberg_catalog_name = 'project/my warehouse';
 CREATE TABLE restricted (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.restricted');
 ERROR:  vexec_parquet: resolving Iceberg snapshot: unsupported Iceberg read restrictions
 DROP TABLE discovered;
+-- Polaris realm is required on every request. Preserve the encoded override.
+SELECT :'base' || '/api/catalog/v1' AS polaris \gset
+SET vexec_parquet.iceberg_catalog_url = :'polaris';
+SET vexec_parquet.iceberg_catalog_name = 'team sales';
+CREATE TABLE polaris (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.discovered');
+ERROR:  vexec_parquet: discovering Iceberg catalog: Iceberg REST catalog returned HTTP 403
+SET vexec_parquet.iceberg_catalog_realm = 'POLARIS';
+CREATE TABLE polaris (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table='org.sales.discovered', iceberg_writable=true);
+INSERT INTO polaris (k) VALUES (12);
+SELECT sum(k) FROM polaris;
+sum
+23
+(1 row)
+BEGIN;
+SELECT sum(k) FROM polaris;
+sum
+23
+(1 row)
+SET LOCAL vexec_parquet.iceberg_catalog_realm = 'ANOTHER';
+SELECT sum(k) FROM polaris;
+ERROR:  cannot change Iceberg REST catalog or identity for a pinned table
+ROLLBACK;
+SET vexec_parquet.iceberg_catalog_name = 'invalid';
+SELECT sum(k) FROM polaris;
+ERROR:  vexec_parquet: discovering Iceberg catalog: invalid Iceberg catalog prefix
+RESET vexec_parquet.iceberg_catalog_realm;
+DROP TABLE polaris;

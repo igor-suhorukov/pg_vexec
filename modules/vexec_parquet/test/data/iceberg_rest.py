@@ -10,6 +10,7 @@ root = Path(sys.argv[1]).resolve()
 meta = root / "iceberg/metadata"
 prefix = "/v1/warehouse/namespaces/org%1Fsales/tables/"
 lakekeeper = "/catalog/v1/00000000-0000-0000-0000-000000000001"
+polaris = "/api/catalog/v1/team%20sales"
 load = "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}"
 endpoints = [load, load.replace("GET", "POST"), "POST /v1/{prefix}/transactions/commit"]
 
@@ -32,8 +33,15 @@ class Catalog(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def route(self):
+        if self.path.startswith("/api/catalog/"):
+            if self.headers.get("Polaris-Realm") != "POLARIS":
+                self.send_error(403)
+                return False
+            if self.path.startswith(polaris + "/"):
+                self.path = self.path.replace(polaris, "/v1/warehouse", 1)
         if self.path.startswith(lakekeeper + "/"):
             self.path = self.path.replace(lakekeeper, "/v1/warehouse", 1)
+        return True
 
     def do_GET(self):
         if self.headers.get("Authorization") != "Bearer test-token":
@@ -44,7 +52,14 @@ class Catalog(BaseHTTPRequestHandler):
                                     "endpoints": endpoints})
         if self.path == "/catalog/v1/config?warehouse=bad":
             return self.json_reply({"defaults": {"prefix": "../other"}, "overrides": {}})
-        self.route()
+        if not self.route():
+            return
+        if self.path == "/api/catalog/v1/config?warehouse=team%20sales":
+            return self.json_reply({"defaults": {"prefix": "unused"},
+                                    "overrides": {"prefix": "team%20sales", "namespace-separator": "%1F"},
+                                    "endpoints": endpoints})
+        if self.path == "/api/catalog/v1/config?warehouse=invalid":
+            return self.json_reply({"overrides": {"prefix": "%2E%2e"}})
         if self.path == prefix + "restricted":
             return self.respond(self.server.other, **{"read-restrictions": {"required-row-filter": False}})
         if self.path == prefix + "discovered":
@@ -66,7 +81,8 @@ class Catalog(BaseHTTPRequestHandler):
             return self.send_error(401)
         if self.headers.get_content_type() != "application/json":
             return self.send_error(400)
-        self.route()
+        if not self.route():
+            return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         batch = self.path == "/v1/warehouse/transactions/commit"
         changes = body["table-changes"] if batch else [body]

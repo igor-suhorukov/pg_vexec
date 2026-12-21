@@ -65,6 +65,7 @@ same_catalog(const vpq_catalog *catalog)
 {
 	return strcmp(catalog->url, vpq_catalog_url) == 0 &&
 		strcmp(catalog->name, vpq_catalog_name) == 0 &&
+		strcmp(catalog->realm, vpq_catalog_realm) == 0 &&
 		strcmp(catalog->warehouse, vpq_warehouse) == 0 &&
 		strcmp(catalog->token, vpq_catalog_token) == 0;
 }
@@ -89,6 +90,7 @@ pin_catalog(bool worker)
 	catalog = palloc0(sizeof(*catalog));
 	catalog->url = pstrdup(vpq_catalog_url);
 	catalog->name = pstrdup(vpq_catalog_name);
+	catalog->realm = pstrdup(vpq_catalog_realm);
 	catalog->warehouse = pstrdup(vpq_warehouse);
 	catalog->token = pstrdup(vpq_catalog_token);
 	MemoryContextSwitchTo(old);

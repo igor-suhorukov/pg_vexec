@@ -22,3 +22,23 @@ SELECT k FROM discovered;
 SET vexec_parquet.iceberg_catalog_name = 'project/my warehouse';
 CREATE TABLE restricted (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.restricted');
 DROP TABLE discovered;
+
+-- Polaris realm is required on every request. Preserve the encoded override.
+SELECT :'base' || '/api/catalog/v1' AS polaris \gset
+SET vexec_parquet.iceberg_catalog_url = :'polaris';
+SET vexec_parquet.iceberg_catalog_name = 'team sales';
+CREATE TABLE polaris (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.discovered');
+SET vexec_parquet.iceberg_catalog_realm = 'POLARIS';
+CREATE TABLE polaris (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table='org.sales.discovered', iceberg_writable=true);
+INSERT INTO polaris (k) VALUES (12);
+SELECT sum(k) FROM polaris;
+BEGIN;
+SELECT sum(k) FROM polaris;
+SET LOCAL vexec_parquet.iceberg_catalog_realm = 'ANOTHER';
+SELECT sum(k) FROM polaris;
+ROLLBACK;
+SET vexec_parquet.iceberg_catalog_name = 'invalid';
+SELECT sum(k) FROM polaris;
+RESET vexec_parquet.iceberg_catalog_realm;
+DROP TABLE polaris;

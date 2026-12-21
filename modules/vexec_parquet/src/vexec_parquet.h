@@ -95,6 +95,7 @@ extern bool vpq_enable_projected_footers;
 extern char *vpq_s3_endpoint;
 extern char *vpq_catalog_url;
 extern char *vpq_catalog_name;
+extern char *vpq_catalog_realm;
 extern char *vpq_catalog_token;
 extern char *vpq_warehouse;
 extern char *vpq_s3_region;

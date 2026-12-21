@@ -86,6 +86,24 @@ The configured origin and storage root stay fixed. To use a manually
 configured prefix again, reset `iceberg_catalog_name` and include the
 prefix in `iceberg_catalog_url`.
 
+**Connect to Apache Polaris**
+
+Use the catalog name as the logical warehouse. If the server requires a
+realm, set it alongside the bearer token. The client sends `Polaris-Realm`
+on discovery, table loads and all commits. The realm is pinned with the
+catalog identity. The live test accepts `VPQ_ICEBERG_TEST_REALM`.
+
+```sql
+SET vexec_parquet.iceberg_catalog_url = 'https://polaris.example/api/catalog/v1';
+SET vexec_parquet.iceberg_catalog_name = 'sales';
+SET vexec_parquet.iceberg_catalog_realm = 'POLARIS';
+SET vexec_parquet.iceberg_warehouse = 's3://analytics-bucket/sales';
+```
+
+Polaris supplies the encoded prefix in `overrides`. The client preserves
+its encoding and accepts a single path segment. Use a managed catalog
+for multi-table writes. Federated catalogs may refuse atomic commits.
+
 For a Hadoop table with numbered metadata, use the table root.
 
 ```sql

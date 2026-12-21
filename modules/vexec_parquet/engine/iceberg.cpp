@@ -630,11 +630,26 @@ catalog_request(const vpq_catalog &catalog, const std::string &url,
 				!curl_easy_setopt(handle, CURLOPT_XOAUTH2_BEARER, token.c_str()),
 				"cannot configure Iceberg authentication");
 	std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr, curl_slist_free_all);
+	auto add_header = [&](const std::string &header) {
+		auto next = curl_slist_append(headers.get(), header.c_str());
+		require(next != nullptr, "cannot allocate Iceberg request headers");
+		headers.release();
+		headers.reset(next);
+	};
+	if (*catalog.realm)
+	{
+		Bytes realm(catalog.realm);
+		require(std::all_of(realm.begin(), realm.end(), [](unsigned char c) {
+			return c >= 32 && c < 127;
+		}), "invalid Iceberg catalog realm");
+		add_header(std::string("Polaris-Realm: ") + catalog.realm);
+	}
+	if (!request.empty())
+		add_header("Content-Type: application/json");
+	require(!curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.get()), "cannot set Iceberg request headers");
 	if (!request.empty())
 	{
-		headers.reset(curl_slist_append(nullptr, "Content-Type: application/json"));
-		require(headers && !curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.get()) &&
-				!curl_easy_setopt(handle, CURLOPT_POSTFIELDS, request.c_str()),
+		require(!curl_easy_setopt(handle, CURLOPT_POSTFIELDS, request.c_str()),
 				"cannot configure Iceberg commit");
 		// A connection loss can mean that the response was lost after the
 		// catalog committed. Never remove potentially published files.
@@ -663,6 +678,34 @@ catalog_request(const vpq_catalog &catalog, const std::string &url,
 	{
 		throw std::runtime_error("invalid Iceberg REST response");
 	}
+}
+
+// Polaris already encodes the catalog as a URL path segment. Validate the
+// decoded value, but send the original to avoid encoding percent signs twice.
+bool
+valid_prefix(Bytes prefix)
+{
+	std::string decoded;
+	while (!prefix.empty())
+	{
+		unsigned char c = prefix.front();
+		prefix.remove_prefix(1);
+		if (c == '%')
+		{
+			if (prefix.size() < 2)
+				return false;
+			auto end = prefix.data() + 2;
+			auto parsed = std::from_chars(prefix.data(), end, c, 16);
+			if (parsed.ec != std::errc() || parsed.ptr != end || c < 32 || c == 127)
+				return false;
+			prefix.remove_prefix(2);
+		}
+		else if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+				   (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'))
+			return false;
+		decoded += c;
+	}
+	return decoded != "." && decoded != ".." && decoded.find_first_of("/\\?#%") == std::string::npos;
 }
 } // namespace
 
@@ -696,9 +739,7 @@ vpq::discover(vpq_catalog &catalog)
 			require(props.at("namespace-separator") == "%1F" || props.at("namespace-separator") == "%1f" ||
 					props.at("namespace-separator") == "\x1f", "unsupported Iceberg namespace separator");
 	}
-	require(prefix.size() < sizeof(catalog.prefix) && prefix != "." && prefix != ".." &&
-			prefix.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
-			== std::string::npos, "invalid Iceberg catalog prefix");
+	require(prefix.size() < sizeof(catalog.prefix) && valid_prefix(prefix), "invalid Iceberg catalog prefix");
 	std::copy(prefix.begin(), prefix.end(), catalog.prefix);
 	catalog.prefix[prefix.size()] = '\0';
 
