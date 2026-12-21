@@ -1,0 +1,92 @@
+\pset format unaligned
+-- The Spark fixture from pg_lake, unmodified, on Moto.
+SET vexec_parquet.s3_endpoint = 'http://127.0.0.1:9000';
+SET vexec_parquet.s3_access_key_id = 'test';
+SET vexec_parquet.s3_secret_access_key = 'test';
+SET vexec_parquet.s3_region = 'us-east-1';
+SET timezone = 'UTC';
+SET datestyle = 'ISO, YMD';
+SET max_parallel_workers_per_gather = 0;
+SET vexec.mode = force;
+CREATE TABLE ice_spark (int_col int, text_col text, numeric_col numeric(10,2),
+  int_array_col integer[], date_col date, boolean_col bool, timestamp_col timestamptz,
+  bigint_col bigint, decimal_col numeric(20,6)) USING vexec_parquet
+  WITH (iceberg_metadata = 's3://testbucketcdw/iceberg/public/test_types/metadata/00000-a4ad5170-ba27-42ef-96dc-db0c1d8d1967.metadata.json');
+SELECT count(*) FROM ice_spark;
+ALTER TABLE ice_spark SET (iceberg_metadata = 's3://testbucketcdw/iceberg/public/test_types/metadata/00001-c591dd86-3c92-4d94-8a07-3eda38167148.metadata.json');
+SELECT * FROM ice_spark WHERE int_col = 1;
+SET vexec.mode = off;
+SELECT * FROM ice_spark;
+DROP TABLE ice_spark;
+
+-- A renamed field, a different field reusing the logical name, a new
+-- nullable field, an existing file, added files and a deleted file.
+\getenv data VPQ_TEST_DATA
+SELECT :'data' || '/iceberg/metadata/' AS meta \gset
+SELECT :'meta' || 'table.metadata.json' AS path \gset
+SET vexec.mode = force;
+SELECT count(*) FROM vexec_parquet.read_stats(true);
+CREATE TABLE ice (k bigint, d date, label text) USING vexec_parquet WITH (iceberg_metadata = :'path');
+SELECT count(*) FROM ice;
+SELECT sum(k) FROM ice WHERE k < -5000;
+SELECT sum(k) FROM ice WHERE d < DATE '2000-01-01';
+SELECT footers_read, facts_opened FROM vexec_parquet.read_stats(true);
+SELECT count(*), sum(k) FROM ice WHERE k BETWEEN 0 AND 10;
+SELECT footers_read FROM vexec_parquet.read_stats(true);
+SELECT k, d, label FROM ice WHERE k IN (-4092, 7) ORDER BY k;
+SELECT count(*), sum(k), min(k), max(k), count(label) FROM ice;
+SELECT count(*), sum(rows), sum(row_groups) FROM vexec_parquet.files('ice');
+SET vexec.batch_format = arrow;
+SELECT count(*) FROM ice WHERE label IS NULL;
+SELECT count(*) FROM (SELECT 1 FROM ice LIMIT 12000) t;
+SELECT k, ctid FROM ice WHERE k = 7;
+SELECT sum(k), count(label) FROM ice WHERE k < 10 OR k >= 28670;
+SELECT k FROM ice WHERE k = 7 AND label = 'row-1';
+SET vexec_parquet.enable_pruning = off;
+SELECT sum(k) FROM ice WHERE k BETWEEN 0 AND 10;
+RESET vexec_parquet.enable_pruning;
+RESET vexec.batch_format;
+SET vexec.mode = off;
+SELECT count(*), sum(k), min(k), max(k), count(label) FROM ice;
+SELECT k, ctid FROM ice WHERE k = 7;
+SELECT ctid AS tid FROM ice WHERE k = 7 \gset
+SELECT * FROM ice WHERE ctid = :'tid';
+SET max_parallel_workers_per_gather = 2;
+SET min_parallel_table_scan_size = 0;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SELECT count(*), sum(k) FROM ice WHERE k >= 0;
+SET vexec.mode = force;
+SELECT count(*), sum(k) FROM ice WHERE k >= 0;
+RESET parallel_setup_cost;
+RESET parallel_tuple_cost;
+RESET min_parallel_table_scan_size;
+RESET max_parallel_workers_per_gather;
+BEGIN;
+ALTER TABLE ice SET (iceberg_snapshot_id = 100);
+SELECT count(*), sum(k), count(label) FROM ice;
+ALTER TABLE ice RESET (iceberg_snapshot_id);
+SELECT count(*) FROM ice;
+ROLLBACK;
+SELECT count(*) FROM ice;
+ALTER TABLE ice SET (iceberg_snapshot_id = 999);
+ALTER TABLE ice RESET (iceberg_metadata);
+ALTER TABLE ice SET (location = :'data');
+INSERT INTO ice VALUES (1, NULL, NULL);
+SET ROLE regress_vpq_user;
+ALTER TABLE ice SET (iceberg_snapshot_id = 100);
+CREATE TABLE ice_denied (k bigint) USING vexec_parquet WITH (iceberg_metadata = :'path');
+RESET ROLE;
+CREATE TABLE ice_bad (typo int) USING vexec_parquet WITH (iceberg_metadata = :'path');
+CREATE TABLE ice_bad (k bigint) USING vexec_parquet WITH (iceberg_snapshot_id = 100);
+-- An older direct manifest list, and a file with no bounds.
+SELECT :'meta' || 'legacy.metadata.json' AS legacy, :'meta' || 'unknown.metadata.json' AS unknown \gset
+ALTER TABLE ice SET (iceberg_metadata = :'legacy');
+SELECT count(*), sum(k) FROM ice;
+ALTER TABLE ice SET (iceberg_metadata = :'unknown');
+SELECT sum(k) FROM ice WHERE k IN (-7, 123);
+-- Fail closed on live delete files, invalid paths, damaged Avro and unsupported formats.
+SELECT name, vpq_error(format('ALTER TABLE ice SET (iceberg_metadata = %L)', :'meta' || name || '.metadata.json'))
+FROM unnest(ARRAY['deletes','equality','outside','corrupt','orc','future']) AS name ORDER BY name;
+SELECT count(*) FROM ice;
+DROP TABLE ice;

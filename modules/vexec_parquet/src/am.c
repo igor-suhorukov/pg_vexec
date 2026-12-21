@@ -914,6 +914,13 @@ vpq_external_check(Relation rel)
 	if (!t->external)
 		return;
 	l = vpq_listing(rel, t, NULL);
+	/* Iceberg validates the declared names against the snapshot schema.
+	 * Check physical types when opening selected files, not at CREATE. */
+	if (t->opts.iceberg)
+	{
+		vpq_listing_release(l);
+		return;
+	}
 	PG_TRY();
 	{
 		for (int i = 0; i < l->nfiles; i++)

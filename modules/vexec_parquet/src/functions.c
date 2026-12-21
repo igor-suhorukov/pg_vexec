@@ -195,6 +195,7 @@ vexec_parquet_files(PG_FUNCTION_ARGS)
 		/* a path names the server's directories, or S3's: not every reader's to see */
 		bool		paths = has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES);
 
+		vpq_iceberg_units(l, t, NULL, false);
 		for (int i = 0; i < l->nfiles; i++)
 		{
 			VpqFileEntry *f = &l->files[i];

@@ -206,6 +206,8 @@ vpq_scan_begin(Relation rel, Snapshot snapshot, int nkeys, ScanKeyData *key,
 		vpq_buffer_flush_visible(rel, snapshot);
 	if (s->pscan != NULL && s->t->external && s->pscan->listing_len > 0)
 		s->listing = vpq_listing_deserialize(rel, s->t, s->pscan->listing, snapshot);
+	else if (s->t->opts.iceberg)
+		s->listing = vpq_iceberg_listing(s->t);	/* private unit array for this scan's quals */
 	else
 		s->listing = vpq_listing(rel, s->t, snapshot);
 
@@ -545,6 +547,9 @@ vpq_scan_getnextslot(TableScanDesc scan, ScanDirection direction, TupleTableSlot
 {
 	VpqScanDesc s = (VpqScanDesc) scan;
 	UnitData   *u = &s->u;
+
+	if (s->listing->units == NULL)
+		vpq_iceberg_units(s->listing, s->t, NULL, false);
 
 	/* a rewrite's scan reads by the old descriptor: its columns' types, not the relation's */
 	if (slot->tts_tupleDescriptor != s->slot_desc)
@@ -1266,6 +1271,8 @@ vpq_fetch_row(Relation rel, ItemPointer tid, Snapshot snapshot, TupleTableSlot *
 			return false;
 		}
 		f = &l->files[fi];
+		if (t->opts.iceberg && !f->unit_rows)
+			vpq_iceberg_fetch_groups(l, f);
 	}
 	rg = own_row_group(f, rowid);
 	if (rg >= 0)
@@ -1301,7 +1308,10 @@ vpq_scan_analyze_next_block(TableScanDesc scan, ReadStream *stream)
 	if (!BlockNumberIsValid(block))
 		return false;
 	if (s->unit_start == NULL)
+	{
+		vpq_iceberg_units(s->listing, s->t, NULL, false);
 		unit_starts(s);
+	}
 	nblocks = Max((s->listing->bytes + BLCKSZ - 1) / BLCKSZ, 1);
 	s->an_rpb = Max((s->listing->rows + nblocks - 1) / nblocks, 1);
 	s->an_next = (int64) block * s->an_rpb;

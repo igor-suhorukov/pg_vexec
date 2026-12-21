@@ -142,6 +142,8 @@ extern void vpq_slot_set_xmax(TupleTableSlot *slot, TransactionId xmax);
 typedef struct VpqOptions
 {
 	bool		hive_partitioning;
+	bool		iceberg;
+	int64		iceberg_snapshot_id; /* -1 for current */
 	char	   *location;		/* external: where it reads */
 	char	   *storage;		/* own: the files' root, NULL for the default */
 	char	   *codec;			/* own: the next files' */
@@ -215,6 +217,7 @@ typedef struct VpqColumn
 	Datum		missing;		/* its value in a file that lacks it */
 	bool		missing_null;
 	bool		hive_key;
+	int			iceberg_id;		/* metadata field ID, 0 for other tables */
 	bool		recv;			/* PQ15: its type has a binary receive function */
 	int			geo;			/* PQ16: PostGIS's geometry or geography (VPQ_GEO_*), else VPQ_GEO_NONE */
 	Oid			elemtype;		/* PQ20: an array's element type, else InvalidOid */
@@ -226,6 +229,8 @@ typedef struct VpqTable
 	Oid			relid;
 	bool		external;
 	VpqOptions	opts;
+	vpq_iceberg *iceberg;		/* immutable snapshot, loaded on first listing */
+	MemoryContextCallback iceberg_cleanup;
 	VpqStorage	storage;		/* own */
 	char	   *dir;			/* own: the storage's directory, a location */
 	char	   *root;			/* own: the storage's root */
@@ -282,6 +287,8 @@ typedef struct VpqFileEntry
 	int64		file_id;		/* own: the catalog's; external: its place in the listing */
 	uint64		first_rowid;
 	int64		rows;
+	int			nbounds;
+	const vpq_bound *bounds;	/* Iceberg file-level pruning only */
 	int			nunits;			/* its row groups */
 	int64	   *unit_rows;
 	int64	   *unit_first;		/* each row group's first row's place in the file */
@@ -313,6 +320,8 @@ typedef struct VpqListing
 	MemoryContext cxt;
 	int			refs;
 	int			nfiles;
+	int			nids;			/* Iceberg field IDs for parallel workers */
+	int		   *ids;
 	VpqFileEntry *files;
 	int			nunits;
 	VpqUnitRef *units;
@@ -368,6 +377,10 @@ extern int	vpq_bytes_cmp(const char *a, int alen, const char *b, int blen);
 typedef struct VpqPruner VpqPruner;
 typedef const VpqStat *(*VpqStatFn) (void *arg, AttrNumber attnum);
 typedef bool (*VpqBloomFn) (void *arg, AttrNumber attnum, const int64 *values, int n);
+extern VpqListing *vpq_iceberg_listing(VpqTable *t);
+extern void vpq_iceberg_fetch_groups(VpqListing *l, VpqFileEntry *f);
+extern void vpq_iceberg_units(VpqListing *l, VpqTable *t, VpqPruner *pruner, bool counts_only);
+extern bool vpq_iceberg_match(VpqTable *t, VpqFileEntry *f, VpqPruner *pruner);
 extern VpqPruner *vpq_pruner_make(VpqTable *t, List *quals, int nkeys, const ScanKeyData *keys);
 extern void vpq_pruner_set_keys(VpqPruner *p, int which, int nkeys, const ScanKeyData *keys);
 extern const double *vpq_pruner_box(VpqPruner *p, AttrNumber attnum, const VpqStat *stat);

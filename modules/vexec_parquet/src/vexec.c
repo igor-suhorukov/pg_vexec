@@ -142,6 +142,7 @@ typedef struct SrcState
 	Relation	rel;
 	VpqTable   *t;
 	VpqListing *listing;
+	bool		manifest_counts;	/* zero-column scan, one count per live file */
 	MemoryContext cxt;
 	MemoryContext file_cxt;		/* the open file's read modes */
 	MemoryContext unit_cxt;		/* the unit's deleted rows */
@@ -351,6 +352,15 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 	}
 	st->pruner = vpq_pruner_make(st->t, spec->quals, spec->nkeys, spec->keys);
 	st->cut_pruner = vpq_pruner_make(st->t, spec->quals, spec->nkeys, spec->keys);
+	if (st->t->opts.iceberg)
+	{
+		/* Only fixed quals may determine the unit array. Runtime scan and
+		 * join keys can change at rescan, and differ between workers. */
+		VpqPruner *fixed = vpq_pruner_make(st->t, spec->quals, 0, NULL);
+
+		st->manifest_counts = st->ncols == 0 && spec->quals == NIL && spec->nkeys == 0;
+		vpq_iceberg_units(st->listing, st->t, fixed, st->manifest_counts);
+	}
 	st->nparts = -1;
 	cb = palloc0(sizeof(MemoryContextCallback));
 	cb->func = src_cleanup;
@@ -760,7 +770,8 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi, bool indexed)
 	st->units_read++;
 
 	release_unit(st);
-	open_file(st, ref->file);
+	if (!st->manifest_counts)
+		open_file(st, ref->file);
 	if (hi < 0)
 		hi = rg_rows;
 	st->unit = unit;
@@ -769,6 +780,8 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi, bool indexed)
 	st->indexed_span = indexed && st->rows <= rg_rows / 2;
 	st->first_rowid = f->first_rowid + (uint64) f->unit_first[ref->rg] + (uint64) lo;
 	st->pos = 0;
+	if (st->manifest_counts)
+		return;
 	/* PQ14: each column's text, whether a reader found its chunk UTF-8 whole before */
 	for (int i = 0; i < st->ncols; i++)
 	{
@@ -862,7 +875,7 @@ unit_may_match(SrcState *st, int unit)
 	VpqUnitRef *ref = &st->listing->units[unit];
 	StatArg		a;
 
-	if (!vpq_pruner_active(st->pruner))
+	if (st->manifest_counts || !vpq_pruner_active(st->pruner))
 		return true;
 	a.t = st->t;
 	a.f = &st->listing->files[ref->file];
@@ -2070,6 +2083,24 @@ estimate_units(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, dou
 	bool		all_covered = vpq_pruner_can_count(pruner);
 
 	*rows = *bytes = *units = 0;
+	if (t->opts.iceberg)
+	{
+		/* File-level estimates avoid paying for every footer before the
+		 * planner has even chosen a scan. Bytes are an upper bound. */
+		for (int i = 0; i < l->nfiles; i++)
+		{
+			VpqFileEntry *f = &l->files[i];
+
+			if (!vpq_iceberg_match(t, f, pruner))
+				continue;
+			*rows += f->rows;
+			*bytes += spec->ncolumns ? f->size : 0;
+			*units += 1;
+		}
+		*flags = all_exact && spec->ncolumns == 0 ? VEXEC_EST_AGG_EXACT : 0;
+		vpq_listing_release(l);
+		return;
+	}
 	PG_TRY();
 	{
 		for (int u = 0; u < l->nunits; u++)
@@ -2578,7 +2609,7 @@ src_next_unit(void *arg, VexecSourceUnit *u)
 		u->format = VEXEC_UNIT_CPU;
 		return true;
 	}
-	device = vpq_enable_device_units && f->path[0] == '/';
+	device = !st->manifest_counts && vpq_enable_device_units && f->path[0] == '/';
 	if (device)
 	{
 		open_file(st, ref->file);

@@ -108,6 +108,32 @@ typedef struct vpq_entry
 	int64_t		mtime_ns;		/* nanoseconds since 1970 */
 } vpq_entry;
 
+/* Immutable Iceberg snapshot. The file paths and bounds live until close. */
+typedef struct vpq_iceberg vpq_iceberg;
+
+typedef struct vpq_bound
+{
+	int32_t		field_id;
+	int32_t		width;			/* signed little-endian int (4), long (8), date (-4) */
+	int64_t		lo;
+	int64_t		hi;
+} vpq_bound;
+
+typedef struct vpq_data_file
+{
+	const char *path;
+	int64_t		size;
+	int64_t		rows;
+	int			nbounds;
+	const vpq_bound *bounds;
+} vpq_data_file;
+
+extern int	vpq_iceberg_open(const char *metadata, int64_t snapshot_id, int ncols,
+							 const char *const *names, int *ids, int threads, vpq_iceberg **out);
+extern void vpq_iceberg_close(vpq_iceberg *snapshot);
+extern int	vpq_iceberg_count(const vpq_iceberg *snapshot);
+extern vpq_data_file vpq_iceberg_get(const vpq_iceberg *snapshot, int index);
+
 extern int	vpq_list(const char *location, vpq_entry **entries, int64_t *n);
 extern void vpq_list_free(vpq_entry *entries, int64_t n);
 extern int	vpq_stat(const char *path, vpq_entry *entry);	/* VPQ_NOT_FOUND */

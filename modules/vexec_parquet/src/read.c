@@ -417,7 +417,20 @@ vpq_read_col_setup(VpqTable *t, VpqColumn *col, vpq_file *file, VpqReadCol *rc, 
 		vpq_type	type;
 
 		(void) vpq_file_column(file, i, &name, &field_id, &type, &nullable);
-		if (own)
+		if (t->opts.iceberg)
+		{
+			if (field_id <= 0 || col->iceberg_id <= 0)
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								errmsg("Iceberg requires Parquet field IDs")));
+			if (field_id == col->iceberg_id)
+			{
+				if (found >= 0)
+					ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+									errmsg("duplicate Iceberg field ID %d", field_id)));
+				found = i;
+			}
+		}
+		else if (own)
 		{
 			if (field_id == col->attnum)
 			{
@@ -440,7 +453,7 @@ vpq_read_col_setup(VpqTable *t, VpqColumn *col, vpq_file *file, VpqReadCol *rc, 
 		found = nocase;
 	if (found < 0)
 	{
-		if (own)
+		if (own || (t->opts.iceberg && col->missing_null && !col->notnull))
 		{
 			rc->mode = VPQ_RM_MISSING;
 			return;

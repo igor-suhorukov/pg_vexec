@@ -11,6 +11,7 @@
 
 #include "engine.h"
 #include "range_cost.h"
+#include "iceberg.h"
 
 #include <pthread.h>
 #include <signal.h>
@@ -2347,6 +2348,70 @@ vpq_shutdown(void)
 	catch (...)
 	{
 	}
+}
+
+// Resolve locations on the backend thread, as in vpq_file_open_listed.
+// The manifest list gives exact lengths, avoiding a HEAD per S3 manifest.
+void
+vpq::read_metadata(MetadataFile *files, int count)
+{
+	std::vector<Located> locations;
+	for (int i = 0; i < count; ++i)
+	{
+		auto loc = locate(files[i].path);
+		if (!loc.ok())
+			throw std::runtime_error(loc.status().ToString());
+		locations.push_back(std::move(loc).ValueUnsafe());
+	}
+
+	auto read = [&](int i) -> arrow::Status {
+		try
+		{
+			const auto &loc = locations[i];
+			auto &file = files[i];
+			fs::FileInfo info(loc.path, fs::FileType::File);
+			if (file.size >= 0)
+				info.set_size(file.size);
+			ARROW_ASSIGN_OR_RAISE(auto in, loc.fs->OpenInputFile(info));
+			ARROW_ASSIGN_OR_RAISE(auto size, in->GetSize());
+			if (size <= 0 || size > max_metadata_bytes || (file.size >= 0 && file.size != size))
+				return arrow::Status::Invalid("invalid Iceberg metadata file size");
+			file.data.resize(size);
+			ARROW_ASSIGN_OR_RAISE(auto n, in->Read(size, file.data.data()));
+			if (n != size)
+				return arrow::Status::IOError("short read of Iceberg metadata");
+			return arrow::Status::OK();
+		}
+		catch (const std::exception &e)
+		{
+			return arrow::Status::IOError(e.what());
+		}
+	};
+
+	WaitScope wait(VPQ_WAIT_READ);
+	arrow::Status status;
+	if (count == 1)
+		status = read(0);
+	else
+	{
+		status = size_fetch_pool(count);
+		if (status.ok())
+			status = arrow::internal::ParallelFor(count, read, fetch_pool.get());
+	}
+	if (!status.ok())
+		throw std::runtime_error(status.ToString());
+}
+
+extern "C" int
+vpq_iceberg_open(const char *metadata, int64_t snapshot_id, int ncols,
+				 const char *const *names, int *ids, int threads, vpq_iceberg **out)
+{
+	ENGINE_TRY
+	{
+		*out = vpq::load_iceberg(metadata, snapshot_id, ncols, names, ids, threads);
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
 }
 
 extern "C" int

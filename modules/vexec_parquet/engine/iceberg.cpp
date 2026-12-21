@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: Apache-2.0
+// Read the immutable metadata chain of one Iceberg snapshot. The Avro
+// projection below understands the writer schemas used by Iceberg v1/v2.
+// Compile a schema once per container, skip unused values in place and
+// retain only the file list and conservative bounds for declared columns.
+#include "iceberg.h"
+
+#include <nlohmann/json.hpp>
+#include <snappy.h>
+#include <zlib.h>
+#include <zstd.h>
+
+#include <algorithm>
+#include <filesystem>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+struct IcebergFile
+{
+	std::string path;
+	int64_t size = -1;
+	int64_t rows = -1;
+	std::vector<vpq_bound> bounds;
+};
+
+struct vpq_iceberg
+{
+	std::vector<IcebergFile> files;
+};
+
+namespace
+{
+using Json = nlohmann::json;
+using Bytes = std::string_view;
+
+void
+require(bool ok, const char *message)
+{
+	if (!ok)
+		throw std::runtime_error(message);
+}
+
+Json
+parse_json(Bytes bytes)
+{
+	return Json::parse(bytes, [](int depth, Json::parse_event_t, Json &) {
+		require(depth < 64, "Iceberg JSON is too deeply nested");
+		return true;
+	});
+}
+
+int64_t
+number(const Json &v)
+{
+	require(v.is_number_integer() && (!v.is_number_unsigned() || v.get<uint64_t>() <= INT64_MAX),
+			"invalid integer in Iceberg metadata");
+	return v.get<int64_t>();
+}
+
+// Avro binary encoding. Lengths and counts are signed zigzag longs, including
+// negative counts followed by a byte length for blocked arrays and maps.
+struct Cursor
+{
+	Bytes rest;
+
+	Bytes take(int64_t n)
+	{
+		require(n >= 0 && uint64_t(n) <= rest.size(), "invalid Avro length or truncated container");
+		auto result = rest.substr(0, n);
+		rest.remove_prefix(n);
+		return result;
+	}
+
+	int64_t integer()
+	{
+		uint64_t u = 0;
+
+		for (int shift = 0; shift <= 63; shift += 7)
+		{
+			auto byte = uint8_t(take(1)[0]);
+			require(shift < 63 || byte <= 1, "invalid Avro integer");
+			u |= uint64_t(byte & 127) << shift;
+			if (byte < 128)
+				return int64_t(u >> 1) ^ -int64_t(u & 1);
+		}
+		throw std::runtime_error("invalid Avro integer");
+	}
+
+	Bytes bytes() { return take(integer()); }
+
+	template<class F>
+	void array(F item)
+	{
+		while (auto count = integer())
+		{
+			require(count >= -vpq::max_metadata_bytes && count <= vpq::max_metadata_bytes,
+					"invalid Avro array count");
+			if (count < 0)
+			{
+				Cursor block{bytes()};
+				for (; count < 0; ++count)
+					item(block);
+				require(block.rest.empty(), "incorrect Avro array block size");
+			}
+			else
+				for (; count > 0; --count)
+					item(*this);
+		}
+	}
+};
+
+std::string
+decompress(Bytes codec, Bytes block)
+{
+	std::string out;
+
+	if (codec == "snappy")
+	{
+		size_t size;
+		require(block.size() >= 4 &&
+				snappy::GetUncompressedLength(block.data(), block.size() - 4, &size) &&
+				size <= vpq::max_metadata_bytes, "invalid Avro Snappy block");
+		out.resize(size);
+		require(snappy::RawUncompress(block.data(), block.size() - 4, out.data()), "corrupt Avro Snappy block");
+		uint32_t crc = 0;
+		for (unsigned char c : block.substr(block.size() - 4))
+			crc = (crc << 8) | c;
+		require(crc == crc32(0, (const Bytef *) out.data(), size), "Avro Snappy checksum mismatch");
+	}
+	else if (codec == "zstandard")
+	{
+		auto size = ZSTD_getFrameContentSize(block.data(), block.size());
+		require(size <= vpq::max_metadata_bytes, "invalid or unsized Avro Zstandard block");
+		out.resize(size);
+		require(ZSTD_decompress(out.data(), size, block.data(), block.size()) == size,
+				"corrupt Avro Zstandard block");
+	}
+	else if (codec == "deflate")
+	{
+		z_stream stream{};
+		stream.next_in = (Bytef *) block.data();
+		stream.avail_in = block.size();
+		require(inflateInit2(&stream, -MAX_WBITS) == Z_OK, "cannot initialize Avro deflate");
+		std::unique_ptr<z_stream, decltype(&inflateEnd)> end(&stream, inflateEnd);
+		int rc;
+		do
+		{
+			require(out.size() < vpq::max_metadata_bytes, "Avro deflate block too large");
+			out.resize(out.size() + 65536);
+			stream.next_out = (Bytef *) out.data() + stream.total_out;
+			stream.avail_out = out.size() - stream.total_out;
+			rc = inflate(&stream, Z_NO_FLUSH);
+		} while (rc == Z_OK);
+		require(rc == Z_STREAM_END, "corrupt Avro deflate block");
+		out.resize(stream.total_out);
+	}
+	else
+		throw std::runtime_error("unsupported Iceberg Avro codec");
+	return out;
+}
+
+// Use field IDs, including for the logical maps of field ID to bound.
+// Named recursive types and arbitrary Avro records are outside this subset.
+struct Type
+{
+	enum Kind { Null, Integer, Binary, Fixed, Union, Array, Record };
+	Kind kind;
+	int id = -1;
+	int size = 0;
+	std::vector<Type> children;
+
+	explicit Type(const Json &schema)
+	{
+		if (schema.is_array())
+		{
+			kind = Union;
+			for (auto &branch : schema)
+				children.emplace_back(branch);
+			return;
+		}
+		const auto name = (schema.is_string() ? schema : schema.at("type")).get<std::string>();
+
+		if (name == "record")
+		{
+			kind = Record;
+			std::unordered_set<int> ids;
+			for (auto &field : schema.at("fields"))
+			{
+				int64_t field_id = number(field.at("field-id"));
+				require(field_id >= 0 && field_id <= INT32_MAX && ids.insert(field_id).second,
+						"invalid or duplicate Avro field ID");
+				children.emplace_back(field.at("type")).id = field_id;
+			}
+		}
+		else if (name == "array")
+		{
+			kind = Array;
+			children.emplace_back(schema.at("items"));
+		}
+		else if (name == "null")
+			kind = Null;
+		else if (name == "int" || name == "long")
+			kind = Integer;
+		else if (name == "string" || name == "bytes")
+			kind = Binary;
+		else
+		{
+			kind = Fixed;
+			int64_t n = name == "boolean" ? 1 : name == "float" ? 4 : name == "double" ? 8 :
+				name == "fixed" ? number(schema.at("size")) : -1;
+			require(n > 0 && n <= INT32_MAX, "unsupported Iceberg Avro type");
+			size = n;
+		}
+	}
+
+	const Type &branch(Cursor &in) const
+	{
+		if (kind != Union)
+			return *this;
+		auto i = in.integer();
+		require(i >= 0 && uint64_t(i) < children.size(), "invalid Avro union index");
+		return children[i];
+	}
+
+	void skip(Cursor &in) const
+	{
+		switch (kind)
+		{
+			case Null: break;
+			case Fixed: in.take(size); break;
+			case Integer: in.integer(); break;
+			case Binary: in.bytes(); break;
+			case Union: branch(in).skip(in); break;
+			case Record:
+				for (auto &field : children)
+					field.skip(in);
+				break;
+			case Array:
+				in.array([&](Cursor &c) {
+					auto before = c.rest.size();
+					children.front().skip(c);
+					require(before != c.rest.size(), "invalid empty Avro array element");
+				});
+				break;
+		}
+	}
+
+	template<class F>
+	void fields(Cursor &in, F visit) const
+	{
+		require(kind == Record, "expected Iceberg Avro record");
+		for (auto &field : children)
+		{
+			const auto &type = field.branch(in);
+			if (type.kind != Null)
+				visit(field.id, type);
+		}
+	}
+
+	int64_t integer(Cursor &in) const
+	{
+		require(kind == Integer, "expected Iceberg Avro integer");
+		return in.integer();
+	}
+
+	Bytes bytes(Cursor &in) const
+	{
+		require(kind == Binary, "expected Iceberg Avro string or bytes");
+		return in.bytes();
+	}
+};
+
+template<class F>
+void
+records(Bytes container, F visit)
+{
+	Cursor in{container};
+	require(in.take(4) == "Obj\x01", "invalid Avro container");
+	Bytes schema;
+	Bytes codec = "null";
+	in.array([&](Cursor &c) {
+		auto key = c.bytes();
+		auto value = c.bytes();
+		if (key == "avro.schema")
+			schema = value;
+		else if (key == "avro.codec")
+			codec = value;
+		else if (key == "content")
+			require(value == "data", "Iceberg delete manifests are not supported");
+	});
+	auto sync = in.take(16);
+	Type record(parse_json(schema));
+	while (!in.rest.empty())
+	{
+		auto count = in.integer();
+		require(count > 0, "invalid Avro block count");
+		auto block = in.bytes();
+		require(in.take(16) == sync, "Avro sync marker mismatch");
+		std::string decoded;
+		if (codec != "null")
+		{
+			decoded = decompress(codec, block);
+			block = decoded;
+		}
+		require(uint64_t(count) <= block.size(), "invalid Avro block count");
+		Cursor data{block};
+		for (; count > 0; --count)
+			visit(record, data);
+		require(data.rest.empty(), "incorrect Avro block length");
+	}
+}
+
+// A manifest is data supplied by the table writer. Never let it select a
+// different bucket, endpoint or filesystem, or escape a local table root.
+std::string
+checked_path(std::string path, const std::string &root = "")
+{
+	if (path.starts_with("file://"))
+		path.erase(0, 7);
+	bool s3 = path.starts_with("s3://");
+	require(root.empty() || s3 == root.starts_with("s3://"), "Iceberg path outside the table root");
+	require((s3 || path.starts_with('/')) && path.find_first_of("?#\\") == std::string::npos &&
+			path.find('\0') == std::string::npos, "invalid Iceberg path");
+	if (s3)
+		require(path.find_first_of("%@") == std::string::npos && path.find('/', 5) != std::string::npos &&
+				path.find("/./") == std::string::npos && !path.ends_with("/."), "invalid Iceberg S3 URI");
+	else
+		path = std::filesystem::weakly_canonical(path).string();
+	require(path.starts_with(root) && path.find("/../") == std::string::npos &&
+			!path.ends_with("/.."), "Iceberg path outside the table root");
+	return path;
+}
+
+using Widths = std::unordered_map<int, int>;
+
+void
+read_bounds(const Type &map, Cursor &in, const Widths &widths, bool lower,
+			std::unordered_map<int, int64_t> &values)
+{
+	require(map.kind == Type::Array, "expected Iceberg bounds map");
+	in.array([&](Cursor &c) {
+		int64_t key = -1;
+		Bytes value;
+
+		map.children.front().fields(c, [&](int id, const Type &t) {
+			if (id == (lower ? 126 : 129))
+				key = t.integer(c);
+			else if (id == (lower ? 127 : 130))
+				value = t.bytes(c);
+			else
+				t.skip(c);
+		});
+		require(key > 0 && key <= INT32_MAX, "invalid Iceberg bound field ID");
+		auto it = widths.find(key);
+		if (it == widths.end() || value.size() != size_t(std::abs(it->second)))
+			return; // omitted metrics or an old type after promotion
+		uint64_t u = 0;
+		for (size_t i = 0; i < value.size(); ++i)
+			u |= uint64_t(uint8_t(value[i])) << (8 * i);
+		require(values.emplace(key, value.size() == 4 ? int32_t(u) : int64_t(u)).second,
+				"duplicate Iceberg bound");
+	});
+}
+
+void
+read_manifest(Bytes bytes, const std::string &root, const Widths &widths,
+			  std::unordered_set<std::string> &seen, vpq_iceberg &result)
+{
+	records(bytes, [&](const Type &entry, Cursor &in) {
+		int64_t status = -1;
+		IcebergFile file;
+		Bytes format;
+		std::unordered_map<int, int64_t> lower, upper;
+
+		entry.fields(in, [&](int id, const Type &field) {
+			if (id == 0)
+				status = field.integer(in);
+			else if (id == 2)
+				field.fields(in, [&](int key, const Type &t) {
+					switch (key)
+					{
+						case 134:
+							require(t.integer(in) == 0, "Iceberg delete files are not supported");
+							break;
+						case 100: file.path = t.bytes(in); break;
+						case 101: format = t.bytes(in); break;
+						case 103: file.rows = t.integer(in); break;
+						case 104: file.size = t.integer(in); break;
+						case 125: read_bounds(t, in, widths, true, lower); break;
+						case 128: read_bounds(t, in, widths, false, upper); break;
+						default: t.skip(in); break;
+					}
+				});
+			else
+				field.skip(in);
+		});
+		if (status == 2)
+			return;
+		require(status == 0 || status == 1, "invalid Iceberg manifest entry status");
+		require(format == "PARQUET" || format == "parquet", "only Iceberg Parquet data files are supported");
+		require(file.rows >= 0 && file.size > 0, "invalid Iceberg data file counts");
+		file.path = checked_path(file.path, root);
+		require(seen.insert(file.path).second, "duplicate live Iceberg file");
+		for (auto [id, lo] : lower)
+		{
+			auto hi = upper.find(id);
+			if (hi != upper.end() && hi->second >= lo)
+				file.bounds.push_back({id, widths.at(id), lo, hi->second});
+		}
+		require(result.files.size() < INT32_MAX, "too many Iceberg files");
+		result.files.push_back(std::move(file));
+	});
+}
+
+const Json &
+by_id(const Json &items, const char *key, int64_t id)
+{
+	const Json *found = nullptr;
+	require(items.is_array(), "expected Iceberg metadata array");
+	for (auto &item : items)
+		if (number(item.at(key)) == id)
+		{
+			require(!found, "duplicate Iceberg metadata ID");
+			found = &item;
+		}
+	if (!found)
+		throw std::runtime_error(std::string("Iceberg ") + key + " not found");
+	return *found;
+}
+
+Widths
+bind_schema(const Json &schema, int ncols, const char *const *names, int *ids)
+{
+	Widths widths;
+	std::unordered_map<std::string, int> fields;
+	std::unordered_set<int> seen;
+
+	for (auto &field : schema.at("fields"))
+	{
+		auto id = number(field.at("id"));
+		require(id > 0 && id <= INT32_MAX && seen.insert(id).second &&
+				fields.emplace(field.at("name").get<std::string>(), id).second,
+				"invalid or duplicate Iceberg field");
+		auto &type = field.at("type");
+		if (type == "int" || type == "long" || type == "date")
+			widths.emplace(id, type == "int" ? 4 : type == "date" ? -4 : 8);
+	}
+	std::unordered_set<int> projected;
+	for (int i = 0; i < ncols; ++i)
+	{
+		if (!names[i])
+			continue;
+		auto field = fields.find(names[i]);
+		if (field == fields.end())
+			throw std::runtime_error(std::string("column \"") + names[i] + "\" is not in the Iceberg schema");
+		ids[i] = field->second;
+		projected.insert(ids[i]);
+	}
+	std::erase_if(widths, [&](const auto &item) { return !projected.contains(item.first); });
+	return widths;
+}
+} // namespace
+
+vpq_iceberg *
+vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
+				  const char *const *names, int *ids, int threads)
+{
+	auto read = [](const std::string &location) {
+		MetadataFile file{location, -1, {}};
+		read_metadata(&file, 1);
+		return std::move(file.data);
+	};
+	auto out = std::make_unique<vpq_iceberg>();
+	auto path = checked_path(metadata);
+	auto table = parse_json(read(path));
+	auto version = number(table.at("format-version"));
+	require(version == 1 || version == 2, "only Iceberg format versions 1 and 2 are supported");
+	// Anchor the trust boundary in the user-supplied path. A JSON document
+	// cannot widen it to another table, its parent directory or a bucket.
+	auto dir = path.substr(0, path.rfind('/') + 1);
+	require(dir.ends_with("/metadata/"), "expected Iceberg metadata under the table's metadata directory");
+	auto root = dir.substr(0, dir.size() - Bytes("metadata/").size());
+	std::string declared = table.at("location").get<std::string>();
+	if (declared.starts_with("file://"))
+		declared.erase(0, 7);
+	if (!declared.ends_with('/'))
+		declared += '/';
+	require(declared == root, "Iceberg location does not match metadata directory");
+
+	bool historical = snapshot_id >= 0;
+	if (!historical && table.contains("current-snapshot-id") && !table.at("current-snapshot-id").is_null())
+		snapshot_id = number(table.at("current-snapshot-id"));
+	require(snapshot_id >= -1, "invalid Iceberg snapshot ID");
+	const Json *snapshot = snapshot_id < 0 ? nullptr :
+		&by_id(table.at("snapshots"), "snapshot-id", snapshot_id);
+	const Json &schema = version == 1 && !table.contains("schemas") ? table.at("schema") :
+		by_id(table.at("schemas"), "schema-id", number(historical && snapshot->contains("schema-id") ?
+													  snapshot->at("schema-id") : table.at("current-schema-id")));
+	auto widths = bind_schema(schema, ncols, names, ids);
+	if (!snapshot)
+		return out.release();
+
+	std::unordered_set<std::string> seen;
+	if (snapshot->contains("manifest-list"))
+	{
+		auto list = checked_path(snapshot->at("manifest-list").get<std::string>(), root);
+		// Bound in-flight metadata independently of the number of manifests.
+		// Decode in list order so TIDs never depend on I/O completion order.
+		std::vector<MetadataFile> batch;
+		int64_t bytes = 0;
+		auto flush = [&]() {
+			if (batch.empty())
+				return;
+			read_metadata(batch.data(), batch.size());
+			for (auto &file : batch)
+				read_manifest(file.data, root, widths, seen, *out);
+			batch.clear();
+			bytes = 0;
+		};
+		records(read(list), [&](const Type &entry, Cursor &in) {
+			std::string manifest;
+			int64_t length = -1;
+			entry.fields(in, [&](int id, const Type &field) {
+				switch (id)
+				{
+					case 500: manifest = field.bytes(in); break;
+					case 501: length = field.integer(in); break;
+					case 517:
+						require(field.integer(in) == 0, "Iceberg delete manifests are not supported");
+						break;
+					default: field.skip(in); break;
+				}
+			});
+			require(length > 0 && length <= max_metadata_bytes, "invalid Iceberg manifest length");
+			if (batch.size() >= size_t(threads) || bytes + length > 32 * 1024 * 1024)
+				flush();
+			batch.push_back({checked_path(manifest, root), length, {}});
+			bytes += length;
+		});
+		flush();
+	}
+	else
+	{
+		require(version == 1 && snapshot->at("manifests").is_array(), "missing Iceberg manifest list");
+		for (auto &manifest : snapshot->at("manifests"))
+			read_manifest(read(checked_path(manifest.get<std::string>(), root)), root, widths, seen, *out);
+	}
+	return out.release();
+}
+
+extern "C" void
+vpq_iceberg_close(vpq_iceberg *snapshot)
+{
+	delete snapshot;
+}
+
+extern "C" int
+vpq_iceberg_count(const vpq_iceberg *snapshot)
+{
+	return snapshot->files.size();
+}
+
+extern "C" vpq_data_file
+vpq_iceberg_get(const vpq_iceberg *snapshot, int index)
+{
+	const auto &f = snapshot->files[index];
+	return {f.path.c_str(), f.size, f.rows, int(f.bounds.size()), f.bounds.data()};
+}

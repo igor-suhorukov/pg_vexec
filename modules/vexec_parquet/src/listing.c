@@ -27,6 +27,7 @@
 #include "access/xact.h"
 #include "miscadmin.h"
 #include "storage/proc.h"
+#include "utils/date.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
@@ -34,6 +35,7 @@
 
 #include "vexec_parquet.h"
 #include "stats.h"
+#include "convert.h"
 
 typedef struct ExternalCache
 {
@@ -41,6 +43,7 @@ typedef struct ExternalCache
 	LocalTransactionId lxid;
 	TimestampTz stmt;
 	char	   *location;
+	vpq_iceberg *iceberg;
 	VpqListing *listing;
 } ExternalCache;
 
@@ -129,7 +132,12 @@ make_units(VpqListing *l)
 	int			n = 0;
 
 	for (int i = 0; i < l->nfiles; i++)
+	{
+		if (l->files[i].nunits > PG_INT32_MAX - n)
+			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							errmsg("too many Parquet row groups")));
 		n += l->files[i].nunits;
+	}
 	l->nunits = n;
 	l->units = MemoryContextAlloc(l->cxt, sizeof(VpqUnitRef) * Max(n, 1));
 	n = 0;
@@ -143,7 +151,7 @@ make_units(VpqListing *l)
 }
 
 static void
-row_groups_of_footer(VpqFileEntry *f, vpq_file *h)
+row_groups_of_footer(VpqFileEntry *f, vpq_file *h, bool iceberg)
 {
 	int64		first = 0;
 
@@ -156,12 +164,256 @@ row_groups_of_footer(VpqFileEntry *f, vpq_file *h)
 		f->unit_first[g] = first;
 		first += f->unit_rows[g];
 	}
+	if (iceberg && f->rows != first)
+		ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("Iceberg record count does not match Parquet footer")));
 	f->rows = first;
 }
 
 static vpq_file *open_from_facts(VpqFileEntry *f);
 static void keep_footer_facts(VpqFileEntry *f, vpq_file *h);
 static void check_listed_size(VpqFileEntry *f, vpq_file *h);
+
+/* Snapshot metadata belongs to the table descriptor. A new metadata path
+ * or snapshot ID invalidates it along with the other relation options. */
+static void
+close_iceberg(void *arg)
+{
+	vpq_iceberg_close(arg);
+}
+
+VpqListing *
+vpq_iceberg_listing(VpqTable *t)
+{
+	VpqListing *l = new_listing();
+	MemoryContext old = MemoryContextSwitchTo(l->cxt);
+
+	l->nids = t->natts;
+	l->ids = palloc0_array(int, Max(1, t->natts));
+	if (!t->iceberg)
+	{
+		const char **names = palloc0_array(const char *, Max(1, t->natts));
+
+		for (int i = 0; i < t->natts; i++)
+			if (t->cols[i].kind != VPQ_K_DROPPED)
+				names[i] = t->cols[i].name;
+		vpq_engine_ready();
+		VPQ_CHECK(vpq_iceberg_open(t->opts.location, t->opts.iceberg_snapshot_id,
+								   t->natts, names, l->ids, vpq_footer_threads, &t->iceberg), "reading Iceberg snapshot");
+		t->iceberg_cleanup.func = close_iceberg;
+		t->iceberg_cleanup.arg = t->iceberg;
+		MemoryContextRegisterResetCallback(t->cxt, &t->iceberg_cleanup);
+		for (int i = 0; i < t->natts; i++)
+			t->cols[i].iceberg_id = l->ids[i];
+	}
+	else
+		for (int i = 0; i < t->natts; i++)
+			l->ids[i] = t->cols[i].iceberg_id;
+
+	l->nfiles = vpq_iceberg_count(t->iceberg);
+	l->files = palloc0_array(VpqFileEntry, Max(1, l->nfiles));
+	for (int i = 0; i < l->nfiles; i++)
+	{
+		vpq_data_file data = vpq_iceberg_get(t->iceberg, i);
+		VpqFileEntry *f = &l->files[i];
+
+		if (data.rows > (int64) VPQ_MAX_ROWID - l->rows || data.size > PG_INT64_MAX - l->bytes)
+			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							errmsg("Iceberg snapshot exceeds vexec_parquet table size limit")));
+		f->file_id = i;
+		f->path = pstrdup(data.path);
+		f->size = data.size;
+		/* Immutable paths. Use a distinct cache stamp without a HEAD per object. */
+		f->mtime = PG_INT64_MAX;
+		f->first_rowid = l->rows;
+		f->rows = data.rows;
+		f->nbounds = data.nbounds;
+		f->bounds = data.bounds;
+		l->rows += data.rows;
+		l->bytes += data.size;
+	}
+	MemoryContextSwitchTo(old);
+	return l;
+}
+
+typedef struct IcebergFilter
+{
+	VpqTable   *t;
+	VpqFileEntry *file;
+	VpqStat		stat;
+} IcebergFilter;
+
+/* Bounds are inclusive, possibly truncated. Never use them as exact
+ * aggregate answers. Ignore missing and incompatible metrics. */
+static const VpqStat *
+iceberg_stat(void *arg, AttrNumber attnum)
+{
+	IcebergFilter *filter = arg;
+	VpqStat    *s = &filter->stat;
+	VpqColumn  *col;
+
+	if (attnum < 1 || attnum > filter->t->natts)
+		return NULL;
+	col = &filter->t->cols[attnum - 1];
+	for (int i = 0; i < filter->file->nbounds; i++)
+	{
+		const vpq_bound *b = &filter->file->bounds[i];
+
+		if (col->iceberg_id != b->field_id)
+			continue;
+		if (b->width == 4 && col->kind == VPQ_K_INT4)
+		{
+			s->min = Int32GetDatum((int32) b->lo);
+			s->max = Int32GetDatum((int32) b->hi);
+		}
+		else if ((b->width == 4 || b->width == 8) && col->kind == VPQ_K_INT8)
+		{
+			s->min = Int64GetDatum(b->lo);
+			s->max = Int64GetDatum(b->hi);
+		}
+		else if (b->width == -4 && col->kind == VPQ_K_DATE &&
+				 IS_VALID_DATE(b->lo - VPQ_EPOCH_DAYS) && IS_VALID_DATE(b->hi - VPQ_EPOCH_DAYS))
+		{
+			s->min = DateADTGetDatum((DateADT) (b->lo - VPQ_EPOCH_DAYS));
+			s->max = DateADTGetDatum((DateADT) (b->hi - VPQ_EPOCH_DAYS));
+		}
+		else
+			return NULL;
+		s->has_minmax = true;
+		s->nulls = -1;
+		return s;
+	}
+	return NULL;
+}
+
+bool
+vpq_iceberg_match(VpqTable *t, VpqFileEntry *f, VpqPruner *pruner)
+{
+	IcebergFilter filter = {.t = t, .file = f};
+
+	return vpq_pruner_may_match(pruner, iceberg_stat, NULL, &filter, f->rows);
+}
+
+/* Both kinds of external listing read cache misses concurrently. Iceberg
+ * already knows row counts, so skipped files keep their original TID ranges. */
+static void
+read_footers(VpqListing *l, VpqTable *t, VpqPruner *pruner)
+{
+	int			window = vpq_footer_threads;
+	vpq_file  **handles = palloc0_array(vpq_file *, window);
+	vpq_entry  *entries = palloc_array(vpq_entry, window);
+	VpqFileEntry **files = palloc_array(VpqFileEntry *, window);
+	bool	   *missing = palloc_array(bool, window);
+	int64		next_rowid = 0;
+
+	PG_TRY();
+	{
+		for (int i = 0; i < l->nfiles;)
+		{
+			int			count = 0;
+			int			misses = 0;
+
+			CHECK_FOR_INTERRUPTS();
+			while (count < window && i < l->nfiles)
+			{
+				VpqFileEntry *f = &l->files[i++];
+
+				if (pruner && !vpq_iceberg_match(t, f, pruner))
+					continue;
+				files[count] = f;
+				entries[count] = (vpq_entry) {f->path, f->size, f->mtime};
+				handles[count] = open_from_facts(f);
+				missing[count] = handles[count] == NULL;
+				misses += missing[count];
+				count++;
+			}
+			if (misses)
+				VPQ_CHECK(vpq_file_open_listed(entries, count, handles, window),
+						  psprintf("reading footers at \"%s\"", t->opts.location));
+			for (int j = 0; j < count; j++)
+			{
+				VpqFileEntry *f = files[j];
+
+				if (missing[j])
+					keep_footer_facts(f, handles[j]);
+				check_listed_size(f, handles[j]);
+				row_groups_of_footer(f, handles[j], t->opts.iceberg);
+				vpq_file_close(handles[j]);
+				handles[j] = NULL;
+				if (!t->opts.iceberg)
+				{
+					f->first_rowid = next_rowid;
+					next_rowid += f->rows;
+					l->rows += f->rows;
+					l->bytes += f->size;
+				}
+			}
+		}
+	}
+	PG_FINALLY();
+	{
+		for (int j = 0; j < window; j++)
+			if (handles[j])
+				vpq_file_close(handles[j]);
+	}
+	PG_END_TRY();
+	pfree(entries);
+	pfree(files);
+	pfree(handles);
+	pfree(missing);
+	make_units(l);
+}
+
+/* Late materialization can request a TID without a scan. Only the target
+ * file needs its real row group boundaries. */
+void
+vpq_iceberg_fetch_groups(VpqListing *l, VpqFileEntry *f)
+{
+	MemoryContext old = MemoryContextSwitchTo(l->cxt);
+	vpq_file   *h = vpq_open_file(f);
+
+	PG_TRY();
+	{
+		row_groups_of_footer(f, h, true);
+	}
+	PG_FINALLY();
+	{
+		vpq_file_close(h);
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(old);
+}
+
+/* A scan's own unit array, built once its constant predicates are known.
+ * An unfiltered zero-column vector scan needs only manifest record counts. */
+void
+vpq_iceberg_units(VpqListing *l, VpqTable *t, VpqPruner *pruner, bool counts_only)
+{
+	MemoryContext old;
+
+	if (l->units != NULL)
+		return;
+	old = MemoryContextSwitchTo(l->cxt);
+	if (counts_only)
+	{
+		for (int i = 0; i < l->nfiles; i++)
+		{
+			VpqFileEntry *f = &l->files[i];
+
+			f->nunits = f->rows > 0 ? 1 : 0;
+			f->unit_rows = palloc0_array(int64, 2);
+			f->unit_rows[0] = f->rows;
+			f->unit_first = f->unit_rows + 1;
+		}
+		make_units(l);
+	}
+	else
+	{
+		vpq_engine_ready();
+		read_footers(l, t, pruner);
+	}
+	MemoryContextSwitchTo(old);
+}
 
 static VpqListing *
 list_external(Relation rel, VpqTable *t)
@@ -170,10 +422,6 @@ list_external(Relation rel, VpqTable *t)
 	vpq_entry  *entries = NULL;
 	int64		n = 0;
 	int			rc;
-	uint64		next_rowid = 0;
-	int			window = vpq_footer_threads;
-	vpq_file  **handles;
-	bool	   *missing;
 	MemoryContext old;
 
 	vpq_engine_ready();
@@ -188,62 +436,26 @@ list_external(Relation rel, VpqTable *t)
 
 	l = new_listing();
 	old = MemoryContextSwitchTo(l->cxt);
-	handles = palloc0(sizeof(*handles) * window);
-	missing = palloc(sizeof(*missing) * window);
 	PG_TRY();
 	{
 		l->nfiles = (int) n;
 		l->files = palloc0(sizeof(VpqFileEntry) * Max(n, 1));
-		for (int64 base = 0; base < n; base += window)
+		for (int i = 0; i < n; i++)
 		{
-			int			count = Min((int64) window, n - base);
-			int			misses = 0;
+			VpqFileEntry *f = &l->files[i];
 
-			CHECK_FOR_INTERRUPTS();
-			for (int j = 0; j < count; j++)
-			{
-				int64		i = base + j;
-				VpqFileEntry *f = &l->files[i];
-
-				f->path = pstrdup(entries[i].path);
-				f->size = entries[i].size;
-				f->mtime = entries[i].mtime_ns;
-				f->file_id = i;
-				handles[j] = open_from_facts(f);
-				missing[j] = handles[j] == NULL;
-				misses += missing[j];
-			}
-			if (misses)
-				VPQ_CHECK(vpq_file_open_listed(entries + base, count, handles, window),
-						  psprintf("reading footers at \"%s\"", t->opts.location));
-			for (int j = 0; j < count; j++)
-			{
-				VpqFileEntry *f = &l->files[base + j];
-
-				if (missing[j])
-					keep_footer_facts(f, handles[j]);
-				check_listed_size(f, handles[j]);
-				row_groups_of_footer(f, handles[j]);
-				vpq_file_close(handles[j]);
-				handles[j] = NULL;
-				f->first_rowid = next_rowid;
-				next_rowid += (uint64) f->rows;
-				l->rows += f->rows;
-				l->bytes += f->size;
-			}
+			f->path = pstrdup(entries[i].path);
+			f->size = entries[i].size;
+			f->mtime = entries[i].mtime_ns;
+			f->file_id = i;
 		}
+		read_footers(l, t, NULL);
 	}
 	PG_FINALLY();
 	{
-		for (int j = 0; j < window; j++)
-			if (handles[j])
-				vpq_file_close(handles[j]);
 		vpq_list_free(entries, n);
 	}
 	PG_END_TRY();
-	pfree(handles);
-	pfree(missing);
-	make_units(l);
 	MemoryContextSwitchTo(old);
 	return l;
 }
@@ -380,6 +592,7 @@ vpq_listing(Relation rel, VpqTable *t, Snapshot snapshot)
 	}
 	if (cache.listing != NULL && cache.relid == RelationGetRelid(rel) &&
 		cache.lxid == MyProc->vxid.lxid && cache.stmt == GetCurrentStatementStartTimestamp() &&
+		cache.iceberg == t->iceberg && (!t->opts.iceberg || t->iceberg) &&
 		strcmp(cache.location, t->opts.location) == 0)
 	{
 		cache.listing->refs++;
@@ -392,7 +605,8 @@ vpq_listing(Relation rel, VpqTable *t, Snapshot snapshot)
 		cache.listing = NULL;
 		vpq_listing_release(old);
 	}
-	cache.listing = list_external(rel, t);
+	cache.listing = t->opts.iceberg ? vpq_iceberg_listing(t) : list_external(rel, t);
+	cache.iceberg = t->iceberg;
 	cache.relid = RelationGetRelid(rel);
 	cache.lxid = MyProc->vxid.lxid;
 	cache.stmt = GetCurrentStatementStartTimestamp();
@@ -419,16 +633,18 @@ vpq_listings_xact_end(void)
 
 /*
  * A listing as bytes, for a parallel scan's workers: each file's path,
- * size, modification time and row groups' rows
+ * size, modification time and row groups' rows. Iceberg workers get the
+ * leader's field IDs, file bounds and counts before selecting row groups.
  */
 Size
 vpq_listing_serialized_size(VpqListing *l)
 {
-	Size		size = sizeof(int32);
+	Size		size = sizeof(int32) + sizeof(int) * l->nids;
 
 	for (int i = 0; i < l->nfiles; i++)
 		size += sizeof(int32) + strlen(l->files[i].path) + 1 + sizeof(int64) * 4 + sizeof(int32) +
-			sizeof(int64) * l->files[i].nunits;
+			(l->ids ? sizeof(int64) + sizeof(vpq_bound) * l->files[i].nbounds :
+			 sizeof(int64) * l->files[i].nunits);
 	return MAXALIGN(size);
 }
 
@@ -440,6 +656,11 @@ vpq_listing_serialize(VpqListing *l, char *out)
 
 	memcpy(p, &n, sizeof(n));
 	p += sizeof(n);
+	if (l->ids)
+	{
+		memcpy(p, l->ids, sizeof(int) * l->nids);
+		p += sizeof(int) * l->nids;
+	}
 	for (int i = 0; i < l->nfiles; i++)
 	{
 		VpqFileEntry *f = &l->files[i];
@@ -453,6 +674,17 @@ vpq_listing_serialize(VpqListing *l, char *out)
 		p += len;
 		memcpy(p, v, sizeof(v));
 		p += sizeof(v);
+		if (l->ids)
+		{
+			memcpy(p, &f->rows, sizeof(f->rows));
+			p += sizeof(f->rows);
+			memcpy(p, &f->nbounds, sizeof(int));
+			p += sizeof(int);
+			if (f->nbounds)
+				memcpy(p, f->bounds, sizeof(vpq_bound) * f->nbounds);
+			p += sizeof(vpq_bound) * f->nbounds;
+			continue;
+		}
 		memcpy(p, &nu, sizeof(nu));
 		p += sizeof(nu);
 		memcpy(p, f->unit_rows, sizeof(int64) * nu);
@@ -470,6 +702,15 @@ vpq_listing_deserialize(Relation rel, VpqTable *t, const char *in, Snapshot snap
 
 	memcpy(&n, p, sizeof(n));
 	p += sizeof(n);
+	if (t->opts.iceberg)
+	{
+		l->nids = t->natts;
+		l->ids = palloc_array(int, Max(1, l->nids));
+		memcpy(l->ids, p, sizeof(int) * l->nids);
+		p += sizeof(int) * l->nids;
+		for (int i = 0; i < l->nids; i++)
+			t->cols[i].iceberg_id = l->ids[i];
+	}
 	l->nfiles = n;
 	l->files = palloc0(sizeof(VpqFileEntry) * Max(n, 1));
 	for (int i = 0; i < n; i++)
@@ -490,6 +731,24 @@ vpq_listing_deserialize(Relation rel, VpqTable *t, const char *in, Snapshot snap
 		f->mtime = v[1];
 		f->file_id = v[2];
 		f->first_rowid = (uint64) v[3];
+		if (l->ids)
+		{
+			memcpy(&f->rows, p, sizeof(f->rows));
+			p += sizeof(f->rows);
+			memcpy(&f->nbounds, p, sizeof(int));
+			p += sizeof(int);
+			if (f->nbounds)
+			{
+				vpq_bound *bounds = palloc_array(vpq_bound, f->nbounds);
+
+				memcpy(bounds, p, sizeof(vpq_bound) * f->nbounds);
+				f->bounds = bounds;
+				p += sizeof(vpq_bound) * f->nbounds;
+			}
+			l->rows += f->rows;
+			l->bytes += f->size;
+			continue;
+		}
 		memcpy(&nu, p, sizeof(nu));
 		p += sizeof(nu);
 		f->nunits = nu;
@@ -506,7 +765,8 @@ vpq_listing_deserialize(Relation rel, VpqTable *t, const char *in, Snapshot snap
 		l->rows += f->rows;
 		l->bytes += f->size;
 	}
-	make_units(l);
+	if (!l->ids)
+		make_units(l);
 	MemoryContextSwitchTo(old);
 	return l;
 }
@@ -774,10 +1034,10 @@ ensure_stats(VpqTable *t, VpqFileEntry *f, AttrNumber attnum)
 				bool		nullable;
 
 				(void) vpq_file_column(h, i, &name, &field_id, &type, &nullable);
-				if (strcmp(name, col->name) == 0)
+				if (t->opts.iceberg ? field_id == col->iceberg_id : strcmp(name, col->name) == 0)
 					fcol = i;
 			}
-			if (fcol < 0)
+			if (fcol < 0 && !t->opts.iceberg)
 				for (int i = 0; i < ncols; i++)
 				{
 					const char *name;

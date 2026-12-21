@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Build local snapshots using the Spark fixture's actual Avro schemas."""
+import json
+from pathlib import Path
+import struct
+import sys
+import zlib
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+spark = Path(__file__).parent / "pg_lake/test_types/metadata"
+root = Path(sys.argv[1]).resolve() / "iceberg"
+meta = root / "metadata"
+meta.mkdir(parents=True, exist_ok=True)
+(root / "data").mkdir(exist_ok=True)
+
+
+def integer(value):
+    n = (value << 1) ^ (value >> 63)
+    out = bytearray()
+    while n >= 128:
+        out.append(128 | (n & 127))
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def blob(data):
+    if isinstance(data, str):
+        data = data.encode()
+    return integer(len(data)) + data
+
+
+def container(schema_file, rows, codec="null"):
+    # The first JSON object after avro.schema is Spark's writer schema.
+    raw = schema_file.read_bytes().split(b"avro.schema", 1)[1]
+    schema, _ = json.JSONDecoder().raw_decode(raw[raw.index(b"{"):].decode(errors="replace"))
+    sync = b"iceberg-test-ocf"
+    header = (b"Obj\x01" + integer(2) + blob("avro.schema") + blob(json.dumps(schema))
+              + blob("avro.codec") + blob(codec) + integer(0) + sync)
+    data = b"".join(rows)
+    if codec == "deflate":
+        data = zlib.compress(data)[2:-4]
+    elif codec == "zstandard":
+        data = pa.compress(data, codec="zstd").to_pybytes()
+    elif codec == "snappy":
+        data = pa.compress(data, codec="snappy").to_pybytes() + struct.pack(">I", zlib.crc32(data))
+    return header + integer(len(rows)) + blob(data) + sync
+
+
+def field(name, typ, field_id):
+    return pa.field(name, typ, metadata={"PARQUET:field_id": str(field_id)})
+
+
+def entry(index, status=1, path=None, content=0, fmt="PARQUET", metrics=True):
+    low = (index - 1) * rows
+    high = low + rows - 1
+    day = 19000 + index
+    local = root / "data" / f"part-{index}.parquet"
+    if not local.exists():
+        # Reuse the logical name for a different ID, and add a nullable column.
+        schema = [field("k", pa.int32(), 1), field("old_key", pa.int64(), 9),
+                  field("d", pa.date32(), 6)]
+        arrays = [[-1000000] * rows, range(low, high + 1), [day] * rows]
+        if index:
+            schema.append(field("label", pa.string(), 2))
+            arrays.append([f"row-{index}"] * rows)
+        pq.write_table(pa.Table.from_arrays(arrays, schema=pa.schema(schema)), local,
+                       row_group_size=1024, compression="zstd")
+
+    def bounds(value):
+        if not metrics:
+            return integer(0)
+        return (integer(1) + integer(2) + integer(9) + blob(struct.pack("<q", value))
+                + integer(6) + blob(struct.pack("<i", day)) + integer(0))
+
+    # Spark manifest_entry, with an empty partition and optional metrics.
+    return (integer(status) + integer(1) + integer(100) + b"\x00" * 2 + integer(content)
+            + blob(path or local.as_uri()) + blob(fmt) + integer(rows)
+            + integer(local.stat().st_size) + b"\x00" * 4 + bounds(low) + bounds(high)
+            + b"\x00" * 4)
+
+
+def snapshot(name, entries, snapshot_id=200, codec="null", deletes=False, corrupt=False):
+    listing = meta / f"snap-{name}.avro"
+    records = []
+    for i in range(0, len(entries), 4):
+        part = entries[i:i + 4]
+        manifest = meta / (f"{name}.avro" if not i else f"{name}-{i}.avro")
+        data = container(next(spark.glob("*-m0.avro")), part, codec)
+        if corrupt:
+            # pg_lake_iceberg/tests/pytests/test_avro_block_header.py
+            data += integer(1) + integer(-53)
+        manifest.write_bytes(data)
+        records.append(blob(manifest.as_uri()) + integer(len(data)) + integer(0) + integer(int(deletes))
+                       + integer(2) + integer(1) + integer(snapshot_id)
+                       + integer(len(part)) + integer(0) * 5 + integer(0))
+    listing.write_bytes(container(next(spark.glob("snap-*.avro")), records, "deflate"))
+    return {"snapshot-id": snapshot_id, "schema-id": 0, "manifest-list": listing.as_uri()}
+
+
+def write(name, snapshots, version=2):
+    table = json.loads(next(spark.glob("00001*.json")).read_text())
+    table["location"] = root.as_uri()
+    table["format-version"] = version
+    table["current-snapshot-id"] = snapshots[-1]["snapshot-id"] if snapshots else -1
+    table["snapshots"] = snapshots
+    table["schemas"][0]["fields"] = [
+        {"id": fid, "name": name, "type": typ, "required": False}
+        for fid, name, typ in [(9, "k", "long"), (2, "label", "string"), (6, "d", "date")]
+    ]
+    for key in ("snapshot-log", "metadata-log", "refs"):
+        table.pop(key)
+    (meta / f"{name}.metadata.json").write_text(json.dumps(table))
+
+
+rows = 4096
+count = int(sys.argv[2]) if len(sys.argv) > 2 else 8
+old = snapshot("old", [entry(0)], 100, "snappy")
+current = snapshot("current", [entry(0, 0)] + [entry(i) for i in range(1, count)]
+                   + [entry(count, 2)], codec="zstandard")
+write("table", [old, current])
+write("empty", [])
+write("legacy", [{"snapshot-id": 100, "manifests": [(meta / "old.avro").as_uri()]}], 1)
+write("unknown", [snapshot("unknown", [entry(0, metrics=False)])])
+write("deletes", [snapshot("deletes", [entry(0, content=1)], deletes=True)])
+write("equality", [snapshot("equality", [entry(0, content=2)])])
+write("outside", [snapshot("outside", [entry(0, path=(root.parent / "outside.parquet").as_uri())])])
+write("corrupt", [snapshot("corrupt", [entry(0)], corrupt=True)])
+write("orc", [snapshot("orc", [entry(0, fmt="ORC")])])
+write("future", [current], 3)

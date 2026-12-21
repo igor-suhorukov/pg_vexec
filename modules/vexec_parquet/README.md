@@ -18,7 +18,9 @@ Two kinds of tables:
   the local filesystem or S3.
 - **A table that reads files** (`location`): a file, a directory (every
   `*.parquet` under it), or a glob, local or S3, written by any writer:
-  read-only, its columns matched to the files' by name.
+  read-only, its columns matched to the files' by name. An
+  [Iceberg snapshot](#iceberg-snapshots) uses `iceberg_metadata` instead of
+  `location` and matches the files' columns by field ID.
 
 ```sql
 CREATE EXTENSION vexec_parquet;
@@ -38,6 +40,106 @@ The library must be preloaded, with vexec where vexec is to read its tables:
 reach no parser of PostgreSQL's (19 has none for a table access method's
 options), and the end of a statement writes its buffered rows: both are the
 library's hooks.
+
+## Iceberg snapshots
+
+Use the **committed metadata JSON path** from the catalog of the Iceberg
+table. Pointing `location` at the data directory would also scan old,
+uncommitted and orphan files. The same SQL works with an absolute local
+path, a `file:///` URI or an `s3://` URI and the existing S3 settings.
+
+```sql
+CREATE TABLE lake_events (id bigint, event_day date, kind text)
+  USING vexec_parquet
+  WITH (iceberg_metadata = 's3://warehouse/events/metadata/v42.metadata.json');
+
+SELECT count(*), sum(id) FROM lake_events
+WHERE event_day >= DATE '2026-12-01';
+
+-- Pin a snapshot present in that metadata file, then return to its current snapshot.
+ALTER TABLE lake_events SET (iceberg_snapshot_id = '1852021276567276625');
+ALTER TABLE lake_events RESET (iceberg_snapshot_id);
+
+-- Advance to a newly committed metadata file.
+ALTER TABLE lake_events SET
+  (iceberg_metadata = 's3://warehouse/events/metadata/v43.metadata.json');
+```
+
+Use the snapshot ID from your own metadata. Setting either option requires
+`pg_read_server_files` privileges. Changing table options requires
+ownership. Declare the desired columns by exact
+Iceberg name, quoting mixed-case names. The current view follows the
+table schema. An explicitly selected snapshot uses its recorded schema
+when available. The reader binds these names to top-level field IDs and
+uses the IDs in each Parquet footer for both reads and statistics. This
+handles reordered and renamed columns and a nullable column absent in an
+older file. File types are checked when their columns are read.
+
+The backend reads the [Iceberg metadata](https://iceberg.apache.org/spec/)
+and [Avro containers](https://avro.apache.org/docs/1.12.0/specification/)
+once per cached relation descriptor. It reads independent manifests in
+bounded batches using `vexec_parquet.footer_threads`. Only live entries
+contribute rows. The leader sends file identities, counts, field IDs and
+bounds to parallel workers. File order and TIDs stay stable across filters.
+Use immutable paths and keep the snapshot and all its files available
+until readers finish. Changes in a remote catalog require an explicit
+`ALTER TABLE` here.
+
+Planning uses manifest file sizes and row counts. With vexec enabled, an
+unfiltered `count(*)` can use record counts alone. For constant predicates,
+the reader first checks available integer, bigint and date bounds. Only
+surviving files need Parquet footers. Missing or incompatible bounds keep
+the file. Row-group pruning, Bloom filters, projection, late reads and
+predicate rechecks then follow the existing scan path. Plain PostgreSQL
+scans read every live file. `vexec_parquet.files('lake_events')` also opens
+footers to report actual row group counts.
+
+To measure file pruning in a fresh backend, use a selective range on a
+column with Iceberg bounds. Use a single process so its counters include
+the entire scan.
+
+```sql
+SET vexec.mode = force;
+SET max_parallel_workers_per_gather = 0;
+SELECT * FROM vexec_parquet.read_stats(true);
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) SELECT count(*) FROM lake_events;
+SELECT footers_read, facts_opened FROM vexec_parquet.read_stats(true);
+SELECT sum(id) FROM lake_events WHERE id BETWEEN 0 AND 10;
+SELECT footers_read, facts_opened FROM vexec_parquet.read_stats(true);
+```
+
+To reproduce a local test in the Parquet development image, run
+`/opt/arrow/bin/python -I test/data/make_iceberg.py /tmp/ice-on 128` from
+the module directory. Repeat with `/tmp/ice-off` for a separate cold cache.
+Declare each table as `(k bigint, d date, label text)` using the metadata
+file under `iceberg/metadata/table.metadata.json` in its directory. Run the
+queries above using `k` as the key, with `vexec_parquet.enable_pruning` on
+for the first table and off for the second.
+
+On PostgreSQL 19.0 with Arrow 26.0.0, both counts returned 524,288 with zero
+Parquet footer reads. Both range sums returned 55. Pruning reduced the
+number of footers read from 128 to one. These counts measure file selection
+on a local dataset with disjoint key ranges. They exclude Iceberg metadata
+reads.
+
+**Scope and limits**
+
+- Read-only Iceberg v1 and v2 snapshots with Parquet data files, including
+  partitioned data whose selected columns are present in the files. There
+  is no catalog discovery, automatic refresh, commit or partition-transform
+  pruning. Hive directory inference is a separate mode.
+- The reader rejects delete manifests, position and equality delete files,
+  other data formats and newer table versions. Use a snapshot that has
+  materialized deletes in its data files. Parquet field IDs are required.
+  Name mappings and nested schema evolution are unsupported.
+- The metadata file must be directly under the table's `metadata/`
+  directory. Manifest lists, manifests and data must remain under that
+  table root. Use S3 settings for credentials and endpoints. URI query
+  strings, fragments and escaped S3 keys are unsupported.
+- Metadata is plain JSON. The projected Avro reader supports Iceberg writer
+  schemas with inline types, field IDs and uncompressed, deflate, Snappy
+  or sized Zstandard blocks. Each metadata object and decompressed block
+  is limited to 128 MiB.
 
 ## How vexec reads and writes it
 
@@ -205,6 +307,8 @@ pg_vector_executor.md §3.37 (PQ8, PQ9, PQ12 to PQ14):
 | Option | Of | |
 |---|---|---|
 | `location` | a table that reads files | a path, a `file://` or an `s3://` URI: a file, a directory, or a glob (`*`, `?`, `[...]`, `**`); set again by ALTER TABLE, its files checked as CREATE TABLE checks them; never reset |
+| `iceberg_metadata` | an external Iceberg table | committed metadata JSON file, mutually exclusive with `location` |
+| `iceberg_snapshot_id` | an external Iceberg table | optional snapshot ID from the metadata, reset for the current snapshot |
 | `storage` | a table of its own files | the root of its files: a directory or an `s3://` URI; changed only while the table has no file |
 | `codec` | " | `lz4` (default), `zstd`, `snappy`, `gzip`, `brotli`, `none` |
 | `compression_level` | " | the codec's level |
@@ -482,6 +586,10 @@ alone.
 
 ## Building and testing
 
+The Iceberg metadata reader also uses nlohmann JSON, zlib, Zstandard and
+Snappy. Debian build packages are `nlohmann-json3-dev zlib1g-dev libzstd-dev
+libsnappy-dev`. Both Parquet build images include them.
+
 ```sh
 make PG_CONFIG=/usr/local/pgsql/bin/pg_config        # Arrow C++ by pkg-config: arrow parquet arrow-s3
 make PG_CONFIG=... install
@@ -510,7 +618,9 @@ The leg (`test/vexec/parquet.sh`):
   has PostGIS, as docker/Dockerfile.parquet's does), `nested` (lists of
   every flat element type and maps read as arrays, hstore and jsonb, the
   shapes refused, their operators, vexec's source in both formats), `s3`
-  (moto's S3 server on the loopback), and
+  (moto's S3 server on the loopback), `iceberg` (the
+  [pg_lake Spark fixture](test/data/pg_lake/README.md) on Moto and generated
+  local snapshots covering evolution, time travel, pruning and errors), and
   the isolation specs (`test/specs`): concurrent updates, row locks,
   upserts and foreign keys, SERIALIZABLE.
 - `differential` -- the differential runner's sessions over tables of their

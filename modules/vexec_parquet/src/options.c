@@ -18,6 +18,8 @@
  *
  *	location			external: a file, a directory or a glob, local or
  *						s3://; set again at any time, never reset
+ *	iceberg_metadata	external: pinned Iceberg table metadata
+ *	iceberg_snapshot_id	optional snapshot in that metadata
  *	storage				own: the files' root, a local directory or an s3://
  *						URI, the database's own directory where none (and
  *						vexec_parquet.storage empty); changed only while the
@@ -88,6 +90,8 @@ typedef struct OptionName
 
 static const OptionName option_names[] = {
 	{"location", true},
+	{"iceberg_metadata", true},
+	{"iceberg_snapshot_id", true},
 	{"hive_partitioning", true},
 	{"storage", false},
 	{"codec", false},
@@ -232,14 +236,23 @@ validate_options(List *defs, bool creating, bool *external)
 			if (strcmp(option_names[i].name, def->defname) == 0)
 			{
 				if (option_names[i].external)
-					has_location |= strcmp(def->defname, "location") == 0;
+					has_location |= strcmp(def->defname, "location") == 0 ||
+						strcmp(def->defname, "iceberg_metadata") == 0;
 				else
 					has_own = true;
 			}
 		/* the server's files and its S3 credentials, as file_fdw guards its filename */
-		if (strcmp(def->defname, "location") == 0)
+		if (strcmp(def->defname, "location") == 0 || strcmp(def->defname, "iceberg_metadata") == 0 ||
+			strcmp(def->defname, "iceberg_snapshot_id") == 0)
 		{
-			check_location(def_string(def), "location");
+			if (strcmp(def->defname, "iceberg_snapshot_id") == 0)
+			{
+				if (pg_strtoint64(def_string(def)) < 0)
+					ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+									errmsg("iceberg_snapshot_id must be nonnegative")));
+			}
+			else
+				check_location(def_string(def), def->defname);
 			if (!has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES))
 				ereport(ERROR,
 						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
@@ -286,6 +299,7 @@ static void
 set_defaults(VpqOptions *opts)
 {
 	memset(opts, 0, sizeof(*opts));
+	opts->iceberg_snapshot_id = -1;
 	opts->codec = NULL;
 	opts->compression_level = INT32_MIN;
 	opts->row_group_rows = 0;
@@ -295,8 +309,16 @@ set_defaults(VpqOptions *opts)
 static void
 apply_option(VpqOptions *opts, const char *name, const char *value)
 {
-	if (strcmp(name, "location") == 0)
+	if (strcmp(name, "location") == 0 || strcmp(name, "iceberg_metadata") == 0)
+	{
+		if (opts->location)
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							errmsg("specify only one of location and iceberg_metadata")));
 		opts->location = pstrdup(value);
+		opts->iceberg = strcmp(name, "iceberg_metadata") == 0;
+	}
+	else if (strcmp(name, "iceberg_snapshot_id") == 0)
+		opts->iceberg_snapshot_id = pg_strtoint64(value);
 	else if (strcmp(name, "hive_partitioning") == 0)
 		(void) parse_bool(value, &opts->hive_partitioning);
 	else if (strcmp(name, "storage") == 0)
@@ -366,6 +388,12 @@ vpq_relation_options(Relation rel, VpqOptions *opts)
 		if (def->defnamespace == NULL && is_option_name(def->defname) && def->arg != NULL)
 			apply_option(opts, def->defname, defGetString(def));
 	}
+	if (opts->iceberg_snapshot_id >= 0 && !opts->iceberg)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("iceberg_snapshot_id requires iceberg_metadata")));
+	if (opts->iceberg && opts->hive_partitioning)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("iceberg_metadata cannot be combined with hive_partitioning")));
 }
 
 static void
@@ -571,6 +599,9 @@ alter_table_options(Oid relid, AlterTableCmd *cmd)
 	lockmode = ours != NIL ? AccessExclusiveLock :
 		Max(AlterTableGetRelOptionsLockLevel(heaps), ShareUpdateExclusiveLock);
 	rel = table_open(relid, lockmode);
+	/* We consume these commands before standard ALTER TABLE checks ownership. */
+	if (ours && !object_ownercheck(RelationRelationId, relid, GetUserId()))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, RelationGetRelationName(rel));
 	vpq_relation_options(rel, &opts);
 	external = opts.location != NULL;
 	if (cmd->subtype == AT_ResetRelOptions)
@@ -579,7 +610,14 @@ alter_table_options(Oid relid, AlterTableCmd *cmd)
 		{
 			DefElem    *def = lfirst_node(DefElem, lc);
 
-			if (strcmp(def->defname, "location") == 0)
+			if (strcmp(def->defname, "iceberg_snapshot_id") == 0)
+			{
+				if (!has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES))
+					ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+									errmsg("permission denied to change the Iceberg snapshot")));
+				location_set = true;
+			}
+			if (strcmp(def->defname, "location") == 0 || strcmp(def->defname, "iceberg_metadata") == 0)
 				ereport(ERROR,
 						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						 errmsg("the location of a vexec_parquet table is set again, never reset")));
@@ -593,9 +631,12 @@ alter_table_options(Oid relid, AlterTableCmd *cmd)
 		validate_options(ours, false, &external);
 		foreach(lc, ours)
 		{
-			if (strcmp(lfirst_node(DefElem, lc)->defname, "storage") == 0)
+			const char *name = lfirst_node(DefElem, lc)->defname;
+
+			if (strcmp(name, "storage") == 0)
 				storage_changes = true;
-			if (strcmp(lfirst_node(DefElem, lc)->defname, "location") == 0)
+			if (strcmp(name, "location") == 0 || strcmp(name, "iceberg_metadata") == 0 ||
+				strcmp(name, "iceberg_snapshot_id") == 0 || strcmp(name, "hive_partitioning") == 0)
 				location_set = true;
 		}
 	}
