@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+# DBHub 2.3.0. Supply a PostgreSQL connection URI for a restricted reader.
+[[sources]]
+id = "pgvexec"
+dsn = "${PGVEXEC_MCP_DSN}"
+connection_timeout = 10
+query_timeout = 30
+pool_max_connections = 3
+
+[[tools]]
+name = "search_objects"
+source = "pgvexec"
+
+[[tools]]
+name = "execute_sql"
+source = "pgvexec"
+readonly = true
+max_rows = 100
+
+[[tools]]
+name = "explain_sql"
+source = "pgvexec"
+
+[[tools]]
+name = "vexec_status"
+source = "pgvexec"
+description = "Check the PostgreSQL session, pg_vexec planner settings and available extensions. Each extension maps to its installed version or null if only available."
+readonly = true
+max_rows = 1
+statement = """
+SELECT current_database() AS database_name, current_user AS role_name,
+       current_setting('server_version') AS server_version,
+       current_setting('transaction_read_only') AS read_only,
+       current_setting('statement_timeout') AS statement_timeout,
+       (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'vexec.mode') AS vexec_mode,
+       (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'vexec.min_rows') AS vexec_min_rows,
+       (SELECT jsonb_object_agg(name, installed_version)
+          FROM pg_catalog.pg_available_extensions
+         WHERE name IN ('vexec', 'vexec_parquet', 'vexec_pgvector', 'vexec_cluster',
+                        'vexec_postgis', 'vexec_flight', 'vexec_duckdb', 'vector',
+                        'postgis', 'mobilitydb', 'plpython3u', 'lance_tam',
+                        'pg_knowledge_base')) AS extensions
+"""
+
+[[tools]]
+name = "describe_dataset"
+source = "pgvexec"
+description = "List readable columns of a table or view in ordinal order, with exact PostgreSQL types, storage method and column comments. Supply case-sensitive names without SQL quoting."
+readonly = true
+max_rows = 100
+statement = """
+SELECT a.attnum AS position, a.attname AS column_name,
+       pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+       am.amname AS access_method,
+       pg_catalog.col_description(c.oid, a.attnum) AS column_comment
+  FROM pg_catalog.pg_class AS c
+  JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+  JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid
+  LEFT JOIN pg_catalog.pg_am AS am ON am.oid = c.relam
+ WHERE n.nspname::text = $1 AND c.relname::text = $2
+   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+   AND a.attnum > 0 AND NOT a.attisdropped
+   AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+   AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT')
+ ORDER BY a.attnum
+"""
+
+[[tools.parameters]]
+name = "schema_name"
+type = "string"
+description = "Schema name, for example public"
+
+[[tools.parameters]]
+name = "relation_name"
+type = "string"
+description = "Exact table or view name within that schema"
