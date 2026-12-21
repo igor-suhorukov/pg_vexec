@@ -32,8 +32,10 @@ CASES['wide_unique'] = (*TESTS['singleton'][:5], 'hashint4(k)', 'hashint4(k)', '
 CASES['tight_dense'] = (*TESTS['dense'][:4], 2344, 'k', 'k', 'i')
 
 
-def setup(name, storage):
+def setup(name, storage, trade_time="i", quote_time=None):
     n, m, keys, order, mem, tkey, qkey, build_order = CASES[name]
+    if quote_time is None:
+        quote_time = f"i::bigint*{n}/{m}"
     cols = ('price int, ts bigint NOT NULL, symbol int NOT NULL' if name == 'reordered'
             else 'symbol int NOT NULL, ts bigint NOT NULL, price int')
     changes = ''
@@ -45,9 +47,9 @@ def setup(name, storage):
         BEGIN; SET LOCAL vexec.mode=off;
         CREATE {storage} TABLE trades(id int, symbol int NOT NULL, ts bigint NOT NULL);
         CREATE {storage} TABLE quotes({cols});
-        INSERT INTO trades SELECT i,{tkey},i
+        INSERT INTO trades SELECT i,{tkey},{trade_time}
             FROM (SELECT i,(i-1)%{keys} k FROM generate_series(1,{n}) i) t ORDER BY {order};
-        INSERT INTO quotes(symbol,ts,price) SELECT {qkey},i::bigint*{n}/{m},
+        INSERT INTO quotes(symbol,ts,price) SELECT {qkey},{quote_time},
             CASE WHEN i%19<>0 THEN i END
             FROM (SELECT i,(i-1)%{keys} k FROM generate_series(1,{m}) i) q ORDER BY {build_order};
         {changes}
@@ -57,11 +59,11 @@ def setup(name, storage):
     """
 
 
-def trial(args, sessions, name, out, plans):
+def trial(args, sessions, name, out, plans, prepare=setup):
     n, m, _, _, mem, *_ = CASES[name]
     explain = EXPLAIN.replace('FORMAT JSON', 'SERIALIZE TEXT, FORMAT JSON') if args.serialize else EXPLAIN
     for s in sessions.values():
-        sql(s, setup(name, args.storage))
+        sql(s, prepare(name, args.storage))
     ref = sql(next(iter(sessions.values())), QUERY)
     if ref.count('\n') != n:
         raise ValueError(name)
@@ -81,7 +83,9 @@ def trial(args, sessions, name, out, plans):
             if (p.get('Custom Plan Provider') != 'VecAsOfJoin' or p['Actual Rows'] != n
                     or p.get('Quotes Read') != m or not p.get('Probe Batches')
                     or p['Plans'][0]['Actual Loops'] or p['Plans'][1]['Actual Rows'] != m
-                    or p['Quote Array Bytes'] + p['ASOF Range Bytes'] > mem * 1024
+                    or p['Quote Array Bytes'] + p['ASOF Range Bytes'] + p.get('ASOF Time Bytes', 0)
+                    > p.get('ASOF Peak Build Bytes', mem * 1024)
+                    or p.get('ASOF Time Probes', 0) > p['ASOF Range Probes']
                     or p.get('ASOF Peak Build Bytes', 0) > mem * 1024):
                 raise ValueError((name, label, doc))
             if i == 0:
@@ -100,7 +104,7 @@ def trial(args, sessions, name, out, plans):
     sys.stdout.flush()
 
 
-def main():
+def main(prepare=setup):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('servers', nargs='+', help='label=/path/to/socket')
     parser.add_argument('--cpu', type=int, required=True)
@@ -129,7 +133,7 @@ def main():
                 SET temp_buffers='{args.temp_mb}MB'; SET synchronize_seqscans=off;
                 SET vexec.batch_format={args.layout}""")
         for name in args.cases:
-            trial(args, sessions, name, out, plans)
+            trial(args, sessions, name, out, plans, prepare)
     args.plans.write_text(json.dumps(plans, indent=1) + '\n')
 
 

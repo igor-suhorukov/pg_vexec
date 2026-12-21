@@ -6,7 +6,8 @@
  * also our probe input. A second VecScan reads all quotes in heap order
  * under the statement snapshot. Group and order the quotes in memory.
  * If the array doesn't fit, the NestLoop can still start at the first
- * probe. No by-reference Datum escapes a quote batch.
+ * probe. No by-reference Datum escapes a quote batch. The optional symbol
+ * and time directories narrow searches without assuming a probe order.
  */
 #include "postgres.h"
 
@@ -15,12 +16,14 @@
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_opclass_d.h"
 #include "catalog/pg_type_d.h"
+#include "common/hashfn.h"
 #include "commands/explain_format.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/parsetree.h"
+#include "port/pg_bitutils.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -47,6 +50,16 @@ typedef struct AsOfRange
 	int			next;			/* previous upper bound, in [first, end] */
 } AsOfRange;
 
+/* A time bucket holds the exact [first, end) slice between two offsets.
+ * Keep the two outer quotes out of the scale (e.g. +/-infinity). */
+typedef struct AsOfTime
+{
+	int64		lo;
+	int64		hi;
+	int		   *offsets;
+	int			shift;
+} AsOfTime;
+
 typedef struct AsOfOutput
 {
 	int			col;			/* probe column index, or -1 for the value */
@@ -65,9 +78,14 @@ typedef struct AsOfState
 	AsOfQuote  *quotes;
 	int			capacity;
 	int			count;
-	Size		peak_bytes;		/* build arrays, including temporary buckets */
+	Size		peak_bytes;		/* ASOF arrays, including temporary buckets */
 	const char *ordering;
 	AsOfRange  *ranges;
+	int32	   *hash_keys;		/* NULL for a direct symbol directory */
+	AsOfTime   *times;
+	Size		time_bytes;
+	bool		tried_times;
+	int64		time_probes;
 	int32		min_key;
 	uint32		span;
 	VexecBatch *batch;
@@ -481,6 +499,161 @@ order_quotes(AsOfState *s)
 	}
 }
 
+static inline Size
+range_bytes(const AsOfState *s)
+{
+	return s->span * (sizeof(AsOfRange) + (s->hash_keys ? sizeof(int32) : 0));
+}
+
+/* Scatter scratch space has been freed before either optional directory
+ * is requested. Measure the maximum concurrently reserved array bytes. */
+static void *
+reserve_directory(AsOfState *s, uint64 bytes)
+{
+	uint64		total = sizeof(AsOfQuote) * s->capacity + range_bytes(s) + bytes;
+
+	if (bytes > MaxAllocSize || total > (uint64) work_mem * 1024)
+		return NULL;
+	s->peak_bytes = Max(s->peak_bytes, total);
+	return MemoryContextAllocZero(s->css.ss.ps.state->es_query_cxt, bytes);
+}
+
+/* Sparse keys can still have long runs of quotes. Map each distinct key
+ * to one cursor. Limit both insertion and lookup work on colliding keys.
+ * A failed build leaves the global upper-bound search available. */
+#define ASOF_HASH_STEPS 32
+
+static pg_noinline void
+hash_ranges(AsOfState *s)
+{
+	AsOfRange  *ranges;
+	int32	   *keys;
+	uint32		distinct = 1;
+	uint32		slots;
+
+	if (!s->count || s->ranges)
+		return;
+	for (int i = 1; i < s->count; i++)
+	{
+		if ((i & 0xffff) == 0)
+			CHECK_FOR_INTERRUPTS();
+		distinct += s->quotes[i].key != s->quotes[i - 1].key;
+	}
+	/* At most 25% full. distinct is bounded by quote_limit(). */
+	slots = pg_nextpower2_32(4 * distinct);
+	ranges = reserve_directory(s, (uint64) slots * (sizeof(AsOfRange) + sizeof(int32)));
+	if (!ranges)
+		return;
+	keys = (int32 *) (ranges + slots);
+	for (int i = 0; i < s->count;)
+	{
+		int32		key = s->quotes[i].key;
+		uint32		slot = murmurhash32(key) & (slots - 1);
+		int			steps = 0;
+
+		while (ranges[slot].end)
+		{
+			if (++steps == ASOF_HASH_STEPS)
+			{
+				pfree(ranges);
+				return;
+			}
+			slot = (slot + 1) & (slots - 1);
+		}
+		keys[slot] = key;
+		ranges[slot].first = ranges[slot].next = i;
+		do
+		{
+			if ((i & 0xffff) == 0)
+				CHECK_FOR_INTERRUPTS();
+			i++;
+		} while (i < s->count && s->quotes[i].key == key);
+		ranges[slot].end = i;
+	}
+	s->hash_keys = keys;
+	s->ranges = ranges;
+	s->span = slots;
+}
+
+static inline uint32
+symbol_slot(const AsOfState *s, int32 key)
+{
+	uint32		slot;
+
+	/* Unsigned subtraction rejects keys below min_key without overflow. */
+	if (!s->hash_keys)
+		return (uint32) key - (uint32) s->min_key;
+	slot = murmurhash32(key) & (s->span - 1);
+	for (int i = 0; i < ASOF_HASH_STEPS; i++)
+	{
+		if (!s->ranges[slot].end)
+			break;
+		if (s->hash_keys[slot] == key)
+			return slot;
+		slot = (slot + 1) & (s->span - 1);
+	}
+	return s->span;
+}
+
+/* For frequent cursor misses, index the high bits of each symbol's time
+ * deltas. A bucket may contain any number of quotes, including zero.
+ * The terminal offset also bounds the last bucket. */
+static pg_noinline void
+build_times(AsOfState *s)
+{
+	uint64		bytes;
+	int		   *next;
+
+	s->tried_times = true;
+	/* Avoid a large table of mostly empty descriptors for short runs.
+	 * The hash table reserves at least four slots per distinct symbol. */
+	if (s->count < (s->hash_keys ? 2 : 8) * s->span)
+		return;
+	bytes = sizeof(AsOfTime) * (uint64) s->span +
+		sizeof(int) * (2 * (uint64) s->count + s->span);
+	s->times = reserve_directory(s, bytes);
+	if (!s->times)
+		return;
+	s->time_bytes = bytes;
+	next = (int *) (s->times + s->span);
+	for (uint32 i = 0; i < s->span; i++)
+	{
+		const AsOfRange *r = &s->ranges[i];
+		AsOfTime   *t = &s->times[i];
+		int			n = r->end - r->first;
+		int			k = 0;
+		uint64		delta;
+
+		if ((i & 0xffff) == 0)
+			CHECK_FOR_INTERRUPTS();
+		if (n < 4)
+			continue;
+		t->lo = s->quotes[r->first + 1].ts;
+		t->hi = s->quotes[r->end - 2].ts;
+		t->offsets = next;
+		/* Unique times guarantee a nonzero delta. Subtract unsigned to
+		 * cover the full signed domain. Use at most 2*n buckets. */
+		delta = (uint64) t->hi - (uint64) t->lo;
+		t->shift = Max(0, pg_leftmost_one_pos64(delta) - pg_leftmost_one_pos32(n));
+		for (int j = r->first + 1; j < r->end - 1; j++)
+		{
+			int			bin = ((uint64) s->quotes[j].ts - (uint64) t->lo) >> t->shift;
+
+			if ((j & 0xffff) == 0)
+				CHECK_FOR_INTERRUPTS();
+			while (k <= bin)
+			{
+				if ((k & 0xffff) == 0)
+					CHECK_FOR_INTERRUPTS();
+				next[k++] = j;
+			}
+		}
+		next[k++] = r->end - 1;
+		next += k;
+	}
+	Assert((char *) next <= (char *) s->times + bytes);
+}
+
 /* Both Vars are NOT NULL. Leave non-flat encodings and epoch conversion
  * to the normal batch reader. */
 static inline bool
@@ -534,7 +707,7 @@ copy_quotes(AsOfQuote *dst, VexecBatch *b)
 
 /* Check work_mem again at execution, including on a cached plan. The
  * estimate is never a bound on the number of visible rows. */
-static bool
+static pg_noinline bool
 load_quotes(AsOfState *s)
 {
 	PlanState  *build = innerPlanState(s);
@@ -570,26 +743,74 @@ load_quotes(AsOfState *s)
 		s->count = needed;
 	}
 	order_quotes(s);
+	hash_ranges(s);
 	return true;
 }
 
 /* Long, random searches benefit from interleaving independent probes.
  * Short runs stay cheap even when the cursor misses. See the ASOF benchmarks
- * in doc/benchmarks/2026-12-21-asof for the crossover experiments. */
+ * in doc/benchmarks/2026-12-21-asof and 2026-12-21-asof-probe for the
+ * crossover and cursor miss experiments. */
 #define ASOF_LONG_RUN 512
 #define ASOF_MIN_SAMPLE 64
+
+/* Return the position after the last time <= ts, or first if none. */
+static inline int
+time_upper_bound(const AsOfQuote *quotes, int first, int end, int64 ts)
+{
+	for (int width = end - first; width > 0; width /= 2)
+	{
+		int			mid = first + (width + 1) / 2;
+
+		first = quotes[mid - 1].ts <= ts ? mid : first;
+	}
+	return first;
+}
+
+static inline int
+time_match(const AsOfState *s, int32 key, int64 ts)
+{
+	uint32		idx = symbol_slot(s, key);
+	const AsOfRange *r;
+	const AsOfTime *t;
+	int			bin;
+	int			first;
+	int			end;
+
+	if (idx >= s->span)
+		return -1;
+	r = &s->ranges[idx];
+	t = &s->times[idx];
+	if (!t->offsets)
+	{
+		int			pos = time_upper_bound(s->quotes, r->first, r->end, ts);
+
+		return pos == r->first ? -1 : pos - 1;
+	}
+	if (ts < t->lo)
+		return ts < s->quotes[r->first].ts ? -1 : r->first;
+	if (ts >= t->hi)
+		return r->end - 1 - (ts < s->quotes[r->end - 1].ts);
+
+	bin = ((uint64) ts - (uint64) t->lo) >> t->shift;
+	first = t->offsets[bin];
+	end = t->offsets[bin + 1];
+	/* first-1 exists and belongs to this symbol, even for an empty bin. */
+	if (end - first <= 1)
+		return end - 1 - (s->quotes[end - 1].ts > ts);
+	return time_upper_bound(s->quotes, first, end, ts) - 1;
+}
 
 /* The cursor is a hint, even on rescan. Check both sides of its interval
  * before reusing it or advancing one step. Jumps in either direction cost
  * at most a binary search within the symbol, regardless of probe order. */
 static inline int
-range_match(AsOfState *s, int32 key, int64 ts, int *long_searches)
+range_match(AsOfState *s, int32 key, int64 ts, int *long_searches, int *misses)
 {
-	uint32		idx = (uint32) key - (uint32) s->min_key;
+	uint32		idx = symbol_slot(s, key);
 	AsOfRange  *r;
 	int			pos;
 
-	/* Unsigned subtraction rejects keys below min_key without overflow. */
 	if (idx >= s->span)
 		return -1;
 	r = &s->ranges[idx];
@@ -605,15 +826,10 @@ range_match(AsOfState *s, int32 key, int64 ts, int *long_searches)
 		}
 	}
 
+	(*misses)++;
 	if (r->end - r->first >= ASOF_LONG_RUN)
 		(*long_searches)++;
-	pos = r->first;
-	for (int width = r->end - r->first; width > 0; width /= 2)
-	{
-		int			mid = pos + (width + 1) / 2;
-
-		pos = s->quotes[mid - 1].ts <= ts ? mid : pos;
-	}
+	pos = time_upper_bound(s->quotes, r->first, r->end, ts);
 	r->next = pos;
 	return pos == r->first ? -1 : pos - 1;
 }
@@ -623,7 +839,7 @@ range_match(AsOfState *s, int32 key, int64 ts, int *long_searches)
  * values, including timestamp infinities and INT64_MIN/MAX. */
 #define ASOF_LANES 16
 
-static void
+static pg_noinline void
 probe_batch(AsOfState *s)
 {
 	VexecBatch *b = s->batch;
@@ -631,6 +847,7 @@ probe_batch(AsOfState *s)
 	const VexecVec *times = &b->cols[s->timecol];
 	bool		use_ranges = s->ranges != NULL;
 	int			long_searches = 0;
+	int			misses = 0;
 	bool		direct = direct_keys(keys, times);
 
 	for (int base = 0; base < b->nrows; base += ASOF_LANES)
@@ -659,12 +876,21 @@ probe_batch(AsOfState *s)
 		}
 		if (use_ranges)
 		{
-			for (int i = 0; i < n; i++)
-				s->match[base + i] = range_match(s, key[i], ts[i], &long_searches);
 			s->range_probes += n;
-			/* If at least half needed long searches, interleave the rest
-			 * of this batch. Reconsider locality at the next batch. */
-			if (base + n >= ASOF_MIN_SAMPLE && 2 * long_searches >= base + n)
+			if (s->times)
+			{
+				for (int i = 0; i < n; i++)
+					s->match[base + i] = time_match(s, key[i], ts[i]);
+				s->time_probes += n;
+				continue;
+			}
+			for (int i = 0; i < n; i++)
+				s->match[base + i] = range_match(s, key[i], ts[i], &long_searches, &misses);
+			/* Sample each batch until the directory is useful. Try to
+			 * allocate it just once. Keep the low-memory path intact. */
+			if (!s->tried_times && base + n == ASOF_MIN_SAMPLE && 4 * misses >= base + n)
+				build_times(s);
+			if (!s->times && base + n >= ASOF_MIN_SAMPLE && 2 * long_searches >= base + n)
 				use_ranges = false;
 			continue;
 		}
@@ -771,6 +997,8 @@ asof_end(CustomScanState *css)
 {
 	AsOfState  *s = (AsOfState *) css;
 
+	if (s->times)
+		pfree(s->times);
 	if (s->ranges)
 		pfree(s->ranges);
 	if (s->quotes)
@@ -793,7 +1021,10 @@ asof_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyInteger("ASOF Peak Build Bytes", NULL, s->peak_bytes, es);
 		ExplainPropertyInteger("Quotes Read", NULL, s->count, es);
 		ExplainPropertyInteger("Quote Array Bytes", NULL, sizeof(AsOfQuote) * s->capacity, es);
-		ExplainPropertyInteger("ASOF Range Bytes", NULL, sizeof(AsOfRange) * s->span, es);
+		ExplainPropertyInteger("ASOF Range Bytes", NULL, range_bytes(s), es);
+		ExplainPropertyInteger("ASOF Time Bytes", NULL, s->time_bytes, es);
+		ExplainPropertyInteger("ASOF Time Probes", NULL, s->time_probes, es);
+		ExplainPropertyBool("ASOF Hashed Symbols", s->hash_keys != NULL, es);
 		ExplainPropertyInteger("ASOF Range Probes", NULL, s->range_probes, es);
 		ExplainPropertyInteger("Probe Batches", NULL, s->batches, es);
 	}
@@ -810,7 +1041,10 @@ asof_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
 	attrs->add_int(attrs, "vexec.asof.peak_build_bytes", s->peak_bytes);
 	attrs->add_int(attrs, "vexec.asof.quotes_read", s->count);
 	attrs->add_int(attrs, "vexec.asof.quote_array_bytes", sizeof(AsOfQuote) * (int64) s->capacity);
-	attrs->add_int(attrs, "vexec.asof.range_bytes", sizeof(AsOfRange) * (int64) s->span);
+	attrs->add_int(attrs, "vexec.asof.range_bytes", range_bytes(s));
+	attrs->add_int(attrs, "vexec.asof.time_bytes", s->time_bytes);
+	attrs->add_int(attrs, "vexec.asof.time_probes", s->time_probes);
+	attrs->add_bool(attrs, "vexec.asof.hashed_symbols", s->hash_keys != NULL);
 	attrs->add_int(attrs, "vexec.asof.range_probes", s->range_probes);
 	attrs->add_int(attrs, "vexec.asof.probe_batches", s->batches);
 }

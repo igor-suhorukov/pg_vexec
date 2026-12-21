@@ -1,5 +1,7 @@
 # ASOF on PostgreSQL 19 — reading and ordering quotes in batches
 
+The [next study](../2026-12-21-asof-probe/README.md) keeps this quote build and measures faster lookups for shuffled timestamps and widely spaced symbol IDs.
+
 The [previous change](../2026-12-21-asof/README.md) sped up searches through the quote array. This study starts at that commit, `f30c0b5`, with `VecAsOfJoin` enabled on **both** builds. For one million shuffled trades and 200,000 quotes on unlogged tables, the new operator reduced median paired execution time by **27.7%** and **27.6%** in two runs on different CPUs. The larger **64.7%** gain on temporary tables depends on local buffer pressure.
 
 The operator remains **off by default**. Use the [same indexed lateral join and settings](../2026-12-14-asof/README.md#using-the-experimental-operator). Check `ASOF Search`, `ASOF Quote Order` and `ASOF Peak Build Bytes` in `EXPLAIN (ANALYZE, VERBOSE, BUFFERS, TIMING OFF)`. The original nested loop remains visible as a fallback. Its estimated costs still appear on the wrapper.
