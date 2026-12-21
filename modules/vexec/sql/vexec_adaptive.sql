@@ -91,3 +91,35 @@ BEGIN
 END $$;
 DEALLOCATE adaptive_test;
 RESET plan_cache_mode;
+-- A forced many-to-many join and two independently selective leaves.
+CREATE TEMP TABLE l AS SELECT i%4 AS k, i AS x FROM generate_series(1,5000)i;
+CREATE TEMP TABLE r AS SELECT i%4 AS k, i AS y FROM generate_series(1,5000)i;
+CREATE TEMP TABLE a AS SELECT i AS id, i%17 AS hot FROM generate_series(1,5000)i;
+CREATE TEMP TABLE b AS SELECT i AS id, i%13 AS hot FROM generate_series(1,5000)i;
+INSERT INTO a VALUES (17,0),(NULL,0);
+INSERT INTO l VALUES (NULL,17),(1,NULL);
+ANALYZE l,r,a,b;
+DO $$
+DECLARE
+  q text := 'SELECT sum(l.x::bigint+r.y) FROM l JOIN r ON l.k=r.k JOIN a ON a.id=l.x
+             JOIN b ON b.id=r.y WHERE a.hot=0 AND b.hot=0';
+  got bigint;
+  ref bigint;
+  plan json;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE q INTO ref;
+  SET LOCAL vexec.mode=auto;
+  SET LOCAL vexec.enable_robust_transfer=on;
+  SET LOCAL join_collapse_limit=1;
+  EXECUTE q INTO got;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO plan;
+  IF got IS DISTINCT FROM ref OR plan::text !~ 'SubPlan' THEN
+    RAISE EXCEPTION 'bidirectional transfer % % %', got, ref, plan;
+  END IF;
+  SET LOCAL join_collapse_limit=8;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO plan;
+  IF plan::text ~ 'SubPlan' THEN
+    RAISE EXCEPTION 'unnecessary transfers %',plan;
+  END IF;
+END $$;

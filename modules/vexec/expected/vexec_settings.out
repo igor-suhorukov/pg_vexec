@@ -75,6 +75,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.enable_pool_workers             | on                        |      | user       | bool    |         |              |                             | f
  vexec.enable_prefilter                | on                        |      | user       | bool    |         |              |                             | f
  vexec.enable_repartition              | on                        |      | user       | bool    |         |              |                             | t
+ vexec.enable_robust_transfer          | off                       |      | user       | bool    |         |              |                             | t
  vexec.enable_row_memo                 | on                        |      | user       | bool    |         |              |                             | f
  vexec.enable_running_bound            | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_scan                     | on                        |      | user       | bool    |         |              |                             | t
@@ -119,7 +120,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.scan_row_bytes                  | 32                        |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.scan_rows_per_worker            | 163840                    |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.trust_source_text               | on                        |      | user       | bool    |         |              |                             | f
-(106 rows)
+(107 rows)
 
 -- the modes
 SET vexec.mode = explain;

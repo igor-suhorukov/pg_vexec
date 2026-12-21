@@ -76,3 +76,14 @@ if sys.argv[1]=='prepared':
         sql(f'EXECUTE p{i}(2,1)')
     for key,bound in [(1,1),(2,1),(1,100000),(1,'NULL'),(2,1)]:
         compare(f'{key}_{bound}',f'EXECUTE p{{arm}}({key},{bound})',[old,new])
+if sys.argv[1]=='tree':
+    sql("""CREATE TEMP TABLE l AS SELECT i%16 AS k, i AS x FROM generate_series(1,40000)i;
+        CREATE TEMP TABLE r AS SELECT i%16 AS k, i AS y FROM generate_series(1,40000)i;
+        CREATE TEMP TABLE a AS SELECT i AS id, i%97 AS hot FROM generate_series(1,40000)i;
+        CREATE TEMP TABLE b AS SELECT i AS id, i%89 AS hot FROM generate_series(1,40000)i;
+        SET default_statistics_target=1000; ANALYZE l,r,a,b; SET statement_timeout=15000""")
+    q = """SELECT sum(l.x::bigint+r.y) FROM l JOIN r ON l.k=r.k JOIN a ON a.id=l.x
+            JOIN b ON b.id=r.y WHERE a.hot=0 AND b.hot=0"""
+    for depth in [1,8]:
+        sql(f'SET join_collapse_limit={depth}')
+        compare('tree'+str(depth),q,['SET vexec.enable_robust_transfer=off','SET vexec.enable_robust_transfer=on'])

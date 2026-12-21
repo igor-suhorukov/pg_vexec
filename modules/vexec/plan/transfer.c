@@ -17,11 +17,15 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/planmain.h"
 #include "parser/parse_relation.h"
 #include "parser/parsetree.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 
+#include "miscadmin.h"
+#include "gp_core_api.h"
+#include "motion/motion.h"
 #include "plan/plan.h"
 
 /* Range indexes include the join RTEs. Bound planning time on wide queries. */
@@ -187,6 +191,123 @@ edge_var(OpExpr *edge, int rel)
 	Var *v = linitial_node(Var, edge->args);
 
 	return v->varno == rel ? v : lsecond_node(Var, edge->args);
+}
+
+/*
+ * For a directed tree edge, compute the keys which survive every branch
+ * on the far side. Recursion always removes the edge just crossed. Keep
+ * only membership, never multiply keys by matches on the other branches.
+ * An IS TRUE wrapper keeps the uncorrelated ANY at its source scan even
+ * when join_collapse_limit fixes a poor join order. Core can hash the
+ * subplan once. Keep the original joins for projection and multiplicity.
+ */
+static Node *
+transfer_branch(JoinGraph *g, int from, int to, int *outer_map)
+{
+	Query	   *sub = makeNode(Query);
+	OpExpr	   *edge = g->edge[from][to];
+	Var		   *key = edge_var(edge, from);
+	Param	   *param = makeNode(Param);
+	SubLink    *link = makeNode(SubLink);
+	BooleanTest *test = makeNode(BooleanTest);
+	RangeTblEntry *rte = copyObject(rt_fetch(to, g->query->rtable));
+	RTEPermissionInfo *perm = getRTEPermissionInfo(g->query->rteperminfos, rte);
+	RangeTblRef *ref = makeNode(RangeTblRef);
+	int			map[GRAPH_LIMIT] = {0};
+	Node	   *quals;
+
+	sub->commandType = CMD_SELECT;
+	sub->querySource = QSRC_ORIGINAL;
+	sub->canSetTag = true;
+	sub->rteperminfos = list_make1(copyObject(perm));
+	rte->perminfoindex = 1;
+	sub->rtable = list_make1(rte);
+	ref->rtindex = map[to] = 1;
+	quals = map_vars((Node *) make_ands_explicit(g->filters[to]), map);
+	for (int i = 1; i < GRAPH_LIMIT; i++)
+	{
+		if (i == from || !g->edge[to][i])
+			continue;
+		quals = make_and_qual(quals, transfer_branch(g, to, i, map));
+		sub->hasSubLinks = true;
+	}
+	sub->jointree = makeFromExpr(list_make1(ref), quals);
+	sub->targetList = list_make1(makeTargetEntry(
+		(Expr *) map_vars((Node *) edge_var(edge, to), map), 1, pstrdup("surviving_key"), false));
+	param->paramkind = PARAM_SUBLINK;
+	param->paramid = 1;
+	param->paramtype = key->vartype;
+	param->paramtypmod = -1;
+	param->location = -1;
+	link->subLinkType = ANY_SUBLINK;
+	link->subselect = (Node *) sub;
+	link->location = -1;
+	link->testexpr = (Node *) make_opclause(edge->opno, BOOLOID, false,
+		outer_map ? (Expr *) map_vars((Node *) key, outer_map) : (Expr *) copyObject(key),
+		(Expr *) param, InvalidOid, InvalidOid);
+	test->arg = (Expr *) link;
+	test->booltesttype = IS_TRUE;
+	test->location = -1;
+	return (Node *) test;
+}
+
+/* With free join order, pushing the two filtered leaves down is normally
+ * cheaper. Require a forced, many-to-many pair before copying branches. */
+static bool
+fixed_pair(JoinGraph *g, Node *node)
+{
+	JoinExpr   *join;
+	int			a;
+	int			b;
+	OpExpr	   *edge;
+
+	if (!IsA(node, JoinExpr))
+		return false;
+	join = (JoinExpr *) node;
+	if (!IsA(join->larg, RangeTblRef) || !IsA(join->rarg, RangeTblRef))
+		return fixed_pair(g, join->larg) || fixed_pair(g, join->rarg);
+	a = ((RangeTblRef *) join->larg)->rtindex;
+	b = ((RangeTblRef *) join->rarg)->rtindex;
+	edge = g->edge[a][b];
+	return edge && !g->filters[a] && !g->filters[b] &&
+		vexec_repeated_key(g->query, edge_var(edge, a), g->rows[a], 1024) &&
+		vexec_repeated_key(g->query, edge_var(edge, b), g->rows[b], 1024);
+}
+
+/* Each base relation appears once per other target. Bound the combined
+ * estimated key storage as well as the number of copied range entries. */
+static bool
+transfer_tree(JoinGraph *g)
+{
+	const GpCoreApi *core = vexec_gp_core();
+	double		rows = 0;
+	int			restricted = 0;
+	Query	   *q = g->query;
+
+	if (join_collapse_limit != 1 || g->nrels > 5 ||
+		list_length(q->jointree->fromlist) != 1 ||
+		!fixed_pair(g, linitial(q->jointree->fromlist)) || (core && !core->is_single_node()) ||
+		contain_volatile_functions((Node *) q))
+		return false;
+	for (int v = 1; v < GRAPH_LIMIT; v++)
+	{
+		if (!g->base[v])
+			continue;
+		if (g->rows[v] <= 0)
+			return false;
+		rows += g->rows[v];
+		if (g->filters[v])
+			restricted++;
+	}
+	if (restricted < 2 || rows * (g->nrels - 1) * 64 > get_hash_memory_limit())
+		return false;
+	for (int v = 1; v < GRAPH_LIMIT; v++)
+		for (int n = 1; n < GRAPH_LIMIT; n++)
+			if (g->edge[v][n])
+				q->jointree->quals = make_and_qual(q->jointree->quals,
+												   transfer_branch(g, v, n, NULL));
+	q->hasSubLinks = true;
+	return true;
 }
 
 /* Project all candidate keys along the path from the leaf to its nearest
@@ -384,6 +505,8 @@ vexec_transfer_predicates(Query *q)
 	}
 	/* A cycle and a disconnected component can also have n-1 edges. */
 	if (tail != g.nrels)
+		return;
+	if (vexec_enable_robust_transfer && vexec_mode == VEXEC_MODE_AUTO && transfer_tree(&g))
 		return;
 	for (int i = 0; i < tail; i++)
 	{

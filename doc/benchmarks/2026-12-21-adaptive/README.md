@@ -68,3 +68,26 @@ one statement per arm, then varies the join key and inner bound.
 49.99 → 23.09 ms after raising the bound to 100,000, and 49.01 → 12.10 ms
 for NULL. The rare key used four probes both before and after the common
 executions (0.049 → 0.049 and 0.046 → 0.046 ms).
+
+## P1. Bidirectional predicate transfer
+
+[Robust Predicate Transfer](https://arxiv.org/abs/2502.15181) motivated
+the two-way reduction. This implementation recursively builds exact
+membership tests in both directions for every edge, retaining all
+original joins. It copies subplans, so it has a deliberately small scope.
+It does not implement the full paper's join-order algorithm.
+
+An [early trial](tree.csv) for 128 groups helped a forced join order
+but cost 0.90 → 31.94 ms with free order. A [repeat](tree2.csv) also
+showed an 8.11 → 30.01 ms loss with a faster forced plan. Consequently
+`vexec.enable_robust_transfer` defaults off. It requires AUTO, a local
+3–5 table tree, two filtered relations, an explicit join with
+`join_collapse_limit=1`, at least 1,024 estimated repeats on each
+unrestricted side of the fixed pair, and an estimated key footprint
+within the hash memory allowance. The threshold is conservative.
+
+`python3 local.py tree tree6.csv` fixes statistics and uses 16 groups
+of 2,500 rows. The [final seven pairs](tree6.csv) took 2381.89 → 33.32 ms
+for the forced order with 100M first-join combinations. With free order
+the guard kept the original plan (1.213 → 1.215 ms). Prefer free order
+when possible.
