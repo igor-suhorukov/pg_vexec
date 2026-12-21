@@ -2372,6 +2372,15 @@ vpq_shutdown(void)
 
 	try
 	{
+		// A short-lived parallel worker can exit while Arrow's last
+		// task is returning. Join the private pool before process-exit
+		// destructors start releasing its dependencies.
+		if (fetch_pool)
+		{
+			(void) fetch_pool->Shutdown(true);
+			fetch_pool.reset();
+		}
+
 		/*
 		 * PQ10 (pg_vector_executor.md §3.37): the footers and facts left to
 		 * the process's end, not freed one by one -- a parallel worker's exit,

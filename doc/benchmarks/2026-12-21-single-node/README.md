@@ -2,6 +2,17 @@
 
 Baseline `46c96ec`, PostgreSQL 19 REL_19_STABLE `29552d60514`, assertions and JIT off. Builds used GCC 14.2, cloned databases with the same statistics, local sockets and no distributed components. Times are milliseconds.
 
+For ordinary single-node SQL, the largest measured gain was reducing the rows entering a many-to-many join. The benchmark changes have distinct scopes.
+
+| Priority | Change | Activation |
+|---|---|---|
+| P0 | Reduce a filtered bridge to matching keys and avoid duplicate probes on indexed leaves | Automatic for eligible queries in AUTO |
+| P1 | Adapt to severe cardinality errors | Set `vexec.join_feedback = on` |
+| P1 | Prune manifest entries using exact partition values | Automatic with Iceberg pruning |
+| P1 | Reuse heap projections within a stable snapshot | Set `vexec.heap_cache_kb` in a read-only repeatable snapshot |
+| P2 | Maintain grouped counts and sums on writes | Install the optional rollup and query it explicitly |
+| P2 | Fill parallel aggregate exchange frames directly | Automatic on eligible frame plans |
+
 ## Reduce a filtered bridge to matching keys
 
 The 113 IMDb queries, data and indexes follow the [JOB study](../2026-12-18-job-optimizations/02-indexed-runtime-filter-credit.md). The locally reloaded heaps have fresh ANALYZE samples. For example, 26a is already much faster here than in the earlier study. Use the paired baseline below. With 128 MB work_mem, 2 GB shared_buffers and three workers allowed per Gather, all 113 AUTO answers matched the saved OFF answers. Compare estimated JSON plan trees, ignoring costs, then run each changed query with EXPLAIN (ANALYZE, BUFFERS, SETTINGS, TIMING OFF, VERBOSE, FORMAT JSON) in alternating order. [Samples](bridge.csv) include a warmup at round −1 and three measured pairs.
@@ -45,7 +56,7 @@ Run make_iceberg.py with count 128, then the day predicate in [iceberg.sql](../.
 
 Set `vexec.heap_cache_kb = '32MB'` inside a REPEATABLE READ READ ONLY transaction. One complete serial heap projection of fixed-width by-value columns can be reused under the same role. The first reader copies build-layout columns and NULL masks. EXPLAIN ANALYZE reports a hit when subsequent scans read them. The payload is capped by work_mem and the setting (default zero). Even a partial or oversized scan can occupy that space until transaction end. Normal READ COMMITTED traffic, temporary tables, RLS, parallel plans, page filters and TIDs are excluded.
 
-For a million rows produced by `SELECT i AS id, CASE WHEN i%13<>0 THEN i%9000 END AS v FROM generate_series(1,1000000)i`, run `SELECT sum(v),max(id) FROM hc` three times in each transaction with AUTO, parallel workers disabled and work_mem 64 MB. Alternate the setting between 0 and 32 MB for a warmup pair and seven timed pairs, checking the sum 4149691462 and maximum 1000000 each time. Median EXPLAIN ANALYZE (TIMING OFF) times by position were 8.285, 10.620, 8.896 ms disabled and 10.074, 1.456, 1.407 ms enabled. The median three-query total fell from 27.940 to 13.373 ms. The population cost makes this a poor choice for a single scan.
+For a million rows produced by `SELECT i AS id, CASE WHEN i%13<>0 THEN i%9000 END AS v FROM generate_series(1,1000000)i`, run `SELECT sum(v),max(id) FROM hc` three times in each transaction with AUTO, parallel workers disabled and work_mem 64 MB. Alternate the setting between 0 and 32 MB for a warmup pair and seven timed pairs, checking the sum 4149691462 and maximum 1000000 each time. Median EXPLAIN ANALYZE (TIMING OFF) times by position were 8.285, 10.620, 8.896 ms disabled and 10.074, 1.456, 1.407 ms enabled. The [median three-query total](heap.csv) fell from 27.940 to 13.373 ms. The population cost makes this a poor choice for a single scan.
 
 ## Local parallel aggregation
 
@@ -77,6 +88,10 @@ Start with one million rows `(i%1000, nullif(i%13,0))`, with i from one. Compare
 
 The extra 4.39 ms per batch cost less than one full report saved on this workload. EXPLAIN (ANALYZE, TIMING OFF) excludes client result transfer. Single-row writes and other cardinalities can have very different economics.
 
-### Avoid cross-test footer hits
+## Iceberg test isolation
 
 The first partition fixture reused the ordinary Iceberg snapshot's physical files. Running both tests in the same session changed a subsequent cold-footer count from 1 to 0. The partition fixture now writes separate files. The original cold-footer assertion is unchanged.
+
+## Parallel worker lifetime
+
+In the Parquet governance test a parallel worker intermittently exited with SIGSEGV. The same repeated two-worker restricted Iceberg aggregate crashed the original and modified builds. Both worker traces ended in Arrow 26.0.0's thread pool. Explicitly shutting down the private fetch pool at backend exit waits for the last tasks before static destructors run. The reproducer completed 301 parallel reads with a diagnostic signal handler and 501 with the ordinary executable. The standalone [worker.sql](worker.sql) then completed 300 more, each returning 23, 253, 0 and XXXXXXXX. Run it with psql in a fresh test database with vexec and vexec_parquet preloaded, vexec_parquet installed, and the Parquet harness's REST fixture active.
