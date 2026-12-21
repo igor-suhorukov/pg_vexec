@@ -178,3 +178,28 @@ BEGIN
     END LOOP;
   END LOOP;
 END $$;
+DO $$
+DECLARE
+  p jsonb;
+  rec record;
+BEGIN
+  SET LOCAL vexec.enable_adaptive_join=off;
+  EXECUTE 'EXPLAIN (FORMAT JSON, ANALYZE, TIMING OFF)
+           SELECT sum(f.v) FROM dim d, links b, facts f
+           WHERE d.k=b.k AND b.ref=f.id AND d.needle=1' INTO p;
+  SELECT * INTO STRICT rec FROM vexec.join_advice(p);
+  IF rec.index_name <> 'facts_id_idx' OR rec.observed_rows <> 120000 OR
+     rec.advice NOT LIKE '%enable_adaptive_join%' THEN
+    RAISE EXCEPTION 'missed probes %',rec;
+  END IF;
+  SET LOCAL vexec.enable_adaptive_join=on;
+  SET LOCAL vexec.adaptive_join_memory='128kB';
+  EXECUTE 'EXPLAIN (FORMAT JSON, ANALYZE, TIMING OFF)
+           SELECT sum(f.v) FROM dim d, links b, facts f
+           WHERE d.k=b.k AND b.ref=f.id AND d.needle=1 AND f.v>0' INTO p;
+  SELECT * INTO STRICT rec FROM vexec.join_advice(p->0);
+  IF rec.advice NOT LIKE '%work_mem%' OR
+     EXISTS (SELECT FROM vexec.join_advice('{"Plan":{"Node Type":"Seq Scan"}}')) THEN
+    RAISE EXCEPTION 'unexpected advice %',rec;
+  END IF;
+END $$;

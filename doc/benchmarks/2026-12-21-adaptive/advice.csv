@@ -1,0 +1,118 @@
+q,run,node_path,index_name,estimated_rows,observed_rows,index_probes,advice
+16b,0,{1},person_id_aka_name,1245,2832555.0,2832555,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16b,0,"{1,1}",name_pkey,1245,2832555.0,2832555,Check outer statistics and test vexec.join_feedback on repeated statements.
+16b,0,"{1,1,1}",movie_id_cast_info,62,68316.0,68316,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16b,0,"{1,1,1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16b,1,{1},person_id_aka_name,1245,2832555.0,2832555,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16b,1,"{1,1}",name_pkey,1245,2832555.0,2832555,Check outer statistics and test vexec.join_feedback on repeated statements.
+16b,1,"{1,1,1}",movie_id_cast_info,62,68316.0,68316,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16b,1,"{1,1,1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16b,2,{1},person_id_aka_name,1245,2832555.0,2832555,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16b,2,"{1,1}",name_pkey,1245,2832555.0,2832555,Check outer statistics and test vexec.join_feedback on repeated statements.
+16b,2,"{1,1,1}",movie_id_cast_info,62,68316.0,68316,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16b,2,"{1,1,1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16c,0,{1},person_id_aka_name,466,221609.0,221609,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16c,0,"{1,1}",name_pkey,466,221609.0,221609,Check outer statistics and test vexec.join_feedback on repeated statements.
+16c,1,{1},person_id_aka_name,466,221609.0,221609,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16c,1,"{1,1}",name_pkey,466,221609.0,221609,Check outer statistics and test vexec.join_feedback on repeated statements.
+16c,2,{1},person_id_aka_name,466,221609.0,221609,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16c,2,"{1,1}",name_pkey,466,221609.0,221609,Check outer statistics and test vexec.join_feedback on repeated statements.
+16d,0,{1},person_id_aka_name,342,169273.0,169273,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16d,0,"{1,1}",name_pkey,342,169273.0,169273,Check outer statistics and test vexec.join_feedback on repeated statements.
+16d,1,{1},person_id_aka_name,342,169273.0,169273,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16d,1,"{1,1}",name_pkey,342,169273.0,169273,Check outer statistics and test vexec.join_feedback on repeated statements.
+16d,2,{1},person_id_aka_name,342,169273.0,169273,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+16d,2,"{1,1}",name_pkey,342,169273.0,169273,Check outer statistics and test vexec.join_feedback on repeated statements.
+17a,0,{1},name_pkey,1245,2832555.0,2832555,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17a,0,"{1,1}",movie_id_cast_info,62,68316.0,68316,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17a,0,"{1,1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17a,1,{1},name_pkey,1245,2832555.0,2832555,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17a,1,"{1,1}",movie_id_cast_info,62,68316.0,68316,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17a,1,"{1,1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17a,2,{1},name_pkey,1245,2832555.0,2832555,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17a,2,"{1,1}",movie_id_cast_info,62,68316.0,68316,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17a,2,"{1,1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17b,0,"{1,1,1,1}",name_pkey,1269,1038393.0,1038393,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17b,1,"{1,1,1,1}",name_pkey,1269,1038393.0,1038393,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17b,2,"{1,1,1,1}",name_pkey,1269,1038393.0,1038393,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17c,0,"{1,1,1,1}",name_pkey,1269,1038393.0,1038393,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17c,1,"{1,1,1,1}",name_pkey,1269,1038393.0,1038393,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17c,2,"{1,1,1,1}",name_pkey,1269,1038393.0,1038393,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17d,0,"{1,1,1,1}",name_pkey,1269,1038393.0,1038393,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17d,1,"{1,1,1,1}",name_pkey,1269,1038393.0,1038393,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17d,2,"{1,1,1,1}",name_pkey,1269,1038393.0,1038393,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17e,0,{1},name_pkey,1245,2832555.0,2832555,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17e,0,"{1,1}",movie_id_cast_info,62,68316.0,68316,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17e,0,"{1,1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17e,1,{1},name_pkey,1245,2832555.0,2832555,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17e,1,"{1,1}",movie_id_cast_info,62,68316.0,68316,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17e,1,"{1,1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17e,2,{1},name_pkey,1245,2832555.0,2832555,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17e,2,"{1,1}",movie_id_cast_info,62,68316.0,68316,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17e,2,"{1,1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17f,0,{1},company_name_pkey,486,1113120.0,1113120,Check outer statistics and test vexec.join_feedback on repeated statements.
+17f,0,"{1,1}",movie_id_movie_companies,179,149494.0,149494,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17f,0,"{1,1,1}",name_pkey,1269,1038393.0,1038393,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17f,1,{1},company_name_pkey,486,1113120.0,1113120,Check outer statistics and test vexec.join_feedback on repeated statements.
+17f,1,"{1,1}",movie_id_movie_companies,179,149494.0,149494,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17f,1,"{1,1,1}",name_pkey,1269,1038393.0,1038393,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17f,2,{1},company_name_pkey,486,1113120.0,1113120,Check outer statistics and test vexec.join_feedback on repeated statements.
+17f,2,"{1,1}",movie_id_movie_companies,179,149494.0,149494,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+17f,2,"{1,1,1}",name_pkey,1269,1038393.0,1038393,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+20a,0,"{1,1}",char_name_pkey,12,532809.0,532809,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+20a,1,"{1,1}",char_name_pkey,12,532809.0,532809,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+20a,2,"{1,1}",char_name_pkey,12,532809.0,532809,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+20b,0,"{1,1}",name_pkey,7,222518.0,222518,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+20b,1,"{1,1}",name_pkey,7,222518.0,222518,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+20b,2,"{1,1}",name_pkey,7,222518.0,222518,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+20c,0,"{1,1}",char_name_pkey,9,189844.0,189844,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+20c,1,"{1,1}",char_name_pkey,9,189844.0,189844,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+20c,2,"{1,1}",char_name_pkey,9,189844.0,189844,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26a,0,"{1,1}",keyword_pkey,77,12681608.0,12681608,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26a,0,"{1,1,1}",movie_id_movie_keyword,43,77466.0,77466,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26a,0,"{1,1,1,1}",name_pkey,43,77466.0,77466,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26a,1,"{1,1}",keyword_pkey,77,12681608.0,12681608,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26a,1,"{1,1,1}",movie_id_movie_keyword,43,77466.0,77466,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26a,1,"{1,1,1,1}",name_pkey,43,77466.0,77466,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26a,2,"{1,1}",keyword_pkey,77,12681608.0,12681608,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26a,2,"{1,1,1}",movie_id_movie_keyword,43,77466.0,77466,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26a,2,"{1,1,1,1}",name_pkey,43,77466.0,77466,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26c,0,{1},char_name_pkey,1,189738.0,189738,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26c,0,"{1,1}",keyword_pkey,462,41119579.0,41119579,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26c,0,"{1,1,1}",movie_id_movie_keyword,258,385916.0,385916,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26c,0,"{1,1,1,1}",name_pkey,258,385916.0,385916,Check outer statistics and test vexec.join_feedback on repeated statements.
+26c,1,{1},char_name_pkey,1,189738.0,189738,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26c,1,"{1,1}",keyword_pkey,462,41119579.0,41119579,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26c,1,"{1,1,1}",movie_id_movie_keyword,258,385916.0,385916,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26c,1,"{1,1,1,1}",name_pkey,258,385916.0,385916,Check outer statistics and test vexec.join_feedback on repeated statements.
+26c,2,{1},char_name_pkey,1,189738.0,189738,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26c,2,"{1,1}",keyword_pkey,462,41119579.0,41119579,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26c,2,"{1,1,1}",movie_id_movie_keyword,258,385916.0,385916,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+26c,2,"{1,1,1,1}",name_pkey,258,385916.0,385916,Check outer statistics and test vexec.join_feedback on repeated statements.
+29c,0,"{1,1}",company_name_pkey,1,149974.0,149974,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+29c,0,"{1,1,1,1,2}",movie_id_complete_cast,1,169268.0,169268,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+29c,0,"{1,1,1,1,2,1,1}",name_pkey,1,175383.0,175383,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+29c,1,"{1,1}",company_name_pkey,1,149974.0,149974,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+29c,1,"{1,1,1,1,2}",movie_id_complete_cast,1,169268.0,169268,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+29c,1,"{1,1,1,1,2,1,1}",name_pkey,1,175383.0,175383,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+29c,2,"{1,1}",company_name_pkey,1,149974.0,149974,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+29c,2,"{1,1,1,1,2}",movie_id_complete_cast,1,169268.0,169268,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+29c,2,"{1,1,1,1,2,1,1}",name_pkey,1,175383.0,175383,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+2a,0,"{1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+2a,1,"{1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+2a,2,"{1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+2b,0,"{1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+2b,1,"{1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+2b,2,"{1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+2c,0,"{1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+2c,1,"{1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+2c,2,"{1,1}",company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+2d,0,{1},company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+2d,1,{1},company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+2d,2,{1},company_name_pkey,172,148552.0,148552,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+6d,0,{1},name_pkey,5566,785477.0,785477,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+6d,1,{1},name_pkey,5566,785477.0,785477,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+6d,2,{1},name_pkey,5566,785477.0,785477,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+6f,0,{1},name_pkey,5566,785477.0,785477,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+6f,1,{1},name_pkey,5566,785477.0,785477,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.
+6f,2,{1},name_pkey,5566,785477.0,785477,Check outer statistics. For a unique int4 lookup test vexec.enable_adaptive_join in AUTO.

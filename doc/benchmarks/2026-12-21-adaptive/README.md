@@ -136,3 +136,23 @@ Run `python3 local.py simd postgres.csv` and
 [Arrow](arrow.csv) took 0.369 → 0.340 and 1.901 → 1.401 ms. At 193, 257
 and 1,024 rows the difference was below timer resolution. The small
 controls do not establish an optimal cutoff.
+
+## P2. Find underestimated index probes in captured plans
+
+Upgrade with `ALTER EXTENSION vexec UPDATE TO '1.8'` or create the
+extension. Pass a saved EXPLAIN (ANALYZE, FORMAT JSON) document as
+`SELECT * FROM vexec.join_advice($1::jsonb)`. No statement in the plan
+is executed. Paths are one-based child numbers. Serial inner nested
+loops are flagged when the outer side ran once, produced at least 65,536
+rows and exceeded its estimate by at least 32×. Abandoned adaptive builds
+are reported independently of the cardinality cutoff. A warning is a
+screening result. Check uniqueness, key type and filter selectivity
+before turning on the suggested path.
+
+[advice.py](advice.py) exercises the 1.6 → 1.8 update and replays 339
+archived JOB plans in a disposable database. [All 117 warnings](advice.csv)
+in 63 plans (21 queries) matched a separate Python traversal. One warmup
+and seven measured executions over all plans took 14.363 ms (warmup),
+14.490, 14.109, 14.101, 14.847, 14.288, 14.086 and 14.075 ms.
+The median was 14.109 ms for all 339 plans. This tests detection,
+not the benefit of every suggestion.
