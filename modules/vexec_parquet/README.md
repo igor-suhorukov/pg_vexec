@@ -131,6 +131,25 @@ Use the server's own storage credentials. Vended credentials are ignored.
 If a catalog returns a nonempty set of read restrictions, loading fails
 before any rows or file statistics are read.
 
+**Use OAuth client credentials**
+
+For OAuth 2.0, reset `iceberg_catalog_token` and configure
+`vexec_parquet.iceberg_client_id` and `vexec_parquet.iceberg_client_secret`
+securely on the server. Supply the token endpoint explicitly, for example
+with Polaris.
+
+```sql
+SET vexec_parquet.iceberg_oauth_url = 'https://polaris.example/api/catalog/v1/oauth/tokens';
+SET vexec_parquet.iceberg_scope = 'PRINCIPAL_ROLE:ALL';
+```
+
+The client uses the client credentials grant with form-encoded credentials.
+It caches bearer tokens within a transaction, refreshing before expiry on
+the next request. It uses a token without an expiry once. It never replays
+a commit to refresh authentication. The live test accepts
+`VPQ_ICEBERG_TEST_OAUTH_URL`, `VPQ_ICEBERG_TEST_CLIENT_ID`,
+`VPQ_ICEBERG_TEST_CLIENT_SECRET` and `VPQ_ICEBERG_TEST_SCOPE`.
+
 **Discover a Lakekeeper warehouse**
 
 Supply the API root through `/v1` and set the logical warehouse separately.

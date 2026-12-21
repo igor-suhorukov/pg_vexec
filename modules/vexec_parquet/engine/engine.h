@@ -155,10 +155,22 @@ typedef struct vpq_data_file
 	size_t		partition_size;
 } vpq_data_file;
 
+/* OAuth state lives only as long as the transaction's catalog pin. */
+typedef struct vpq_oauth
+{
+	char		bearer[16384];
+	int64_t		expires;
+} vpq_oauth;
+
 typedef struct vpq_catalog
 {
 	const char *url;
 	const char *token;
+	const char *oauth_url;
+	const char *client_id;
+	const char *client_secret;
+	const char *scope;
+	vpq_oauth  *oauth;
 	const char *warehouse;		/* permitted storage root */
 	const char *name;			/* logical warehouse for REST discovery */
 	const char *realm;

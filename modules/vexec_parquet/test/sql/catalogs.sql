@@ -75,3 +75,26 @@ ALTER TABLE review SET (iceberg_writable=true);
 ALTER TABLE review RESET (iceberg_ref);
 SELECT count(*) FROM review;
 DROP TABLE release, review;
+
+-- Use a token from the configured endpoint for discovery, LoadTable and CommitTable.
+SELECT :'base' || '/token' AS token_url \gset
+SET vexec_parquet.iceberg_catalog_url = :'polaris';
+SET vexec_parquet.iceberg_catalog_name = 'team sales';
+SET vexec_parquet.iceberg_catalog_realm = 'POLARIS';
+SET vexec_parquet.iceberg_oauth_url = :'token_url';
+SET vexec_parquet.iceberg_client_id = 'service+';
+SET vexec_parquet.iceberg_client_secret = 'a&b=c%';
+SET vexec_parquet.iceberg_scope = 'A B';
+CREATE TABLE oauth (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.discovered');
+RESET vexec_parquet.iceberg_catalog_token;
+CREATE TABLE oauth (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table='org.sales.discovered', iceberg_writable=true);
+INSERT INTO oauth (k) VALUES (14);
+BEGIN;
+SELECT sum(k) FROM oauth;
+SET LOCAL vexec_parquet.iceberg_client_id = 'changed';
+SELECT sum(k) FROM oauth;
+ROLLBACK;
+SET vexec_parquet.iceberg_client_id = 'invalid';
+SELECT sum(k) FROM oauth;
+DROP TABLE oauth;

@@ -56,6 +56,10 @@ char	   *vpq_catalog_url = NULL;
 bool		vpq_catalog_discovery = false;
 char	   *vpq_catalog_name = NULL;
 char	   *vpq_catalog_realm = NULL;
+char	   *vpq_oauth_url = NULL;
+char	   *vpq_client_id = NULL;
+char	   *vpq_client_secret = NULL;
+char	   *vpq_scope = NULL;
 char	   *vpq_catalog_token = NULL;
 char	   *vpq_warehouse = NULL;
 char	   *vpq_s3_region = NULL;
@@ -288,6 +292,18 @@ _PG_init(void)
 	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_realm",
 							   "Optional Polaris-Realm header for all Iceberg REST requests.",
 							   NULL, &vpq_catalog_realm, "", PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("vexec_parquet.iceberg_oauth_url",
+							   "OAuth 2.0 client credentials token endpoint for Iceberg.", NULL,
+							   &vpq_oauth_url, "", PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("vexec_parquet.iceberg_client_id",
+							   "Iceberg OAuth client ID.", NULL,
+							   &vpq_client_id, "", PGC_SUSET, GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomStringVariable("vexec_parquet.iceberg_client_secret",
+							   "Iceberg OAuth client secret.", NULL,
+							   &vpq_client_secret, "", PGC_SUSET, GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomStringVariable("vexec_parquet.iceberg_scope",
+							   "Space-separated OAuth scopes for Iceberg.", NULL,
+							   &vpq_scope, "", PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_token",
 							   "Bearer token for the Iceberg REST catalog.", NULL,
 							   &vpq_catalog_token, "", PGC_SUSET,

@@ -5,6 +5,7 @@ import gzip
 import json
 from pathlib import Path
 import sys
+from urllib.parse import parse_qs
 
 root = Path(sys.argv[1]).resolve()
 meta = root / "iceberg/metadata"
@@ -133,6 +134,17 @@ class Catalog(BaseHTTPRequestHandler):
         return self.send_error(400)
 
     def do_POST(self):
+        if self.path == "/token":
+            if (self.headers.get_content_type() != "application/x-www-form-urlencoded"
+                    or self.headers.get("Authorization") or self.headers.get("Polaris-Realm") != "POLARIS"):
+                return self.send_error(400)
+            form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            if form.get("client_id") == ["invalid"]:
+                return self.json_reply({"token_type": "Bearer", "access_token": "never-print-me", "expires_in": 0})
+            if form != {"client_id": ["service+"], "client_secret": ["a&b=c%"], "scope": ["A B"],
+                        "grant_type": ["client_credentials"]}:
+                return self.send_error(401)
+            return self.json_reply({"access_token": "test-token", "token_type": "bearer", "expires_in": 3600})
         if self.path.startswith("/api/v1/repositories/"):
             return self.lakefs_post()
         if self.headers.get("Authorization") != "Bearer test-token":

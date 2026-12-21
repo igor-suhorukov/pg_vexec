@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <ctime>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -610,12 +611,15 @@ table_url(const vpq_catalog &catalog, const std::string &table)
 	return url;
 }
 
+std::string catalog_token(const vpq_catalog &catalog);
+
 Json
 catalog_request(const vpq_catalog &catalog, const std::string &url,
-				const std::string &request = {}, bool *preserve = nullptr, bool *conflict = nullptr)
+				const std::string &request = {}, bool *preserve = nullptr, bool *conflict = nullptr,
+				bool exchange = false)
 {
 	std::string body;
-	std::string token(catalog.token);
+	std::string token = exchange ? "" : catalog_token(catalog);
 	require(token.find_first_of("\r\n") == std::string::npos, "invalid Iceberg bearer token");
 	std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
 	auto handle = curl.get();
@@ -645,7 +649,7 @@ catalog_request(const vpq_catalog &catalog, const std::string &url,
 		add_header(std::string("Polaris-Realm: ") + catalog.realm);
 	}
 	if (!request.empty())
-		add_header("Content-Type: application/json");
+		add_header(exchange ? "Content-Type: application/x-www-form-urlencoded" : "Content-Type: application/json");
 	require(!curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.get()), "cannot set Iceberg request headers");
 	if (!request.empty())
 	{
@@ -653,7 +657,8 @@ catalog_request(const vpq_catalog &catalog, const std::string &url,
 				"cannot configure Iceberg commit");
 		// A connection loss can mean that the response was lost after the
 		// catalog committed. Never remove potentially published files.
-		*preserve = true;
+		if (preserve)
+			*preserve = true;
 	}
 	auto rc = curl_easy_perform(handle);
 	if (rc != CURLE_OK)
@@ -665,7 +670,7 @@ catalog_request(const vpq_catalog &catalog, const std::string &url,
 		*preserve = false;
 		*conflict = status == 409;
 	}
-	if (status == 204 && !request.empty())
+	if (status == 204 && preserve)
 		return nullptr;
 	if (status != 200)
 		throw std::runtime_error("Iceberg REST catalog returned HTTP " + std::to_string(status));
@@ -678,6 +683,60 @@ catalog_request(const vpq_catalog &catalog, const std::string &url,
 	{
 		throw std::runtime_error("invalid Iceberg REST response");
 	}
+}
+
+std::string
+form_field(const char *value)
+{
+	std::unique_ptr<char, decltype(&curl_free)> field(curl_easy_escape(nullptr, value, 0), curl_free);
+	require(field != nullptr, "cannot encode Iceberg OAuth parameters");
+	return field.get();
+}
+
+std::string
+catalog_token(const vpq_catalog &catalog)
+{
+	if (!catalog.oauth)
+	{
+		require(!*catalog.client_id && !*catalog.client_secret && !*catalog.scope,
+				"set iceberg_oauth_url for Iceberg OAuth");
+		return catalog.token;
+	}
+	require(!*catalog.token && *catalog.client_id && *catalog.client_secret,
+			"Iceberg OAuth requires a client ID and secret and excludes a static token");
+	// Only the administrator can select the token endpoint. A catalog's
+	// configuration response must never redirect a client secret.
+	std::string url(catalog.oauth_url);
+	require((url.starts_with("https://") || url.starts_with("http://127.0.0.1:")) &&
+			url.find_first_of("?#@\\\r\n") == std::string::npos, "invalid Iceberg OAuth URL");
+	auto &state = *catalog.oauth;
+	auto now = std::time(nullptr);
+	if (now < state.expires)
+		return state.bearer;
+	auto form = "grant_type=client_credentials&client_id=" + form_field(catalog.client_id) +
+		"&client_secret=" + form_field(catalog.client_secret);
+	if (*catalog.scope)
+		form += "&scope=" + form_field(catalog.scope);
+	auto reply = catalog_request(catalog, url, form, nullptr, nullptr, true);
+	require(reply.contains("access_token") && reply["access_token"].is_string() &&
+			reply.contains("token_type") && reply["token_type"].is_string() &&
+			curl_strequal(reply["token_type"].get_ref<const std::string &>().c_str(), "Bearer"),
+			"invalid Iceberg OAuth token response");
+	auto &token = reply["access_token"].get_ref<const std::string &>();
+	require(!token.empty() && token.size() < sizeof(state.bearer) &&
+			std::all_of(token.begin(), token.end(), [](unsigned char c) { return c > 32 && c < 127; }),
+			"invalid Iceberg OAuth bearer token");
+	// Without a lifetime, use the result once. Refresh before a commit
+	// when necessary, never by resubmitting a failed commit.
+	if (reply.contains("expires_in"))
+	{
+		auto lifetime = number(reply["expires_in"]);
+		require(lifetime > 0, "expired Iceberg OAuth token");
+		state.expires = now + std::min<int64_t>(lifetime, 86400) - 30;
+		std::copy(token.begin(), token.end(), state.bearer);
+		state.bearer[token.size()] = '\0';
+	}
+	return token;
 }
 
 // Polaris already encodes the catalog as a URL path segment. Validate the

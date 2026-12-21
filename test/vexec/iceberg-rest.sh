@@ -10,6 +10,10 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export VPQ_ICEBERG_TEST_CATALOG_NAME="${VPQ_ICEBERG_TEST_CATALOG_NAME:-}"
 export VPQ_ICEBERG_TEST_REALM="${VPQ_ICEBERG_TEST_REALM:-}"
 export VPQ_ICEBERG_TEST_DISCOVERY="${VPQ_ICEBERG_TEST_DISCOVERY:-off}"
+export VPQ_ICEBERG_TEST_OAUTH_URL="${VPQ_ICEBERG_TEST_OAUTH_URL:-}"
+export VPQ_ICEBERG_TEST_CLIENT_ID="${VPQ_ICEBERG_TEST_CLIENT_ID:-}"
+export VPQ_ICEBERG_TEST_CLIENT_SECRET="${VPQ_ICEBERG_TEST_CLIENT_SECRET:-}"
+export VPQ_ICEBERG_TEST_SCOPE="${VPQ_ICEBERG_TEST_SCOPE:-}"
 export VPQ_ICEBERG_TEST_TOKEN="${VPQ_ICEBERG_TEST_TOKEN:-}"
 export VPQ_ICEBERG_TEST_SECOND="${VPQ_ICEBERG_TEST_SECOND:-}"
 W="$(mktemp -d "${TMPDIR:-/tmp}/iceberg-rest-XXXXXX")"
@@ -20,6 +24,10 @@ trap 'server_stop "$W"' EXIT
 "$BINDIR/psql" -XqAt -h "$W/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
 \getenv url VPQ_ICEBERG_TEST_REST_URL
 \getenv warehouse VPQ_ICEBERG_TEST_WAREHOUSE
+\getenv oauth_url VPQ_ICEBERG_TEST_OAUTH_URL
+\getenv client_id VPQ_ICEBERG_TEST_CLIENT_ID
+\getenv client_secret VPQ_ICEBERG_TEST_CLIENT_SECRET
+\getenv scope VPQ_ICEBERG_TEST_SCOPE
 \getenv token VPQ_ICEBERG_TEST_TOKEN
 \getenv discovery VPQ_ICEBERG_TEST_DISCOVERY
 \getenv realm VPQ_ICEBERG_TEST_REALM
@@ -32,6 +40,10 @@ SET vexec_parquet.iceberg_catalog_name = :'logical';
 SET vexec_parquet.iceberg_discovery = :'discovery';
 SET vexec_parquet.iceberg_catalog_realm = :'realm';
 SET vexec_parquet.iceberg_warehouse = :'warehouse';
+SET vexec_parquet.iceberg_oauth_url = :'oauth_url';
+SET vexec_parquet.iceberg_client_id = :'client_id';
+SET vexec_parquet.iceberg_client_secret = :'client_secret';
+SET vexec_parquet.iceberg_scope = :'scope';
 SET vexec_parquet.iceberg_catalog_token = :'token';
 SET vexec.mode = force;
 SELECT :'second' <> '' AS multi, 'vexec-' || gen_random_uuid() AS marker \gset

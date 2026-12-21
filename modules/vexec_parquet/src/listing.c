@@ -68,6 +68,10 @@ same_catalog(const vpq_catalog *catalog)
 		strcmp(catalog->name, vpq_catalog_name) == 0 &&
 		strcmp(catalog->realm, vpq_catalog_realm) == 0 &&
 		strcmp(catalog->warehouse, vpq_warehouse) == 0 &&
+		strcmp(catalog->oauth_url, vpq_oauth_url) == 0 &&
+		strcmp(catalog->client_id, vpq_client_id) == 0 &&
+		strcmp(catalog->client_secret, vpq_client_secret) == 0 &&
+		strcmp(catalog->scope, vpq_scope) == 0 &&
 		strcmp(catalog->token, vpq_catalog_token) == 0;
 }
 
@@ -94,7 +98,13 @@ pin_catalog(bool worker)
 	catalog->discover = vpq_catalog_discovery;
 	catalog->realm = pstrdup(vpq_catalog_realm);
 	catalog->warehouse = pstrdup(vpq_warehouse);
+	catalog->oauth_url = pstrdup(vpq_oauth_url);
+	catalog->client_id = pstrdup(vpq_client_id);
+	catalog->client_secret = pstrdup(vpq_client_secret);
+	catalog->scope = pstrdup(vpq_scope);
 	catalog->token = pstrdup(vpq_catalog_token);
+	if (*catalog->oauth_url)
+		catalog->oauth = palloc0(sizeof(vpq_oauth));
 	MemoryContextSwitchTo(old);
 	if (!worker)
 		VPQ_CHECK(vpq_catalog_discover(catalog), "discovering Iceberg catalog");
