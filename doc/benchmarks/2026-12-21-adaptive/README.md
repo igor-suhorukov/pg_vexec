@@ -119,3 +119,20 @@ stage creation, statistics and cleanup took 50.08 → 29.82 ms at 120,000
 rows. The three-alias variant took 49.99 → 30.41 ms (PostgreSQL can
 eliminate redundant self joins). At four rows it cost 0.112 → 0.468 ms.
 Avoid staging small intermediates.
+
+## P2. Batch-size and CPU dispatch for signed int4 comparisons
+
+`vexec.enable_wide_comparison` is on by default. PostgreSQL builds with
+runtime AVX-512 support on a CPU advertising AVX-512 BW can compare
+an int4 vector against a right-hand int4 constant directly into masks.
+Use the new kernel for at least four complete 64-row words. Keep the
+original kernel for shorter batches and the original scalar tail.
+No global compiler architecture flag is required.
+
+Run `python3 local.py simd postgres.csv` and
+`python3 local.py simd arrow.csv`. With 1,048,583 generated rows and
+31 alternating pairs, the [PostgreSQL format](postgres.csv) took
+0.371 → 0.347 ms for one aggregate filter and 1.937 → 1.409 ms for 16.
+[Arrow](arrow.csv) took 0.369 → 0.340 and 1.901 → 1.401 ms. At 193, 257
+and 1,024 rows the difference was below timer resolution. The small
+controls do not establish an optimal cutoff.

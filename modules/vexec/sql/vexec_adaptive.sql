@@ -146,3 +146,35 @@ BEGIN
   END;
 END $$;
 ROLLBACK;
+-- Signed limits, nullable input, full words, short batches and tails.
+DO $$
+DECLARE
+  q text;
+  fmt text;
+  ref record;
+  got record;
+BEGIN
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    FOREACH q IN ARRAY ARRAY[
+      'SELECT count(*) FILTER (WHERE ref = 1), count(*) FILTER (WHERE ref <> 2),
+              count(*) FILTER (WHERE ref < 2000), count(*) FILTER (WHERE ref <= 120000),
+              count(*) FILTER (WHERE ref > -1), count(*) FILTER (WHERE ref >= 2147483647)
+         FROM links',
+      'SELECT count(*) FILTER (WHERE i = -2147483647),count(*) FILTER (WHERE i > -2147482400),
+              count(*) FILTER (WHERE i <= -2147483648::bigint)
+         FROM generate_series(-2147483647-1,-2147482273) i',
+      'SELECT count(*) FILTER (WHERE i < 55),count(*) FILTER (WHERE i >= 64)
+         FROM generate_series(-64,66) i'
+    ] LOOP
+      SET LOCAL vexec.mode=off;
+      EXECUTE q INTO ref;
+      SET LOCAL vexec.mode=auto;
+      SET LOCAL vexec.enable_wide_comparison=on;
+      EXECUTE q INTO got;
+      IF got IS DISTINCT FROM ref THEN
+        RAISE EXCEPTION 'comparison % % % %',fmt,q,got,ref;
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;

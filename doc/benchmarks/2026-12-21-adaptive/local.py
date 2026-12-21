@@ -98,3 +98,9 @@ if sys.argv[1]=='split':
         split="SELECT * FROM vexec.query_split($a$"+prefix+"$a$,$b$"+suffix+"pg_temp.vexec_stage s"+tables+"$b$) AS t(n bigint)"
         compare('split'+str(n)+'key'+str(key), [normal,split],[old,old])
     sql('ROLLBACK')
+if sys.argv[1]=='simd':
+    sql('SET vexec.batch_format=arrow' if 'arrow' in sys.argv[2] else 'SET vexec.batch_format=postgres')
+    opts=['SET vexec.enable_wide_comparison=off','SET vexec.enable_wide_comparison=on']
+    for length,filters in [(193,16),(257,16),(1024,16),(1048583,1),(1048583,16)]:
+        q="SELECT "+",".join(f"count(*) FILTER(WHERE i {['=','<>','<','<=','>','>='][i%6]} {length*(i+1)//(filters+1)})" for i in range(filters))+f" FROM generate_series(1,{length}) i"
+        compare(f'{length}x{filters}',q,opts,31)

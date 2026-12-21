@@ -34,7 +34,10 @@
 
 #include <math.h>
 
-#ifdef USE_AVX2_WITH_RUNTIME_CHECK
+#ifdef USE_AVX512_POPCNT_WITH_RUNTIME_CHECK
+#include <immintrin.h>
+#endif
+#if defined(USE_AVX2_WITH_RUNTIME_CHECK) || defined(USE_AVX512_POPCNT_WITH_RUNTIME_CHECK)
 #include "port/pg_cpu.h"
 #endif
 #ifdef __SSE2__
@@ -227,7 +230,54 @@ compare_i4_const(const int32 *a, int32 value, uint64 *out, int nfull, int op)
 	}
 }
 
+#ifdef USE_AVX512_POPCNT_WITH_RUNTIME_CHECK
+/*
+ * Unlike the four-lane path, each 16-lane comparison directly yields
+ * the mask, in row order. Keep short batches on the baseline path and
+ * leave incomplete words to DEFINE_CMP_RIGHT's common tail.
+ */
+pg_attribute_target("avx512f")
+static void
+compare_i4_wide(const int32 *a, int32 value, uint64 *out, int nfull, int op)
+{
+	__m512i		b = _mm512_set1_epi32(value);
+
+#define WIDE_WORDS(pred) \
+	do { \
+		for (int w = 0; w < nfull; w++) \
+		{ \
+			uint64 word = 0; \
+			\
+			for (int k = 0; k < 64; k += 16) \
+			{ \
+				__m512i x = _mm512_loadu_si512(a + 64*w + k); \
+				word |= (uint64) _mm512_cmp_epi32_mask(x, b, pred) << k; \
+			} \
+			out[w] = word; \
+		} \
+	} while (0)
+	switch (op)
+	{
+		case OP_EQ: WIDE_WORDS(_MM_CMPINT_EQ); break;
+		case OP_NE: WIDE_WORDS(_MM_CMPINT_NE); break;
+		case OP_LT: WIDE_WORDS(_MM_CMPINT_LT); break;
+		case OP_LE: WIDE_WORDS(_MM_CMPINT_LE); break;
+		case OP_GT: WIDE_WORDS(_MM_CMPINT_GT); break;
+		case OP_GE: WIDE_WORDS(_MM_CMPINT_GE); break;
+	}
+#undef WIDE_WORDS
+}
+
+#define I4_CONST(F, CT, A, Y) \
+	do { \
+		if (nfull >= 4 && vexec_enable_wide_comparison && x86_feature_available(PG_AVX512_BW)) \
+			compare_i4_wide(A, Y, out, nfull, op); \
+		else \
+			compare_i4_const(A, Y, out, nfull, op); \
+	} while (0)
+#else
 #define I4_CONST(F, CT, A, Y) compare_i4_const(A, Y, out, nfull, op)
+#endif
 #else
 #define I4_CONST CMP_CONST
 #endif

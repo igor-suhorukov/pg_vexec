@@ -89,6 +89,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.enable_typed_bound              | on                        |      | user       | bool    |         |              |                             | f
  vexec.enable_uninformed_groups        | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_vector_keys              | on                        |      | user       | bool    |         |              |                             | f
+ vexec.enable_wide_comparison          | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_window                   | on                        |      | user       | bool    |         |              |                             | t
  vexec.exchange_memory                 | 0                         | MB   | postmaster | integer | 0       | 1073741823   |                             | f
  vexec.gpu                             | off                       |      | user       | enum    |         |              | {off,auto,force}            | t
@@ -120,7 +121,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.scan_row_bytes                  | 32                        |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.scan_rows_per_worker            | 163840                    |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.trust_source_text               | on                        |      | user       | bool    |         |              |                             | f
-(107 rows)
+(108 rows)
 
 -- the modes
 SET vexec.mode = explain;
