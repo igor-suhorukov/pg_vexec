@@ -357,6 +357,83 @@ sync_marker(const char *path)
 }
 } // namespace
 
+// pg_lake-style expressions. Parse identifiers and positive widths only.
+// Never evaluate an expression supplied through a storage option.
+std::vector<vpq_iceberg::Transform>
+vpq::new_spec(const char *partition, const vpq_schema_field *fields, int count)
+{
+	if (!partition)
+		return {};
+	Text input(partition);
+	auto space = [&] {
+		while (!input.empty() && Text(" \t\r\n").find(input.front()) != Text::npos)
+			input.remove_prefix(1);
+	};
+	auto take = [&](char c) {
+		space();
+		if (!input.starts_with(c))
+			return false;
+		input.remove_prefix(1);
+		return true;
+	};
+	auto identifier = [&] {
+		space();
+		size_t n = 0;
+		for (char c : input)
+		{
+			if (c != '_' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+				!(n && c >= '0' && c <= '9'))
+				break;
+			++n;
+		}
+		if (!n)
+			throw std::runtime_error("expected an Iceberg partition column or transform");
+		std::string word(input.substr(0, n));
+		input.remove_prefix(n);
+		return word;
+	};
+	vpq_iceberg schema;
+	std::unordered_set<std::string> names;
+	do
+	{
+		std::string col = identifier(), op = "identity", suffix;
+		if (take('('))
+		{
+			op = col;
+			suffix = "_" + op;
+			if (op == "bucket" || op == "truncate")
+			{
+				space();
+				int width;
+				auto r = std::from_chars(input.data(), input.data() + input.size(), width);
+				if (r.ec != std::errc() || width <= 0)
+					throw std::runtime_error("expected a positive partition width");
+				input.remove_prefix(r.ptr - input.data());
+				if (!take(','))
+					throw std::runtime_error("expected a column after partition width");
+				op += "[" + std::to_string(width) + "]";
+			}
+			col = identifier();
+			if (!take(')'))
+				throw std::runtime_error("expected closing parenthesis in Iceberg partition transform");
+		}
+		int source = 0;
+		for (int i = 0; i < count; ++i)
+			if (col == fields[i].name)
+				source = i + 1;
+		if (!source)
+			throw std::runtime_error("unknown Iceberg partition source " + col);
+		if (!names.insert(col + suffix).second)
+			throw std::runtime_error("duplicate Iceberg partition name " + col + suffix);
+		schema.types[source] = fields[source - 1].type;
+		schema.transforms.push_back({1000 + int(schema.transforms.size()), source, col + suffix, op});
+		partition_type(schema, schema.transforms.back());
+	} while (take(','));
+	if (!input.empty())
+		throw std::runtime_error("invalid Iceberg partition expression");
+	return std::move(schema.transforms);
+}
+
 void
 vpq::split_data(vpq_iceberg &snapshot, int ncols, const vpq_column_spec *specs,
 				const vpq_column_data *cols, int64_t nrows)

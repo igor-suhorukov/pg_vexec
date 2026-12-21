@@ -172,11 +172,14 @@ Counts with deletes include the work of resolving the affected rows.
 **Publishing a snapshot through PostgreSQL**
 
 To create a v2 table, reserve a fresh local directory or S3 prefix for
-one PostgreSQL table. Use the creation option on its own.
+one PostgreSQL table. Omit `iceberg_partition_by` for an unpartitioned
+table. For partitioned tables, list column names or transforms in the
+same style as pg_lake. Use simple identifiers with the stored spelling.
 
 ```sql
 CREATE TABLE events (id bigint NOT NULL, event_day date, label text)
-  USING vexec_parquet WITH (iceberg_create = 's3://warehouse/events');
+  USING vexec_parquet WITH (iceberg_create = 's3://warehouse/events',
+                            iceberg_partition_by = 'month(event_day), bucket(8, id)');
 ```
 
 PostgreSQL assigns field IDs in declaration order and stores the new

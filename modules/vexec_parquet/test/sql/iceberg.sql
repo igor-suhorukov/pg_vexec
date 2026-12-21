@@ -339,3 +339,17 @@ CREATE TABLE ice_promote (k int) USING vexec_parquet
 INSERT INTO ice_promote VALUES (-2147483648), (2147483647);
 SELECT * FROM ice_promote ORDER BY k;
 DROP TABLE ice_promote;
+
+-- Creation uses pg_lake's transform syntax, with Iceberg field IDs assigned here.
+SELECT :'data' || '/new-partitions' AS parts \gset
+CREATE TABLE ice_invalid (k bigint) USING vexec_parquet
+  WITH (iceberg_partition_by = 'bucket(0, k)', iceberg_create = :'parts');
+CREATE TABLE ice_partitioned (k bigint, ts timestamptz, region text) USING vexec_parquet
+  WITH (iceberg_partition_by = 'region, hour(ts), truncate(10, k)', iceberg_create = :'parts');
+INSERT INTO ice_partitioned VALUES
+  (-10, '1969-12-31 23:08:01+00', 'west'), (0, '1970-01-01 00:00:00+00', 'east'),
+  (-1, '1969-12-31 23:59:59+00', 'west'), (-2, '1970-01-01 00:00:00+00', 'west');
+SELECT count(*), sum(rows) FROM vexec_parquet.files('ice_partitioned');
+DELETE FROM ice_partitioned WHERE k < -1;
+SELECT k, region FROM ice_partitioned ORDER BY k;
+DROP TABLE ice_partitioned;

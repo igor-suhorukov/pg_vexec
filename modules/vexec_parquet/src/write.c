@@ -996,7 +996,7 @@ iceberg_path(WriteBuffer *b, const char *dir, const char *suffix)
 }
 
 char *
-vpq_create_iceberg(Relation rel, const char *location)
+vpq_create_iceberg(Relation rel, const char *location, const char *partition)
 {
 	VpqTable   *t = vpq_table_for_desc(rel, RelationGetDescr(rel));
 	vpq_schema_field *fields = palloc_array(vpq_schema_field, t->natts);
@@ -1024,7 +1024,7 @@ vpq_create_iceberg(Relation rel, const char *location)
 	path = iceberg_path(NULL, psprintf("%s/metadata", root), ".metadata.json");
 	uuid = DatumGetCString(DirectFunctionCall1(uuid_out, DirectFunctionCall1(gen_random_uuid, 0)));
 	VPQ_CHECK(vpq_iceberg_init(root, path, uuid, (GetCurrentTimestamp() + VPQ_EPOCH_USECS) / 1000,
-							   fields, t->natts, vpq_sync), "creating Iceberg table");
+							   fields, t->natts, partition, vpq_sync), "creating Iceberg table");
 	return path;
 }
 

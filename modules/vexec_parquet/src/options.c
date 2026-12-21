@@ -94,6 +94,7 @@ static const OptionName option_names[] = {
 	{"location", true},
 	{"iceberg_metadata", true},
 	{"iceberg_create", true},
+	{"iceberg_partition_by", true},
 	{"iceberg_location", true},
 	{"iceberg_table", true},
 	{"iceberg_snapshot_id", true},
@@ -239,6 +240,8 @@ validate_options(List *defs, bool creating, bool *external)
 	ListCell   *lc;
 	bool		has_location = false;
 	bool		has_own = false;
+	int			init = 0;
+	int			partition = 0;
 
 	foreach(lc, defs)
 	{
@@ -248,13 +251,13 @@ validate_options(List *defs, bool creating, bool *external)
 			continue;
 		if (strcmp(def->defname, "iceberg_create") == 0)
 		{
-			if (!creating || list_length(defs) != 1)
-				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-								errmsg("iceberg_create must be the sole storage option on CREATE TABLE")));
+			init++;
 			if (!has_privs_of_role(GetUserId(), ROLE_PG_WRITE_SERVER_FILES))
 				ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 								errmsg("creating an Iceberg table requires pg_write_server_files")));
 		}
+		if (strcmp(def->defname, "iceberg_partition_by") == 0)
+			partition++;
 		for (int i = 0; i < lengthof(option_names); i++)
 			if (strcmp(option_names[i].name, def->defname) == 0)
 			{
@@ -309,6 +312,10 @@ validate_options(List *defs, bool creating, bool *external)
 		else if (strcmp(def->defname, "page_bytes") == 0)
 			(void) int_value("page_bytes", def_string(def), 1024, 64 * 1024 * 1024);
 	}
+	if ((init || partition) && (!creating || init != 1 || partition > 1 ||
+								 list_length(defs) != init + partition))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("iceberg_create accepts only an optional iceberg_partition_by on CREATE TABLE")));
 	if (creating)
 		*external = has_location;
 	if (*external && has_own)
@@ -1210,10 +1217,22 @@ vpq_object_access(ObjectAccessType access, Oid classId, Oid objectId, int subId,
 				PG_TRY();
 				{
 					List	   *defs = pending_defs;
+					ListCell   *lc;
+					const char *location = NULL;
+					const char *partition = NULL;
 
-					if (defs && strcmp(linitial_node(DefElem, defs)->defname, "iceberg_create") == 0)
+					foreach(lc, defs)
 					{
-						char *path = vpq_create_iceberg(rel, def_string(linitial_node(DefElem, defs)));
+						DefElem    *def = lfirst_node(DefElem, lc);
+
+						if (strcmp(def->defname, "iceberg_create") == 0)
+							location = def_string(def);
+						else if (strcmp(def->defname, "iceberg_partition_by") == 0)
+							partition = def_string(def);
+					}
+					if (location)
+					{
+						char	   *path = vpq_create_iceberg(rel, location, partition);
 
 						defs = list_make2(makeDefElem("iceberg_metadata", (Node *) makeString(path), -1),
 										  makeDefElem("iceberg_writable", (Node *) makeString("true"), -1));

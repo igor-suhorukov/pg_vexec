@@ -740,7 +740,7 @@ vpq::same_metadata(const vpq_iceberg *snapshot, const std::string &metadata)
 
 void
 vpq::create_iceberg(const std::string &root, const char *path, const char *uuid, int64_t ms,
-					const vpq_schema_field *fields, int count, bool sync)
+					const vpq_schema_field *fields, int count, const char *partition, bool sync)
 {
 	auto dir = checked_path(root) + "/metadata";
 	require(checked_path(path, dir + "/").starts_with(dir + "/"), "invalid Iceberg metadata directory");
@@ -768,13 +768,16 @@ vpq::create_iceberg(const std::string &root, const char *path, const char *uuid,
 						   {"type", type}});
 	}
 	Json schema = {{"type", "struct"}, {"schema-id", 0}, {"fields", columns}};
-	Json spec = {{"spec-id", 0}, {"fields", Json::array()}};
+	Json parts = Json::array();
+	for (const auto &p : new_spec(partition, fields, count))
+		parts.push_back({{"field-id", p.id}, {"source-id", p.source}, {"name", p.name}, {"transform", p.transform}});
+	Json spec = {{"spec-id", 0}, {"fields", parts}};
 	Json order = {{"order-id", 0}, {"fields", Json::array()}};
 	Json table = {{"format-version", 2}, {"table-uuid", uuid}, {"location", root},
 				  {"last-updated-ms", ms}, {"last-column-id", last}, {"last-sequence-number", 0},
 				  {"current-schema-id", 0}, {"schemas", Json::array({schema})},
 				  {"default-spec-id", 0}, {"partition-specs", Json::array({spec})},
-				  {"last-partition-id", 999}, {"default-sort-order-id", 0},
+				  {"last-partition-id", 999 + parts.size()}, {"default-sort-order-id", 0},
 				  {"sort-orders", Json::array({order})}, {"snapshots", Json::array()}};
 	if (vpq_make_dir(dir.c_str()) != VPQ_OK)
 		throw std::runtime_error(vpq_error());

@@ -674,7 +674,7 @@ extern bool vpq_buffer_has_row(Relation rel, uint64 rowid, Snapshot snapshot);
 extern bool vpq_buffer_row_cid(Relation rel, uint64 rowid, CommandId *cid);
 extern void vpq_buffer_discard_rel(Oid relid);
 extern void vpq_pending_delete(const char *path, bool dir, bool at_commit);
-extern char *vpq_create_iceberg(Relation rel, const char *location);
+extern char *vpq_create_iceberg(Relation rel, const char *location, const char *partition);
 extern void vpq_note_new_storage(const VpqStorage *st);
 extern void vpq_storage_drop_later(const VpqStorage *st, const char *dir);
 

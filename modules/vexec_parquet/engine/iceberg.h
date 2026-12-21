@@ -88,10 +88,11 @@ struct MetadataFile
 void apply_deletes(vpq_iceberg &snapshot, IcebergFile &data);
 void commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change);
 void split_deletes(vpq_iceberg &snapshot, vpq_change &change);
+std::vector<vpq_iceberg::Transform> new_spec(const char *partition, const vpq_schema_field *fields, int count);
 void split_data(vpq_iceberg &snapshot, int ncols, const vpq_column_spec *specs,
 				const vpq_column_data *cols, int64_t nrows);
 void create_iceberg(const std::string &root, const char *path, const char *uuid, int64_t ms,
-					const vpq_schema_field *fields, int count, bool sync);
+					const vpq_schema_field *fields, int count, const char *partition, bool sync);
 void write_metadata(const std::string &path, const std::string &data, bool sync);
 void read_metadata(MetadataFile *files, int count);
 std::string hadoop_metadata(const std::string &location);
