@@ -178,10 +178,17 @@ typedef struct vpq_grant
 
 extern void vpq_forget_grants(void);
 
+typedef struct vpq_trace
+{
+	char		id[37];
+	long		status;
+} vpq_trace;
+
 typedef struct vpq_catalog
 {
 	const char *url;
 	const char *token;
+	vpq_trace  *trace;
 	const char *token_directory;
 	uint32_t	login;
 	const char *oauth_url;
@@ -207,15 +214,17 @@ typedef struct vpq_rest_change
 	const char *base;
 	const char *staged;
 	const vpq_grant *grant;
+	int64_t		snapshot_id;
 } vpq_rest_change;
 
 extern int	vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, vpq_grant *grant, char *out, size_t size);
-extern int	vpq_iceberg_publish(const vpq_catalog *catalog, const vpq_rest_change *changes, int count,
+extern int	vpq_iceberg_publish(const vpq_catalog *catalog, vpq_rest_change *changes, int count,
 								 bool *preserve, bool *conflict);
 extern int	vpq_iceberg_open(const vpq_grant *grant, const char *metadata,
 							 int64_t snapshot_id, const char *ref, int ncols,
 							 const char *const *names, int *ids, int threads, vpq_iceberg **out);
 extern void vpq_iceberg_close(vpq_iceberg *snapshot);
+extern int64_t vpq_snapshot_id(const vpq_iceberg *snapshot);
 extern int	vpq_iceberg_count(const vpq_iceberg *snapshot);
 extern bool vpq_iceberg_has_deletes(const vpq_iceberg *snapshot);
 extern int	vpq_iceberg_dead(vpq_iceberg *snapshot, int index, int64_t lo, int64_t hi,

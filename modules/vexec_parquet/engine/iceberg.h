@@ -36,6 +36,7 @@ struct DeleteFile : IcebergFile
 struct vpq_iceberg
 {
 	const vpq_grant *grant = nullptr;
+	int64_t snapshot_id = -1;
 	std::string metadata;
 	std::string root;
 	bool gzip = false;
@@ -103,7 +104,7 @@ void read_metadata(MetadataFile *files, int count, const vpq_grant *grant = null
 std::string hadoop_metadata(const std::string &location);
 void discover(vpq_catalog &catalog);
 std::string rest_metadata(const vpq_catalog &catalog, const std::string &table, vpq_grant *grant);
-void publish(const vpq_catalog &catalog, const vpq_rest_change *changes, int count,
+void publish(const vpq_catalog &catalog, vpq_rest_change *changes, int count,
 			  bool *preserve, bool *conflict);
 bool same_metadata(const vpq_iceberg *snapshot, const std::string &metadata);
 

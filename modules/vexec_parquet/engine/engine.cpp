@@ -2532,7 +2532,7 @@ vpq_iceberg_commit(vpq_iceberg *snapshot, const vpq_change *change)
 }
 
 extern "C" int
-vpq_iceberg_publish(const vpq_catalog *catalog, const vpq_rest_change *changes, int count,
+vpq_iceberg_publish(const vpq_catalog *catalog, vpq_rest_change *changes, int count,
 					 bool *preserve, bool *conflict)
 {
 	ENGINE_TRY

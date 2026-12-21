@@ -5,6 +5,7 @@ import gzip
 import json
 from pathlib import Path
 import sys
+import uuid
 from urllib.parse import parse_qs
 
 root = Path(sys.argv[1]).resolve()
@@ -76,6 +77,7 @@ class Catalog(BaseHTTPRequestHandler):
         if self.path.startswith("/api/v1/repositories/"):
             return self.lakefs_get()
         if self.path == prefix + "personal":
+            uuid.UUID(self.headers["X-Request-ID"])
             if self.headers.get("Authorization") != "Bearer personal-token":
                 return self.send_error(403)
             return self.respond(meta / "refs.metadata.json")

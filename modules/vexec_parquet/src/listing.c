@@ -30,6 +30,9 @@
 #include <unistd.h>
 #include "storage/fd.h"
 #include "storage/proc.h"
+#include "access/parallel.h"
+#include "utils/backend_status.h"
+#include "utils/fmgrprotos.h"
 #include "utils/date.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
@@ -60,7 +63,35 @@ typedef struct IcebergPin
 	const vpq_catalog *catalog;
 	char	   *path;
 	vpq_grant  *grant;
+	vpq_trace	trace;
 } IcebergPin;
+
+void
+vpq_begin_request(const vpq_catalog *catalog)
+{
+	vpq_trace  *trace = catalog->trace;
+
+	memset(trace, 0, sizeof(*trace));
+	if (vpq_audit)
+	{
+		char	   *id = DatumGetCString(DirectFunctionCall1(uuid_out, DirectFunctionCall1(gen_random_uuid, 0)));
+
+		strlcpy(trace->id, id, sizeof(trace->id));
+	}
+}
+
+void
+vpq_log_request(const char *operation, const char *table, const vpq_trace *trace,
+				int64 snapshot, bool ok)
+{
+	if (vpq_audit && !IsParallelWorker())
+		ereport(LOG_SERVER_ONLY,
+				(errmsg("vexec_parquet catalog op=%s login=%u role=%u query_id=" INT64_FORMAT
+						" request_id=%s table=%s snapshot_id=" INT64_FORMAT " http=%ld result=%s",
+						operation, GetSessionUserId(), GetUserId(), pgstat_get_my_query_id(),
+						*trace->id ? trace->id : "-", table, snapshot, trace->status, ok ? "ok" : "error"),
+				 errhidestmt(true), errhidecontext(true)));
+}
 
 static List *pins = NIL;
 
@@ -137,6 +168,7 @@ pin_catalog(bool worker)
 	}
 	old = MemoryContextSwitchTo(TopTransactionContext);
 	catalog = palloc0(sizeof(*catalog));
+	catalog->trace = palloc0(sizeof(vpq_trace));
 	catalog->url = pstrdup(vpq_catalog_url);
 	catalog->name = pstrdup(vpq_catalog_name);
 	catalog->discover = vpq_catalog_discovery;
@@ -155,7 +187,15 @@ pin_catalog(bool worker)
 		catalog->oauth = palloc0(sizeof(vpq_oauth));
 	MemoryContextSwitchTo(old);
 	if (!worker)
-		VPQ_CHECK(vpq_catalog_discover(catalog), "discovering Iceberg catalog");
+	{
+		int			rc;
+
+		vpq_begin_request(catalog);
+		rc = vpq_catalog_discover(catalog);
+		if (*catalog->name || catalog->discover)
+			vpq_log_request("discover", "-", catalog->trace, -1, rc == VPQ_OK);
+		VPQ_CHECK(rc, "discovering Iceberg catalog");
+	}
 	return catalog;
 }
 
@@ -188,7 +228,7 @@ vpq_check_rest_pin(const char *identifier)
 }
 
 static char *
-pin_metadata(VpqTable *t, const char *leader_path, vpq_grant **grant)
+pin_metadata(VpqTable *t, const char *leader_path, vpq_grant **grant, vpq_trace *trace)
 {
 	const vpq_catalog *catalog = NULL;
 	MemoryContext old;
@@ -207,6 +247,8 @@ pin_metadata(VpqTable *t, const char *leader_path, vpq_grant **grant)
 			 * even if the first access was a read, before any staged write. */
 			if (pin->rest)
 				check_identity(pin);
+			if (trace)
+				*trace = pin->trace;
 			*grant = pin->grant;
 			if (t->staged && *t->staged)
 				return t->staged;
@@ -227,11 +269,19 @@ pin_metadata(VpqTable *t, const char *leader_path, vpq_grant **grant)
 	}
 	if (!leader_path)
 	{
-		VPQ_CHECK(vpq_iceberg_resolve(t->opts.location, catalog, *grant,
-									 path, sizeof(path)), "resolving Iceberg snapshot");
+		int			rc;
+
+		if (catalog)
+			vpq_begin_request(catalog);
+		rc = vpq_iceberg_resolve(t->opts.location, catalog, *grant, path, sizeof(path));
+		if (catalog && rc != VPQ_OK)
+			vpq_log_request("load", t->opts.location, catalog->trace, -1, false);
+		VPQ_CHECK(rc, "resolving Iceberg snapshot");
 	}
 	old = MemoryContextSwitchTo(TopTransactionContext);
-	pin = palloc(sizeof(IcebergPin));
+	pin = palloc0(sizeof(IcebergPin));
+	if (catalog && trace)
+		*trace = pin->trace = *catalog->trace;
 	pin->location = pstrdup(t->opts.location);
 	pin->rest = t->opts.iceberg_table;
 	pin->catalog = catalog;
@@ -381,8 +431,10 @@ vpq_iceberg_listing(VpqTable *t)
 	VpqListing *l = new_listing();
 	MemoryContext old = MemoryContextSwitchTo(l->cxt);
 
+	vpq_trace	trace = {0};
+
 	l->nids = t->natts;
-	l->metadata = pin_metadata(t, NULL, &l->grant);
+	l->metadata = pin_metadata(t, NULL, &l->grant, &trace);
 	l->ids = palloc0_array(int, Max(1, t->natts));
 	/* Keep one version across a transaction, including repeated planning,
 	 * self joins and TID fetches. Reuse decoded immutable metadata on a hit. */
@@ -413,6 +465,8 @@ vpq_iceberg_listing(VpqTable *t)
 		for (int i = 0; i < t->natts; i++)
 			l->ids[i] = t->cols[i].iceberg_id;
 
+	if (t->opts.iceberg_table)
+		vpq_log_request("resolve", t->opts.location, &trace, vpq_snapshot_id(t->iceberg), true);
 	l->nfiles = vpq_iceberg_count(t->iceberg);
 	l->any_dead = vpq_iceberg_has_deletes(t->iceberg);
 	l->files = palloc0_array(VpqFileEntry, Max(1, l->nfiles));
@@ -948,7 +1002,7 @@ vpq_listing_deserialize(Relation rel, VpqTable *t, const char *in, Snapshot snap
 			memcpy(l->grant, p, sizeof(vpq_grant));
 			p += sizeof(vpq_grant);
 		}
-		l->metadata = pin_metadata(t, p, &l->grant);
+		l->metadata = pin_metadata(t, p, &l->grant, NULL);
 		p += strlen(p) + 1;
 		l->any_dead = *p++;
 		/* Only snapshots with deletes need local indexes in a worker.

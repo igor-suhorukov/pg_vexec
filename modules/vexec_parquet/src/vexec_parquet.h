@@ -95,6 +95,10 @@ extern bool vpq_enable_projected_footers;
 extern char *vpq_s3_endpoint;
 extern char *vpq_catalog_url;
 extern bool vpq_vending;
+extern bool vpq_audit;
+extern void vpq_begin_request(const vpq_catalog *catalog);
+extern void vpq_log_request(const char *operation, const char *table, const vpq_trace *trace,
+							int64 snapshot, bool ok);
 extern bool vpq_catalog_discovery;
 extern char *vpq_catalog_name;
 extern char *vpq_catalog_realm;

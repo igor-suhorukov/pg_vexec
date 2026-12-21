@@ -220,9 +220,12 @@ vpq_rest_publish(XactEvent event)
 		if (list_member_oid(seen, p->relid))
 			continue;
 		seen = lappend_oid(seen, p->relid);
-		changes[n++] = (vpq_rest_change) {p->table, p->base, p->staged, p->grant};
+		changes[n++] = (vpq_rest_change) {p->table, p->base, p->staged, p->grant, -1};
 	}
+	vpq_begin_request(v->catalog);
 	rc = vpq_iceberg_publish(v->catalog, changes, n, &preserve_rest, &conflict);
+	for (int i = 0; i < n; i++)
+		vpq_log_request("publish", changes[i].table, v->catalog->trace, changes[i].snapshot_id, rc == VPQ_OK);
 	if (conflict)
 		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 						errmsg("Iceberg REST commit conflict, retry the transaction")));

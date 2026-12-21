@@ -113,6 +113,11 @@ for part in ${PARQUET_PARTS:-suite parquet differential}; do
 			r=$?
 			grep -E "^(ok|not ok)|^# (All|[0-9]+ of)" "$W/regress.out" | grep -E "not ok|^#"
 			[ $r -eq 0 ] || { rc=1; head -200 "$W/regress/regression.diffs"; }
+			for event in 'op=resolve .* snapshot_id=200 http=200 result=ok' 'op=load .* http=403 result=error'; do
+				grep -E "vexec_parquet catalog $event" "$W/regress/log/postmaster.log" |
+					grep -Eq 'query_id=-?[1-9][0-9]* request_id=[a-f0-9-]{36} table=org.sales.personal' ||
+					{ echo "missing Iceberg audit event: $event"; rc=1; }
+			done
 			( cd "$MOD/test" && "$PG_ISOLATION_REGRESS" \
 				--temp-instance="$W/iso-instance" --temp-config="$MOD/test/regress.conf" --bindir="$BINDIR" \
 				--inputdir="$MOD/test" --expecteddir="$MOD/test" --outputdir="$W/isolation" \

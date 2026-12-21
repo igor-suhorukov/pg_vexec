@@ -640,6 +640,8 @@ catalog_request(const vpq_catalog &catalog, const std::string &url,
 		headers.release();
 		headers.reset(next);
 	};
+	if (!exchange && catalog.trace && *catalog.trace->id)
+		add_header(std::string("X-Request-ID: ") + catalog.trace->id);
 	if (load && catalog.vending)
 		add_header("X-Iceberg-Access-Delegation: vended-credentials");
 	if (*catalog.realm)
@@ -667,6 +669,8 @@ catalog_request(const vpq_catalog &catalog, const std::string &url,
 		throw std::runtime_error(std::string("Iceberg REST request failed: ") + curl_easy_strerror(rc));
 	long status = 0;
 	curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
+	if (!exchange && catalog.trace)
+		catalog.trace->status = status;
 	if (preserve && status >= 400 && status < 500 && status != 408)
 	{
 		*preserve = false;
@@ -916,7 +920,7 @@ vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table, vpq_gra
 // As in pg_lake's external_rest_catalog_table.c, the request checks
 // identity, branch head, schema and spec before applying any changes.
 static Json
-table_change(const vpq_rest_change &change)
+table_change(vpq_rest_change &change)
 {
 	vpq::MetadataFile files[] = {{change.base, -1, {}}, {change.staged, -1, {}}};
 	vpq::read_metadata(files, 2, change.grant);
@@ -927,6 +931,7 @@ table_change(const vpq_rest_change &change)
 	size_t start = 0;
 	for (size_t dot; (dot = name.find('.', start)) != std::string::npos; start = dot + 1)
 		ns.push_back(name.substr(start, dot - start));
+	change.snapshot_id = number(after.at("current-snapshot-id"));
 	auto current = before["current-snapshot-id"];
 	if (current == -1)
 		current = nullptr;
@@ -955,7 +960,7 @@ table_change(const vpq_rest_change &change)
 }
 
 void
-vpq::publish(const vpq_catalog &catalog, const vpq_rest_change *changes, int count,
+vpq::publish(const vpq_catalog &catalog, vpq_rest_change *changes, int count,
 			 bool *preserve, bool *conflict)
 {
 	if (count == 1)
@@ -1126,6 +1131,7 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, const char *
 	else if (!historical && table.contains("current-snapshot-id") && !table.at("current-snapshot-id").is_null())
 		snapshot_id = number(table.at("current-snapshot-id"));
 	require(snapshot_id >= -1, "invalid Iceberg snapshot ID");
+	out->snapshot_id = snapshot_id;
 	const Json *snapshot = snapshot_id < 0 ? nullptr :
 		&by_id(table.at("snapshots"), "snapshot-id", snapshot_id);
 	const Json &schema = version == 1 && !table.contains("schemas") ? table.at("schema") :
@@ -1336,4 +1342,10 @@ vpq_iceberg_get(const vpq_iceberg *snapshot, int index)
 {
 	const auto &f = snapshot->files[index];
 	return {f.path.c_str(), f.size, f.rows, int(f.bounds.size()), f.bounds.data(), nullptr, 0};
+}
+
+extern "C" int64_t
+vpq_snapshot_id(const vpq_iceberg *snapshot)
+{
+	return snapshot->snapshot_id;
 }

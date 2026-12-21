@@ -171,6 +171,17 @@ Start a new transaction to obtain a fresh session.
 If a catalog returns a nonempty set of read restrictions, loading fails
 before any rows or file statistics are read.
 
+**Correlate catalog requests with SQL**
+
+Enable `vexec_parquet.iceberg_audit` and `compute_query_id` on the server.
+Discovery, table loads and publication send an X-Request-ID UUID. Look for
+`vexec_parquet catalog` in the PostgreSQL log. Resolution records include
+the session and effective role OIDs, query ID, table and selected snapshot.
+A transaction can reuse a LoadTable request ID across statements. These
+events include planning and are not evidence of returned rows. A snapshot
+of -1 is absent, HTTP 0 means no response, query ID 0 means unavailable.
+A failed publication may have an unknown remote outcome.
+
 **Authenticate as the PostgreSQL login**
 
 Set `vexec_parquet.iceberg_token_directory` to a trusted absolute directory

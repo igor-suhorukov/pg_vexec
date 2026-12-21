@@ -1,6 +1,8 @@
 \pset format unaligned
 \getenv catalog VPQ_TEST_REST
 \getenv data VPQ_TEST_DATA
+SET compute_query_id = on;
+SET vexec_parquet.iceberg_audit = on;
 SET vexec_parquet.iceberg_catalog_url = :'catalog';
 SET vexec_parquet.iceberg_warehouse = :'data';
 SET vexec_parquet.iceberg_token_directory = :'data';
