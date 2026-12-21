@@ -2,6 +2,7 @@
 #pragma once
 
 #include "engine.h"
+#include <array>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -33,6 +34,14 @@ struct DeleteFile : IcebergFile
 struct vpq_iceberg
 {
 	std::string metadata;
+	std::string root;
+	std::unordered_set<int> required;
+	struct Manifest
+	{
+		std::string uri;
+		std::array<int64_t, 12> attributes{};
+	};
+	std::vector<Manifest> manifests;
 	std::vector<IcebergFile> files;
 	std::vector<DeleteFile> deletes;
 	std::unordered_map<int, std::string> types;
@@ -52,6 +61,8 @@ struct MetadataFile
 };
 
 void apply_deletes(vpq_iceberg &snapshot, IcebergFile &data);
+void commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change);
+void write_metadata(const std::string &path, const std::string &data, bool sync);
 void read_metadata(MetadataFile *files, int count);
 std::string hadoop_metadata(const std::string &location);
 std::string rest_metadata(const vpq_catalog &catalog, const std::string &table);

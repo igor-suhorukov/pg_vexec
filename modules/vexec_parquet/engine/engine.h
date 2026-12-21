@@ -146,6 +146,23 @@ extern int	vpq_iceberg_dead(vpq_iceberg *snapshot, int index, int64_t lo, int64_
 							const int64_t **positions, int *count);
 extern vpq_data_file vpq_iceberg_get(const vpq_iceberg *snapshot, int index);
 
+/* One statement's new immutable files. PostgreSQL owns the output paths. */
+typedef struct vpq_change
+{
+	int64_t		id;
+	int64_t		timestamp_ms;
+	const char *metadata;
+	const char *list;
+	const char *manifest;
+	int			nfiles;
+	vpq_data_file *files;
+	bool		sync;
+} vpq_change;
+
+extern const char *vpq_iceberg_root(const vpq_iceberg *snapshot);
+extern const char *vpq_iceberg_type(const vpq_iceberg *snapshot, int id, bool *required);
+extern int	vpq_iceberg_commit(vpq_iceberg *snapshot, const vpq_change *change);
+
 extern int	vpq_list(const char *location, vpq_entry **entries, int64_t *n);
 extern void vpq_list_free(vpq_entry *entries, int64_t n);
 extern int	vpq_stat(const char *path, vpq_entry *entry);	/* VPQ_NOT_FOUND */

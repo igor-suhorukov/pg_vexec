@@ -9,7 +9,7 @@ same internal contracts as ch_table_engines' `parquet` access method does
 without ClickHouse: no engine library, no ClickHouse code, no ClickHouse
 setting.
 
-Two kinds of tables:
+Table options select how files are managed.
 
 - **A table of its own files** (no `location`), read and written: INSERT,
   COPY, UPDATE, DELETE, MERGE, ON CONFLICT, TRUNCATE, indexes, constraints,
@@ -18,9 +18,9 @@ Two kinds of tables:
   the local filesystem or S3.
 - **A table that reads files** (`location`): a file, a directory (every
   `*.parquet` under it), or a glob, local or S3, written by any writer:
-  read-only, its columns matched to the files' by name. An
-  [Iceberg snapshot](#iceberg-snapshots) uses `iceberg_metadata` instead of
-  `location` and matches the files' columns by field ID.
+  read-only, its columns matched to the files' by name.
+- An [Iceberg table](#iceberg-snapshots) uses field IDs. It can follow
+  a REST or Hadoop catalog, pin a version, or use PostgreSQL as its catalog.
 
 ```sql
 CREATE EXTENSION vexec_parquet;
@@ -169,11 +169,38 @@ matching positions are built lazily and cached in each backend for the
 snapshot. Allow memory for the delete keys and matching positions.
 Counts with deletes include the work of resolving the affected rows.
 
+**Publishing a snapshot through PostgreSQL**
+
+To take over an existing unpartitioned v2 table as its sole catalog,
+register the current metadata file with writes enabled. Include every
+field with the corresponding PostgreSQL type. This example assumes a
+table with exactly two fields of types long and date.
+
+```sql
+CREATE TABLE daily (id bigint, event_day date) USING vexec_parquet
+  WITH (iceberg_metadata = 's3://warehouse/daily/metadata/v1.metadata.json',
+        iceberg_writable = true);
+INSERT INTO daily VALUES (1, DATE '2026-12-01');
+SELECT unnest(reloptions) FROM pg_class WHERE oid = 'daily'::regclass;
+```
+
+INSERT and COPY write Parquet data, Avro manifests and versioned JSON.
+PostgreSQL publishes the new `iceberg_metadata` in the table options.
+Savepoints and rollbacks restore the old pointer and clean up staged
+files. DROP TABLE leaves Iceberg files intact. Other catalogs and Hadoop
+version hints do not advance. Do not use multiple writable registrations
+for the same table. Retain historical files as long as readers need them.
+
+Writers require `pg_read_server_files` and `pg_write_server_files` and
+take an exclusive table lock through transaction end. Retry a conflicting
+write in a new transaction. Use UTF8 and primitive columns with matching
+types. Nested writes and writes to historical snapshots are unsupported.
+
 **Scope and limits**
 
-- Read-only Iceberg v1 and v2 snapshots with Parquet data files, including
+- Reads cover Iceberg v1 and v2 snapshots with Parquet data files, including
   partitioned data whose selected columns are present in the files. There
-  is no commit or partition-transform pruning. Hive directory inference is a separate mode.
+  is no partition-transform pruning. Hive directory inference is a separate mode.
 - Delete keys must be top-level integers, booleans, strings, binary, fixed,
   UUID, date, microsecond time or timestamps, or decimal128. Other file
   formats and newer table versions are rejected. Parquet field IDs are required.
@@ -354,6 +381,9 @@ pg_vector_executor.md §3.37 (PQ8, PQ9, PQ12 to PQ14):
 |---|---|---|
 | `location` | a table that reads files | a path, a `file://` or an `s3://` URI: a file, a directory, or a glob (`*`, `?`, `[...]`, `**`); set again by ALTER TABLE, its files checked as CREATE TABLE checks them; never reset |
 | `iceberg_metadata` | an external Iceberg table | committed metadata JSON file, mutually exclusive with `location` |
+| `iceberg_location` | a Hadoop Iceberg table | root with numbered metadata files |
+| `iceberg_table` | a REST Iceberg table | namespace and table name |
+| `iceberg_writable` | a current unpartitioned v2 table | enable writes, default off |
 | `iceberg_snapshot_id` | an external Iceberg table | optional snapshot ID from the metadata, reset for the current snapshot |
 | `storage` | a table of its own files | the root of its files: a directory or an `s3://` URI; changed only while the table has no file |
 | `codec` | " | `lz4` (default), `zstd`, `snappy`, `gzip`, `brotli`, `none` |

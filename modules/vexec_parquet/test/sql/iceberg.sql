@@ -140,3 +140,36 @@ SELECT count(*), sum(k) FROM ice_mor;
 SET vexec.mode = force;
 SELECT count(*), sum(k) FROM ice_mor;
 DROP TABLE ice_mor;
+
+-- PostgreSQL catalog commits, COPY, read after write, savepoints and rollback.
+RESET max_parallel_workers_per_gather;
+RESET min_parallel_table_scan_size;
+RESET parallel_setup_cost;
+RESET parallel_tuple_cost;
+SELECT :'meta' || 'empty.metadata.json' AS initial \gset
+CREATE TABLE ice_write (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_metadata = :'initial', iceberg_writable = true);
+INSERT INTO ice_write VALUES (1, '2026-01-02', 'one'), (2, '2026-01-03', NULL);
+SELECT * FROM ice_write ORDER BY k;
+BEGIN;
+COPY ice_write FROM STDIN;
+3	2026-03-01	three
+4	2026-03-02	four
+\.
+SAVEPOINT sub;
+INSERT INTO ice_write VALUES (5, now(), 'savepoint');
+SELECT count(*), sum(k) FROM ice_write;
+ROLLBACK TO sub;
+SELECT count(*), sum(k) FROM ice_write;
+COMMIT;
+BEGIN;
+INSERT INTO ice_write VALUES (6, now(), 'rollback');
+ROLLBACK;
+SELECT count(*), sum(k) FROM ice_write;
+INSERT INTO ice_write SELECT g, '2026-05-06'::date, 'new' FROM generate_series(10, 3000) g;
+SELECT count(*), sum(k), count(label) FROM ice_write;
+SELECT k FROM ice_write WHERE d = '2026-03-02' ORDER BY k;
+ALTER TABLE ice_write SET (iceberg_snapshot_id = 100);
+CREATE TABLE ice_orig (k bigint) USING vexec_parquet WITH (iceberg_metadata = :'initial');
+SELECT count(*) FROM ice_orig;
+DROP TABLE ice_orig, ice_write;

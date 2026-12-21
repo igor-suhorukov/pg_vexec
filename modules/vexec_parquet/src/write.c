@@ -38,6 +38,9 @@
 
 #include "access/detoast.h"
 #include "access/xact.h"
+#include "catalog/pg_authid.h"
+#include "storage/lmgr.h"
+#include "utils/acl.h"
 #include "executor/executor.h"
 #include "executor/tuptable.h"
 #include "mb/pg_wchar.h"
@@ -93,6 +96,10 @@ typedef struct WriteBuffer
 	int			row_group_rows;
 	int			page_bytes;
 	bool		dir_made;
+	vpq_iceberg *iceberg;
+	char	   *base;
+	List	   *files;
+	bool		finished;
 	bool		utf8;
 } WriteBuffer;
 
@@ -158,6 +165,56 @@ find_buffer(Oid relid)
 	return NULL;
 }
 
+static const char *
+iceberg_type(VpqColumn *col)
+{
+	switch (col->kind)
+	{
+		case VPQ_K_INT4: return "int";
+		case VPQ_K_INT8: return "long";
+		case VPQ_K_FLOAT4: return "float";
+		case VPQ_K_FLOAT8: return "double";
+		case VPQ_K_TEXT: return "string";
+		case VPQ_K_BOOL: return "boolean";
+		case VPQ_K_DATE: return "date";
+		case VPQ_K_TIME: return "time";
+		case VPQ_K_TIMESTAMP: return "timestamp";
+		case VPQ_K_TIMESTAMPTZ: return "timestamptz";
+		case VPQ_K_UUID: return "uuid";
+		case VPQ_K_BYTEA: return "binary";
+		case VPQ_K_NUMERIC: return psprintf("decimal(%d, %d)", col->precision, col->scale);
+		default: return NULL;
+	}
+}
+
+static void
+iceberg_begin(WriteBuffer *b, VpqTable *t, Relation rel)
+{
+	VpqListing *l;
+	const char *root;
+
+	if (!has_privs_of_role(GetUserId(), ROLE_PG_WRITE_SERVER_FILES) ||
+		!has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES))
+		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						errmsg("Iceberg writes require pg_read_server_files and pg_write_server_files")));
+	/* Never wait in a lock upgrade behind a concurrent writer with the
+	 * same snapshot. Readers and writers can retry the whole transaction. */
+	if (!ConditionalLockRelation(rel, AccessExclusiveLock))
+		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						errmsg("Iceberg table is in use, retry the write")));
+	l = vpq_iceberg_listing(t);
+	b->iceberg = t->iceberg;
+	b->base = pstrdup(l->metadata);
+	root = vpq_iceberg_root(b->iceberg);
+	if (!root || !t->utf8 || !t->natts)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("Iceberg writes require the full unpartitioned v2 schema and UTF8")));
+	b->dir = psprintf("%sdata", root);
+	b->first_rowid = b->next_rowid = l->rows;
+	b->end_rowid = VPQ_MAX_ROWID;
+	vpq_listing_release(l);
+}
+
 static WriteBuffer *
 make_buffer(Relation rel, CommandId cid)
 {
@@ -167,7 +224,7 @@ make_buffer(Relation rel, CommandId cid)
 	WriteBuffer *b;
 	int			n = 0;
 
-	if (t->external)
+	if (t->external && !t->opts.iceberg_writable)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("a vexec_parquet table that reads files is read-only: \"%s\"",
@@ -179,8 +236,11 @@ make_buffer(Relation rel, CommandId cid)
 	b->cxt = cxt;
 	b->relid = RelationGetRelid(rel);
 	b->storage = t->storage;
-	b->dir = pstrdup(t->dir);
-	b->s3 = vpq_is_s3(t->dir);
+	if (t->opts.iceberg_writable)
+		iceberg_begin(b, t, rel);
+	else
+		b->dir = pstrdup(t->dir);
+	b->s3 = vpq_is_s3(b->dir);
 	b->subid = GetCurrentSubTransactionId();
 	b->cid = cid;
 	b->utf8 = t->utf8;
@@ -199,6 +259,17 @@ make_buffer(Relation rel, CommandId cid)
 		c = &b->cols[n++];
 		c->col = t->cols[i];
 		c->col.name = pstrdup(t->cols[i].name);
+		if (b->iceberg)
+		{
+			const char *type = iceberg_type(&c->col);
+			const char *expected = vpq_iceberg_type(b->iceberg, c->col.iceberg_id, &c->col.notnull);
+
+			if (!type || (strcmp(type, expected) != 0 &&
+						  !(c->col.kind == VPQ_K_NUMERIC &&
+							strcmp(expected, psprintf("decimal(%d,%d)", c->col.precision, c->col.scale)) == 0)))
+				ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH),
+								errmsg("column \"%s\" cannot be written as Iceberg %s", c->col.name, expected)));
+		}
 		c->width = kind_width(&c->col);
 	}
 	b->ncols = n;
@@ -473,6 +544,9 @@ put_null(ColBuf *c, int64 row)
 static uint64
 take_rowids(WriteBuffer *b, int64 want)
 {
+	if (b->iceberg && (uint64) want > b->end_rowid - b->next_rowid)
+		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						errmsg("Iceberg snapshot exceeds vexec_parquet table size limit")));
 	if (b->next_rowid == b->end_rowid)
 	{
 		uint64		first;
@@ -498,6 +572,14 @@ buffer_for(Relation rel, CommandId cid)
 	WriteBuffer *b = find_buffer(RelationGetRelid(rel));
 	SubTransactionId subid = GetCurrentSubTransactionId();
 
+	if (b && b->finished)
+	{
+		drop_buffer(b);
+		b = NULL;
+	}
+	if (b && b->iceberg && (b->cid != cid || b->subid != subid))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("nested writes to the same Iceberg table are unsupported")));
 	/* another storage's rows -- before a TRUNCATE or a rewrite -- went with it */
 	if (b != NULL && (b->storage.relnumber != rel->rd_locator.relNumber ||
 					  b->storage.spc != rel->rd_locator.spcOid))
@@ -728,6 +810,85 @@ column_stats(ColBuf *c, int64 from, int64 to, VpqRawStat *s)
 	s->has_minmax = n > 0;
 }
 
+static char *
+iceberg_path(const char *dir, const char *suffix)
+{
+	uint64		nonce[2];
+	char	   *path;
+
+	if (!pg_strong_random(nonce, sizeof(nonce)))
+		elog(ERROR, "could not generate Iceberg file name");
+	path = psprintf("%s/%016llx%016llx%s", dir, (unsigned long long) nonce[0],
+					(unsigned long long) nonce[1], suffix);
+	vpq_pending_delete(path, false, false);
+	return path;
+}
+
+static void
+iceberg_add_file(WriteBuffer *b, char *path, int64 written, VpqRawStat *raw, int nrg)
+{
+	MemoryContext old = MemoryContextSwitchTo(b->cxt);
+	vpq_data_file *file = palloc0(sizeof(vpq_data_file));
+	vpq_bound  *bounds = palloc_array(vpq_bound, b->ncols);
+
+	file->path = pstrdup(path);
+	file->size = written;
+	file->rows = b->nrows;
+	file->bounds = bounds;
+	for (int i = 0; i < b->ncols; i++)
+	{
+		VpqColumn  *col = &b->cols[i].col;
+		int64		lo = PG_INT64_MAX;
+		int64		hi = PG_INT64_MIN;
+		int			offset = col->kind == VPQ_K_DATE ? VPQ_EPOCH_DAYS : 0;
+
+		if (col->kind != VPQ_K_INT4 && col->kind != VPQ_K_INT8 && col->kind != VPQ_K_DATE)
+			continue;
+		for (int g = 0; g < nrg; g++)
+		{
+			VpqRawStat *s = &raw[g * b->ncols + i];
+
+			if (s->has_minmax)
+			{
+				lo = Min(lo, s->imin);
+				hi = Max(hi, s->imax);
+			}
+		}
+		if (lo <= hi)
+			bounds[file->nbounds++] = (vpq_bound) {col->iceberg_id, b->cols[i].width, lo + offset, hi + offset};
+	}
+	b->files = lappend(b->files, file);
+	MemoryContextSwitchTo(old);
+}
+
+static void
+iceberg_finish(WriteBuffer *b)
+{
+	vpq_change	change = {0};
+	ListCell   *lc;
+	int			n = 0;
+	char	   *dir;
+
+	if (!b->iceberg || b->finished || !b->files)
+		return;
+	dir = psprintf("%smetadata", vpq_iceberg_root(b->iceberg));
+	if (!pg_strong_random(&change.id, sizeof(change.id)))
+		elog(ERROR, "could not generate Iceberg snapshot ID");
+	change.id &= PG_INT64_MAX;
+	change.timestamp_ms = (GetCurrentTimestamp() + VPQ_EPOCH_USECS) / 1000;
+	change.metadata = iceberg_path(dir, ".metadata.json");
+	change.list = iceberg_path(dir, "-list.avro");
+	change.manifest = iceberg_path(dir, "-m0.avro");
+	change.nfiles = list_length(b->files);
+	change.files = palloc_array(vpq_data_file, change.nfiles);
+	foreach(lc, b->files)
+		change.files[n++] = *(vpq_data_file *) lfirst(lc);
+	change.sync = vpq_sync;
+	VPQ_CHECK(vpq_iceberg_commit(b->iceberg, &change), "writing Iceberg snapshot");
+	vpq_publish_metadata(b->relid, b->base, change.metadata);
+	b->finished = true;
+}
+
 /*
  * The buffered rows made a file: written, its row inserted under the
  * buffer's command id, the buffer emptied
@@ -744,8 +905,8 @@ buffer_flush(WriteBuffer *b)
 	vpq_column_data *data;
 	vpq_write_options opts;
 	uint64		first_rowid;
-	uint64		file_id;
-	uint64		fxid;
+	uint64		file_id = 0;
+	uint64		fxid = 0;
 	int64		written;
 	char	   *path;
 	char	   *facts_c = NULL;
@@ -761,9 +922,19 @@ buffer_flush(WriteBuffer *b)
 	old = MemoryContextSwitchTo(tmp);
 
 	vpq_engine_ready();
-	vpq_counters_take(&b->storage, 0, 1, &first_rowid, &file_id);
-	fxid = U64FromFullTransactionId(GetTopFullTransactionId());
-	path = vpq_file_path(b->dir, (int64) file_id, fxid);
+	if (b->iceberg)
+	{
+		if (!b->dir_made && !b->s3)
+			VPQ_CHECK(vpq_make_dir(b->dir), "making Iceberg data directory");
+		b->dir_made = true;
+		path = iceberg_path(b->dir, ".parquet");
+	}
+	else
+	{
+		vpq_counters_take(&b->storage, 0, 1, &first_rowid, &file_id);
+		fxid = U64FromFullTransactionId(GetTopFullTransactionId());
+		path = vpq_file_path(b->dir, (int64) file_id, fxid);
+	}
 
 	if (!b->dir_made)
 	{
@@ -809,7 +980,10 @@ buffer_flush(WriteBuffer *b)
 		ColBuf	   *c = &b->cols[i];
 
 		specs[i].name = c->col.name;
-		specs[i].field_id = c->col.attnum;
+		specs[i].field_id = b->iceberg ? c->col.iceberg_id : c->col.attnum;
+		if (b->iceberg && (c->image || (c->col.notnull && c->nulls)))
+			ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+							errmsg("invalid value for Iceberg field \"%s\"", c->col.name)));
 		specs[i].type = c->col.ftype;
 		specs[i].nullable = !c->col.notnull || c->nulls > 0;
 		specs[i].json = c->col.json;
@@ -859,6 +1033,13 @@ buffer_flush(WriteBuffer *b)
 	opts.sync = vpq_sync;
 
 	/* where the transaction aborts, its file goes with it */
+	if (b->iceberg)
+	{
+		VPQ_CHECK(vpq_write_file(path, b->ncols, specs, data, nrows, &opts, &written,
+								 NULL, NULL, NULL), "writing Iceberg data file");
+		iceberg_add_file(b, path, written, raw, nrg);
+		goto done;
+	}
 	vpq_pending_delete(path, false, false);
 	VPQ_CHECK(vpq_write_file(path, Max(b->ncols, 1), specs, data, nrows, &opts, &written, chunk_bytes,
 							 &facts_c, &facts_len),
@@ -891,6 +1072,7 @@ buffer_flush(WriteBuffer *b)
 	}
 	vpq_file_insert(&b->storage, &row, b->cid);
 
+done:
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(tmp);
 
@@ -919,8 +1101,12 @@ vpq_write_pending(void)
 	ListCell   *lc;
 
 	foreach(lc, buffers)
-		if (((WriteBuffer *) lfirst(lc))->nrows > 0)
+	{
+		WriteBuffer *b = lfirst(lc);
+
+		if (b->nrows > 0 || (!b->finished && b->files))
 			return true;
+	}
 	return false;
 }
 
@@ -930,7 +1116,10 @@ vpq_buffer_flush_rel(Oid relid)
 	WriteBuffer *b = find_buffer(relid);
 
 	if (b != NULL)
+	{
 		buffer_flush(b);
+		iceberg_finish(b);
+	}
 }
 
 void
@@ -939,7 +1128,12 @@ vpq_buffer_flush_all(void)
 	ListCell   *lc;
 
 	foreach(lc, buffers)
-		buffer_flush((WriteBuffer *) lfirst(lc));
+	{
+		WriteBuffer *b = lfirst(lc);
+
+		buffer_flush(b);
+		iceberg_finish(b);
+	}
 }
 
 /* A scan's snapshot would see buffered rows of the relation: their file first */
@@ -1403,7 +1597,10 @@ write_subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTransact
 				WriteBuffer *b = lfirst(lc);
 
 				if (b->subid == mySubid)
+				{
 					buffer_flush(b);
+					iceberg_finish(b);
+				}
 			}
 			break;
 		case SUBXACT_EVENT_COMMIT_SUB:
@@ -1431,6 +1628,11 @@ write_subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTransact
 				{
 					WriteBuffer *b = lfirst(lc);
 
+					if (b->subid == mySubid && b->iceberg)
+					{
+						b->finished = true;
+						b->nrows = 0;
+					}
 					if (b->subid == mySubid && b->nrows > 0)
 					{
 						for (int i = 0; i < b->ncols; i++)

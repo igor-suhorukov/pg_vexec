@@ -96,6 +96,7 @@ static const OptionName option_names[] = {
 	{"iceberg_location", true},
 	{"iceberg_table", true},
 	{"iceberg_snapshot_id", true},
+	{"iceberg_writable", true},
 	{"hive_partitioning", true},
 	{"storage", false},
 	{"codec", false},
@@ -270,6 +271,12 @@ validate_options(List *defs, bool creating, bool *external)
 						 errdetail("Only roles with privileges of the \"%s\" role may read files of the server.",
 								   "pg_read_server_files")));
 		}
+		else if (strcmp(def->defname, "iceberg_writable") == 0)
+		{
+			if (defGetBoolean(def) && !has_privs_of_role(GetUserId(), ROLE_PG_WRITE_SERVER_FILES))
+				ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+								errmsg("enabling Iceberg writes requires pg_write_server_files")));
+		}
 		else if (strcmp(def->defname, "hive_partitioning") == 0)
 			(void) defGetBoolean(def);
 		else if (strcmp(def->defname, "storage") == 0)
@@ -331,6 +338,8 @@ apply_option(VpqOptions *opts, const char *name, const char *value)
 	}
 	else if (strcmp(name, "iceberg_snapshot_id") == 0)
 		opts->iceberg_snapshot_id = pg_strtoint64(value);
+	else if (strcmp(name, "iceberg_writable") == 0)
+		(void) parse_bool(value, &opts->iceberg_writable);
 	else if (strcmp(name, "hive_partitioning") == 0)
 		(void) parse_bool(value, &opts->hive_partitioning);
 	else if (strcmp(name, "storage") == 0)
@@ -406,6 +415,10 @@ vpq_relation_options(Relation rel, VpqOptions *opts)
 	if (opts->iceberg && opts->hive_partitioning)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("Iceberg cannot be combined with hive_partitioning")));
+	if (opts->iceberg_writable && (!opts->iceberg || opts->iceberg_location ||
+								   opts->iceberg_table || opts->iceberg_snapshot_id >= 0))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("Iceberg writes require current iceberg_metadata")));
 }
 
 static void
@@ -512,6 +525,25 @@ store_reloptions(Oid relid, List *defs, bool reset, bool keep_others)
 	heap_freetuple(newtuple);
 	heap_freetuple(tuple);
 	table_close(classrel, RowExclusiveLock);
+}
+
+/* PostgreSQL is the catalog for this binding. The existing transactional
+ * pg_class pointer is the only publication step, including on rollback. */
+void
+vpq_publish_metadata(Oid relid, const char *base, const char *next)
+{
+	Relation	rel = table_open(relid, NoLock);
+	VpqOptions	opts;
+	DefElem    *def;
+
+	vpq_relation_options(rel, &opts);
+	if (!opts.iceberg_writable || strcmp(opts.location, base) != 0)
+		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						errmsg("Iceberg metadata changed during write")));
+	def = makeDefElem("iceberg_metadata", (Node *) makeString(pstrdup(next)), -1);
+	store_reloptions(relid, list_make1(def), false, true);
+	CacheInvalidateRelcache(rel);
+	table_close(rel, NoLock);
 }
 
 /* Our options out of a relation that left the access method */
@@ -648,6 +680,7 @@ alter_table_options(Oid relid, AlterTableCmd *cmd)
 			if (strcmp(name, "storage") == 0)
 				storage_changes = true;
 			if (location_option(name) ||
+				strcmp(name, "iceberg_writable") == 0 ||
 				strcmp(name, "iceberg_snapshot_id") == 0 || strcmp(name, "hive_partitioning") == 0)
 				location_set = true;
 		}

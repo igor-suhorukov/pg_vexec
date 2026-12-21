@@ -148,6 +148,7 @@ typedef struct VpqOptions
 	bool		iceberg;
 	bool		iceberg_location;
 	bool		iceberg_table;
+	bool		iceberg_writable;
 	int64		iceberg_snapshot_id; /* -1 for current */
 	char	   *location;		/* external: where it reads */
 	char	   *storage;		/* own: the files' root, NULL for the default */
@@ -160,6 +161,7 @@ typedef struct VpqOptions
 extern void vpq_options_init(void);
 extern void vpq_relation_options(Relation rel, VpqOptions *opts);
 extern bool vpq_is_vpq_rel(Relation rel);
+extern void vpq_publish_metadata(Oid relid, const char *base, const char *next);
 
 /*
  * A storage: the catalogs' key of an own table's files, its relfilenumber's

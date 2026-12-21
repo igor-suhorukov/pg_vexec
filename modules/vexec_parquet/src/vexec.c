@@ -2788,7 +2788,7 @@ sink_supports(Relation rel, AttrNumber attnum, VexecSinkLayout *layout)
 {
 	VpqTable   *t = vpq_table(rel);
 
-	if (t->external || attnum < 1 || attnum > t->natts)
+	if ((t->external && !t->opts.iceberg_writable) || attnum < 1 || attnum > t->natts)
 		return false;
 	return vpq_sink_layout(t, attnum, layout);
 }

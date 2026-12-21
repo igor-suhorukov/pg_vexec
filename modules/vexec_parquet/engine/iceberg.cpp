@@ -680,6 +680,25 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 		by_id(table.at("schemas"), "schema-id", number(historical && snapshot->contains("schema-id") ?
 													  snapshot->at("schema-id") : table.at("current-schema-id")));
 	auto widths = bind_schema(schema, ncols, names, ids);
+	// Writes require a full, unpartitioned v2 schema.
+	if (version == 2 && !historical && table.contains("partition-specs") &&
+		by_id(table.at("partition-specs"), "spec-id", number(table.at("default-spec-id"))).at("fields").empty())
+	{
+		out->root = table.at("location").get<std::string>();
+		if (!out->root.ends_with('/'))
+			out->root += '/';
+		if (!root.starts_with("s3://") &&
+			std::filesystem::weakly_canonical(root + "data").string() != root + "data")
+			out->root.clear();
+		for (auto &field : schema.at("fields"))
+		{
+			auto id = number(field.at("id"));
+			if (std::find(ids, ids + ncols, id) == ids + ncols || !field.at("type").is_string())
+				out->root.clear();
+			if (field.value("required", false))
+				out->required.insert(id);
+		}
+	}
 	if (version == 2)
 	{
 		// Dropping a key from the current schema does not undo old deletes.
@@ -687,6 +706,9 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 			for (auto &f : s.at("fields"))
 				if (f.at("type").is_string())
 					out->types[number(f.at("id"))] = f.at("type").get<std::string>();
+		for (auto &f : schema.at("fields"))
+			if (f.at("type").is_string())
+				out->types[number(f.at("id"))] = f.at("type").get<std::string>();
 	}
 	if (!snapshot)
 		return out.release();
@@ -709,20 +731,29 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 			bytes = 0;
 		};
 		records(read(list), [&](const Type &entry, Cursor &in) {
+			auto &saved = out->manifests.emplace_back();
+			constexpr int fields[] = {501, 502, 517, 515, 516, 503, 504, 505, 506, 512, 513, 514};
 			std::string manifest;
 			int64_t length = -1;
 			int64_t sequence = 0, spec = 0, content = 0;
 			entry.fields(in, [&](int id, const Type &field) {
-				switch (id)
+				auto it = std::find(std::begin(fields), std::end(fields), id);
+				if (id == 500)
+					manifest = field.bytes(in);
+				else if (it != std::end(fields))
+					saved.attributes[it - fields] = field.integer(in);
+				else
 				{
-					case 500: manifest = field.bytes(in); break;
-					case 501: length = field.integer(in); break;
-					case 502: spec = field.integer(in); break;
-					case 515: sequence = field.integer(in); break;
-					case 517: content = field.integer(in); break;
-					default: field.skip(in); break;
+					if (id == 519)
+						out->root.clear(); // encrypted manifests cannot be rewritten
+					field.skip(in);
 				}
 			});
+			saved.uri = manifest;
+			length = saved.attributes[0];
+			spec = saved.attributes[1];
+			content = saved.attributes[2];
+			sequence = saved.attributes[3];
 			require(length > 0 && length <= max_metadata_bytes, "invalid Iceberg manifest length");
 			if (batch.size() >= size_t(threads) || bytes + length > 32 * 1024 * 1024)
 				flush();
@@ -759,6 +790,20 @@ extern "C" bool
 vpq_iceberg_has_deletes(const vpq_iceberg *snapshot)
 {
 	return !snapshot->deletes.empty();
+}
+
+extern "C" const char *
+vpq_iceberg_root(const vpq_iceberg *snapshot)
+{
+	return snapshot->root.empty() ? nullptr : snapshot->root.c_str();
+}
+
+extern "C" const char *
+vpq_iceberg_type(const vpq_iceberg *snapshot, int id, bool *required)
+{
+	*required = snapshot->required.contains(id);
+	auto it = snapshot->types.find(id);
+	return it == snapshot->types.end() ? "" : it->second.c_str();
 }
 
 extern "C" void

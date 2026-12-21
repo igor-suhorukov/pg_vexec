@@ -2423,6 +2423,17 @@ vpq_iceberg_dead(vpq_iceberg *snapshot, int index, int64_t lo, int64_t hi,
 }
 
 extern "C" int
+vpq_iceberg_commit(vpq_iceberg *snapshot, const vpq_change *change)
+{
+	ENGINE_TRY
+	{
+		vpq::commit_iceberg(*snapshot, *change);
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+extern "C" int
 vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, char *out, size_t size)
 {
 	ENGINE_TRY
@@ -6043,6 +6054,29 @@ sync_path(const std::string &path, bool directory)
 }
 
 }								// namespace
+
+void
+vpq::write_metadata(const std::string &path, const std::string &data, bool sync)
+{
+	if (data.size() > max_metadata_bytes)
+		throw std::runtime_error("Iceberg metadata object too large");
+	auto location = locate(path);
+	if (!location.ok())
+		throw std::runtime_error(location.status().ToString());
+	auto loc = location.ValueUnsafe();
+	auto result = loc.fs->OpenOutputStream(loc.path);
+	if (!result.ok())
+		throw std::runtime_error(result.status().ToString());
+	auto sink = result.ValueUnsafe();
+	auto status = sink->Write(data);
+	if (status.ok())
+		status = sink->Close();
+	if (!status.ok())
+		throw std::runtime_error(status.ToString());
+	if (sync && !loc.s3 && (sync_path(loc.path, false) != VPQ_OK ||
+						   sync_path(loc.path.substr(0, loc.path.rfind('/')), true) != VPQ_OK))
+		throw std::runtime_error(vpq_error());
+}
 
 extern "C" int
 vpq_write_file(const char *path, int ncols, const vpq_column_spec *specs,

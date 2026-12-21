@@ -27,6 +27,7 @@ OBJS = \
 	engine/engine.o \
 	engine/iceberg.o \
 	engine/deletes.o \
+	engine/commit.o \
 	src/am.o \
 	src/catalog.o \
 	src/convert.o \
