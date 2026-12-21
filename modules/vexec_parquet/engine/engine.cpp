@@ -6018,8 +6018,19 @@ storage_type(const vpq_column_spec &s)
 		case VPQ_T_BINARY:
 			return arrow::binary();
 		case VPQ_T_MAP:
+			if (s.key_field_id)
+				return std::make_shared<arrow::MapType>(
+					arrow::field("key", arrow::utf8(), false, arrow::key_value_metadata(
+						{"PARQUET:field_id"}, {std::to_string(s.key_field_id)})),
+					arrow::field("value", arrow::utf8(), !s.value_required, arrow::key_value_metadata(
+						{"PARQUET:field_id"}, {std::to_string(s.value_field_id)})));
 			return arrow::map(arrow::utf8(), arrow::utf8());
 		case VPQ_T_LIST:
+			if (s.value_field_id)
+				return arrow::list(arrow::field("element",
+					s.type.value_id == VPQ_T_INT32 ? arrow::int32() : arrow::int64(),
+					!s.value_required, arrow::key_value_metadata(
+						{"PARQUET:field_id"}, {std::to_string(s.value_field_id)})));
 			return arrow::list(s.type.value_id == VPQ_T_INT16 ? arrow::int16() :
 							   s.type.value_id == VPQ_T_INT32 ? arrow::int32() : arrow::int64());
 		case VPQ_T_FIXED_BINARY:

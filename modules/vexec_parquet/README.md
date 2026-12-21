@@ -212,8 +212,11 @@ for the same table. Retain historical files as long as readers need them.
 
 Writers require `pg_read_server_files` and `pg_write_server_files` and
 take an exclusive table lock for PostgreSQL catalog writes through transaction end. REST catalog writers use optimistic concurrency. Retry a conflicting
-write in a new transaction. Use UTF8 and primitive columns with matching
-types. Nested writes and writes to historical snapshots are unsupported.
+write in a new transaction. Use UTF8 and matching types. Alongside primitive
+types, the writer supports one-dimensional, one-based `integer[]` and
+`bigint[]` lists and UTF8 `hstore` string maps. Child field IDs and
+nullability come from the Iceberg schema. Other nested types and writes
+to historical snapshots are unsupported.
 
 **Publishing through a REST catalog**
 

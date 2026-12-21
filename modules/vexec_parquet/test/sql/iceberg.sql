@@ -283,3 +283,16 @@ CREATE TABLE ice_full (k bigint, d date, label text) USING vexec_parquet
   WITH (iceberg_metadata = :'partial');
 SELECT k, d IS NULL, label IS NULL FROM ice_full;
 DROP TABLE ice_full, ice_part;
+
+SET client_min_messages = warning;
+CREATE EXTENSION IF NOT EXISTS hstore;
+RESET client_min_messages;
+SELECT :'data' || '/nested-table' AS nested \gset
+CREATE TABLE ice_nest (k int, a integer[], b bigint[], m hstore) USING vexec_parquet
+  WITH (iceberg_create = :'nested');
+INSERT INTO ice_nest VALUES (1, '{1,NULL,3}', '{}', 'a=>one,b=>NULL'),
+  (2, NULL, '{12345678910}', ''), (3, '{}', NULL, NULL);
+INSERT INTO ice_nest VALUES (4, '{{1},{2}}');
+UPDATE ice_nest SET a = '{9}' WHERE k = 2;
+SELECT * FROM ice_nest ORDER BY k;
+DROP TABLE ice_nest;

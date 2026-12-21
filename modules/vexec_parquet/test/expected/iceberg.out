@@ -523,3 +523,21 @@ k|?column?|?column?
 11|t|t
 (1 row)
 DROP TABLE ice_full, ice_part;
+SET client_min_messages = warning;
+CREATE EXTENSION IF NOT EXISTS hstore;
+RESET client_min_messages;
+SELECT :'data' || '/nested-table' AS nested \gset
+CREATE TABLE ice_nest (k int, a integer[], b bigint[], m hstore) USING vexec_parquet
+  WITH (iceberg_create = :'nested');
+INSERT INTO ice_nest VALUES (1, '{1,NULL,3}', '{}', 'a=>one,b=>NULL'),
+  (2, NULL, '{12345678910}', ''), (3, '{}', NULL, NULL);
+INSERT INTO ice_nest VALUES (4, '{{1},{2}}');
+ERROR:  invalid nested value for Iceberg field "a"
+UPDATE ice_nest SET a = '{9}' WHERE k = 2;
+SELECT * FROM ice_nest ORDER BY k;
+k|a|b|m
+1|{1,NULL,3}|{}|"a"=>"one", "b"=>NULL
+2|{9}|{12345678910}|
+3|{}||
+(3 rows)
+DROP TABLE ice_nest;

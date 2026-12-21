@@ -586,7 +586,12 @@ typedef struct vpq_column_spec
 	vpq_type	type;			/* id, and unit/has_tz/precision/scale/byte_width */
 	bool		nullable;
 	bool		json;			/* a string as Parquet's JSON */
+	int			key_field_id;	/* Iceberg map key */
+	int			value_field_id; /* Iceberg list element or map value */
+	bool		value_required;
 } vpq_column_spec;
+
+extern void vpq_iceberg_children(const vpq_iceberg *snapshot, vpq_column_spec *spec);
 
 typedef struct vpq_column_data
 {

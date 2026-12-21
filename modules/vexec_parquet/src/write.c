@@ -297,6 +297,14 @@ iceberg_type(VpqColumn *col)
 		case VPQ_K_TIMESTAMPTZ: return "timestamptz";
 		case VPQ_K_UUID: return "uuid";
 		case VPQ_K_BYTEA: return "binary";
+		case VPQ_K_VARLENA:
+			if (col->hstore)
+				return "map<string,string>";
+			if (col->elemtype == INT4OID)
+				return "list<int>";
+			if (col->elemtype == INT8OID)
+				return "list<long>";
+			return NULL;
 		case VPQ_K_NUMERIC: return psprintf("decimal(%d, %d)", col->precision, col->scale);
 		default: return NULL;
 	}
@@ -1205,8 +1213,17 @@ buffer_flush(WriteBuffer *b)
 			c->width < 0 ? (nrows + 7) / 8 : (nrows + 1) * (int64) sizeof(int32);
 		data[i].data = (const uint8_t *) c->data;
 		data[i].data_size = (int64) c->data_len;
-		if (vpq_write_nested)
+		if (vpq_write_nested || b->iceberg)
 			vpq_nested_write(&c->col, nrows, &specs[i], &data[i]);
+		if (b->iceberg && c->col.kind == VPQ_K_VARLENA)
+		{
+			vpq_iceberg_children(b->iceberg, &specs[i]);
+			if (!data[i].children || specs[i].value_field_id <= 0 ||
+				(c->col.hstore && specs[i].key_field_id <= 0) ||
+				(specs[i].value_required && data[i].children[c->col.hstore ? 1 : 0].null_count))
+				ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+								errmsg("invalid nested value for Iceberg field \"%s\"", c->col.name)));
+		}
 		for (int g = 0; g < nrg; g++)
 		{
 			int64		from = (int64) g * b->row_group_rows;

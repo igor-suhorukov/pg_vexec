@@ -739,14 +739,27 @@ vpq::create_iceberg(const std::string &root, const char *path, const char *uuid,
 	vpq_list_free(entries, n);
 	require(n == 0, "Iceberg metadata directory is not empty");
 	Json columns = Json::array();
+	int last = count;
 	for (int i = 0; i < count; ++i)
+	{
+		Json type = fields[i].type;
+		if (type == "list<int>" || type == "list<long>")
+			type = {{"type", "list"}, {"element-id", ++last}, {"element-required", false},
+					{"element", type == "list<int>" ? "int" : "long"}};
+		else if (type == "map<string,string>")
+		{
+			int key = ++last;
+			type = {{"type", "map"}, {"key-id", key}, {"key", "string"}, {"value-id", ++last},
+					{"value", "string"}, {"value-required", false}};
+		}
 		columns.push_back({{"id", i + 1}, {"name", fields[i].name}, {"required", fields[i].required},
-						   {"type", fields[i].type}});
+						   {"type", type}});
+	}
 	Json schema = {{"type", "struct"}, {"schema-id", 0}, {"fields", columns}};
 	Json spec = {{"spec-id", 0}, {"fields", Json::array()}};
 	Json order = {{"order-id", 0}, {"fields", Json::array()}};
 	Json table = {{"format-version", 2}, {"table-uuid", uuid}, {"location", root},
-				  {"last-updated-ms", ms}, {"last-column-id", count}, {"last-sequence-number", 0},
+				  {"last-updated-ms", ms}, {"last-column-id", last}, {"last-sequence-number", 0},
 				  {"current-schema-id", 0}, {"schemas", Json::array({schema})},
 				  {"default-spec-id", 0}, {"partition-specs", Json::array({spec})},
 				  {"last-partition-id", 999}, {"default-sort-order-id", 0},
@@ -824,8 +837,27 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 				if (f.at("type").is_string())
 					out->types[number(f.at("id"))] = f.at("type").get<std::string>();
 		for (auto &f : schema.at("fields"))
-			if (f.at("type").is_string())
-				out->types[number(f.at("id"))] = f.at("type").get<std::string>();
+		{
+			int id = number(f.at("id"));
+			const auto &t = f.at("type");
+			if (t.is_string())
+				out->types[id] = t.get<std::string>();
+			else if (t.is_object() && t.at("type") == "list" &&
+					 (t.at("element") == "int" || t.at("element") == "long"))
+			{
+				out->types[id] = "list<" + t.at("element").get<std::string>() + ">";
+				out->children[id] = {0, t.at("element-id").get<int>(), t.at("element-required").get<bool>()};
+			}
+			else if (t.is_object() && t.at("type") == "map" &&
+					 t.at("key") == "string" && t.at("value") == "string")
+			{
+				out->types[id] = "map<string,string>";
+				out->children[id] = {t.at("key-id").get<int>(), t.at("value-id").get<int>(),
+									 t.at("value-required").get<bool>()};
+			}
+			else
+				out->types.erase(id);
+		}
 	}
 	if (!snapshot)
 		return out.release();
@@ -927,6 +959,18 @@ vpq_iceberg_type(const vpq_iceberg *snapshot, int id, bool *required)
 	*required = snapshot->required.contains(id);
 	auto it = snapshot->types.find(id);
 	return it == snapshot->types.end() ? "" : it->second.c_str();
+}
+
+extern "C" void
+vpq_iceberg_children(const vpq_iceberg *snapshot, vpq_column_spec *spec)
+{
+	auto it = snapshot->children.find(spec->field_id);
+	if (it != snapshot->children.end())
+	{
+		spec->key_field_id = it->second.key;
+		spec->value_field_id = it->second.value;
+		spec->value_required = it->second.required;
+	}
 }
 
 extern "C" void
