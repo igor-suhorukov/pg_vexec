@@ -72,7 +72,8 @@ CREATE TABLE events (id bigint) USING vexec_parquet
 
 The reader checks `metadata/version-hint.text` on first use in each
 transaction, starting at version 1 if missing. It follows consecutive
-`vN.metadata.json` files beyond a stale hint. It keeps that version until
+`vN.metadata.json` files beyond a stale hint, including
+`vN.gz.metadata.json` and legacy `vN.metadata.json.gz`. It keeps that version until
 transaction end and reuses the parsed manifests while the version stays
 unchanged. Use this only for tables published with Hadoop's numbered-file
 protocol. Listing UUID-named metadata can expose uncommitted snapshots.
@@ -290,7 +291,13 @@ catalog when changes to Iceberg and local tables must commit together.
   directory. Manifest lists, manifests and data must remain under that
   table root. Use S3 settings for credentials and endpoints. URI query
   strings, fragments and escaped S3 keys are unsupported.
-- Metadata is plain JSON. The projected Avro reader supports Iceberg writer
+- Table metadata can be plain or gzip-compressed JSON. Gzip is detected
+  by its header. The 128 MiB limit applies before and after decompression.
+  PostgreSQL writes `.gz.metadata.json` when the table property
+  `write.metadata.compression-codec` is `gzip`, or when the previous
+  metadata was compressed and the property is absent. REST catalogs
+  choose their own published encoding.
+- The projected Avro reader supports Iceberg writer
   schemas with inline types, field IDs and uncompressed, deflate, Snappy
   or sized Zstandard blocks. Each metadata object and decompressed block
   is limited to 128 MiB.

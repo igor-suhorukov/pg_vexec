@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Loopback LoadTable and CommitTable, following pg_lake's prefix and auth tests."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import gzip
 import json
 from pathlib import Path
 import sys
@@ -10,10 +11,15 @@ meta = root / "iceberg/metadata"
 prefix = "/v1/warehouse/namespaces/org%1Fsales/tables/"
 
 
+def read_table(path):
+    data = path.read_bytes()
+    return json.loads(gzip.decompress(data) if path.name.endswith(".gz.metadata.json") else data)
+
+
 class Catalog(BaseHTTPRequestHandler):
     def respond(self, path):
         body = json.dumps({"metadata-location": path.as_uri(),
-                           "metadata": json.loads(path.read_bytes())}).encode()
+                           "metadata": read_table(path)}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -32,7 +38,7 @@ class Catalog(BaseHTTPRequestHandler):
         # Move the catalog pointer after the first load. One transaction
         # must see a single version even when it executes a prepared plan.
         path = meta / self.server.version
-        self.server.version = "v2.metadata.json"
+        self.server.version = "latest.metadata.json"
         self.respond(path)
 
     def do_POST(self):
@@ -72,7 +78,7 @@ class Catalog(BaseHTTPRequestHandler):
 
     def apply(self, change, path, name):
         assert change["identifier"] == {"namespace": ["org", "sales"], "name": name}
-        table = json.loads(path.read_text())
+        table = read_table(path)
         current = table["current-snapshot-id"]
         expected = {"assert-table-uuid": {"uuid": table["table-uuid"]},
                     "assert-ref-snapshot-id": {"ref": "main", "snapshot-id": None if current < 0 else current},
@@ -92,8 +98,8 @@ class Catalog(BaseHTTPRequestHandler):
                 assert update["action"] == "set-snapshot-ref" and update["ref-name"] == "main"
                 assert update["snapshot-id"] == table["snapshots"][-1]["snapshot-id"]
                 table["current-snapshot-id"] = update["snapshot-id"]
-        path = meta / f"rest-{table['current-snapshot-id']}.metadata.json"
-        path.write_text(json.dumps(table))
+        path = meta / f"rest-{table['current-snapshot-id']}.gz.metadata.json"
+        path.write_bytes(gzip.compress(json.dumps(table).encode()))
         return path
 
 

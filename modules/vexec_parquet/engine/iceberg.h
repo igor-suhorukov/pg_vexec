@@ -2,6 +2,7 @@
 #pragma once
 
 #include "engine.h"
+#include <nlohmann/json_fwd.hpp>
 #include <array>
 #include <map>
 #include <string>
@@ -36,6 +37,7 @@ struct vpq_iceberg
 {
 	std::string metadata;
 	std::string root;
+	bool gzip = false;
 	bool projected = false;
 	int spec = 0;
 	struct Transform
@@ -85,6 +87,8 @@ struct MetadataFile
 	bool deletes = false;
 };
 
+nlohmann::json metadata_json(std::string_view bytes);
+std::string gzip_metadata(std::string data);
 void apply_deletes(vpq_iceberg &snapshot, IcebergFile &data);
 void commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change);
 void split_deletes(vpq_iceberg &snapshot, vpq_change &change);

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build local snapshots using the Spark fixture's actual Avro schemas."""
+import gzip
 import json
 from pathlib import Path
 import struct
@@ -142,7 +143,14 @@ write("future", [current], 3)
 # A stale Hadoop hint must advance to v2 without considering UUID-named
 # metadata or the unrelated files under data/.
 write("v1", [old])
-write("v2", [old, current])
+write("latest", [old, current])
+# Both Hadoop naming conventions, plus a damaged stream and an unnamed gzip.
+(meta / "v2.gz.metadata.json").write_bytes(gzip.compress((meta / "v1.metadata.json").read_bytes()))
+(meta / "v3.metadata.json.gz").write_bytes(gzip.compress((meta / "latest.metadata.json").read_bytes()))
+gz = gzip.compress((meta / "empty.metadata.json").read_bytes())
+(meta / "compressed.metadata.json").write_bytes(gz)
+(meta / "truncated.metadata.json").write_bytes(gz[:-1])
+(meta / "trailing.metadata.json").write_bytes(gz + b"junk")
 (meta / "version-hint.text").write_text("1\n")
 
 

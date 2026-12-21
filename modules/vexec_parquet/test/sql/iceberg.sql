@@ -91,6 +91,20 @@ FROM unnest(ARRAY['deletes','equality','outside','corrupt','orc','future']) AS n
 SELECT count(*) FROM ice;
 DROP TABLE ice;
 
+-- Gzip is detected from content. Preserve it across local publication.
+SELECT :'meta' || 'compressed.metadata.json' AS compressed \gset
+CREATE TABLE ice_gzip (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_metadata = :'compressed', iceberg_writable = true);
+INSERT INTO ice_gzip (k) VALUES (42);
+SELECT option_value LIKE '%.gz.metadata.json' AS gzip,
+       encode(pg_read_binary_file(regexp_replace(option_value, '^file://', ''), 0, 2), 'hex') AS magic
+FROM pg_options_to_table((SELECT reloptions FROM pg_class WHERE oid = 'ice_gzip'::regclass))
+WHERE option_name = 'iceberg_metadata';
+SELECT k FROM ice_gzip;
+SELECT name, vpq_error(format('ALTER TABLE ice_gzip SET (iceberg_metadata = %L)', :'meta' || name || '.metadata.json'))
+FROM unnest(ARRAY['truncated','trailing']) AS name ORDER BY name;
+DROP TABLE ice_gzip;
+
 -- Hadoop version discovery follows the contiguous versions past a stale hint.
 SELECT :'data' || '/iceberg' AS root \gset
 CREATE TABLE ice_root (k bigint) USING vexec_parquet WITH (iceberg_location = :'root');

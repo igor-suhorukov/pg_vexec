@@ -507,7 +507,7 @@ vpq::commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change)
 {
 	MetadataFile base{snapshot.metadata, -1, {}};
 	read_metadata(&base, 1);
-	auto table = Json::parse(base.data);
+	auto table = metadata_json(base.data);
 	const bool v1 = table.at("format-version") == 1;
 	if (v1 && change.ndeletes)
 		throw std::runtime_error("Iceberg position deletes require format version 2");
@@ -636,5 +636,5 @@ vpq::commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change)
 	auto &main = table["refs"]["main"];
 	main["snapshot-id"] = id;
 	main["type"] = "branch";
-	write_metadata(change.metadata, table.dump(), change.sync);
+	write_metadata(change.metadata, snapshot.gzip ? gzip_metadata(table.dump()) : table.dump(), change.sync);
 }

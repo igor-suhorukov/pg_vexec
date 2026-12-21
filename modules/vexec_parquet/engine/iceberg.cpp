@@ -507,6 +507,51 @@ bind_schema(const Json &schema, int ncols, const char *const *names, int *ids)
 }
 } // namespace
 
+// Iceberg table JSON may use gzip independently of each Avro block codec.
+// A compressed size or gzip trailer cannot bound the expanded document.
+Json
+vpq::metadata_json(Bytes bytes)
+{
+	if (!bytes.starts_with("\x1f\x8b"))
+		return parse_json(bytes);
+	z_stream stream{};
+	stream.next_in = (Bytef *) bytes.data();
+	stream.avail_in = bytes.size();
+	require(inflateInit2(&stream, MAX_WBITS + 16) == Z_OK, "cannot initialize gzip");
+	std::unique_ptr<z_stream, decltype(&inflateEnd)> end(&stream, inflateEnd);
+	std::string data;
+	int rc;
+	do
+	{
+		Bytef chunk[16384];
+		stream.next_out = chunk;
+		stream.avail_out = sizeof(chunk);
+		rc = inflate(&stream, Z_NO_FLUSH);
+		require(stream.total_out <= max_metadata_bytes, "Iceberg gzip metadata too large");
+		data.append((const char *) chunk, sizeof(chunk) - stream.avail_out);
+	} while (rc == Z_OK);
+	require(rc == Z_STREAM_END && !stream.avail_in, "corrupt Iceberg gzip metadata");
+	return parse_json(data);
+}
+
+std::string
+vpq::gzip_metadata(std::string data)
+{
+	require(data.size() <= max_metadata_bytes, "Iceberg metadata object too large");
+	z_stream stream{};
+	require(deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, MAX_WBITS + 16,
+						 8, Z_DEFAULT_STRATEGY) == Z_OK, "cannot initialize gzip");
+	std::unique_ptr<z_stream, decltype(&deflateEnd)> end(&stream, deflateEnd);
+	std::string out(deflateBound(&stream, data.size()), '\0');
+	stream.next_in = (Bytef *) data.data();
+	stream.avail_in = data.size();
+	stream.next_out = (Bytef *) out.data();
+	stream.avail_out = out.size();
+	require(deflate(&stream, Z_FINISH) == Z_STREAM_END, "cannot compress Iceberg metadata");
+	out.resize(stream.total_out);
+	return out;
+}
+
 namespace
 {
 size_t
@@ -634,8 +679,8 @@ table_change(const vpq_rest_change &change)
 {
 	vpq::MetadataFile files[] = {{change.base, -1, {}}, {change.staged, -1, {}}};
 	vpq::read_metadata(files, 2);
-	auto before = parse_json(files[0].data);
-	auto after = parse_json(files[1].data);
+	auto before = vpq::metadata_json(files[0].data);
+	auto after = vpq::metadata_json(files[1].data);
 	std::string name(change.table);
 	Json ns = Json::array();
 	size_t start = 0;
@@ -719,8 +764,15 @@ vpq::hadoop_metadata(const std::string &location)
 	std::string last;
 	for (;;)
 	{
-		auto path = checked_path(dir + "v" + std::to_string(version) + ".metadata.json", root);
-		rc = vpq_stat(path.c_str(), &info);
+		auto stem = dir + "v" + std::to_string(version);
+		std::string path;
+		for (auto suffix : {".metadata.json", ".gz.metadata.json", ".metadata.json.gz"})
+		{
+			path = checked_path(stem + suffix, root);
+			rc = vpq_stat(path.c_str(), &info);
+			if (rc != VPQ_NOT_FOUND)
+				break;
+		}
 		if (rc == VPQ_NOT_FOUND)
 		{
 			require(!last.empty(), "Iceberg versioned metadata not found");
@@ -796,7 +848,14 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 	auto out = std::make_unique<vpq_iceberg>();
 	out->metadata = metadata;
 	auto path = checked_path(metadata);
-	auto table = parse_json(read(path));
+	Json table;
+	{
+		auto bytes = read(path);
+		table = metadata_json(bytes);
+		out->gzip = bytes.starts_with("\x1f\x8b");
+	}
+	if (table.contains("properties") && table.at("properties").contains("write.metadata.compression-codec"))
+		out->gzip = table.at("properties").at("write.metadata.compression-codec") == "gzip";
 	auto version = number(table.at("format-version"));
 	require(version == 1 || version == 2, "only Iceberg format versions 1 and 2 are supported");
 	// Anchor the trust boundary in the user-supplied path. A JSON document
@@ -974,6 +1033,12 @@ extern "C" bool
 vpq_iceberg_projected(const vpq_iceberg *snapshot)
 {
 	return snapshot->projected;
+}
+
+extern "C" bool
+vpq_iceberg_gzip(const vpq_iceberg *snapshot)
+{
+	return snapshot->gzip;
 }
 
 extern "C" const char *

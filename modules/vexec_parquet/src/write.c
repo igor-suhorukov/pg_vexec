@@ -988,7 +988,7 @@ iceberg_path(WriteBuffer *b, const char *dir, const char *suffix)
 	{
 		/* Staged JSON is private. The catalog generates its own metadata
 		 * and references our immutable data, delete and manifest files. */
-		if (strcmp(suffix, ".metadata.json") == 0)
+		if (strcmp(suffix, ".metadata.json") == 0 || strcmp(suffix, ".gz.metadata.json") == 0)
 			vpq_pending_delete(path, false, true);
 		else
 			((PendingDelete *) llast(pending))->rest = true;
@@ -1154,7 +1154,7 @@ iceberg_finish(WriteBuffer *b)
 		elog(ERROR, "could not generate Iceberg snapshot ID");
 	change.id &= PG_INT64_MAX;
 	change.timestamp_ms = (GetCurrentTimestamp() + VPQ_EPOCH_USECS) / 1000;
-	change.metadata = iceberg_path(b, dir, ".metadata.json");
+	change.metadata = iceberg_path(b, dir, vpq_iceberg_gzip(b->iceberg) ? ".gz.metadata.json" : ".metadata.json");
 	change.list = iceberg_path(b, dir, "-list.avro");
 	if (b->files)
 	{
