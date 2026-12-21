@@ -33,3 +33,52 @@ RESET SESSION AUTHORIZATION;
 DROP TABLE personal;
 RESET vexec_parquet.iceberg_token_directory;
 SET vexec_parquet.iceberg_catalog_token = 'test-token';
+CREATE TABLE secured (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table='org.sales.policy');
+SET vexec.mode = off;
+SELECT count(*), sum(k), count(d), min(label) FROM secured;
+count|sum|count|min
+23|253|0|XXXXXXXX
+(1 row)
+SELECT count(*) FROM secured WHERE label = 'row-1' OR d IS NOT NULL;
+count
+0
+(1 row)
+SELECT count(*) FROM secured WHERE ctid = '(0,24)';
+count
+0
+(1 row)
+SELECT count(*) FROM vexec_parquet.files('secured');
+ERROR:  file statistics unavailable for restricted Iceberg tables
+SET vexec.mode = force;
+SELECT count(*), sum(k), count(d), min(label) FROM secured;
+count|sum|count|min
+23|253|0|XXXXXXXX
+(1 row)
+SELECT count(*) FROM secured WHERE label = 'XXXXXXXX' AND d IS NULL;
+count
+23
+(1 row)
+SET min_parallel_table_scan_size = 0;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET max_parallel_workers_per_gather = 2;
+ALTER TABLE secured SET (parallel_workers=2);
+SELECT count(*), sum(k), count(d), max(label) FROM secured;
+count|sum|count|max
+23|253|0|XXXXXXXX
+(1 row)
+CREATE TABLE none_visible (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.policynone');
+SELECT count(*) FROM none_visible;
+count
+0
+(1 row)
+CREATE TABLE duplicate_mask (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.policyduplicate');
+ERROR:  vexec_parquet: reading Iceberg snapshot: unsupported Iceberg read restrictions
+DROP TABLE secured, none_visible;
+CREATE TABLE partial_policy (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.policy');
+SELECT count(*), max(k) FROM partial_policy;
+count|max
+23|22
+(1 row)
+DROP TABLE partial_policy;

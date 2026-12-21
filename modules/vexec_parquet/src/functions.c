@@ -195,6 +195,9 @@ vexec_parquet_files(PG_FUNCTION_ARGS)
 		/* a path names the server's directories, or S3's: not every reader's to see */
 		bool		paths = has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES);
 
+		if (l->policy && *l->policy)
+			ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+							errmsg("file statistics unavailable for restricted Iceberg tables")));
 		vpq_iceberg_units(l, t, NULL, false);
 		for (int i = 0; i < l->nfiles; i++)
 		{

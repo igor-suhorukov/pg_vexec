@@ -2,6 +2,7 @@
 // Iceberg v2 delete indexes. Read only the key columns, on demand, after
 // file pruning. Positions are physical offsets in the original data file.
 #include "iceberg.h"
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cstring>
@@ -253,9 +254,166 @@ vpq::apply_deletes(vpq_iceberg &snapshot, IcebergFile &data)
 				}
 		});
 	}
+	// Policies see the unmasked source columns, even on count(*) or when
+	// PostgreSQL did not project a predicate column.
+	if (snapshot.filter)
+		project(snapshot, data, snapshot.filter_ids, [&](const Columns &cols, int64_t i, int64_t row) {
+			if (!snapshot.filter(cols, i))
+				dead.push_back(row);
+		});
 	std::sort(dead.begin(), dead.end());
 	require(dead.empty() || dead.back() < data.rows, "Iceberg position beyond end of data file");
 	dead.erase(std::unique(dead.begin(), dead.end()), dead.end());
 	data.dead = std::move(dead);
 	data.loaded = true;
+}
+
+namespace
+{
+using Json = nlohmann::json;
+
+int
+field_id(const Json &id)
+{
+	require(id.is_number_integer() && id > 0 && id <= INT32_MAX, "invalid restriction field ID");
+	return id.get<int>();
+}
+
+// Bind the whole tree, including both arms of AND/OR, before the first
+// scan. No catalog input is interpreted as SQL or a function name.
+vpq_iceberg::Filter
+predicate(vpq_iceberg &s, const Json &expr, const std::unordered_map<int, bool> &fields)
+{
+	if (expr.is_boolean())
+		return [v = expr.get<bool>()](const Columns &, int64_t) { return v; };
+	auto op = expr.at("type").get<std::string>();
+	if ((op == "true" || op == "false") && expr.size() == 1)
+		return [v = op == "true"](const Columns &, int64_t) { return v; };
+	if ((op == "and" || op == "or") && expr.size() == 3)
+	{
+		auto left = predicate(s, expr.at("left"), fields);
+		auto right = predicate(s, expr.at("right"), fields);
+		return [=](const Columns &c, int64_t i) {
+			return op == "and" ? left(c, i) && right(c, i) : left(c, i) || right(c, i);
+		};
+	}
+	if (op == "not" && expr.size() == 2)
+		return [child = predicate(s, expr.at("child"), fields)](const Columns &c, int64_t i) {
+			return !child(c, i);
+		};
+	bool unary = op == "is-null" || op == "not-null";
+	auto &ref = expr.at(unary ? "child" : "left");
+	require(expr.size() == (unary ? 2 : 3) && ref.size() == 2 && ref.at("type") == "reference",
+			"expected field reference");
+	auto id = field_id(ref.at("id"));
+	auto &type = s.types.at(id);
+	require(fields.contains(id) && (type == "int" || type == "long" || type == "string" || type == "boolean"),
+			"unsupported restriction type");
+	auto &ids = s.filter_ids;
+	auto col = size_t(std::find(ids.begin(), ids.end(), id) - ids.begin());
+	if (col == ids.size())
+		ids.push_back(id);
+	if (unary)
+		return [=](const Columns &c, int64_t i) {
+			auto a = c[col];
+			return (op == "is-null") == (!a || null_at(*a, i + a->offset));
+		};
+	require(op == "eq" || op == "not-eq" || op == "lt" || op == "lt-eq" ||
+			op == "gt" || op == "gt-eq", "unsupported comparison");
+	auto &right = expr.at("right");
+	if (right.is_object())
+		require(right.at("type") == "literal" && (right.size() == 2 ||
+				(right.size() == 3 && right.at("data-type") == type)), "invalid literal");
+	auto &lit = right.is_object() ? right.at("value") : right;
+	std::string text;
+	int64_t number = 0;
+	if (type == "string")
+		text = lit.get<std::string>();
+	else if (type == "boolean")
+		number = lit.get<bool>();
+	else
+	{
+		require(lit.is_number_integer() && (!lit.is_number_unsigned() || lit.get<uint64_t>() <= INT64_MAX),
+				"invalid integer literal");
+		number = lit.get<int64_t>();
+		require(type != "int" || (number >= INT32_MIN && number <= INT32_MAX), "literal out of range");
+	}
+	return [=](const Columns &c, int64_t row) {
+		auto a = c[col];
+		if (!a || null_at(*a, row + a->offset))
+			return op == "not-eq";
+		auto i = row + a->offset;
+		int cmp;
+		if (type == "string")
+		{
+			require(a->type.id == VPQ_T_STRING || a->type.id == VPQ_T_LARGE_STRING,
+					"unsupported encoded filter column");
+			cmp = bytes(*a, i).compare(text);
+		}
+		else
+		{
+			int64_t v = type == "boolean" ? (a->values[i >> 3] >> (i & 7)) & 1 :
+				a->type.id == VPQ_T_INT32 ? value<int32_t>(*a, i) : value<int64_t>(*a, i);
+			cmp = (v > number) - (v < number);
+		}
+		if (op == "eq") return cmp == 0;
+		if (op == "not-eq") return cmp != 0;
+		if (op == "lt") return cmp < 0;
+		if (op == "lt-eq") return cmp <= 0;
+		if (op == "gt") return cmp > 0;
+		return cmp >= 0;
+	};
+}
+} // namespace
+
+void
+vpq::bind_policy(vpq_iceberg &s, const Json &schema, const Json &rules)
+{
+	try
+	{
+		std::unordered_map<int, bool> fields;
+		for (auto &field : schema.at("fields"))
+		{
+			auto id = field_id(field.at("id"));
+			require(fields.emplace(id, field.at("required").get<bool>()).second, "duplicate field");
+			require(!field.contains("initial-default"), "unsupported field default");
+		}
+		for (auto &[key, rule] : rules.items())
+		{
+			if (key == "required-row-filter")
+			{
+				if (!rule.is_null())
+					s.filter = predicate(s, rule, fields);
+				continue;
+			}
+			require(key == "required-column-projections" && rule.is_array(), "unknown restriction");
+			for (auto &p : rule)
+			{
+				int id = field_id(p.at("field-id"));
+				require(p.size() == 2 && fields.contains(id) && !s.masks.contains(id), "invalid projection");
+				auto &action = p.at("action");
+				if (action == "replace-with-null" && !fields.at(id))
+					s.masks[id] = VPQ_MASK_NULL;
+				else
+				{
+					auto &type = s.types.at(id);
+					require(action == "mask-to-fixed-value" && (type == "string" || type == "int" ||
+							type == "long" || type == "boolean"), "unsupported projection");
+					s.masks[id] = type == "string" ? VPQ_MASK_TEXT : VPQ_MASK_ZERO;
+				}
+			}
+		}
+		s.restricted = true;
+	}
+	catch (const std::exception &)
+	{
+		throw std::runtime_error("unsupported Iceberg read restrictions");
+	}
+}
+
+extern "C" vpq_mask
+vpq_iceberg_mask(const vpq_iceberg *snapshot, int id)
+{
+	auto it = snapshot->masks.find(id);
+	return it == snapshot->masks.end() ? VPQ_VISIBLE : it->second;
 }

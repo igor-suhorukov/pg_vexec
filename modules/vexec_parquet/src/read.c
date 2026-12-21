@@ -407,7 +407,7 @@ vpq_read_col_setup(VpqTable *t, VpqColumn *col, vpq_file *file, VpqReadCol *rc, 
 	rc->col = col;
 	rc->fcol = -1;
 	rc->own = own;
-	if (col->hive_key)
+	if (col->hive_key || col->mask)
 	{
 		rc->mode = VPQ_RM_MISSING;
 		return;
@@ -769,6 +769,11 @@ vpq_value_at(VpqReadCol *rc, const vpq_array *a, int64 row, bool *isnull)
 
 	if (rc->mode == VPQ_RM_MISSING)
 	{
+		if (col->mask)
+		{
+			*isnull = col->mask == VPQ_MASK_NULL;
+			return col->mask_value;
+		}
 		*isnull = col->missing_null;
 		return col->missing;
 	}

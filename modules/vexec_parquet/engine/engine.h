@@ -178,6 +178,17 @@ typedef struct vpq_grant
 
 extern void vpq_forget_grants(void);
 
+#define VPQ_POLICY_BYTES 16384
+typedef enum vpq_mask
+{
+	VPQ_VISIBLE,
+	VPQ_MASK_NULL,
+	VPQ_MASK_ZERO,
+	VPQ_MASK_TEXT
+} vpq_mask;
+
+extern vpq_mask vpq_iceberg_mask(const vpq_iceberg *snapshot, int id);
+
 typedef struct vpq_trace
 {
 	char		id[37];
@@ -217,10 +228,10 @@ typedef struct vpq_rest_change
 	int64_t		snapshot_id;
 } vpq_rest_change;
 
-extern int	vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, vpq_grant *grant, char *out, size_t size);
+extern int	vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, vpq_grant *grant, char *policy, char *out, size_t size);
 extern int	vpq_iceberg_publish(const vpq_catalog *catalog, vpq_rest_change *changes, int count,
 								 bool *preserve, bool *conflict);
-extern int	vpq_iceberg_open(const vpq_grant *grant, const char *metadata,
+extern int	vpq_iceberg_open(const vpq_grant *grant, const char *metadata, const char *policy,
 							 int64_t snapshot_id, const char *ref, int ncols,
 							 const char *const *names, int *ids, int threads, vpq_iceberg **out);
 extern void vpq_iceberg_close(vpq_iceberg *snapshot);

@@ -2583,7 +2583,7 @@ vpq_catalog_discover(vpq_catalog *catalog)
 }
 
 extern "C" int
-vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, vpq_grant *grant, char *out, size_t size)
+vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, vpq_grant *grant, char *policy, char *out, size_t size)
 {
 	ENGINE_TRY
 	{
@@ -2594,7 +2594,7 @@ vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, vpq_grant *gr
 			std::copy(config.endpoint.begin(), config.endpoint.end(), grant->endpoint);
 			std::copy(config.scheme.begin(), config.scheme.end(), grant->scheme);
 		}
-		std::string path = catalog ? vpq::rest_metadata(*catalog, table, grant) : vpq::hadoop_metadata(table);
+		std::string path = catalog ? vpq::rest_metadata(*catalog, table, grant, policy) : vpq::hadoop_metadata(table);
 		if (path.size() >= size)
 			return fail("Iceberg metadata path too long");
 		memcpy(out, path.c_str(), path.size() + 1);
@@ -2604,16 +2604,16 @@ vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, vpq_grant *gr
 }
 
 extern "C" int
-vpq_iceberg_open(const vpq_grant *grant, const char *metadata, int64_t snapshot_id, const char *ref, int ncols,
+vpq_iceberg_open(const vpq_grant *grant, const char *metadata, const char *policy, int64_t snapshot_id, const char *ref, int ncols,
 				 const char *const *names, int *ids, int threads, vpq_iceberg **out)
 {
 	ENGINE_TRY
 	{
 		GrantScope scope(grant);
 		std::string path(metadata);
-		if (grant || (*out && (*out)->grant) || !vpq::same_metadata(*out, path))
+		if (*policy || grant || (*out && ((*out)->grant || (*out)->restricted)) || !vpq::same_metadata(*out, path))
 		{
-			auto next = vpq::load_iceberg(path, snapshot_id, ref, ncols, names, ids, threads);
+			auto next = vpq::load_iceberg(path, policy, snapshot_id, ref, ncols, names, ids, threads);
 			next->grant = grant;
 			vpq_iceberg_close(*out);
 			*out = next;

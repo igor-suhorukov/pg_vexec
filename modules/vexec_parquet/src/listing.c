@@ -33,6 +33,7 @@
 #include "access/parallel.h"
 #include "utils/backend_status.h"
 #include "utils/fmgrprotos.h"
+#include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
@@ -64,6 +65,7 @@ typedef struct IcebergPin
 	char	   *path;
 	vpq_grant  *grant;
 	vpq_trace	trace;
+	const char *policy;
 } IcebergPin;
 
 void
@@ -228,13 +230,14 @@ vpq_check_rest_pin(const char *identifier)
 }
 
 static char *
-pin_metadata(VpqTable *t, const char *leader_path, vpq_grant **grant, vpq_trace *trace)
+pin_metadata(VpqTable *t, const char *leader_path, vpq_grant **grant, vpq_trace *trace, const char **policy)
 {
 	const vpq_catalog *catalog = NULL;
 	MemoryContext old;
 	IcebergPin *pin;
 	ListCell   *lc;
 	char		path[MAXPGPATH];
+	char	   *rules = NULL;
 
 	if (!t->opts.iceberg_location && !t->opts.iceberg_table)
 		return t->opts.location;
@@ -249,6 +252,9 @@ pin_metadata(VpqTable *t, const char *leader_path, vpq_grant **grant, vpq_trace 
 				check_identity(pin);
 			if (trace)
 				*trace = pin->trace;
+			if (leader_path && strcmp(*policy, pin->policy) != 0)
+				elog(ERROR, "inconsistent Iceberg restrictions in parallel scan");
+			*policy = pin->policy;
 			*grant = pin->grant;
 			if (t->staged && *t->staged)
 				return t->staged;
@@ -273,7 +279,8 @@ pin_metadata(VpqTable *t, const char *leader_path, vpq_grant **grant, vpq_trace 
 
 		if (catalog)
 			vpq_begin_request(catalog);
-		rc = vpq_iceberg_resolve(t->opts.location, catalog, *grant, path, sizeof(path));
+		rules = palloc0(VPQ_POLICY_BYTES);
+		rc = vpq_iceberg_resolve(t->opts.location, catalog, *grant, rules, path, sizeof(path));
 		if (catalog && rc != VPQ_OK)
 			vpq_log_request("load", t->opts.location, catalog->trace, -1, false);
 		VPQ_CHECK(rc, "resolving Iceberg snapshot");
@@ -286,6 +293,7 @@ pin_metadata(VpqTable *t, const char *leader_path, vpq_grant **grant, vpq_trace 
 	pin->rest = t->opts.iceberg_table;
 	pin->catalog = catalog;
 	pin->grant = *grant;
+	*policy = pin->policy = pstrdup(leader_path ? *policy : rules);
 	pin->path = pstrdup(leader_path ? leader_path : path);
 	pins = lappend(pins, pin);
 	MemoryContextSwitchTo(old);
@@ -430,11 +438,14 @@ vpq_iceberg_listing(VpqTable *t)
 {
 	VpqListing *l = new_listing();
 	MemoryContext old = MemoryContextSwitchTo(l->cxt);
-
 	vpq_trace	trace = {0};
 
 	l->nids = t->natts;
-	l->metadata = pin_metadata(t, NULL, &l->grant, &trace);
+	l->policy = "";
+	l->metadata = pin_metadata(t, NULL, &l->grant, &trace, &l->policy);
+	if (*l->policy && t->opts.iceberg_writable)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("Iceberg read restrictions require a read-only binding")));
 	l->ids = palloc0_array(int, Max(1, t->natts));
 	/* Keep one version across a transaction, including repeated planning,
 	 * self joins and TID fetches. Reuse decoded immutable metadata on a hit. */
@@ -451,15 +462,33 @@ vpq_iceberg_listing(VpqTable *t)
 				l->ids[i] = t->cols[i].iceberg_id;
 			}
 		vpq_engine_ready();
-		VPQ_CHECK(vpq_iceberg_open(l->grant, l->metadata, t->opts.iceberg_snapshot_id, t->opts.iceberg_ref,
+		VPQ_CHECK(vpq_iceberg_open(l->grant, l->metadata, l->policy, t->opts.iceberg_snapshot_id, t->opts.iceberg_ref,
 								   t->natts, names, l->ids, vpq_footer_threads, &t->iceberg), "reading Iceberg snapshot");
 		t->iceberg_cleanup.func = close_iceberg;
 		t->iceberg_cleanup.arg = t->iceberg;
 		if (first)
 			MemoryContextRegisterResetCallback(t->cxt, &t->iceberg_cleanup);
-		t->iceberg_lxid = MyProc->vxid.lxid;
 		for (int i = 0; i < t->natts; i++)
-			t->cols[i].iceberg_id = l->ids[i];
+		{
+			VpqColumn  *col = &t->cols[i];
+
+			col->iceberg_id = l->ids[i];
+			col->mask = vpq_iceberg_mask(t->iceberg, l->ids[i]);
+			if ((col->mask == VPQ_MASK_NULL && col->notnull) ||
+				(col->mask == VPQ_MASK_TEXT && col->typid != TEXTOID) ||
+				(col->mask == VPQ_MASK_ZERO && col->typid != INT2OID && col->typid != INT4OID &&
+				 col->typid != INT8OID && col->typid != BOOLOID))
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								errmsg("incompatible PostgreSQL column for Iceberg projection")));
+			if (col->mask == VPQ_MASK_TEXT && !col->mask_value)
+			{
+				MemoryContext prev = MemoryContextSwitchTo(t->cxt);
+
+				col->mask_value = CStringGetTextDatum("XXXXXXXX");
+				MemoryContextSwitchTo(prev);
+			}
+		}
+		t->iceberg_lxid = MyProc->vxid.lxid;
 	}
 	else
 		for (int i = 0; i < t->natts; i++)
@@ -486,7 +515,7 @@ vpq_iceberg_listing(VpqTable *t)
 		f->mtime = PG_INT64_MAX;
 		f->first_rowid = l->rows;
 		f->rows = data.rows;
-		f->nbounds = data.nbounds;
+		f->nbounds = *l->policy ? 0 : data.nbounds;
 		f->bounds = data.bounds;
 		l->rows += data.rows;
 		l->bytes += data.size;
@@ -921,7 +950,7 @@ vpq_listing_serialized_size(VpqListing *l)
 	Size		size = sizeof(int32) + sizeof(int) * l->nids;
 
 	if (l->ids)
-		size += strlen(l->metadata) + 3 + (l->grant ? sizeof(vpq_grant) : 0);
+		size += strlen(l->metadata) + strlen(l->policy) + 4 + (l->grant ? sizeof(vpq_grant) : 0);
 	for (int i = 0; i < l->nfiles; i++)
 		size += sizeof(int32) + strlen(l->files[i].path) + 1 + sizeof(int64) * 4 + sizeof(int32) +
 			(l->ids ? sizeof(int64) + sizeof(vpq_bound) * l->files[i].nbounds :
@@ -947,6 +976,8 @@ vpq_listing_serialize(VpqListing *l, char *out)
 			memcpy(p, l->grant, sizeof(vpq_grant));
 			p += sizeof(vpq_grant);
 		}
+		strcpy(p, l->policy);
+		p += strlen(l->policy) + 1;
 		memcpy(p, l->metadata, len);
 		p += len;
 		*p++ = l->any_dead;
@@ -1002,10 +1033,12 @@ vpq_listing_deserialize(Relation rel, VpqTable *t, const char *in, Snapshot snap
 			memcpy(l->grant, p, sizeof(vpq_grant));
 			p += sizeof(vpq_grant);
 		}
-		l->metadata = pin_metadata(t, p, &l->grant, NULL);
+		l->policy = p;
+		p += strlen(p) + 1;
+		l->metadata = pin_metadata(t, p, &l->grant, NULL, &l->policy);
 		p += strlen(p) + 1;
 		l->any_dead = *p++;
-		/* Only snapshots with deletes need local indexes in a worker.
+		/* Deletes and catalog restrictions need local indexes in a worker.
 		 * Read the pinned version, never a newer catalog pointer. */
 		if (l->any_dead)
 			vpq_listing_release(vpq_iceberg_listing(t));
@@ -1014,7 +1047,11 @@ vpq_listing_deserialize(Relation rel, VpqTable *t, const char *in, Snapshot snap
 		memcpy(l->ids, p, sizeof(int) * l->nids);
 		p += sizeof(int) * l->nids;
 		for (int i = 0; i < l->nids; i++)
+		{
 			t->cols[i].iceberg_id = l->ids[i];
+			if (!*l->policy)
+				t->cols[i].mask = VPQ_VISIBLE;
+		}
 	}
 	l->nfiles = n;
 	l->files = palloc0(sizeof(VpqFileEntry) * Max(n, 1));
@@ -1284,6 +1321,11 @@ ensure_stats(VpqTable *t, VpqFileEntry *f, AttrNumber attnum)
 	}
 	if (attnum < 1 || attnum > t->natts || f->stat_attnums[attnum - 1] != VPQ_STAT_UNREAD)
 		return;
+	if (t->cols[attnum - 1].mask)
+	{
+		f->stat_attnums[attnum - 1] = VPQ_STAT_ABSENT;
+		return;
+	}
 	if (t->cols[attnum-1].hive_key)
 	{
 		VpqColumn *col = &t->cols[attnum-1];
@@ -1388,7 +1430,8 @@ ensure_stats(VpqTable *t, VpqFileEntry *f, AttrNumber attnum)
 const VpqStat *
 vpq_unit_stat(VpqTable *t, VpqFileEntry *f, int rg, AttrNumber attnum)
 {
-	if (attnum < 1 || attnum > t->natts || t->cols[attnum - 1].kind == VPQ_K_DROPPED)
+	if (attnum < 1 || attnum > t->natts || t->cols[attnum - 1].kind == VPQ_K_DROPPED ||
+		t->cols[attnum - 1].mask)
 		return NULL;
 	ensure_stats(t, f, attnum);
 	if (!t->external && f->stat_attnums[attnum - 1] != VPQ_STAT_READ)

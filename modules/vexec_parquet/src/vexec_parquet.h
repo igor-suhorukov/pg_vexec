@@ -247,6 +247,8 @@ typedef struct VpqColumn
 	Datum		missing;		/* its value in a file that lacks it */
 	bool		missing_null;
 	bool		hive_key;
+	vpq_mask	mask;
+	Datum		mask_value;
 	int			iceberg_id;		/* metadata field ID, 0 for other tables */
 	bool		recv;			/* PQ15: its type has a binary receive function */
 	int			geo;			/* PQ16: PostGIS's geometry or geography (VPQ_GEO_*), else VPQ_GEO_NONE */
@@ -355,6 +357,7 @@ typedef struct VpqListing
 	int			refs;
 	int			nfiles;
 	int			nids;			/* Iceberg field IDs for parallel workers */
+	const char *policy;
 	char	   *metadata;		/* resolved Iceberg metadata of the leader */
 	int		   *ids;
 	VpqFileEntry *files;

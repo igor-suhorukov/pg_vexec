@@ -124,7 +124,20 @@ class Catalog(BaseHTTPRequestHandler):
         if self.path == prefix + "versions":
             return self.respond(meta / "refs.metadata.json")
         if self.path == prefix + "restricted":
-            return self.respond(self.server.other, **{"read-restrictions": {"required-row-filter": False}})
+            return self.respond(self.server.other, **{"read-restrictions": {"unknown": True}})
+        if self.path.startswith(prefix + "policy"):
+            rules = {"required-row-filter": {
+                "type": "and",
+                "left": {"type": "lt", "left": {"type": "reference", "id": 9}, "right": 23},
+                "right": {"type": "eq", "left": {"type": "reference", "id": 2},
+                          "right": {"type": "literal", "value": "row-1"}}},
+                "required-column-projections": [{"field-id": 2, "action": "mask-to-fixed-value"},
+                                                {"field-id": 6, "action": "replace-with-null"}]}
+            if self.path.endswith("none"):
+                rules = {"required-row-filter": False}
+            if self.path.endswith("duplicate"):
+                rules["required-column-projections"].append({"field-id": 2, "action": "replace-with-null"})
+            return self.respond(meta / "table.metadata.json", **{"read-restrictions": rules})
         if self.path == prefix + "discovered":
             return self.respond(self.server.discovered)
         if self.path == prefix + "other":

@@ -168,8 +168,27 @@ the response and uses only a matching `storage-credentials` prefix covering
 the whole table or the legacy `config` session. The leader shares the session
 with parallel workers. Missing or expired credentials fail the operation.
 Start a new transaction to obtain a fresh session.
-If a catalog returns a nonempty set of read restrictions, loading fails
-before any rows or file statistics are read.
+
+**Catalog read restrictions**
+
+The REST reader binds `read-restrictions` to the snapshot schema by top-level
+field ID. Row filters read original values (including unprojected fields)
+and exclude positions through the same visibility checks as Iceberg deletes.
+Parallel workers use the leader's restrictions. Column projections supply
+constants before user predicates and aggregates see a column.
+
+- Predicates support booleans, `and`, `or`, `not`, `is-null`, `not-null` and
+  `eq`, `not-eq`, `lt`, `lt-eq`, `gt`, `gt-eq` on int, long, boolean and
+  string fields. Use `child` or `left`/`right` with an ID reference and literal.
+- `replace-with-null` requires an optional field and a nullable SQL column.
+  `mask-to-fixed-value` supplies zero, false or the text `XXXXXXXX` for
+  integer, boolean or string fields. Unsupported expressions, duplicate
+  masks, initial defaults and policies over 16 KiB fail the read.
+- Use read-only bindings. File statistics are unavailable on restricted
+  tables. Avoid shared statistics collected under different credentials,
+  including statistics predating a switch to per-login authentication.
+  Physical TIDs, planner estimates and timing can reveal table size.
+  Restrict raw storage access independently.
 
 **Correlate catalog requests with SQL**
 
@@ -272,8 +291,7 @@ SET vexec_parquet.iceberg_warehouse = 's3://analytics-bucket/reports';
 
 The live test accepts `VPQ_ICEBERG_TEST_DISCOVERY=on`. When the service
 advertises only single-table commits, writing a second table raises an
-error before publication. Row filters and masks in `read-restrictions`
-cause a load error. To return to manual routing, reset both discovery
+error before publication. Unsupported `read-restrictions` cause a load error. To return to manual routing, reset both discovery
 and the catalog name.
 
 For a Hadoop table with numbered metadata, use the table root.

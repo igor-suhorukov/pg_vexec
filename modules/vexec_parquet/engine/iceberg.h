@@ -4,6 +4,7 @@
 #include "engine.h"
 #include <nlohmann/json_fwd.hpp>
 #include <array>
+#include <functional>
 #include <map>
 #include <string>
 #include <string_view>
@@ -36,6 +37,11 @@ struct DeleteFile : IcebergFile
 struct vpq_iceberg
 {
 	const vpq_grant *grant = nullptr;
+	using Filter = std::function<bool(const std::vector<const vpq_array *> &, int64_t)>;
+	bool restricted = false;
+	Filter filter;
+	std::vector<int> filter_ids;
+	std::unordered_map<int, vpq_mask> masks;
 	int64_t snapshot_id = -1;
 	std::string metadata;
 	std::string root;
@@ -91,6 +97,7 @@ struct MetadataFile
 
 nlohmann::json metadata_json(std::string_view bytes);
 std::string gzip_metadata(std::string data);
+void bind_policy(vpq_iceberg &snapshot, const nlohmann::json &schema, const nlohmann::json &rules);
 void apply_deletes(vpq_iceberg &snapshot, IcebergFile &data);
 void commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change);
 void split_deletes(vpq_iceberg &snapshot, vpq_change &change);
@@ -103,11 +110,11 @@ void write_metadata(const std::string &path, const std::string &data, bool sync)
 void read_metadata(MetadataFile *files, int count, const vpq_grant *grant = nullptr);
 std::string hadoop_metadata(const std::string &location);
 void discover(vpq_catalog &catalog);
-std::string rest_metadata(const vpq_catalog &catalog, const std::string &table, vpq_grant *grant);
+std::string rest_metadata(const vpq_catalog &catalog, const std::string &table, vpq_grant *grant, char *policy);
 void publish(const vpq_catalog &catalog, vpq_rest_change *changes, int count,
 			  bool *preserve, bool *conflict);
 bool same_metadata(const vpq_iceberg *snapshot, const std::string &metadata);
 
-vpq_iceberg *load_iceberg(const std::string &metadata, int64_t snapshot_id, const char *ref, int ncols,
+vpq_iceberg *load_iceberg(const std::string &metadata, const char *policy, int64_t snapshot_id, const char *ref, int ncols,
 						  const char *const *names, int *ids, int threads);
 }

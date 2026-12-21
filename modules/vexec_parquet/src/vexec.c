@@ -1500,7 +1500,10 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 
 	if (rc->mode == VPQ_RM_MISSING)
 	{
-		const_column(out, vc, col, col->missing, col->missing_null);
+		if (col->mask)
+			const_column(out, vc, col, col->mask_value, col->mask == VPQ_MASK_NULL);
+		else
+			const_column(out, vc, col, col->missing, col->missing_null);
 		return;
 	}
 	if (out->rest[st->col_step[i]] != NULL)

@@ -29,7 +29,7 @@ SELECT k FROM discovered;
 ERROR:  vexec_parquet: discovering Iceberg catalog: invalid Iceberg catalog prefix
 SET vexec_parquet.iceberg_catalog_name = 'project/my warehouse';
 CREATE TABLE restricted (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.restricted');
-ERROR:  vexec_parquet: resolving Iceberg snapshot: unsupported Iceberg read restrictions
+ERROR:  vexec_parquet: reading Iceberg snapshot: unsupported Iceberg read restrictions
 DROP TABLE discovered;
 -- Polaris realm is required on every request. Preserve the encoded override.
 SELECT :'base' || '/api/catalog/v1' AS polaris \gset
@@ -84,7 +84,7 @@ sum
 36
 (1 row)
 CREATE TABLE grav_policy (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.restricted');
-ERROR:  vexec_parquet: resolving Iceberg snapshot: unsupported Iceberg read restrictions
+ERROR:  vexec_parquet: reading Iceberg snapshot: unsupported Iceberg read restrictions
 DROP TABLE grav, grav_other;
 -- Iceberg refs share a catalog pin but resolve their own snapshot and schema.
 CREATE TABLE release (k bigint) USING vexec_parquet

@@ -891,7 +891,7 @@ storage_grant(const Json &response, const std::string &path, vpq_grant &grant)
 }
 
 std::string
-vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table, vpq_grant *grant)
+vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table, vpq_grant *grant, char *policy)
 {
 	require(*catalog.warehouse, "set vexec_parquet.iceberg_warehouse for REST tables");
 	std::string root(catalog.warehouse);
@@ -907,7 +907,13 @@ vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table, vpq_gra
 	if (response.contains("read-restrictions"))
 	{
 		auto &rules = response.at("read-restrictions");
-		require(rules.is_object() && rules.empty(), "unsupported Iceberg read restrictions");
+		require(rules.is_object(), "invalid Iceberg read restrictions");
+		if (!rules.empty())
+		{
+			auto encoded = rules.dump();
+			require(encoded.size() < VPQ_POLICY_BYTES, "Iceberg read restrictions too large");
+			memcpy(policy, encoded.c_str(), encoded.size() + 1);
+		}
 	}
 	require(response.contains("metadata-location") && response["metadata-location"].is_string(),
 			"missing Iceberg metadata-location");
@@ -1083,7 +1089,7 @@ vpq::create_iceberg(const std::string &root, const char *path, const char *uuid,
 }
 
 vpq_iceberg *
-vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, const char *ref, int ncols,
+vpq::load_iceberg(const std::string &metadata, const char *policy, int64_t snapshot_id, const char *ref, int ncols,
 				  const char *const *names, int *ids, int threads)
 {
 	auto read = [](const std::string &location) {
@@ -1195,6 +1201,8 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, const char *
 				out->types.erase(id);
 		}
 	}
+	if (*policy)
+		bind_policy(*out, schema, parse_json(policy));
 	if (!snapshot)
 		return out.release();
 
@@ -1284,7 +1292,7 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, const char *
 extern "C" bool
 vpq_iceberg_has_deletes(const vpq_iceberg *snapshot)
 {
-	return !snapshot->deletes.empty();
+	return snapshot->restricted || !snapshot->deletes.empty();
 }
 
 extern "C" bool

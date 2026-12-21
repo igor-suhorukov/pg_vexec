@@ -1332,6 +1332,10 @@ vpq_scan_analyze_next_block(TableScanDesc scan, ReadStream *stream)
 	BlockNumber block = read_stream_next_block(stream, &strategy);
 	int64		nblocks;
 
+	/* pg_statistic is shared by all logins. */
+	if (s->t->opts.iceberg_table && (*vpq_token_directory || *s->listing->policy))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot collect shared statistics for a restricted Iceberg table")));
 	if (!BlockNumberIsValid(block))
 		return false;
 	if (s->unit_start == NULL)
