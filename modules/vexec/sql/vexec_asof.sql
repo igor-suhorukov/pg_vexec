@@ -17,7 +17,8 @@ INSERT INTO quotes VALUES (-17,'-9223372036854775808',100), (17,'922337203685477
 CREATE UNIQUE INDEX quotes_idx ON quotes(sym,ts);
 ANALYZE quotes;
 ANALYZE trades;
-CREATE FUNCTION pg_temp.check_asof(q text, expected text, ranges bool DEFAULT NULL)
+CREATE FUNCTION pg_temp.check_asof(q text, expected text, ranges bool DEFAULT NULL,
+                                   ordering text DEFAULT NULL)
 RETURNS void LANGUAGE plpgsql AS $$
 DECLARE p jsonb;
 BEGIN
@@ -28,10 +29,16 @@ BEGIN
   IF p#>>'{0,Plan,ASOF Search}' IS DISTINCT FROM expected THEN
     RAISE EXCEPTION 'unexpected ASOF plan for %: %',q,p;
   END IF;
+  IF ordering IS NOT NULL AND
+     (p#>>'{0,Plan,ASOF Quote Order}' IS DISTINCT FROM ordering
+      OR p#>>'{0,Plan,Plans,1,Custom Plan Provider}' IS DISTINCT FROM 'VecScan') THEN
+    RAISE EXCEPTION 'unexpected quote build for %: %',q,p;
+  END IF;
   IF ranges IS NOT NULL AND
      (((p#>>'{0,Plan,ASOF Range Bytes}')::bigint > 0) IS DISTINCT FROM ranges
-      OR (p#>>'{0,Plan,ASOF Range Bytes}')::bigint + (p#>>'{0,Plan,Quote Array Bytes}')::bigint
-         > pg_size_bytes(current_setting('work_mem'))) THEN
+      OR ((p#>>'{0,Plan,ASOF Peak Build Bytes}')::bigint BETWEEN
+          (p#>>'{0,Plan,ASOF Range Bytes}')::bigint + (p#>>'{0,Plan,Quote Array Bytes}')::bigint
+          AND pg_size_bytes(current_setting('work_mem'))) IS NOT TRUE) THEN
     RAISE EXCEPTION 'unexpected ASOF memory for %: %',q,p;
   END IF;
   EXECUTE 'CREATE TEMP TABLE got AS '||q;
@@ -53,7 +60,7 @@ BEGIN
   SET LOCAL vexec.enable_asof_join=on;
   FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
     PERFORM set_config('vexec.batch_format',fmt,true);
-    PERFORM pg_temp.check_asof(q,'batched upper bound',true);
+    PERFORM pg_temp.check_asof(q,'batched upper bound',true,'symbol buckets');
     PERFORM pg_temp.check_asof(replace(q,'t.*, q.price','q.price, t.id, q.price AS again'),
                                'batched upper bound');
   END LOOP;
@@ -128,13 +135,16 @@ BEGIN
   CREATE UNIQUE INDEX prices_idx ON prices(sym,ts);
   ANALYZE prices;
   ANALYZE probes;
-  PERFORM pg_temp.check_asof(q,'batched upper bound',true);
+  PERFORM pg_temp.check_asof(q,'batched upper bound',true,'symbol buckets');
   SET LOCAL vexec.batch_format=arrow;
   PERFORM pg_temp.check_asof(replace(q,'t.id','t.d'),'batched upper bound',true);
   SET LOCAL vexec.mode=auto;
   EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '||q INTO p;
   PERFORM set_config('work_mem', ((p#>>'{0,Plan,Quote Array Bytes}')::int/1024)||'kB',true);
-  PERFORM pg_temp.check_asof(q,'batched upper bound',false);
+  PERFORM pg_temp.check_asof(q,'batched upper bound',false,'in-place sort');
+  -- A directory can fit even when the temporary scatter array cannot.
+  PERFORM set_config('work_mem', ((p#>>'{0,Plan,Quote Array Bytes}')::int/1024+1)||'kB',true);
+  PERFORM pg_temp.check_asof(q,'batched upper bound',true,'in-place sort');
   SET LOCAL work_mem='16MB';
   -- Force repeated long jumps on one symbol, then widen the key span.
   -- The interleaved search and the cursor share each batch's output array.
@@ -150,7 +160,19 @@ BEGIN
   UPDATE probes SET sym=2147483647 WHERE ts=1;
   INSERT INTO prices VALUES (99,'b',1,2147483647);
   ANALYZE prices;
-  PERFORM pg_temp.check_asof(q,'batched upper bound',false);
+  PERFORM pg_temp.check_asof(q,'batched upper bound',false,'radix buckets');
+  -- Test a nullable bit-packed payload through the slot reader. Grow past
+  -- the original estimate and disorder the timestamps within one symbol.
+  TRUNCATE prices;
+  ALTER TABLE prices ALTER price TYPE boolean USING price>0;
+  INSERT INTO prices SELECT CASE WHEN i%7<>0 THEN i%2=0 END, 'a', i, -2147483648
+    FROM generate_series(1,1024) i;
+  ANALYZE prices;
+  SET LOCAL vexec.heap_page_reader=off;
+  PERFORM pg_temp.check_asof(q,'batched upper bound',true,'already ordered');
+  INSERT INTO prices SELECT CASE WHEN i%7<>0 THEN i%2=0 END, 'b', i, -2147483648
+    FROM generate_series(5000,1025,-1) i;
+  PERFORM pg_temp.check_asof(q,'batched upper bound',true,'in-place sort');
 END $$;
 -- Timestamps retain PostgreSQL ordering across the Arrow epoch and infinities.
 DO $$

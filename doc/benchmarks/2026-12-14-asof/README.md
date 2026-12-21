@@ -1,6 +1,6 @@
 # ASOF on PostgreSQL 19
 
-The [follow-up experiments](../2026-12-21-asof/README.md) compare the original operator below with the newer per-symbol search. The SQL and eligibility checks still apply.
+The follow-up experiments cover [per-symbol search](../2026-12-21-asof/README.md) and [batching and ordering the quote input](../2026-12-21-asof-build/README.md). The SQL and eligibility checks still apply. The forward index scan described below was part of the original implementation.
 
 The baseline is pg_vexec `0384f95`. The test checkout started at `5001bfb`, which added only `doc/vexec_improvements_plan_13_12_26.md` to that revision. The candidate adds [VecAsOfJoin](../../../modules/vexec/exec/asof.c), **off by default**. The [archive](measurements.zip) contains per-round timings, representative JSON plans, extension test logs and release comparison manifests. Recompute the tables with `python3 doc/benchmarks/2026-12-14-asof/summarize.py`.
 

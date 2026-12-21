@@ -1,5 +1,7 @@
 # Faster indexed ASOF lookups on PostgreSQL 19
 
+The [next experiment](../2026-12-21-asof-build/README.md) keeps this search algorithm and replaces the forward index scan used to build the quote array.
+
 For 100,000 trades and 20,000 quotes across 128 symbols, median server execution fell from **6.005 to 3.740 ms in time order** and **12.069 to 5.174 ms with shuffled trades**. Both builds ran `VecAsOfJoin`. The [first study](../2026-12-14-asof/README.md) measured the much larger gain from replacing the indexed nested loop. This study measures the additional gain over that implementation at `46c96ec`.
 
 The operator remains **off by default**. Use the [same indexed LEFT JOIN LATERAL and settings](../2026-12-14-asof/README.md#using-the-experimental-operator). Run `EXPLAIN (ANALYZE, VERBOSE, BUFFERS, TIMING OFF)` on the top-level SELECT. The planner still requires the original parameterized, unique backward index lookup and a serial, unfiltered VecScan. Extra output columns can change that scan choice. The wrapper still reports the nested loop's estimated cost.

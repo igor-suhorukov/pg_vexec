@@ -3,10 +3,10 @@
  * Opt-in, top-level LEFT JOIN LATERAL ... ORDER BY time DESC LIMIT 1.
  *
  * Keep the finished parameterized NestLoop intact. Its outer VecScan is
- * also our probe input. A second, unparameterized scan of the same unique
- * btree supplies a sorted array of (key, time, value) under the statement
- * snapshot. If that array doesn't fit, the NestLoop can still start at
- * the first probe. No heap row or by-reference Datum escapes its slot.
+ * also our probe input. A second VecScan reads all quotes in heap order
+ * under the statement snapshot. Group and order the quotes in memory.
+ * If the array doesn't fit, the NestLoop can still start at the first
+ * probe. No by-reference Datum escapes a quote batch.
  */
 #include "postgres.h"
 
@@ -38,8 +38,8 @@ typedef struct AsOfQuote
 	bool		isnull;
 } AsOfQuote;
 
-/* For compact integer keys the index scan gives one contiguous run per
- * symbol. An absent key has an empty [first, end) range. */
+/* A build bucket, also the probe directory for compact integer keys.
+ * An absent key has an empty [first, end) range. */
 typedef struct AsOfRange
 {
 	int			first;
@@ -47,17 +47,26 @@ typedef struct AsOfRange
 	int			next;			/* previous upper bound, in [first, end] */
 } AsOfRange;
 
+typedef struct AsOfOutput
+{
+	int			col;			/* probe column index, or -1 for the value */
+	int			width;			/* zero unless directly readable this batch */
+	const char *values;
+} AsOfOutput;
+
 typedef struct AsOfState
 {
 	CustomScanState css;
 	int			keycol;
 	int			timecol;
-	int		   *output;			/* outer column index, or -1 for the value */
+	AsOfOutput *output;
 	bool		built;
 	bool		fallback;
 	AsOfQuote  *quotes;
 	int			capacity;
 	int			count;
+	Size		peak_bytes;		/* build arrays, including temporary buckets */
+	const char *ordering;
 	AsOfRange  *ranges;
 	int32		min_key;
 	uint32		span;
@@ -191,7 +200,7 @@ vexec_asof_finish_plan(PlannerGlobal *glob, Query *parse, PlannedStmt *stmt)
 	NestLoop   *loop;
 	Limit	   *limit;
 	IndexScan  *scan;
-	IndexScan  *build;
+	SeqScan    *build;
 	CustomScan *join;
 	RangeTblEntry *rte;
 	Query	   *sub;
@@ -263,26 +272,25 @@ vexec_asof_finish_plan(PlannerGlobal *glob, Query *parse, PlannedStmt *stmt)
 	if (!check_inputs(stmt, loop, scan, (Var *) time->expr, &keycol, &timecol, &rows))
 		return;
 
-	/* Request (key, time, value) so core can skip projection when that is
-	 * also the physical layout. These are plain Vars in either case. */
-	build = copyObject(scan);
+	/* The index proves uniqueness and remains available for fallback.
+	 * For a complete build avoid fetching every heap row in index order.
+	 * Use the same RTE, snapshot and three already checked Vars. */
+	build = makeNode(SeqScan);
 	key = linitial_node(Var, linitial_node(OpExpr, scan->indexqualorig)->args);
-	build->indexqual = build->indexqualorig = NIL;
-	build->indexorderdir = ForwardScanDirection;
-	build->scan.plan.extParam = build->scan.plan.allParam = NULL;
+	build->scan.scanrelid = scan->scan.scanrelid;
 	build->scan.plan.targetlist = list_make3(
 		makeTargetEntry((Expr *) copyObject(key), 1, NULL, false),
 		makeTargetEntry(copyObject(time->expr), 2, NULL, false),
 		makeTargetEntry(copyObject(value->expr), 3, NULL, false));
 	build->scan.plan.plan_node_id = glob->lastPlanNodeId++;
 	build->scan.plan.plan_rows = rows;
-	build->scan.plan.plan_width += sizeof(int32);
+	build->scan.plan.plan_width = scan->scan.plan.plan_width + sizeof(int32);
 
 	join = makeNode(CustomScan);
 	join->methods = vexec_asof_methods();
 	join->scan.plan.plan_node_id = glob->lastPlanNodeId++;
 	join->scan.plan.lefttree = plan;
-	join->scan.plan.righttree = (Plan *) build;
+	join->scan.plan.righttree = vexec_build_scan_from_seqscan(build);
 	join->custom_relids = bms_make_singleton(((Scan *) outerPlan(plan))->scanrelid);
 	join->custom_relids = bms_add_member(join->custom_relids, scan->scan.scanrelid);
 	join->scan.plan.plan_rows = plan->plan_rows;
@@ -315,47 +323,212 @@ asof_begin(CustomScanState *css, EState *estate, int flags)
 	innerPlanState(css) = ExecInitNode(innerPlan(scan), estate, flags);
 	s->keycol = linitial_int(scan->custom_private) - 1;
 	s->timecol = lsecond_int(scan->custom_private) - 1;
-	s->output = palloc(sizeof(int) * list_length(loop->targetlist));
+	s->output = palloc0(sizeof(AsOfOutput) * list_length(loop->targetlist));
 	foreach_node(TargetEntry, tle, loop->targetlist)
 	{
 		Var		   *var = (Var *) tle->expr;
 
-		s->output[tle->resno - 1] = var->varno == INNER_VAR ? -1 : var->varattno - 1;
+		s->output[tle->resno - 1].col = var->varno == INNER_VAR ? -1 : var->varattno - 1;
 	}
 }
 
-/* Use only the budget left after reserving the quote array. Sparse keys or
- * too little room just mean searching the entire array as before. */
-static void
-build_ranges(AsOfState *s)
+/* Keep signed PostgreSQL order, including infinities, without subtraction. */
+static inline int
+compare_quote(const AsOfQuote *a, const AsOfQuote *b)
 {
-	int64		span;
-	int64		budget = (int64) work_mem * 1024 - (int64) sizeof(AsOfQuote) * s->capacity;
+	if (a->key != b->key)
+		return a->key < b->key ? -1 : 1;
+	return (a->ts > b->ts) - (a->ts < b->ts);
+}
 
+/* The template checks for presorted input before partitioning. */
+#define ST_SORT sort_quotes
+#define ST_ELEMENT_TYPE AsOfQuote
+#define ST_COMPARE(a,b) compare_quote(a,b)
+#define ST_SCOPE static
+#define ST_DEFINE
+#define ST_CHECK_FOR_INTERRUPTS
+#include "lib/sort_template.h"
+
+/* A zero shift gives an exact symbol offset. For sparse keys use the
+ * high bits of the offset for a bounded number of ordered buckets. */
+#define ASOF_SPARSE_BUCKETS 4096
+
+static inline uint32
+quote_bucket(int32 key, int32 lo, int shift)
+{
+	return (uint32) (((int64) key - lo) >> shift);
+}
+
+/* Partition stably so that time-ordered input stays ordered within each
+ * symbol. Each bucket must still be checked: heap order is not guaranteed,
+ * and a sparse bucket can contain more than one symbol. */
+static void
+partition_quotes(AsOfState *s, AsOfRange *buckets, int nbuckets, int shift)
+{
+	AsOfQuote  *src = s->quotes;
+	Size		bytes = sizeof(AsOfQuote) * s->count;
+
+	s->quotes = MemoryContextAlloc(s->css.ss.ps.state->es_query_cxt, bytes);
+	s->capacity = s->count;
+	s->peak_bytes += bytes;
+	for (int i = 0; i < s->count; i++)
+	{
+		AsOfRange  *r = &buckets[quote_bucket(src[i].key, s->min_key, shift)];
+
+		if ((i & 0xffff) == 0)
+			CHECK_FOR_INTERRUPTS();
+		s->quotes[r->next++] = src[i];
+	}
+	pfree(src);
+	for (int i = 0; i < nbuckets; i++)
+	{
+		AsOfRange  *r = &buckets[i];
+
+		if ((i & 0xffff) == 0)
+			CHECK_FOR_INTERRUPTS();
+		Assert(r->next == r->end);
+		r->next = r->first;
+		if (r->end - r->first > 1)
+			sort_quotes(s->quotes + r->first, r->end - r->first);
+	}
+}
+
+/* The reserved array always takes priority. If the histogram and a second
+ * array don't fit, sort in place. The probe directory is independently
+ * useful even when there isn't room for a second array. */
+static void
+order_quotes(AsOfState *s)
+{
+	int32		hi;
+	int64		span;
+	int			shift = 0;
+	int			offset = 0;
+	bool		ordered = true;
+	bool		partition;
+	Size		bytes;
+	uint64		avail = (uint64) work_mem * 1024 - s->peak_bytes;
+	AsOfRange  *buckets;
+
+	s->ordering = "already ordered";
 	if (!s->count)
 		return;
-	s->min_key = s->quotes[0].key;
-	span = (int64) s->quotes[s->count - 1].key - s->min_key + 1;
-	if (span > s->count || span * (int64) sizeof(AsOfRange) > budget)
-		return;
-
-	s->span = (uint32) span;
-	s->ranges = MemoryContextAllocZero(s->css.ss.ps.state->es_query_cxt,
-									   sizeof(AsOfRange) * s->span);
-	for (int i = 0; i < s->count;)
+	s->min_key = hi = s->quotes[0].key;
+	for (int i = 1; i < s->count; i++)
 	{
 		int32		key = s->quotes[i].key;
-		AsOfRange  *r = &s->ranges[key - s->min_key];
 
-		r->first = r->next = i;
-		do
+		if ((i & 0xffff) == 0)
+			CHECK_FOR_INTERRUPTS();
+		if (ordered && compare_quote(&s->quotes[i - 1], &s->quotes[i]) > 0)
+			ordered = false;
+		s->min_key = Min(s->min_key, key);
+		hi = Max(hi, key);
+	}
+	span = (int64) hi - s->min_key + 1;
+	if (span > s->count)
+	{
+		if (ordered)
+			return;
+		while (span > Min(s->count, ASOF_SPARSE_BUCKETS))
 		{
-			i++;
-			if ((i & 0xffff) == 0)
-				CHECK_FOR_INTERRUPTS();
+			span = (span + 1) / 2;
+			shift++;
 		}
-		while (i < s->count && s->quotes[i].key == key);
-		r->end = i;
+	}
+
+	bytes = sizeof(AsOfRange) * span;
+	partition = !ordered && span > 1 && bytes + sizeof(AsOfQuote) * s->count <= avail;
+	if (!ordered && !partition)
+	{
+		sort_quotes(s->quotes, s->count);
+		s->ordering = "in-place sort";
+	}
+	if (bytes > avail || (shift && !partition))
+		return;
+
+	buckets = MemoryContextAllocZero(s->css.ss.ps.state->es_query_cxt, bytes);
+	s->peak_bytes += bytes;
+	/* Count into end, then convert the counts to exclusive offsets. */
+	for (int i = 0; i < s->count; i++)
+	{
+		if ((i & 0xffff) == 0)
+			CHECK_FOR_INTERRUPTS();
+		buckets[quote_bucket(s->quotes[i].key, s->min_key, shift)].end++;
+	}
+	for (int i = 0; i < span; i++)
+	{
+		AsOfRange  *r = &buckets[i];
+
+		if ((i & 0xffff) == 0)
+			CHECK_FOR_INTERRUPTS();
+		r->first = r->next = offset;
+		offset += r->end;
+		r->end = offset;
+	}
+	Assert(offset == s->count);
+	if (partition)
+	{
+		partition_quotes(s, buckets, (int) span, shift);
+		s->ordering = shift ? "radix buckets" : "symbol buckets";
+	}
+	if (shift)
+		pfree(buckets);
+	else
+	{
+		s->ranges = buckets;
+		s->span = (uint32) span;
+	}
+}
+
+/* Both Vars are NOT NULL. Leave non-flat encodings and epoch conversion
+ * to the normal batch reader. */
+static inline bool
+direct_keys(const VexecVec *keys, const VexecVec *times)
+{
+	return keys->encoding == VEXEC_FLAT && times->encoding == VEXEC_FLAT &&
+		keys->shape.layout == VEXEC_FIXED && times->shape.layout == VEXEC_FIXED &&
+		keys->shape.stride == sizeof(int32) && times->shape.stride == sizeof(int64) &&
+		!times->shape.arrow_values;
+}
+
+static inline bool
+direct_value(const VexecVec *v)
+{
+	return v->encoding == VEXEC_FLAT && v->shape.layout == VEXEC_FIXED &&
+		v->type->tclass == VEXEC_TC_FIXED && v->shape.stride == v->type->typlen;
+}
+
+static void
+copy_quotes(AsOfQuote *dst, VexecBatch *b)
+{
+	const VexecVec *v = &b->cols[2];
+
+	if (direct_keys(&b->cols[0], &b->cols[1]) && direct_value(v))
+	{
+		const int32 *keys = b->cols[0].values;
+		const int64 *times = b->cols[1].values;
+
+		for (int i = 0; i < b->nrows; i++)
+		{
+			const char *p = (const char *) v->values + (Size) i * v->shape.stride;
+
+			dst[i].key = keys[i];
+			dst[i].ts = times[i];
+			dst[i].isnull = vexec_vec_isnull(v, i);
+			dst[i].value = dst[i].isnull ? (Datum) 0 : fetch_att_noerr(p, true, v->type->typlen);
+		}
+	}
+	else
+	{
+		for (int i = 0; i < b->nrows; i++)
+		{
+			bool		isnull;
+
+			dst[i].key = DatumGetInt32(vexec_vec_datum(b, &b->cols[0], i, &isnull));
+			dst[i].ts = DatumGetInt64(vexec_vec_datum(b, &b->cols[1], i, &isnull));
+			dst[i].value = vexec_vec_datum(b, v, i, &dst[i].isnull);
+		}
 	}
 }
 
@@ -366,41 +539,37 @@ load_quotes(AsOfState *s)
 {
 	PlanState  *build = innerPlanState(s);
 	int			limit = quote_limit();
-	TupleTableSlot *slot;
+	VexecBatch *b;
 
 	if (!vexec_node_batchable((VexecNode *) outerPlanState(outerPlanState(s))) ||
-		build->plan->plan_rows > limit)
+		!vexec_node_batchable((VexecNode *) build) || build->plan->plan_rows > limit)
 		return false;
 	s->capacity = Min(limit, Max(1024, (int) build->plan->plan_rows));
-	s->quotes = MemoryContextAlloc(s->css.ss.ps.state->es_query_cxt,
-								   sizeof(AsOfQuote) * s->capacity);
-	for (;;)
+	s->peak_bytes = sizeof(AsOfQuote) * s->capacity;
+	s->quotes = MemoryContextAlloc(s->css.ss.ps.state->es_query_cxt, s->peak_bytes);
+	while ((b = vexec_next_batch(build)) != NULL)
 	{
-		AsOfQuote  *q;
+		int			needed = s->count + b->nrows;
 
-		slot = ExecProcNode(build);
-		if (TupIsNull(slot))
-			break;
-		if (s->count == limit)
+		Assert(vexec_batch_selected(b) == b->nrows);
+		if (needed > limit)
 		{
+			s->count = needed;	/* the whole batch was read */
 			pfree(s->quotes);
 			s->quotes = NULL;
 			s->capacity = 0;
 			return false;
 		}
-		if (s->count == s->capacity)
+		if (needed > s->capacity)
 		{
-			s->capacity = Min(limit, 2 * s->capacity);
-			s->quotes = repalloc(s->quotes, sizeof(AsOfQuote) * s->capacity);
+			s->capacity = Min(limit, Max(needed, 2 * s->capacity));
+			s->peak_bytes = sizeof(AsOfQuote) * s->capacity;
+			s->quotes = repalloc(s->quotes, s->peak_bytes);
 		}
-		q = &s->quotes[s->count++];
-		slot_getallattrs(slot);
-		q->key = DatumGetInt32(slot->tts_values[0]);
-		q->ts = DatumGetInt64(slot->tts_values[1]);
-		q->isnull = slot->tts_isnull[2];
-		q->value = q->isnull ? (Datum) 0 : slot->tts_values[2];
+		copy_quotes(s->quotes + s->count, b);
+		s->count = needed;
 	}
-	build_ranges(s);
+	order_quotes(s);
 	return true;
 }
 
@@ -462,10 +631,7 @@ probe_batch(AsOfState *s)
 	const VexecVec *times = &b->cols[s->timecol];
 	bool		use_ranges = s->ranges != NULL;
 	int			long_searches = 0;
-	bool		direct = keys->encoding == VEXEC_FLAT && times->encoding == VEXEC_FLAT &&
-		keys->shape.layout == VEXEC_FIXED && times->shape.layout == VEXEC_FIXED &&
-		keys->shape.stride == sizeof(int32) && times->shape.stride == sizeof(int64) &&
-		!times->shape.arrow_values;
+	bool		direct = direct_keys(keys, times);
 
 	for (int base = 0; base < b->nrows; base += ASOF_LANES)
 	{
@@ -476,8 +642,6 @@ probe_batch(AsOfState *s)
 		const int64 *ts = decoded_times;
 		int			pos[ASOF_LANES] = {0};
 
-		/* Both Vars are NOT NULL. Leave epoch conversion and non-flat
-		 * encodings to the normal batch reader. */
 		if (direct)
 		{
 			key = (const int32 *) keys->values + base;
@@ -551,28 +715,37 @@ asof_exec(CustomScanState *css)
 		Assert(vexec_batch_selected(s->batch) == s->batch->nrows);
 		s->next = 0;
 		probe_batch(s);
+
+		/* Encoding and validity may change at a batch boundary. */
+		for (int i = 0; i < out->tts_tupleDescriptor->natts; i++)
+		{
+			AsOfOutput *o = &s->output[i];
+
+			if (o->col >= 0)
+			{
+				const VexecVec *v = &s->batch->cols[o->col];
+
+				o->values = v->values;
+				o->width = !v->validity && direct_value(v) ? v->type->typlen : 0;
+			}
+		}
 	}
 	row = s->next++;
 	match = s->match[row];
 	for (int i = 0; i < out->tts_tupleDescriptor->natts; i++)
 	{
-		int			col = s->output[i];
+		const AsOfOutput *o = &s->output[i];
 
-		if (col >= 0)
+		if (o->width)
 		{
-			const VexecVec *v = &s->batch->cols[col];
+			const char *p = o->values + (Size) row * o->width;
 
-			if (v->encoding == VEXEC_FLAT && !v->validity &&
-				v->shape.layout == VEXEC_FIXED && v->type->tclass == VEXEC_TC_FIXED)
-			{
-				const char *p = (const char *) v->values + (Size) row * v->shape.stride;
-
-				out->tts_values[i] = fetch_att(p, true, v->type->typlen);
-				out->tts_isnull[i] = false;
-			}
-			else
-				out->tts_values[i] = vexec_vec_datum(s->batch, v, row, &out->tts_isnull[i]);
+			out->tts_values[i] = fetch_att_noerr(p, true, o->width);
+			out->tts_isnull[i] = false;
 		}
+		else if (o->col >= 0)
+			out->tts_values[i] = vexec_vec_datum(s->batch, &s->batch->cols[o->col], row,
+												&out->tts_isnull[i]);
 		else
 		{
 			out->tts_isnull[i] = match < 0 || s->quotes[match].isnull;
@@ -615,6 +788,9 @@ asof_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 						"batched upper bound", es);
 	if (es->analyze)
 	{
+		if (s->ordering)
+			ExplainPropertyText("ASOF Quote Order", s->ordering, es);
+		ExplainPropertyInteger("ASOF Peak Build Bytes", NULL, s->peak_bytes, es);
 		ExplainPropertyInteger("Quotes Read", NULL, s->count, es);
 		ExplainPropertyInteger("Quote Array Bytes", NULL, sizeof(AsOfQuote) * s->capacity, es);
 		ExplainPropertyInteger("ASOF Range Bytes", NULL, sizeof(AsOfRange) * s->span, es);
@@ -631,6 +807,7 @@ asof_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
 	if (!s->built)
 		return;
 	attrs->add_bool(attrs, "vexec.asof.index_fallback", s->fallback);
+	attrs->add_int(attrs, "vexec.asof.peak_build_bytes", s->peak_bytes);
 	attrs->add_int(attrs, "vexec.asof.quotes_read", s->count);
 	attrs->add_int(attrs, "vexec.asof.quote_array_bytes", sizeof(AsOfQuote) * (int64) s->capacity);
 	attrs->add_int(attrs, "vexec.asof.range_bytes", sizeof(AsOfRange) * (int64) s->span);
