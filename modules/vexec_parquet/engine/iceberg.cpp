@@ -616,7 +616,7 @@ std::string catalog_token(const vpq_catalog &catalog);
 Json
 catalog_request(const vpq_catalog &catalog, const std::string &url,
 				const std::string &request = {}, bool *preserve = nullptr, bool *conflict = nullptr,
-				bool exchange = false)
+				bool exchange = false, bool load = false)
 {
 	std::string body;
 	std::string token = exchange ? "" : catalog_token(catalog);
@@ -640,6 +640,8 @@ catalog_request(const vpq_catalog &catalog, const std::string &url,
 		headers.release();
 		headers.reset(next);
 	};
+	if (load && catalog.vending)
+		add_header("X-Iceberg-Access-Delegation: vended-credentials");
 	if (*catalog.realm)
 	{
 		Bytes realm(catalog.realm);
@@ -821,15 +823,76 @@ vpq::discover(vpq_catalog &catalog)
 	}
 }
 
+static void
+storage_grant(const Json &response, const std::string &path, vpq_grant &grant)
+{
+	auto dir = path.substr(0, path.rfind('/') + 1);
+	require(path.starts_with("s3://") && dir.ends_with("/metadata/"),
+			"Iceberg vending requires an S3 metadata location");
+	auto root = dir.substr(0, dir.size() - Bytes("metadata/").size());
+	require(root.size() < sizeof(grant.root), "Iceberg table root too long");
+	std::copy(root.begin(), root.end(), grant.root);
+	const Json *props = nullptr;
+	// Prefer the most specific grant covering the entire table. A grant
+	// restricted to metadata cannot authorize opening arbitrary data files.
+	if (response.contains("storage-credentials") && !response.at("storage-credentials").empty())
+	{
+		const auto &all = response.at("storage-credentials");
+		require(all.is_array(), "invalid Iceberg storage credentials");
+		size_t best = 0;
+		for (auto &item : all)
+		{
+			require(item.contains("prefix") && item.at("prefix").is_string() && item.contains("config"),
+					"invalid Iceberg storage credential");
+			auto prefix = item.at("prefix").get<std::string>();
+			if (!prefix.ends_with('/'))
+				prefix += '/';
+			if (!root.starts_with(prefix) || prefix.size() < best)
+				continue;
+			require(prefix.size() > best, "ambiguous Iceberg storage credentials");
+			best = prefix.size();
+			props = &item.at("config");
+		}
+	}
+	else if (response.contains("config"))
+		props = &response.at("config");
+	require(props && props->is_object(), "no Iceberg credentials covering this S3 table");
+	auto field = [&](const char *name, auto &out) {
+		require(props->contains(name) && props->at(name).is_string(), "missing Iceberg S3 session credentials");
+		auto &value = props->at(name).get_ref<const std::string &>();
+		require(!value.empty() && value.size() < sizeof(out) &&
+				std::all_of(value.begin(), value.end(), [](unsigned char c) { return c > 32 && c < 127; }),
+				"invalid Iceberg S3 session credentials");
+		std::copy(value.begin(), value.end(), out);
+	};
+	field("s3.access-key-id", grant.access);
+	field("s3.secret-access-key", grant.secret);
+	field("s3.session-token", grant.session);
+	if (props->contains("s3.session-token-expires-at-ms"))
+	{
+		auto &expiry = props->at("s3.session-token-expires-at-ms");
+		if (expiry.is_string())
+		{
+			auto &value = expiry.get_ref<const std::string &>();
+			auto end = value.data() + value.size();
+			auto parsed = std::from_chars(value.data(), end, grant.expires_ms);
+			require(parsed.ec == std::errc{} && parsed.ptr == end, "invalid Iceberg S3 session expiry");
+		}
+		else
+			grant.expires_ms = number(expiry);
+		require(grant.expires_ms > std::time(nullptr) * 1000, "expired Iceberg S3 credentials");
+	}
+}
+
 std::string
-vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table)
+vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table, vpq_grant *grant)
 {
 	require(*catalog.warehouse, "set vexec_parquet.iceberg_warehouse for REST tables");
 	auto root = checked_path(catalog.warehouse);
 	if (!root.ends_with('/'))
 		root += '/';
 	require(!table.empty(), "expected Iceberg namespace.table");
-	auto response = catalog_request(catalog, table_url(catalog, table));
+	auto response = catalog_request(catalog, table_url(catalog, table), {}, nullptr, nullptr, false, true);
 	// A metadata-only aggregate is also a read. Check restrictions before
 	// any cached file, footer, row count or parallel listing is usable.
 	if (response.contains("read-restrictions"))
@@ -839,7 +902,10 @@ vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table)
 	}
 	require(response.contains("metadata-location") && response["metadata-location"].is_string(),
 			"missing Iceberg metadata-location");
-	return checked_path(response["metadata-location"].get<std::string>(), root);
+	auto path = checked_path(response["metadata-location"].get<std::string>(), root);
+	if (grant)
+		storage_grant(response, path, *grant);
+	return path;
 }
 
 // As in pg_lake's external_rest_catalog_table.c, the request checks
@@ -848,7 +914,7 @@ static Json
 table_change(const vpq_rest_change &change)
 {
 	vpq::MetadataFile files[] = {{change.base, -1, {}}, {change.staged, -1, {}}};
-	vpq::read_metadata(files, 2);
+	vpq::read_metadata(files, 2, change.grant);
 	auto before = vpq::metadata_json(files[0].data);
 	auto after = vpq::metadata_json(files[1].data);
 	std::string name(change.table);

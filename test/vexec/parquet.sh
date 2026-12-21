@@ -59,6 +59,10 @@ if 'vpq-test' not in [b['Name'] for b in s3.list_buckets()['Buckets']]:
     s3.create_bucket(Bucket='vpq-test')
 for name in ('bloom.parquet', 'page_bounds.parquet'):
     s3.upload_file(sys.argv[1] + '/' + name, 'vpq-test', name)
+import json
+empty = json.loads((pathlib.Path(sys.argv[1]) / 'iceberg/metadata/empty.metadata.json').read_text())
+empty['location'] = 's3://vpq-test/warehouse/example'
+s3.put_object(Bucket='vpq-test', Key='warehouse/example/metadata/empty.metadata.json', Body=json.dumps(empty))
 s3.create_bucket(Bucket='vpq-repo')
 for version, part in [('a', 1), ('b', 2)]:
     source = pathlib.Path(sys.argv[1]) / 'iceberg' / 'data' / f'part-{part}.parquet'
@@ -105,7 +109,7 @@ for part in ${PARQUET_PARTS:-suite parquet differential}; do
 				--temp-instance="$W/instance" --temp-config="$MOD/test/regress.conf" --bindir="$BINDIR" \
 				--inputdir="$MOD/test" --expecteddir="$MOD/test" --outputdir="$W/regress" \
 				--encoding=UTF8 --no-locale \
-				setup types dml mvcc options external vexec otel fetch footers cpu external_arrow bloom encodings $geo nested s3 iceberg catalogs lakefs ) > "$W/regress.out" 2>&1
+				setup types dml mvcc options external vexec otel fetch footers cpu external_arrow bloom encodings $geo nested s3 iceberg catalogs vending lakefs ) > "$W/regress.out" 2>&1
 			r=$?
 			grep -E "^(ok|not ok)|^# (All|[0-9]+ of)" "$W/regress.out" | grep -E "not ok|^#"
 			[ $r -eq 0 ] || { rc=1; head -200 "$W/regress/regression.diffs"; }

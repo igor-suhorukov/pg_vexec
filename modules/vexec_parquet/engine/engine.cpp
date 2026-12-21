@@ -12,6 +12,7 @@
 #include "engine.h"
 #include "range_cost.h"
 #include "iceberg.h"
+#include <ctime>
 #include "lakefs.h"
 
 #include <pthread.h>
@@ -588,6 +589,22 @@ struct S3Client
 };
 std::map<std::string, S3Client> s3_filesystems;	// by settings
 std::shared_ptr<fs::FileSystem> local_fs;
+std::map<const vpq_grant *, S3Client> grant_clients;
+
+// Iceberg metadata, manifest and delete writers call nested engine
+// routines. Only the backend thread resolves paths. The I/O workers
+// receive the resulting FileSystem, never ambient session credentials.
+thread_local const vpq_grant *active_grant = nullptr;
+struct GrantScope
+{
+	const vpq_grant *previous = active_grant;
+	explicit GrantScope(const vpq_grant *grant)
+	{
+		if (grant)
+			active_grant = grant;
+	}
+	~GrantScope() { active_grant = previous; }
+};
 
 // A location resolved: its filesystem and the filesystem's path of it
 struct Located
@@ -644,6 +661,15 @@ locate_s3(const std::string &location)
 	std::string region = config.region;
 	bool		region_given = !region.empty();
 
+	auto grant = active_grant;
+	if (grant)
+	{
+		if (!starts_with(location, grant->root) || location.find_first_of("?#%") != std::string::npos ||
+			config.endpoint != grant->endpoint || config.scheme != grant->scheme)
+			return arrow::Status::Invalid("location or endpoint outside Iceberg S3 grant");
+		if (grant->expires_ms && grant->expires_ms <= std::time(nullptr) * 1000)
+			return arrow::Status::Invalid("expired Iceberg S3 credentials");
+	}
 	ARROW_RETURN_NOT_OK(uri.Parse(location));
 	if (!uri.username().empty() || !uri.password().empty())
 		return arrow::Status::Invalid("an s3:// location takes no credentials: set vexec_parquet.s3_access_key_id and vexec_parquet.s3_secret_access_key");
@@ -702,9 +728,19 @@ locate_s3(const std::string &location)
 		config.access_key + "|" + std::to_string(std::hash<std::string>{}(config.secret_key)) + "|" +
 		config.session_token + "|" + (config.anonymous ? "a" : "") + (config.virtual_addressing ? "v" : "") +
 		"|" + std::to_string(config.connect_timeout) + "|" + std::to_string(config.request_timeout);
+	if (grant)
+	{
+		auto it = grant_clients.find(grant);
+		if (it != grant_clients.end())
+		{
+			out.fs = it->second.fs;
+			out.range_cost = it->second.range_cost;
+			return out;
+		}
+	}
 	auto it = s3_filesystems.find(key);
 
-	if (it != s3_filesystems.end())
+	if (!grant && it != s3_filesystems.end())
 	{
 		out.fs = it->second.fs;
 		out.range_cost = it->second.range_cost;
@@ -713,7 +749,9 @@ locate_s3(const std::string &location)
 
 	fs::S3Options o;
 
-	if (config.anonymous)
+	if (grant)
+		o.ConfigureAccessKey(grant->access, grant->secret, grant->session);
+	else if (config.anonymous)
 		o.ConfigureAnonymousCredentials();
 	else if (!config.access_key.empty())
 		o.ConfigureAccessKey(config.access_key, config.secret_key, config.session_token);
@@ -739,7 +777,10 @@ locate_s3(const std::string &location)
 	ARROW_ASSIGN_OR_RAISE(auto s3fs, fs::S3FileSystem::Make(o));
 	out.fs = s3fs;
 	out.range_cost = std::make_shared<vpq::RangeCost>();
-	s3_filesystems.emplace(key, S3Client{s3fs, out.range_cost});
+	if (grant)
+		grant_clients.emplace(grant, S3Client{s3fs, out.range_cost});
+	else
+		s3_filesystems.emplace(key, S3Client{s3fs, out.range_cost});
 	return out;
 }
 
@@ -748,6 +789,8 @@ locate(const std::string &location)
 {
 	if (starts_with(location, "s3://"))
 		return locate_s3(location);
+	if (active_grant)
+		return arrow::Status::Invalid("Iceberg S3 grant requires an S3 path");
 
 	Located		out;
 	std::string path = location;
@@ -2317,6 +2360,12 @@ vpq_is_s3(const char *location)
 }
 
 extern "C" void
+vpq_forget_grants(void)
+{
+	grant_clients.clear();
+}
+
+extern "C" void
 vpq_shutdown(void)
 {
 	SignalBlock signal_block;
@@ -2341,6 +2390,7 @@ vpq_shutdown(void)
 		facts_index.clear();
 		facts_cached = 0;
 		s3_filesystems.clear();
+		grant_clients.clear();
 		if (s3_initialized)
 		{
 			(void) fs::FinalizeS3();
@@ -2355,8 +2405,9 @@ vpq_shutdown(void)
 // Resolve locations on the backend thread, as in vpq_file_open_listed.
 // The manifest list gives exact lengths, avoiding a HEAD per S3 manifest.
 void
-vpq::read_metadata(MetadataFile *files, int count)
+vpq::read_metadata(MetadataFile *files, int count, const vpq_grant *grant)
 {
+	GrantScope scope(grant);
 	std::vector<Located> locations;
 	for (int i = 0; i < count; ++i)
 	{
@@ -2473,6 +2524,7 @@ vpq_iceberg_commit(vpq_iceberg *snapshot, const vpq_change *change)
 {
 	ENGINE_TRY
 	{
+		GrantScope scope(snapshot->grant);
 		vpq::commit_iceberg(*snapshot, *change);
 		return VPQ_OK;
 	}
@@ -2531,11 +2583,18 @@ vpq_catalog_discover(vpq_catalog *catalog)
 }
 
 extern "C" int
-vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, char *out, size_t size)
+vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, vpq_grant *grant, char *out, size_t size)
 {
 	ENGINE_TRY
 	{
-		std::string path = catalog ? vpq::rest_metadata(*catalog, table) : vpq::hadoop_metadata(table);
+		if (grant)
+		{
+			if (config.endpoint.size() >= sizeof(grant->endpoint) || config.scheme.size() >= sizeof(grant->scheme))
+				return fail("invalid Iceberg S3 endpoint");
+			std::copy(config.endpoint.begin(), config.endpoint.end(), grant->endpoint);
+			std::copy(config.scheme.begin(), config.scheme.end(), grant->scheme);
+		}
+		std::string path = catalog ? vpq::rest_metadata(*catalog, table, grant) : vpq::hadoop_metadata(table);
 		if (path.size() >= size)
 			return fail("Iceberg metadata path too long");
 		memcpy(out, path.c_str(), path.size() + 1);
@@ -2545,15 +2604,17 @@ vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, char *out, si
 }
 
 extern "C" int
-vpq_iceberg_open(const char *metadata, int64_t snapshot_id, const char *ref, int ncols,
+vpq_iceberg_open(const vpq_grant *grant, const char *metadata, int64_t snapshot_id, const char *ref, int ncols,
 				 const char *const *names, int *ids, int threads, vpq_iceberg **out)
 {
 	ENGINE_TRY
 	{
+		GrantScope scope(grant);
 		std::string path(metadata);
-		if (!vpq::same_metadata(*out, path))
+		if (grant || (*out && (*out)->grant) || !vpq::same_metadata(*out, path))
 		{
 			auto next = vpq::load_iceberg(path, snapshot_id, ref, ncols, names, ids, threads);
+			next->grant = grant;
 			vpq_iceberg_close(*out);
 			*out = next;
 		}
@@ -2692,10 +2753,11 @@ vpq_make_dir(const char *path)
 }
 
 extern "C" int
-vpq_delete_file(const char *path)
+vpq_delete_file(const vpq_grant *grant, const char *path)
 {
 	ENGINE_TRY
 	{
+		GrantScope scope(grant);
 		ASSIGN_OR_FAIL(Located loc, locate(path));
 		ASSIGN_OR_FAIL(fs::FileInfo info, loc.fs->GetFileInfo(loc.path));
 
@@ -2759,10 +2821,11 @@ vpq_copy_file(const char *from, const char *to)
 //
 
 extern "C" int
-vpq_file_open(const char *path, int64_t size, int64_t mtime_ns_, vpq_file **file)
+vpq_file_open(const vpq_grant *grant, const char *path, int64_t size, int64_t mtime_ns_, vpq_file **file)
 {
 	ENGINE_TRY
 	{
+		GrantScope scope(grant);
 		auto		f = std::make_unique<vpq_file>();
 
 		*file = nullptr;
@@ -2790,10 +2853,11 @@ vpq_file_open(const char *path, int64_t size, int64_t mtime_ns_, vpq_file **file
 /* Fill the listing window's missing handles. Resolve filesystems and inspect
  * both caches on the backend; only independent reads run on workers. */
 extern "C" int
-vpq_file_open_listed(const vpq_entry *entries, int n, vpq_file **handles, int threads)
+vpq_file_open_listed(const vpq_grant *grant, const vpq_entry *entries, int n, vpq_file **handles, int threads)
 {
 	ENGINE_TRY
 	{
+		GrantScope scope(grant);
 		std::vector<std::unique_ptr<vpq_file>> files(n);
 		std::vector<int> misses;
 
@@ -2854,11 +2918,12 @@ vpq_file_open_listed(const vpq_entry *entries, int n, vpq_file **handles, int th
 }
 
 extern "C" int
-vpq_file_open_facts(const char *path, int64_t size, int64_t mtime_ns_, const char *facts, size_t len,
+vpq_file_open_facts(const vpq_grant *grant, const char *path, int64_t size, int64_t mtime_ns_, const char *facts, size_t len,
 					vpq_file **file)
 {
 	ENGINE_TRY
 	{
+		GrantScope scope(grant);
 		auto		f = std::make_unique<vpq_file>();
 		uint16_t	flags = 0;
 
@@ -6193,6 +6258,7 @@ vpq_write_file(const char *path, int ncols, const vpq_column_spec *specs,
 {
 	ENGINE_TRY
 	{
+		GrantScope scope(options->grant);
 		std::vector<std::shared_ptr<arrow::Field>> fields;
 		std::vector<std::shared_ptr<arrow::Array>> arrays;
 		bool		codec_ok;

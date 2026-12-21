@@ -162,6 +162,21 @@ typedef struct vpq_oauth
 	int64_t		expires;
 } vpq_oauth;
 
+/* One table's short-lived S3 session. Plain data for the parallel DSM.
+ * Never put these fields in a URI, file cache key or relation option. */
+typedef struct vpq_grant
+{
+	char		root[1024];
+	char		access[256];
+	char		secret[1024];
+	char		session[16384];
+	char		endpoint[1024];
+	char		scheme[16];
+	int64_t		expires_ms;
+} vpq_grant;
+
+extern void vpq_forget_grants(void);
+
 typedef struct vpq_catalog
 {
 	const char *url;
@@ -171,6 +186,7 @@ typedef struct vpq_catalog
 	const char *client_secret;
 	const char *scope;
 	vpq_oauth  *oauth;
+	bool		vending;
 	const char *warehouse;		/* permitted storage root */
 	const char *name;			/* logical warehouse for REST discovery */
 	const char *realm;
@@ -187,12 +203,13 @@ typedef struct vpq_rest_change
 	const char *table;
 	const char *base;
 	const char *staged;
+	const vpq_grant *grant;
 } vpq_rest_change;
 
-extern int	vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, char *out, size_t size);
+extern int	vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, vpq_grant *grant, char *out, size_t size);
 extern int	vpq_iceberg_publish(const vpq_catalog *catalog, const vpq_rest_change *changes, int count,
 								 bool *preserve, bool *conflict);
-extern int	vpq_iceberg_open(const char *metadata,
+extern int	vpq_iceberg_open(const vpq_grant *grant, const char *metadata,
 							 int64_t snapshot_id, const char *ref, int ncols,
 							 const char *const *names, int *ids, int threads, vpq_iceberg **out);
 extern void vpq_iceberg_close(vpq_iceberg *snapshot);
@@ -238,7 +255,7 @@ extern int	vpq_list(const char *location, vpq_entry **entries, int64_t *n);
 extern void vpq_list_free(vpq_entry *entries, int64_t n);
 extern int	vpq_stat(const char *path, vpq_entry *entry);	/* VPQ_NOT_FOUND */
 extern int	vpq_make_dir(const char *path); /* a local directory and its parents */
-extern int	vpq_delete_file(const char *path);	/* a missing file is no error */
+extern int	vpq_delete_file(const vpq_grant *grant, const char *path);	/* a missing file is no error */
 extern int	vpq_delete_dir(const char *path);	/* and everything under it */
 extern int	vpq_copy_file(const char *from, const char *to);
 /* The files directly in a directory (S3: under a prefix), any name */
@@ -320,8 +337,8 @@ typedef struct vpq_type
 typedef struct vpq_file vpq_file;
 
 /* size < 0: the file stat()ed first */
-extern int vpq_file_open_listed(const vpq_entry *entries, int n, vpq_file **handles, int threads);
-extern int	vpq_file_open(const char *path, int64_t size, int64_t mtime_ns, vpq_file **file);
+extern int vpq_file_open_listed(const vpq_grant *grant, const vpq_entry *entries, int n, vpq_file **handles, int threads);
+extern int	vpq_file_open(const vpq_grant *grant, const char *path, int64_t size, int64_t mtime_ns, vpq_file **file);
 extern void vpq_file_close(vpq_file *file);
 extern const char *vpq_file_location(vpq_file *file);
 extern int64_t vpq_file_size(vpq_file *file);
@@ -398,7 +415,7 @@ extern int	vpq_file_facts(vpq_file *file, int flags, char **facts, size_t *len);
  * own file's); the footer if the process holds it already.  VPQ_NOT_FOUND
  * where the facts are not of this engine's form: the caller opens the file.
  */
-extern int	vpq_file_open_facts(const char *path, int64_t size, int64_t mtime_ns, const char *facts,
+extern int	vpq_file_open_facts(const vpq_grant *grant, const char *path, int64_t size, int64_t mtime_ns, const char *facts,
 								size_t len, vpq_file **file);
 /* Whether a handle holds its file's footer, read or found in the process */
 extern bool vpq_file_has_footer(vpq_file *file);
@@ -677,6 +694,7 @@ typedef struct vpq_write_options
 	bool		page_index;
 	bool		sync;			/* fsync a local file and its directory */
 	const vpq_partition *partition;
+	const vpq_grant *grant;
 } vpq_write_options;
 
 /*

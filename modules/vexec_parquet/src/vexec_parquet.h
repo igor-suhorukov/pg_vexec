@@ -94,6 +94,7 @@ extern bool vpq_enable_text_marks;
 extern bool vpq_enable_projected_footers;
 extern char *vpq_s3_endpoint;
 extern char *vpq_catalog_url;
+extern bool vpq_vending;
 extern bool vpq_catalog_discovery;
 extern char *vpq_catalog_name;
 extern char *vpq_catalog_realm;
@@ -303,6 +304,7 @@ typedef struct VpqStatsIndex VpqStatsIndex;
 
 typedef struct VpqFileEntry
 {
+	const vpq_grant *grant;
 	char	   *path;			/* its location */
 	int64		size;
 	int64		mtime;			/* -1: not checked (own files never change) */
@@ -339,6 +341,7 @@ typedef struct VpqUnitRef
 
 typedef struct VpqListing
 {
+	vpq_grant  *grant;
 	MemoryContext cxt;
 	int			refs;
 	int			nfiles;

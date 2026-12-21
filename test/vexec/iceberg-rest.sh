@@ -9,6 +9,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${VPQ_ICEBERG_TEST_TABLE:?Set a disposable namespace.table with k bigint, d date, label string}"
 export VPQ_ICEBERG_TEST_CATALOG_NAME="${VPQ_ICEBERG_TEST_CATALOG_NAME:-}"
 export VPQ_ICEBERG_TEST_REALM="${VPQ_ICEBERG_TEST_REALM:-}"
+export VPQ_ICEBERG_TEST_VENDING="${VPQ_ICEBERG_TEST_VENDING:-off}"
 export VPQ_ICEBERG_TEST_DISCOVERY="${VPQ_ICEBERG_TEST_DISCOVERY:-off}"
 export VPQ_ICEBERG_TEST_OAUTH_URL="${VPQ_ICEBERG_TEST_OAUTH_URL:-}"
 export VPQ_ICEBERG_TEST_CLIENT_ID="${VPQ_ICEBERG_TEST_CLIENT_ID:-}"
@@ -29,6 +30,7 @@ trap 'server_stop "$W"' EXIT
 \getenv client_secret VPQ_ICEBERG_TEST_CLIENT_SECRET
 \getenv scope VPQ_ICEBERG_TEST_SCOPE
 \getenv token VPQ_ICEBERG_TEST_TOKEN
+\getenv vending VPQ_ICEBERG_TEST_VENDING
 \getenv discovery VPQ_ICEBERG_TEST_DISCOVERY
 \getenv realm VPQ_ICEBERG_TEST_REALM
 \getenv logical VPQ_ICEBERG_TEST_CATALOG_NAME
@@ -37,6 +39,7 @@ trap 'server_stop "$W"' EXIT
 CREATE EXTENSION vexec_parquet;
 SET vexec_parquet.iceberg_catalog_url = :'url';
 SET vexec_parquet.iceberg_catalog_name = :'logical';
+SET vexec_parquet.iceberg_vending = :'vending';
 SET vexec_parquet.iceberg_discovery = :'discovery';
 SET vexec_parquet.iceberg_catalog_realm = :'realm';
 SET vexec_parquet.iceberg_warehouse = :'warehouse';

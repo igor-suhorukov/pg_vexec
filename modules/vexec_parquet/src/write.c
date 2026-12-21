@@ -100,6 +100,7 @@ typedef struct WriteBuffer
 	int			page_bytes;
 	bool		dir_made;
 	vpq_iceberg *iceberg;
+	const vpq_grant *grant;
 	char	   *rest;
 	char	   *base;
 	List	   *files;
@@ -114,6 +115,7 @@ typedef struct PendingDelete
 	bool		dir;
 	bool		at_commit;
 	bool		rest;
+	const vpq_grant *grant;
 	SubTransactionId subid;
 } PendingDelete;
 
@@ -125,6 +127,7 @@ typedef struct RestVersion
 	SubTransactionId subid;
 	Oid			relid;
 	const vpq_catalog *catalog;
+	const vpq_grant *grant;
 	char	   *table;
 	char	   *base;
 	char	   *staged;
@@ -173,6 +176,7 @@ stage_rest(WriteBuffer *b, const char *path)
 	v->subid = GetCurrentSubTransactionId();
 	v->relid = b->relid;
 	v->catalog = catalog;
+	v->grant = b->grant;
 	v->table = pstrdup(b->rest);
 	v->base = last ? last->base : pstrdup(b->base);
 	v->staged = pstrdup(path);
@@ -212,7 +216,7 @@ vpq_rest_publish(XactEvent event)
 		if (list_member_oid(seen, p->relid))
 			continue;
 		seen = lappend_oid(seen, p->relid);
-		changes[n++] = (vpq_rest_change) {p->table, p->base, p->staged};
+		changes[n++] = (vpq_rest_change) {p->table, p->base, p->staged, p->grant};
 	}
 	rc = vpq_iceberg_publish(v->catalog, changes, n, &preserve_rest, &conflict);
 	if (conflict)
@@ -328,6 +332,7 @@ iceberg_begin(WriteBuffer *b, VpqTable *t, Relation rel)
 						errmsg("Iceberg table is in use, retry the write")));
 	l = vpq_iceberg_listing(t);
 	b->iceberg = t->iceberg;
+	b->grant = l->grant;
 	if (t->opts.iceberg_table)
 		b->rest = pstrdup(t->opts.location);
 	b->base = pstrdup(l->metadata);
@@ -984,10 +989,14 @@ iceberg_path(WriteBuffer *b, const char *dir, const char *suffix)
 	vpq_pending_delete(path, false, false);
 	if (b && b->rest)
 	{
+		((PendingDelete *) llast(pending))->grant = b->grant;
 		/* Staged JSON is private. The catalog generates its own metadata
 		 * and references our immutable data, delete and manifest files. */
 		if (strcmp(suffix, ".metadata.json") == 0 || strcmp(suffix, ".gz.metadata.json") == 0)
+		{
 			vpq_pending_delete(path, false, true);
+			((PendingDelete *) llast(pending))->grant = b->grant;
+		}
 		else
 			((PendingDelete *) llast(pending))->rest = true;
 	}
@@ -1335,6 +1344,7 @@ buffer_flush(WriteBuffer *b)
 		data[0].values_size = (nrows + 7) / 8;
 	}
 	memset(&opts, 0, sizeof(opts));
+	opts.grant = b->grant;
 	opts.codec = b->codec;
 	opts.level = b->level;
 	opts.row_group_rows = b->row_group_rows;
@@ -1801,6 +1811,7 @@ vpq_pending_delete(const char *path, bool dir, bool at_commit)
 	p->dir = dir;
 	p->at_commit = at_commit;
 	p->rest = false;
+	p->grant = NULL;
 	p->subid = GetCurrentSubTransactionId();
 	pending = lappend(pending, p);
 	MemoryContextSwitchTo(old);
@@ -1836,7 +1847,7 @@ do_delete(PendingDelete *p)
 	PG_TRY();
 	{
 		vpq_engine_ready();
-		rc = p->dir ? vpq_delete_dir(p->path) : vpq_delete_file(p->path);
+		rc = p->dir ? vpq_delete_dir(p->path) : vpq_delete_file(p->grant, p->path);
 		if (rc != VPQ_OK && rc != VPQ_NOT_FOUND)
 			ereport(WARNING,
 					(errmsg("vexec_parquet: could not delete \"%s\": %s", p->path, vpq_error())));
@@ -1878,6 +1889,7 @@ run_pending(bool committed)
 		if (p->at_commit == committed && !(p->rest && preserve_rest))
 			do_delete(p);
 	}
+	vpq_forget_grants();
 	rest_head = NULL;
 	preserve_rest = false;
 }
@@ -1905,6 +1917,7 @@ write_xact_callback(XactEvent event, void *arg)
 			new_storages = NIL;
 			break;
 		case XACT_EVENT_PREPARE:
+			vpq_forget_grants();
 			/* a prepared transaction's files stay: COMMIT PREPARED or ROLLBACK PREPARED leaves them to VACUUM */
 			pending = NIL;
 			buffers = NIL;

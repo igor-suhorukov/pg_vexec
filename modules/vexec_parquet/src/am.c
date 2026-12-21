@@ -995,7 +995,7 @@ vpq_sweep(Relation rel, VpqTable *t)
 			if (TransactionIdIsValid(xid) && (TransactionIdIsCurrentTransactionId(xid) ||
 											  TransactionIdIsInProgress(xid)))
 				continue;
-			rc = vpq_delete_file(entries[i].path);
+			rc = vpq_delete_file(NULL, entries[i].path);
 			if (rc != VPQ_OK)
 				ereport(WARNING,
 						(errmsg("vexec_parquet: could not delete \"%s\": %s", entries[i].path, vpq_error())));

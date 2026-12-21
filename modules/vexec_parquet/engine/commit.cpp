@@ -340,7 +340,7 @@ write_positions(const char *path, const std::string &tuple, const vpq_iceberg::P
 	cols[0].data_size = paths.size();
 	cols[1].values = reinterpret_cast<const uint8_t *>(positions.data());
 	cols[1].values_size = positions.size() * sizeof(int64_t);
-	vpq_write_options opts{"zstd", INT32_MIN, 131072, 0, true, false, sync, nullptr};
+	vpq_write_options opts{"zstd", INT32_MIN, 131072, 0, true, false, sync, nullptr, nullptr};
 	int64_t size;
 	if (vpq_write_file(path, 2, fields, cols, positions.size(), &opts,
 					   &size, nullptr, nullptr, nullptr) != VPQ_OK)

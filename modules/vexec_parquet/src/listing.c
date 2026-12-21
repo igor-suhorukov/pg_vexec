@@ -56,6 +56,7 @@ typedef struct IcebergPin
 	bool		rest;
 	const vpq_catalog *catalog;
 	char	   *path;
+	vpq_grant  *grant;
 } IcebergPin;
 
 static List *pins = NIL;
@@ -65,6 +66,7 @@ same_catalog(const vpq_catalog *catalog)
 {
 	return strcmp(catalog->url, vpq_catalog_url) == 0 &&
 		catalog->discover == vpq_catalog_discovery &&
+		catalog->vending == vpq_vending &&
 		strcmp(catalog->name, vpq_catalog_name) == 0 &&
 		strcmp(catalog->realm, vpq_catalog_realm) == 0 &&
 		strcmp(catalog->warehouse, vpq_warehouse) == 0 &&
@@ -96,6 +98,7 @@ pin_catalog(bool worker)
 	catalog->url = pstrdup(vpq_catalog_url);
 	catalog->name = pstrdup(vpq_catalog_name);
 	catalog->discover = vpq_catalog_discovery;
+	catalog->vending = vpq_vending;
 	catalog->realm = pstrdup(vpq_catalog_realm);
 	catalog->warehouse = pstrdup(vpq_warehouse);
 	catalog->oauth_url = pstrdup(vpq_oauth_url);
@@ -140,7 +143,7 @@ vpq_check_rest_pin(const char *identifier)
 }
 
 static char *
-pin_metadata(VpqTable *t, const char *leader_path)
+pin_metadata(VpqTable *t, const char *leader_path, vpq_grant **grant)
 {
 	const vpq_catalog *catalog = NULL;
 	MemoryContext old;
@@ -159,6 +162,7 @@ pin_metadata(VpqTable *t, const char *leader_path)
 			 * even if the first access was a read, before any staged write. */
 			if (pin->rest)
 				check_identity(pin);
+			*grant = pin->grant;
 			if (t->staged && *t->staged)
 				return t->staged;
 			if (leader_path && strcmp(leader_path, pin->path) != 0)
@@ -170,9 +174,15 @@ pin_metadata(VpqTable *t, const char *leader_path)
 		vpq_engine_ready();
 	if (t->opts.iceberg_table)
 		catalog = pin_catalog(leader_path != NULL);
+	if (catalog && catalog->vending && !*grant)
+	{
+		if (leader_path)
+			elog(ERROR, "missing Iceberg parallel storage grant");
+		*grant = MemoryContextAllocZero(TopTransactionContext, sizeof(vpq_grant));
+	}
 	if (!leader_path)
 	{
-		VPQ_CHECK(vpq_iceberg_resolve(t->opts.location, catalog,
+		VPQ_CHECK(vpq_iceberg_resolve(t->opts.location, catalog, *grant,
 									 path, sizeof(path)), "resolving Iceberg snapshot");
 	}
 	old = MemoryContextSwitchTo(TopTransactionContext);
@@ -180,6 +190,7 @@ pin_metadata(VpqTable *t, const char *leader_path)
 	pin->location = pstrdup(t->opts.location);
 	pin->rest = t->opts.iceberg_table;
 	pin->catalog = catalog;
+	pin->grant = *grant;
 	pin->path = pstrdup(leader_path ? leader_path : path);
 	pins = lappend(pins, pin);
 	MemoryContextSwitchTo(old);
@@ -326,7 +337,7 @@ vpq_iceberg_listing(VpqTable *t)
 	MemoryContext old = MemoryContextSwitchTo(l->cxt);
 
 	l->nids = t->natts;
-	l->metadata = pin_metadata(t, NULL);
+	l->metadata = pin_metadata(t, NULL, &l->grant);
 	l->ids = palloc0_array(int, Max(1, t->natts));
 	/* Keep one version across a transaction, including repeated planning,
 	 * self joins and TID fetches. Reuse decoded immutable metadata on a hit. */
@@ -343,7 +354,7 @@ vpq_iceberg_listing(VpqTable *t)
 				l->ids[i] = t->cols[i].iceberg_id;
 			}
 		vpq_engine_ready();
-		VPQ_CHECK(vpq_iceberg_open(l->metadata, t->opts.iceberg_snapshot_id, t->opts.iceberg_ref,
+		VPQ_CHECK(vpq_iceberg_open(l->grant, l->metadata, t->opts.iceberg_snapshot_id, t->opts.iceberg_ref,
 								   t->natts, names, l->ids, vpq_footer_threads, &t->iceberg), "reading Iceberg snapshot");
 		t->iceberg_cleanup.func = close_iceberg;
 		t->iceberg_cleanup.arg = t->iceberg;
@@ -370,6 +381,7 @@ vpq_iceberg_listing(VpqTable *t)
 							errmsg("Iceberg snapshot exceeds vexec_parquet table size limit")));
 		f->file_id = i;
 		f->path = pstrdup(data.path);
+		f->grant = l->grant;
 		f->size = data.size;
 		/* Immutable paths. Use a distinct cache stamp without a HEAD per object. */
 		f->mtime = PG_INT64_MAX;
@@ -476,7 +488,7 @@ read_footers(VpqListing *l, VpqTable *t, VpqPruner *pruner)
 				count++;
 			}
 			if (misses)
-				VPQ_CHECK(vpq_file_open_listed(entries, count, handles, window),
+				VPQ_CHECK(vpq_file_open_listed(l->grant, entries, count, handles, window),
 						  psprintf("reading footers at \"%s\"", t->opts.location));
 			for (int j = 0; j < count; j++)
 			{
@@ -792,7 +804,7 @@ vpq_listing_serialized_size(VpqListing *l)
 	Size		size = sizeof(int32) + sizeof(int) * l->nids;
 
 	if (l->ids)
-		size += strlen(l->metadata) + 2;
+		size += strlen(l->metadata) + 3 + (l->grant ? sizeof(vpq_grant) : 0);
 	for (int i = 0; i < l->nfiles; i++)
 		size += sizeof(int32) + strlen(l->files[i].path) + 1 + sizeof(int64) * 4 + sizeof(int32) +
 			(l->ids ? sizeof(int64) + sizeof(vpq_bound) * l->files[i].nbounds :
@@ -812,6 +824,12 @@ vpq_listing_serialize(VpqListing *l, char *out)
 	{
 		size_t		len = strlen(l->metadata) + 1;
 
+		*p++ = l->grant != NULL;
+		if (l->grant)
+		{
+			memcpy(p, l->grant, sizeof(vpq_grant));
+			p += sizeof(vpq_grant);
+		}
 		memcpy(p, l->metadata, len);
 		p += len;
 		*p++ = l->any_dead;
@@ -861,7 +879,13 @@ vpq_listing_deserialize(Relation rel, VpqTable *t, const char *in, Snapshot snap
 	p += sizeof(n);
 	if (t->opts.iceberg)
 	{
-		l->metadata = pin_metadata(t, p);
+		if (*p++)
+		{
+			l->grant = MemoryContextAlloc(TopTransactionContext, sizeof(vpq_grant));
+			memcpy(l->grant, p, sizeof(vpq_grant));
+			p += sizeof(vpq_grant);
+		}
+		l->metadata = pin_metadata(t, p, &l->grant);
 		p += strlen(p) + 1;
 		l->any_dead = *p++;
 		/* Only snapshots with deletes need local indexes in a worker.
@@ -888,6 +912,7 @@ vpq_listing_deserialize(Relation rel, VpqTable *t, const char *in, Snapshot snap
 		memcpy(&len, p, sizeof(len));
 		p += sizeof(len);
 		f->path = pstrdup(p);
+		f->grant = l->grant;
 		p += len;
 		memcpy(v, p, sizeof(v));
 		p += sizeof(v);
@@ -951,7 +976,7 @@ open_from_facts(VpqFileEntry *f)
 	}
 	if (f->facts != NULL)
 	{
-		rc = vpq_file_open_facts(f->path, f->size, f->mtime, f->facts, f->facts_len, &h);
+		rc = vpq_file_open_facts(f->grant, f->path, f->size, f->mtime, f->facts, f->facts_len, &h);
 		if (rc == VPQ_NOT_FOUND)
 			h = NULL;
 		else if (rc != VPQ_OK)
@@ -1015,7 +1040,7 @@ vpq_open_file(VpqFileEntry *f)
 	opened_footer = h == NULL;
 	if (opened_footer)
 	{
-		int			rc = vpq_file_open(f->path, f->size, f->mtime, &h);
+		int			rc = vpq_file_open(f->grant, f->path, f->size, f->mtime, &h);
 
 		if (rc != VPQ_OK)
 			vpq_engine_error(rc, psprintf("opening \"%s\"", f->path));

@@ -102,7 +102,7 @@ first_file(const char *location)
 				(errcode(ERRCODE_UNDEFINED_FILE),
 				 errmsg("no Parquet file at \"%s\"", location)));
 	}
-	rc = vpq_file_open(entries[0].path, entries[0].size, entries[0].mtime_ns, &h);
+	rc = vpq_file_open(NULL, entries[0].path, entries[0].size, entries[0].mtime_ns, &h);
 	vpq_list_free(entries, n);
 	if (rc != VPQ_OK)
 		vpq_engine_error(rc, psprintf("reading the footer of a file of \"%s\"", location));
@@ -232,7 +232,7 @@ vexec_parquet_file_schema(PG_FUNCTION_ARGS)
 	check_file_access();
 	InitMaterializedSRF(fcinfo, 0);
 	vpq_engine_ready();
-	rc = vpq_file_open(path, -1, -1, &h);
+	rc = vpq_file_open(NULL, path, -1, -1, &h);
 	if (rc != VPQ_OK)
 		vpq_engine_error(rc, psprintf("reading the footer of \"%s\"", path));
 	PG_TRY();
@@ -279,7 +279,7 @@ vexec_parquet_file_row_groups(PG_FUNCTION_ARGS)
 	check_file_access();
 	InitMaterializedSRF(fcinfo, 0);
 	vpq_engine_ready();
-	rc = vpq_file_open(path, -1, -1, &h);
+	rc = vpq_file_open(NULL, path, -1, -1, &h);
 	if (rc != VPQ_OK)
 		vpq_engine_error(rc, psprintf("reading the footer of \"%s\"", path));
 	PG_TRY();
@@ -460,7 +460,7 @@ vexec_parquet_verify_facts(PG_FUNCTION_ARGS)
 			int			rc;
 
 			/* its size and time from the filesystem: a key no footer the writer kept has, so read again */
-			rc = vpq_file_open(f->path, -1, -1, &h);
+			rc = vpq_file_open(NULL, f->path, -1, -1, &h);
 			if (rc != VPQ_OK)
 				vpq_engine_error(rc, psprintf("opening \"%s\"", f->path));
 			rc = vpq_file_facts(h, VPQ_FACTS_PAGES_V1, &facts, &len);

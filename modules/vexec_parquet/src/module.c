@@ -53,6 +53,7 @@ bool		vpq_enable_text_marks = true;
 bool		vpq_enable_projected_footers = true;
 char	   *vpq_s3_endpoint = NULL;
 char	   *vpq_catalog_url = NULL;
+bool		vpq_vending = false;
 bool		vpq_catalog_discovery = false;
 char	   *vpq_catalog_name = NULL;
 char	   *vpq_catalog_realm = NULL;
@@ -283,6 +284,9 @@ _PG_init(void)
 	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_url",
 							   "Iceberg REST catalog base URL including /v1 and optional prefix.",
 							   NULL, &vpq_catalog_url, "", PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec_parquet.iceberg_vending",
+							 "Require table-scoped S3 credentials from Iceberg LoadTable.",
+							 NULL, &vpq_vending, false, PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec_parquet.iceberg_discovery",
 							 "Discover REST endpoints even when no logical warehouse is specified.",
 							 NULL, &vpq_catalog_discovery, false, PGC_SUSET, 0, NULL, NULL, NULL);

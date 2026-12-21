@@ -131,7 +131,7 @@ void
 project(const vpq_iceberg &snapshot, const IcebergFile &file, const std::vector<int> &ids, Visit visit)
 {
 	vpq_file *f = nullptr;
-	check(vpq_file_open(file.path.c_str(), file.size, INT64_MAX, &f));
+	check(vpq_file_open(snapshot.grant, file.path.c_str(), file.size, INT64_MAX, &f));
 	std::unique_ptr<vpq_file, decltype(&vpq_file_close)> handle(f, vpq_file_close);
 	require(vpq_file_rows(f) == file.rows, "Iceberg delete projection row count mismatch");
 	std::vector<int> cols, order;

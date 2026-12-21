@@ -127,7 +127,14 @@ location. Subsequent transactions see catalog changes, including prepared
 queries. Catalog errors fail the query. Names are dot-separated ASCII
 letters, digits, hyphens and underscores. Only HTTPS and loopback HTTP on
 127.0.0.1 are allowed. Metadata must be within the configured warehouse.
-Use the server's own storage credentials. Vended credentials are ignored.
+By default the server uses its own storage credentials. To require
+temporary S3 credentials from LoadTable, set `vexec_parquet.iceberg_vending = on`
+(`VPQ_ICEBERG_TEST_VENDING=on` in the live test). Configure the trusted S3
+endpoint and region on the server. The client ignores endpoint overrides in
+the response and uses only a matching `storage-credentials` prefix covering
+the whole table or the legacy `config` session. The leader shares the session
+with parallel workers. Missing or expired credentials fail the operation.
+Start a new transaction to obtain a fresh session.
 If a catalog returns a nonempty set of read restrictions, loading fails
 before any rows or file statistics are read.
 

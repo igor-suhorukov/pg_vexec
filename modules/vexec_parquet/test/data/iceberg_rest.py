@@ -91,6 +91,25 @@ class Catalog(BaseHTTPRequestHandler):
                                     "endpoints": endpoints})
         if self.path == "/api/catalog/v1/config?warehouse=invalid":
             return self.json_reply({"overrides": {"prefix": "%2E%2e"}})
+        if self.path.startswith(prefix + "vend"):
+            if self.headers.get("X-Iceberg-Access-Delegation") != "vended-credentials":
+                return self.send_error(400)
+            table = "s3://vpq-test/warehouse/example"
+            config = {"s3.access-key-id": "delegated", "s3.secret-access-key": "secret",
+                      "s3.session-token": "temporary", "s3.endpoint": "https://ignored.invalid"}
+            item = {"prefix": table, "config": config}
+            reply = {"metadata-location": table + "/metadata/empty.metadata.json"}
+            if self.path.endswith("wrong"):
+                item["prefix"] += "-other"
+            if self.path.endswith("expired"):
+                config["s3.session-token-expires-at-ms"] = "1"
+            if self.path.endswith("missing"):
+                del config["s3.session-token"]
+            if self.path.endswith("legacy"):
+                reply["config"] = config
+            else:
+                reply["storage-credentials"] = [item]
+            return self.json_reply(reply)
         if self.path == prefix + "versions":
             return self.respond(meta / "refs.metadata.json")
         if self.path == prefix + "restricted":
