@@ -321,6 +321,11 @@ The build prints their versions. Training in this image keeps them consistent
 with inference. BLAS/OpenMP use one thread by default; override
 `OPENBLAS_NUM_THREADS` and `OMP_NUM_THREADS` when appropriate.
 
+The image also includes [`pg_knowledge_base`](https://github.com/igor-suhorukov/pg_knowledge_base)
+and its Rust SPARQL engine. To query RDF, add `--extension pg_knowledge_base`
+to your `pgvexec` command or run `CREATE EXTENSION pg_knowledge_base;` in
+the target database. The SQL functions work without preloading the extension.
+
 ```sh
 docker build -f docker/simple/Dockerfile.ml -t pg_vexec:19-ml .
 

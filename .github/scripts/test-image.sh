@@ -99,6 +99,10 @@ if [[ "$extra_extension" == vexec_parquet ]]; then
   test "$parquet_sum" = 42
 fi
 if [[ "$profile" == ml ]]; then
+  "${psql[@]}" -c 'CREATE EXTENSION pg_knowledge_base' \
+    -c "SELECT kb.sparql_update('INSERT DATA { <urn:model> <urn:score> 42 }')"
+  score=$("${psql[@]}" -Atc "SELECT * FROM kb.sparql('SELECT ?score WHERE { <urn:model> <urn:score> ?score }') AS t(score int)")
+  test "$score" = 42
   docker exec --user postgres "$container" python3 /opt/pgvexec/examples/sklearn_train.py
   docker exec --user postgres "$container" pgvexec -no-init /tmp/ml-workspace \
     --profile ml --param model_path=/tmp/vexec-sklearn-v1.joblib -bail \

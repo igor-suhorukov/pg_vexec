@@ -111,7 +111,7 @@ jobs:
             --build-arg BASE_IMAGE=pg-vexec:ci-full \
             --tag pg-vexec:ci-mobilitydb - < docker/simple/Dockerfile.mobilitydb
 
-      - name: Build the ML image with PL/Python and scikit-learn
+      - name: Build the ML image with PL/Python, scikit-learn and pg_knowledge_base
         run: |
           git archive "$GITHUB_SHA" | docker build --platform "linux/$ARCH" \
             --file docker/simple/Dockerfile.ml \
