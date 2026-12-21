@@ -24,12 +24,12 @@ def compare(label, q, settings, pairs=21 if sys.argv[1]=="batch" else 7):
     answers = []
     for arm,setup in enumerate(settings):
         sql(setup)
-        answers.append(sql(q.format(arm=arm)))
+        answers.append(sql((q[arm] if isinstance(q, list) else q.format(arm=arm))))
     assert len(set(answers)) == 1, answers
     for r in range(-1, pairs):
         for arm in (range(len(settings)) if r%2 else reversed(range(len(settings)))):
             sql(settings[arm])
-            plan = json.loads(sql('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '+q.format(arm=arm)))[0]
+            plan = json.loads(sql('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '+(q[arm] if isinstance(q, list) else q.format(arm=arm))))[0]
             ns = list(nodes(plan['Plan']))
             a = next((x for x in ns if x.get('Custom Plan Provider')=='VecAdaptiveJoin'), {})
             elapsed = plan['Execution Time']
@@ -87,3 +87,14 @@ if sys.argv[1]=='tree':
     for depth in [1,8]:
         sql(f'SET join_collapse_limit={depth}')
         compare('tree'+str(depth),q,['SET vexec.enable_robust_transfer=off','SET vexec.enable_robust_transfer=on'])
+if sys.argv[1]=='split':
+    sql('BEGIN ISOLATION LEVEL REPEATABLE READ')
+    sql('CREATE EXTENSION IF NOT EXISTS vexec')
+    for n,key in [(1,1),(3,1),(1,2)]:
+        prefix='SELECT b.ref FROM dim d JOIN links b ON b.k=d.k WHERE d.needle='+str(key)
+        suffix='SELECT sum('+ '+'.join(f'f{i}.v' for i in range(n))+') FROM '
+        tables=''.join(f' JOIN facts f{i} ON f{i}.id=s.ref' for i in range(n))
+        normal=suffix+'('+prefix+') s'+tables
+        split="SELECT * FROM vexec.query_split($a$"+prefix+"$a$,$b$"+suffix+"pg_temp.vexec_stage s"+tables+"$b$) AS t(n bigint)"
+        compare('split'+str(n)+'key'+str(key), [normal,split],[old,old])
+    sql('ROLLBACK')

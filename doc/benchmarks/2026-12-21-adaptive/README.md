@@ -91,3 +91,31 @@ of 2,500 rows. The [final seven pairs](tree6.csv) took 2381.89 → 33.32 ms
 for the forced order with 100M first-join combinations. With free order
 the guard kept the original plan (1.213 → 1.215 ms). Prefer free order
 when possible.
+
+## P1. Replan after an explicit split
+
+[QuerySplit](https://arxiv.org/abs/2202.12535) motivates replanning the
+remaining joins after executing a subquery. Here the caller chooses one
+boundary. Automatic decomposition and join enumeration are outside this
+API. Install or update the extension before use. Run only **trusted SQL**
+with stable, read-only inputs. Both arguments execute as the caller.
+Use repeatable read or serializable for a consistent base snapshot.
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT * FROM vexec.query_split(
+  'SELECT b.ref FROM dim d JOIN links b ON b.k=d.k WHERE d.needle=1',
+  'SELECT sum(f.v) FROM pg_temp.vexec_stage s JOIN facts f ON s.ref=f.id'
+) AS result(total bigint);
+COMMIT;
+```
+
+The transaction must permit temporary tables. An existing
+`pg_temp.vexec_stage` blocks the call. The stage is analyzed before
+planning the remaining SQL and dropped after collecting its result.
+This can write temporary data and buffers the result. On
+`python3 local.py split stage.csv`, [seven pairs](stage.csv) including
+stage creation, statistics and cleanup took 50.08 → 29.82 ms at 120,000
+rows. The three-alias variant took 49.99 → 30.41 ms (PostgreSQL can
+eliminate redundant self joins). At four rows it cost 0.112 → 0.468 ms.
+Avoid staging small intermediates.

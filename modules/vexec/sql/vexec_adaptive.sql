@@ -123,3 +123,26 @@ BEGIN
     RAISE EXCEPTION 'unnecessary transfers %',plan;
   END IF;
 END $$;
+SET client_min_messages=warning;
+CREATE EXTENSION IF NOT EXISTS vexec;
+RESET client_min_messages;
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+DO $$
+DECLARE
+  got bigint;
+BEGIN
+  SELECT n INTO got FROM vexec.query_split(
+    'SELECT x FROM (VALUES (1),(1),(NULL),(2)) s(x)',
+    'SELECT sum(f.v) FROM pg_temp.vexec_stage s JOIN facts f ON f.id=s.x') AS t(n bigint);
+  IF got IS DISTINCT FROM 4 OR to_regclass('pg_temp.vexec_stage') IS NOT NULL THEN
+    RAISE EXCEPTION 'staging result %',got;
+  END IF;
+  CREATE TEMP TABLE vexec_stage (i int);
+  BEGIN
+    PERFORM * FROM vexec.query_split('SELECT 1 AS x','SELECT x FROM pg_temp.vexec_stage') AS t(x int);
+    RAISE EXCEPTION 'replaced an existing relation';
+  EXCEPTION WHEN duplicate_table THEN
+    NULL;
+  END;
+END $$;
+ROLLBACK;
