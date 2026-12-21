@@ -572,7 +572,7 @@ receive_catalog(char *data, size_t size, size_t count, void *arg) noexcept
 }
 
 std::string
-table_url(const vpq_catalog &catalog, const std::string &table)
+catalog_base(const vpq_catalog &catalog)
 {
 	std::string url(catalog.url);
 	require((url.starts_with("https://") || url.starts_with("http://127.0.0.1:")) &&
@@ -580,6 +580,15 @@ table_url(const vpq_catalog &catalog, const std::string &table)
 			"set vexec_parquet.iceberg_catalog_url to an HTTPS REST endpoint");
 	if (!url.ends_with('/'))
 		url += '/';
+	return url;
+}
+
+std::string
+table_url(const vpq_catalog &catalog, const std::string &table)
+{
+	auto url = catalog_base(catalog);
+	if (*catalog.prefix)
+		url += std::string(catalog.prefix) + '/';
 	if (table.empty())
 		return url + "transactions/commit";
 	url += "namespaces/";
@@ -602,10 +611,9 @@ table_url(const vpq_catalog &catalog, const std::string &table)
 }
 
 Json
-catalog_request(const vpq_catalog &catalog, const std::string &table,
+catalog_request(const vpq_catalog &catalog, const std::string &url,
 				const std::string &request = {}, bool *preserve = nullptr, bool *conflict = nullptr)
 {
-	auto url = table_url(catalog, table);
 	std::string body;
 	std::string token(catalog.token);
 	require(token.find_first_of("\r\n") == std::string::npos, "invalid Iceberg bearer token");
@@ -642,7 +650,7 @@ catalog_request(const vpq_catalog &catalog, const std::string &table,
 		*preserve = false;
 		*conflict = status == 409;
 	}
-	if (status == 204 && table.empty())
+	if (status == 204 && !request.empty())
 		return nullptr;
 	if (status != 200)
 		throw std::runtime_error("Iceberg REST catalog returned HTTP " + std::to_string(status));
@@ -658,6 +666,56 @@ catalog_request(const vpq_catalog &catalog, const std::string &table,
 }
 } // namespace
 
+// Never substitute a server-supplied origin or storage root. Only import
+// routing properties understood by this client, in REST precedence order.
+void
+vpq::discover(vpq_catalog &catalog)
+{
+	catalog.can_commit = catalog.can_batch = true;
+	if (!*catalog.name)
+		return;
+	auto url = catalog_base(catalog);
+	require(url.ends_with("/v1/"), "Iceberg discovery requires a catalog URL ending in /v1");
+	std::unique_ptr<char, decltype(&curl_free)> name(curl_easy_escape(nullptr, catalog.name, 0), curl_free);
+	require(name != nullptr, "cannot encode Iceberg warehouse name");
+	auto config = catalog_request(catalog, url + "config?warehouse=" + name.get());
+	require(config.is_object(), "invalid Iceberg catalog configuration");
+	std::string prefix;
+	for (auto section : {"defaults", "overrides"})
+	{
+		if (!config.contains(section))
+			continue;
+		auto &props = config.at(section);
+		require(props.is_object(), "invalid Iceberg catalog properties");
+		if (props.contains("prefix"))
+		{
+			require(props.at("prefix").is_string(), "invalid Iceberg catalog prefix");
+			prefix = props.at("prefix").get<std::string>();
+		}
+		if (props.contains("namespace-separator"))
+			require(props.at("namespace-separator") == "%1F" || props.at("namespace-separator") == "%1f" ||
+					props.at("namespace-separator") == "\x1f", "unsupported Iceberg namespace separator");
+	}
+	require(prefix.size() < sizeof(catalog.prefix) && prefix != "." && prefix != ".." &&
+			prefix.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+			== std::string::npos, "invalid Iceberg catalog prefix");
+	std::copy(prefix.begin(), prefix.end(), catalog.prefix);
+	catalog.prefix[prefix.size()] = '\0';
+
+	if (config.contains("endpoints"))
+	{
+		auto &endpoints = config.at("endpoints");
+		require(endpoints.is_array(), "invalid Iceberg catalog endpoints");
+		auto supports = [&](const char *endpoint) {
+			return std::find(endpoints.begin(), endpoints.end(), endpoint) != endpoints.end();
+		};
+		require(supports("GET /v1/{prefix}/namespaces/{namespace}/tables/{table}"),
+				"Iceberg catalog does not advertise LoadTable");
+		catalog.can_commit = supports("POST /v1/{prefix}/namespaces/{namespace}/tables/{table}");
+		catalog.can_batch = supports("POST /v1/{prefix}/transactions/commit");
+	}
+}
+
 std::string
 vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table)
 {
@@ -666,7 +724,14 @@ vpq::rest_metadata(const vpq_catalog &catalog, const std::string &table)
 	if (!root.ends_with('/'))
 		root += '/';
 	require(!table.empty(), "expected Iceberg namespace.table");
-	auto response = catalog_request(catalog, table);
+	auto response = catalog_request(catalog, table_url(catalog, table));
+	// A metadata-only aggregate is also a read. Check restrictions before
+	// any cached file, footer, row count or parallel listing is usable.
+	if (response.contains("read-restrictions"))
+	{
+		auto &rules = response.at("read-restrictions");
+		require(rules.is_object() && rules.empty(), "unsupported Iceberg read restrictions");
+	}
 	require(response.contains("metadata-location") && response["metadata-location"].is_string(),
 			"missing Iceberg metadata-location");
 	return checked_path(response["metadata-location"].get<std::string>(), root);
@@ -719,7 +784,7 @@ vpq::publish(const vpq_catalog &catalog, const vpq_rest_change *changes, int cou
 {
 	if (count == 1)
 	{
-		auto result = catalog_request(catalog, changes->table, table_change(*changes).dump(), preserve, conflict);
+		auto result = catalog_request(catalog, table_url(catalog, changes->table), table_change(*changes).dump(), preserve, conflict);
 		require(result.contains("metadata-location") && result.at("metadata-location").is_string(),
 				"missing Iceberg commit result");
 		return;
@@ -730,7 +795,7 @@ vpq::publish(const vpq_catalog &catalog, const vpq_rest_change *changes, int cou
 	for (int i = 0; i < count; ++i)
 		batch.push_back(table_change(changes[i]));
 	Json request = {{"table-changes", std::move(batch)}};
-	catalog_request(catalog, "", request.dump(), preserve, conflict);
+	catalog_request(catalog, table_url(catalog, ""), request.dump(), preserve, conflict);
 }
 
 // Only the Hadoop convention publishes by atomically creating the next

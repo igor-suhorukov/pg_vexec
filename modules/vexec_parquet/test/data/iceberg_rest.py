@@ -9,26 +9,46 @@ import sys
 root = Path(sys.argv[1]).resolve()
 meta = root / "iceberg/metadata"
 prefix = "/v1/warehouse/namespaces/org%1Fsales/tables/"
+lakekeeper = "/catalog/v1/00000000-0000-0000-0000-000000000001"
+load = "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}"
+endpoints = [load, load.replace("GET", "POST"), "POST /v1/{prefix}/transactions/commit"]
 
 
 def read_table(path):
     data = path.read_bytes()
-    return json.loads(gzip.decompress(data) if path.name.endswith(".gz.metadata.json") else data)
+    return json.loads(gzip.decompress(data) if data.startswith(b"\x1f\x8b") else data)
 
 
 class Catalog(BaseHTTPRequestHandler):
-    def respond(self, path):
-        body = json.dumps({"metadata-location": path.as_uri(),
-                           "metadata": read_table(path)}).encode()
+    def respond(self, path, **extra):
+        self.json_reply({"metadata-location": path.as_uri(), "metadata": read_table(path), **extra})
+
+    def json_reply(self, content):
+        body = json.dumps(content).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+    def route(self):
+        if self.path.startswith(lakekeeper + "/"):
+            self.path = self.path.replace(lakekeeper, "/v1/warehouse", 1)
+
     def do_GET(self):
         if self.headers.get("Authorization") != "Bearer test-token":
             return self.send_error(401)
+        if self.path == "/catalog/v1/config?warehouse=project%2Fmy%20warehouse":
+            return self.json_reply({"defaults": {"prefix": lakekeeper.split("/")[-1]},
+                                    "overrides": {"uri": "https://ignored.invalid/catalog"},
+                                    "endpoints": endpoints})
+        if self.path == "/catalog/v1/config?warehouse=bad":
+            return self.json_reply({"defaults": {"prefix": "../other"}, "overrides": {}})
+        self.route()
+        if self.path == prefix + "restricted":
+            return self.respond(self.server.other, **{"read-restrictions": {"required-row-filter": False}})
+        if self.path == prefix + "discovered":
+            return self.respond(self.server.discovered)
         if self.path == prefix + "other":
             return self.respond(self.server.other)
         if self.path in (prefix + "write", prefix + "conflict", prefix + "uncertain"):
@@ -46,6 +66,7 @@ class Catalog(BaseHTTPRequestHandler):
             return self.send_error(401)
         if self.headers.get_content_type() != "application/json":
             return self.send_error(400)
+        self.route()
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         batch = self.path == "/v1/warehouse/transactions/commit"
         changes = body["table-changes"] if batch else [body]
@@ -58,7 +79,8 @@ class Catalog(BaseHTTPRequestHandler):
             assert name not in heads
             if name == "conflict":
                 return self.send_error(409)
-            path = self.server.other if name == "other" else self.server.head
+            path = (self.server.other if name == "other" else
+                    self.server.discovered if name == "discovered" else self.server.head)
             candidate = self.apply(change, path, name)
             if candidate is None:
                 return self.send_error(409)
@@ -66,6 +88,8 @@ class Catalog(BaseHTTPRequestHandler):
         for name, path in heads.items():
             if name == "other":
                 self.server.other = path
+            elif name == "discovered":
+                self.server.discovered = path
             else:
                 self.server.head = path
         if batch:
@@ -106,6 +130,7 @@ class Catalog(BaseHTTPRequestHandler):
 with HTTPServer(("127.0.0.1", 0), Catalog) as server:
     server.version = "v1.metadata.json"
     server.head = meta / "empty.metadata.json"
+    server.discovered = meta / "compressed.metadata.json"
     server.other = meta / "other.metadata.json"
     other = json.loads(server.head.read_text())
     other["table-uuid"] = "809c63c5-9641-48f8-94a7-4e1c2f172f06"

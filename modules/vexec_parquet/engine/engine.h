@@ -134,8 +134,14 @@ typedef struct vpq_catalog
 {
 	const char *url;
 	const char *token;
-	const char *warehouse;
+	const char *warehouse;		/* permitted storage root */
+	const char *name;			/* logical warehouse for REST discovery */
+	char		prefix[1024];
+	bool		can_commit;
+	bool		can_batch;
 } vpq_catalog;
+
+extern int	vpq_catalog_discover(vpq_catalog *catalog);
 
 typedef struct vpq_rest_change
 {

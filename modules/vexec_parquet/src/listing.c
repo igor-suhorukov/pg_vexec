@@ -54,25 +54,60 @@ typedef struct IcebergPin
 {
 	char	   *location;
 	bool		rest;
-	vpq_catalog catalog;
+	const vpq_catalog *catalog;
 	char	   *path;
 } IcebergPin;
 
 static List *pins = NIL;
 
+static bool
+same_catalog(const vpq_catalog *catalog)
+{
+	return strcmp(catalog->url, vpq_catalog_url) == 0 &&
+		strcmp(catalog->name, vpq_catalog_name) == 0 &&
+		strcmp(catalog->warehouse, vpq_warehouse) == 0 &&
+		strcmp(catalog->token, vpq_catalog_token) == 0;
+}
+
+/* Reuse one route for all tables in a transaction. A commit must use
+ * exactly the prefix that resolved its base, even after a config change. */
+static const vpq_catalog *
+pin_catalog(bool worker)
+{
+	ListCell   *lc;
+	vpq_catalog *catalog;
+	MemoryContext old;
+
+	foreach(lc, pins)
+	{
+		IcebergPin *pin = lfirst(lc);
+
+		if (pin->rest && same_catalog(pin->catalog))
+			return pin->catalog;
+	}
+	old = MemoryContextSwitchTo(TopTransactionContext);
+	catalog = palloc0(sizeof(*catalog));
+	catalog->url = pstrdup(vpq_catalog_url);
+	catalog->name = pstrdup(vpq_catalog_name);
+	catalog->warehouse = pstrdup(vpq_warehouse);
+	catalog->token = pstrdup(vpq_catalog_token);
+	MemoryContextSwitchTo(old);
+	if (!worker)
+		VPQ_CHECK(vpq_catalog_discover(catalog), "discovering Iceberg catalog");
+	return catalog;
+}
+
 static void
 check_identity(const IcebergPin *pin)
 {
-	if (strcmp(pin->catalog.url, vpq_catalog_url) != 0 ||
-		strcmp(pin->catalog.warehouse, vpq_warehouse) != 0 ||
-		strcmp(pin->catalog.token, vpq_catalog_token) != 0)
+	if (!same_catalog(pin->catalog))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("cannot change Iceberg REST catalog or identity for a pinned table")));
 }
 
 /* A volatile expression or a trigger can also change the session settings
  * between the first buffered row and staging the statement's result. */
-void
+const vpq_catalog *
 vpq_check_rest_pin(const char *identifier)
 {
 	ListCell   *lc;
@@ -84,7 +119,7 @@ vpq_check_rest_pin(const char *identifier)
 		if (pin->rest && strcmp(pin->location, identifier) == 0)
 		{
 			check_identity(pin);
-			return;
+			return pin->catalog;
 		}
 	}
 	elog(ERROR, "no pinned Iceberg REST table for write");
@@ -93,7 +128,7 @@ vpq_check_rest_pin(const char *identifier)
 static char *
 pin_metadata(VpqTable *t, const char *leader_path)
 {
-	vpq_catalog catalog = {vpq_catalog_url, vpq_catalog_token, vpq_warehouse};
+	const vpq_catalog *catalog = NULL;
 	MemoryContext old;
 	IcebergPin *pin;
 	ListCell   *lc;
@@ -118,21 +153,19 @@ pin_metadata(VpqTable *t, const char *leader_path)
 		}
 	}
 	if (!leader_path)
-	{
 		vpq_engine_ready();
-		VPQ_CHECK(vpq_iceberg_resolve(t->opts.location, t->opts.iceberg_table ? &catalog : NULL,
+	if (t->opts.iceberg_table)
+		catalog = pin_catalog(leader_path != NULL);
+	if (!leader_path)
+	{
+		VPQ_CHECK(vpq_iceberg_resolve(t->opts.location, catalog,
 									 path, sizeof(path)), "resolving Iceberg snapshot");
 	}
 	old = MemoryContextSwitchTo(TopTransactionContext);
 	pin = palloc(sizeof(IcebergPin));
 	pin->location = pstrdup(t->opts.location);
 	pin->rest = t->opts.iceberg_table;
-	if (pin->rest)
-	{
-		pin->catalog.url = pstrdup(catalog.url);
-		pin->catalog.warehouse = pstrdup(catalog.warehouse);
-		pin->catalog.token = pstrdup(catalog.token);
-	}
+	pin->catalog = catalog;
 	pin->path = pstrdup(leader_path ? leader_path : path);
 	pins = lappend(pins, pin);
 	MemoryContextSwitchTo(old);

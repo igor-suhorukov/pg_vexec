@@ -100,7 +100,7 @@ for part in ${PARQUET_PARTS:-suite parquet differential}; do
 				--temp-instance="$W/instance" --temp-config="$MOD/test/regress.conf" --bindir="$BINDIR" \
 				--inputdir="$MOD/test" --expecteddir="$MOD/test" --outputdir="$W/regress" \
 				--encoding=UTF8 --no-locale \
-				setup types dml mvcc options external vexec otel fetch footers cpu external_arrow bloom encodings $geo nested s3 iceberg ) > "$W/regress.out" 2>&1
+				setup types dml mvcc options external vexec otel fetch footers cpu external_arrow bloom encodings $geo nested s3 iceberg catalogs ) > "$W/regress.out" 2>&1
 			r=$?
 			grep -E "^(ok|not ok)|^# (All|[0-9]+ of)" "$W/regress.out" | grep -E "not ok|^#"
 			[ $r -eq 0 ] || { rc=1; head -200 "$W/regress/regression.diffs"; }

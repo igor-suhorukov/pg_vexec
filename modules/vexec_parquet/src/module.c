@@ -53,6 +53,7 @@ bool		vpq_enable_text_marks = true;
 bool		vpq_enable_projected_footers = true;
 char	   *vpq_s3_endpoint = NULL;
 char	   *vpq_catalog_url = NULL;
+char	   *vpq_catalog_name = NULL;
 char	   *vpq_catalog_token = NULL;
 char	   *vpq_warehouse = NULL;
 char	   *vpq_s3_region = NULL;
@@ -276,6 +277,9 @@ _PG_init(void)
 	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_url",
 							   "Iceberg REST catalog base URL including /v1 and optional prefix.",
 							   NULL, &vpq_catalog_url, "", PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_name",
+							   "Logical warehouse for REST /v1/config discovery, empty for an explicit prefix.",
+							   NULL, &vpq_catalog_name, "", PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_token",
 							   "Bearer token for the Iceberg REST catalog.", NULL,
 							   &vpq_catalog_token, "", PGC_SUSET,

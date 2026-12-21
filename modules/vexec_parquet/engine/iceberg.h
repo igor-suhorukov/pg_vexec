@@ -100,6 +100,7 @@ void create_iceberg(const std::string &root, const char *path, const char *uuid,
 void write_metadata(const std::string &path, const std::string &data, bool sync);
 void read_metadata(MetadataFile *files, int count);
 std::string hadoop_metadata(const std::string &location);
+void discover(vpq_catalog &catalog);
 std::string rest_metadata(const vpq_catalog &catalog, const std::string &table);
 void publish(const vpq_catalog &catalog, const vpq_rest_change *changes, int count,
 			  bool *preserve, bool *conflict);

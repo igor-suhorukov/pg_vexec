@@ -2491,6 +2491,17 @@ vpq_iceberg_publish(const vpq_catalog *catalog, const vpq_rest_change *changes, 
 }
 
 extern "C" int
+vpq_catalog_discover(vpq_catalog *catalog)
+{
+	ENGINE_TRY
+	{
+		vpq::discover(*catalog);
+		return VPQ_OK;
+	}
+	ENGINE_CATCH
+}
+
+extern "C" int
 vpq_iceberg_resolve(const char *table, const vpq_catalog *catalog, char *out, size_t size)
 {
 	ENGINE_TRY

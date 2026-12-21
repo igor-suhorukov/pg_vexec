@@ -1,0 +1,33 @@
+\pset format unaligned
+\getenv catalog VPQ_TEST_REST
+\getenv data VPQ_TEST_DATA
+SELECT replace(:'catalog', '/v1/warehouse', '') AS base \gset
+SET vexec_parquet.iceberg_warehouse = :'data';
+SET vexec_parquet.iceberg_catalog_token = 'test-token';
+-- Lakekeeper resolves the logical warehouse to a UUID prefix.
+SELECT :'base' || '/catalog/v1' AS lakekeeper \gset
+SET vexec_parquet.iceberg_catalog_url = :'lakekeeper';
+SET vexec_parquet.iceberg_catalog_name = 'project/my warehouse';
+CREATE TABLE discovered (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_table = 'org.sales.discovered', iceberg_writable = true);
+INSERT INTO discovered (k) VALUES (11);
+SELECT k FROM discovered;
+k
+11
+(1 row)
+BEGIN;
+SELECT k FROM discovered;
+k
+11
+(1 row)
+SET LOCAL vexec_parquet.iceberg_catalog_name = 'different';
+SELECT k FROM discovered;
+ERROR:  cannot change Iceberg REST catalog or identity for a pinned table
+ROLLBACK;
+SET vexec_parquet.iceberg_catalog_name = 'bad';
+SELECT k FROM discovered;
+ERROR:  vexec_parquet: discovering Iceberg catalog: invalid Iceberg catalog prefix
+SET vexec_parquet.iceberg_catalog_name = 'project/my warehouse';
+CREATE TABLE restricted (k bigint) USING vexec_parquet WITH (iceberg_table='org.sales.restricted');
+ERROR:  vexec_parquet: resolving Iceberg snapshot: unsupported Iceberg read restrictions
+DROP TABLE discovered;

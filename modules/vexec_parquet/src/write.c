@@ -124,7 +124,7 @@ typedef struct RestVersion
 	struct RestVersion *prev;
 	SubTransactionId subid;
 	Oid			relid;
-	vpq_catalog catalog;
+	const vpq_catalog *catalog;
 	char	   *table;
 	char	   *base;
 	char	   *staged;
@@ -155,15 +155,15 @@ stage_rest(WriteBuffer *b, const char *path)
 {
 	MemoryContext old;
 	RestVersion *v;
-
 	RestVersion *last = latest_rest(b->rest);
+	const vpq_catalog *catalog = vpq_check_rest_pin(b->rest);
 
-	vpq_check_rest_pin(b->rest);
-	if (rest_head && (strcmp(rest_head->catalog.url, vpq_catalog_url) != 0 ||
-					  strcmp(rest_head->catalog.warehouse, vpq_warehouse) != 0 ||
-					  strcmp(rest_head->catalog.token, vpq_catalog_token) != 0))
+	if (rest_head && rest_head->catalog != catalog)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("Iceberg transaction requires a single REST catalog and identity")));
+	if (!catalog->can_commit || (rest_head && !last && !catalog->can_batch))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("Iceberg catalog does not support the requested commit")));
 	if (last && (last->relid != b->relid || strcmp(last->staged, b->base) != 0))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("conflicting writable bindings for the same Iceberg table")));
@@ -172,9 +172,7 @@ stage_rest(WriteBuffer *b, const char *path)
 	v->prev = rest_head;
 	v->subid = GetCurrentSubTransactionId();
 	v->relid = b->relid;
-	v->catalog.url = pstrdup(vpq_catalog_url);
-	v->catalog.token = pstrdup(vpq_catalog_token);
-	v->catalog.warehouse = pstrdup(vpq_warehouse);
+	v->catalog = catalog;
 	v->table = pstrdup(b->rest);
 	v->base = last ? last->base : pstrdup(b->base);
 	v->staged = pstrdup(path);
@@ -216,7 +214,7 @@ vpq_rest_publish(XactEvent event)
 		seen = lappend_oid(seen, p->relid);
 		changes[n++] = (vpq_rest_change) {p->table, p->base, p->staged};
 	}
-	rc = vpq_iceberg_publish(&v->catalog, changes, n, &preserve_rest, &conflict);
+	rc = vpq_iceberg_publish(v->catalog, changes, n, &preserve_rest, &conflict);
 	if (conflict)
 		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 						errmsg("Iceberg REST commit conflict, retry the transaction")));

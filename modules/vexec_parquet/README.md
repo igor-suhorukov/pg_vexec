@@ -62,6 +62,29 @@ queries. Catalog errors fail the query. Names are dot-separated ASCII
 letters, digits, hyphens and underscores. Only HTTPS and loopback HTTP on
 127.0.0.1 are allowed. Metadata must be within the configured warehouse.
 Use the server's own storage credentials. Vended credentials are ignored.
+If a catalog returns a nonempty set of read restrictions, loading fails
+before any rows or file statistics are read.
+
+**Discover a Lakekeeper warehouse**
+
+Supply the API root through `/v1` and set the logical warehouse separately.
+The allowed storage root remains a server setting.
+
+```sql
+SET vexec_parquet.iceberg_catalog_url = 'https://lakekeeper.example/catalog/v1';
+SET vexec_parquet.iceberg_catalog_name = 'analytics';
+SET vexec_parquet.iceberg_warehouse = 's3://analytics-bucket/warehouse';
+CREATE TABLE daily (id bigint) USING vexec_parquet
+  WITH (iceberg_table = 'sales.daily');
+```
+
+The client URL-encodes the name (including any project ID and slash),
+requests `/v1/config?warehouse=...` and uses the returned prefix for
+LoadTable and commits. Discovery runs once per catalog identity per
+transaction. An advertised endpoint list restricts reads and commits.
+The configured origin and storage root stay fixed. To use a manually
+configured prefix again, reset `iceberg_catalog_name` and include the
+prefix in `iceberg_catalog_url`.
 
 For a Hadoop table with numbered metadata, use the table root.
 
@@ -788,6 +811,7 @@ credentials in the environment. For example, in the same build image.
 
 ```sh
 export VPQ_ICEBERG_TEST_REST_URL=https://catalog.example/v1/warehouse
+# For discovery use the URL through /v1 and set VPQ_ICEBERG_TEST_CATALOG_NAME.
 export VPQ_ICEBERG_TEST_WAREHOUSE=s3://scratch/warehouse
 export VPQ_ICEBERG_TEST_TABLE=tests.first
 # Optional second scratch table exercises atomic multi-table commits.
