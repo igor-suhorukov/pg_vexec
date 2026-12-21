@@ -1,0 +1,4 @@
+interface:
+  display_name: "pgvexec CLI"
+  short_description: "Analyze local data and inspect pg_vexec query plans"
+  default_prompt: "Use $pgvexec to inspect my Parquet files, verify the totals and explain the query plan."

@@ -35,6 +35,8 @@ pg_vexec with 16 physical cores available to each engine.
 - **AI agents.** Give an agent [a count and an example for each recurring
   support issue](#analyze-support-tickets-with-lance-and-sparql). PostgreSQL
   can process the full set of tickets while the agent reads just the summary.
+  [Use the pgvexec skill](cli/pgvexec/README.md#agent-skill) for local files
+  and query plans.
 - **GIS.** Speed up supported spatial joins and proximity queries with
   PostGIS. [Supported spatial operations](modules/vexec_postgis/README.md#spatial-joins)
 - **Spatiotemporal analytics.** Find where vehicles were at a given time or

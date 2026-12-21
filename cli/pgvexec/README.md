@@ -24,6 +24,26 @@ PostgreSQL 19 child process with `vexec,vexec_parquet` and selected packs preloa
 over a private Unix socket, and disables TCP. Its own connection uses
 `vexec.mode=auto`, UTF-8, the C locale, and UTC timestamps.
 
+## Agent skill
+
+The [pgvexec skill](../../skills/pgvexec/SKILL.md) guides a shell-enabled
+agent through choosing a workspace, inspecting files, checking results,
+exporting Parquet and interpreting `EXPLAIN (VEXEC)`. It needs access to
+the CLI or a Docker image that includes it.
+
+For Codex, run these commands from the repository root to install a copy
+for your user. The copy step skips an existing `pgvexec` skill directory.
+
+```sh
+mkdir -p "$HOME/.agents/skills"
+mkdir "$HOME/.agents/skills/pgvexec" && \
+  cp -R skills/pgvexec/. "$HOME/.agents/skills/pgvexec/"
+```
+
+In a new session, try `$pgvexec Inspect the Parquet files in ./reports,
+check the reporting period and summarize sales by region.` Other clients
+that support Agent Skills can use the same `skills/pgvexec` directory.
+
 ## Build and install
 
 Requirements: a POSIX system, a C11 compiler, PostgreSQL's libpq headers and
