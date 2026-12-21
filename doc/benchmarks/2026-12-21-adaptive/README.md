@@ -4,6 +4,27 @@ Baseline `f51cc09`. PostgreSQL REL_19_STABLE at `29552d60514`, PGXS release
 build, JIT off. Times are milliseconds. Use a fresh backend or replan
 after changing a planner switch. All new join paths are opt-in.
 
+For a serial aggregate that spends most of its time probing a unique
+integer dimension, start with the adaptive join. Save the original plan
+and compare it to a fresh execution on the same data.
+
+```sql
+BEGIN;
+SET LOCAL vexec.mode = auto;
+SET LOCAL vexec.enable_adaptive_join = on;
+EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)
+SELECT sum(f.v) FROM dim d JOIN links b ON b.k=d.k
+JOIN facts f ON f.id=b.ref WHERE d.needle=1;
+ROLLBACK;
+```
+
+Add `vexec.enable_batch_lookup` only when keys repeat within short runs.
+The build memory limit is per join. Repeated executions of the same SQL
+may also benefit from the existing [join feedback](../2026-12-21-single-node/README.md),
+which can change a later plan. Test each setting separately.
+The [SQL regression](../../../modules/vexec/sql/vexec_adaptive.sql)
+includes a complete skewed fixture and a generic prepared statement.
+
 ## P0. Switch strategies within one execution
 
 Set `vexec.mode=auto` and `vexec.enable_adaptive_join=on` for serial
@@ -156,3 +177,70 @@ and seven measured executions over all plans took 14.363 ms (warmup),
 14.490, 14.109, 14.101, 14.847, 14.288, 14.086 and 14.075 ms.
 The median was 14.109 ms for all 339 plans. This tests detection,
 not the benefit of every suggestion.
+
+## Validation against f51cc09
+
+The measured build is `0a0a14a`. The 277 files under modules/vexec in
+the benchmark source matched that commit. PostgreSQL 19 and PostGIS
+3.7.0 ran one warmup and three timed pairs in each mode with alternating
+order. The table shows the median of the three wall-time ratios minus
+one. Positive values mean longer runtimes. See [suite data](suites.csv).
+
+| Suite | OFF | AUTO | FORCE |
+|---|---:|---:|---:|
+| PostgreSQL 19 parallel schedule, 243 tests | +0.19% | −0.44% | +0.19% |
+| PostGIS 3.7.0, 139 tests | +0.15% | −0.05% | −0.54% |
+| PostGIS backend active time | +0.03% | −0.16% | −0.51% |
+
+In every pair all 243 PostgreSQL and 137 captured PostGIS core outputs
+matched byte for byte. The PostGIS runner also counts two setup/cleanup
+tests. Both builds had the same upstream differences, 0/31/86 on PostgreSQL
+and 0/3/9 on PostGIS in OFF/AUTO/FORCE. An extra PostgreSQL AUTO run
+with all three new join options enabled also matched all 243 outputs
+(−0.10% median change). The full pg_vexec suite passed 60/60.
+The later ASOF commit `7999a90` was checked separately in a combined
+build with vexec_settings, vexec_asof and vexec_adaptive. All three passed.
+
+ClickBench used the 10,000,000-row Parquet hits fixture, Arrow batches,
+64 MB work_mem and up to 16 workers. Five timed pairs per original query
+after one warmup gave these sums of per-query medians.
+
+| Mode | Original ms | Candidate ms | Change |
+|---|---:|---:|---:|
+| AUTO | 3092.190 | 3076.709 | −0.501% |
+| FORCE | 2972.892 | 2967.247 | −0.190% |
+
+All 43 plan signatures matched in both modes. A separate result check
+uses deterministic tie breakers where needed before comparing sorted
+[answer hashes](click-answers.csv). The [timings](clickbench.csv) also
+include 21 additional pairs for cases whose first median increased by
+more than 5% and whose baseline exceeded 1 ms.
+The median paired changes
+in these rechecks ranged from −3.50% to +1.30%. Q33 AUTO had the
+largest positive value, with 10 wins in 21 pairs. It groups by WatchID
+and ClientIP without an integer comparison predicate.
+A further 51 Q33 pairs yielded a median paired change of −0.75%
+(29 wins), with separate medians of 230.264 and 233.066 ms.
+There was no consistent direction in the paired results. The small
+overall suite differences cannot rule out individual regressions.
+
+## Final JOB check
+
+The [IMDb fixture](../2026-12-18-job-optimizations/01-streaming-index-driver.md)
+has 74,190,187 rows on local heaps. Compare cloned analyzed databases
+with `python3 job.py BASELINE_URI CANDIDATE_URI --output fresh-directory`.
+Use 128 MB work_mem, 2 GB shared_buffers, three workers allowed per Gather,
+JIT off. All three join options were enabled on the final candidate.
+44 estimated plan signatures changed and [all 113 results](job-answers.csv)
+matched the archived OFF answers. After the other suites, a
+[repeat on the final build](job-final.csv) with one warmup and three
+alternating pairs measured these selective lookups.
+
+| JOB | Baseline ms | Candidate ms | Speedup |
+|---|---:|---:|---:|
+| 6d | 1946.07 | 1045.02 | 1.86× |
+| 17a | 3789.82 | 1488.83 | 2.55× |
+| 17b | 2885.17 | 1338.45 | 2.16× |
+
+These three timings do not estimate a speedup across all 113 queries.
+Run `python3 summarize.py` to check coverage and recompute suite deltas.

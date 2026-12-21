@@ -1,6 +1,13 @@
-"""Run with psql in PATH and PGHOST pointing at the candidate JOB server."""
-import csv, json, statistics, subprocess, sys, time
-from pathlib import Path
+# SPDX-License-Identifier: Apache-2.0
+"""Run one paired experiment against a local test backend with vexec preloaded."""
+import csv
+import json
+import statistics
+import subprocess
+import sys
+
+if len(sys.argv) != 3 or sys.argv[1] not in {"switch", "batch", "tree", "prepared", "split", "simd"}:
+    sys.exit("Usage: local.py {switch,batch,tree,prepared,split,simd} OUTPUT.csv")
 
 p = subprocess.Popen(['psql','-XqAt','-vON_ERROR_STOP=1'], stdin=subprocess.PIPE,
                      stdout=subprocess.PIPE, text=True)
@@ -22,14 +29,15 @@ def nodes(n):
 def compare(label, q, settings, pairs=21 if sys.argv[1]=="batch" else 7):
     times = [[] for _ in settings]
     answers = []
+    queries = q if isinstance(q, list) else [q.format(arm=i) for i in range(len(settings))]
     for arm,setup in enumerate(settings):
         sql(setup)
-        answers.append(sql((q[arm] if isinstance(q, list) else q.format(arm=arm))))
+        answers.append(sql(queries[arm]))
     assert len(set(answers)) == 1, answers
     for r in range(-1, pairs):
         for arm in (range(len(settings)) if r%2 else reversed(range(len(settings)))):
             sql(settings[arm])
-            plan = json.loads(sql('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '+(q[arm] if isinstance(q, list) else q.format(arm=arm))))[0]
+            plan = json.loads(sql('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ' + queries[arm]))[0]
             ns = list(nodes(plan['Plan']))
             a = next((x for x in ns if x.get('Custom Plan Provider')=='VecAdaptiveJoin'), {})
             elapsed = plan['Execution Time']
@@ -104,3 +112,6 @@ if sys.argv[1]=='simd':
     for length,filters in [(193,16),(257,16),(1024,16),(1048583,1),(1048583,16)]:
         q="SELECT "+",".join(f"count(*) FILTER(WHERE i {['=','<>','<','<=','>','>='][i%6]} {length*(i+1)//(filters+1)})" for i in range(filters))+f" FROM generate_series(1,{length}) i"
         compare(f'{length}x{filters}',q,opts,31)
+p.stdin.close()
+if p.wait() != 0:
+    raise RuntimeError("psql did not exit normally")

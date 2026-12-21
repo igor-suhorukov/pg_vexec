@@ -818,6 +818,7 @@ Clients that expect text can select `embedding::text` or set
 
 ## Further reading
 
+- Diagnose [underestimated joins on a single server](doc/benchmarks/2026-12-21-adaptive/README.md) and compare runtime switching, repeated-key batches and staged replanning.
 - Try the opt-in [ASOF join for indexed time-series lookups](doc/benchmarks/2026-12-14-asof/README.md#using-the-experimental-operator). See measurements for [per-symbol searches](doc/benchmarks/2026-12-21-asof/README.md), [batched quote builds](doc/benchmarks/2026-12-21-asof-build/README.md) and [time buckets for shuffled trades and sparse symbols](doc/benchmarks/2026-12-21-asof-probe/README.md).
 - See how the extension works with PostgreSQL and the Apache Cloudberry port in the [architecture overview](doc/vectorized-postgresql-extension.md).
 - Compare query timings across configurations in the [ClickBench and TPC-H measurements](doc/vectorized-postgresql-extension.md#measurements).

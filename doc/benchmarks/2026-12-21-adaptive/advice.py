@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Replay the archived AUTO plans using psql against an empty database."""
 import csv, io, json, subprocess, tarfile
 from pathlib import Path
