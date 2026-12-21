@@ -793,7 +793,7 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 		by_id(table.at("schemas"), "schema-id", number(historical && snapshot->contains("schema-id") ?
 													  snapshot->at("schema-id") : table.at("current-schema-id")));
 	auto widths = bind_schema(schema, ncols, names, ids);
-	// Writes require a full, unpartitioned v2 schema.
+	// Unbound optional fields are null on append. A replacement must preserve them.
 	if (version == 2 && !historical && table.contains("partition-specs") &&
 		by_id(table.at("partition-specs"), "spec-id", number(table.at("default-spec-id"))).at("fields").empty())
 	{
@@ -806,8 +806,12 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 		for (auto &field : schema.at("fields"))
 		{
 			auto id = number(field.at("id"));
-			if (std::find(ids, ids + ncols, id) == ids + ncols || !field.at("type").is_string())
-				out->root.clear();
+			if (std::find(ids, ids + ncols, id) == ids + ncols)
+			{
+				out->projected = true;
+				if (field.value("required", false))
+					out->root.clear();
+			}
 			if (field.value("required", false))
 				out->required.insert(id);
 		}
@@ -903,6 +907,12 @@ extern "C" bool
 vpq_iceberg_has_deletes(const vpq_iceberg *snapshot)
 {
 	return !snapshot->deletes.empty();
+}
+
+extern "C" bool
+vpq_iceberg_projected(const vpq_iceberg *snapshot)
+{
+	return snapshot->projected;
 }
 
 extern "C" const char *

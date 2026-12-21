@@ -185,8 +185,10 @@ an occupied metadata directory. Rollback removes the new metadata file.
 DROP TABLE leaves the Iceberg files in place.
 
 To take over an existing unpartitioned v2 table as its sole catalog,
-register the current metadata file with writes enabled. Include every
-field with the corresponding PostgreSQL type. This example assumes a
+register the current metadata file with writes enabled. Declare each
+required field with its corresponding PostgreSQL type. INSERT and COPY
+write nulls for omitted optional fields. UPDATE needs every field so
+the replacement row preserves all values. This example assumes a
 table with exactly two fields of types long and date.
 
 ```sql

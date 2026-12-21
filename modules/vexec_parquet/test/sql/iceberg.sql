@@ -269,3 +269,17 @@ CREATE TABLE ice_init_s3 (k int) USING vexec_parquet
 INSERT INTO ice_init_s3 SELECT generate_series(1, 2048);
 SELECT count(*), sum(k) FROM ice_init_s3;
 DROP TABLE ice_init_s3;
+
+-- Projected appends omit nullable fields. Never lose hidden values on UPDATE.
+CREATE TABLE ice_part (k bigint) USING vexec_parquet
+  WITH (iceberg_metadata = :'initial', iceberg_writable = true);
+INSERT INTO ice_part VALUES (11), (12);
+UPDATE ice_part SET k = 1;
+DELETE FROM ice_part WHERE k = 12;
+SELECT option_value AS partial FROM pg_options_to_table(
+  (SELECT reloptions FROM pg_class WHERE oid = 'ice_part'::regclass))
+  WHERE option_name = 'iceberg_metadata' \gset
+CREATE TABLE ice_full (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_metadata = :'partial');
+SELECT k, d IS NULL, label IS NULL FROM ice_full;
+DROP TABLE ice_full, ice_part;

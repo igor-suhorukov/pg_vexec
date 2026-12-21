@@ -325,7 +325,7 @@ iceberg_begin(WriteBuffer *b, VpqTable *t, Relation rel)
 	root = vpq_iceberg_root(b->iceberg);
 	if (!root || !t->utf8 || !t->natts)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("Iceberg writes require the full unpartitioned v2 schema and UTF8")));
+						errmsg("Iceberg writes require unpartitioned v2 metadata, every required field and UTF8")));
 	b->dir = psprintf("%sdata", root);
 	b->first_rowid = b->next_rowid = l->rows;
 	b->end_rowid = VPQ_MAX_ROWID;
@@ -741,7 +741,7 @@ after_rows(WriteBuffer *b)
 /* A command may see a target tuple repeatedly through UPDATE ... FROM.
  * Suppress duplicates before buffering its replacement. */
 TM_Result
-vpq_iceberg_delete(Relation rel, ItemPointer tid, CommandId cid, TM_FailureData *tmfd)
+vpq_iceberg_delete(Relation rel, ItemPointer tid, CommandId cid, TM_FailureData *tmfd, bool update)
 {
 	WriteBuffer *b = buffer_for(rel, cid);
 	uint64		rowid;
@@ -749,6 +749,9 @@ vpq_iceberg_delete(Relation rel, ItemPointer tid, CommandId cid, TM_FailureData 
 
 	if (!vpq_tid_rowid(tid, &rowid) || !b->iceberg)
 		elog(ERROR, "invalid Iceberg delete target");
+	if (update && vpq_iceberg_projected(b->iceberg))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("Iceberg UPDATE requires every field to preserve unmodified values")));
 	if (!b->deleted)
 	{
 		HASHCTL		ctl = {0};

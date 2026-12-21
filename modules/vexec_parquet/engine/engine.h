@@ -172,6 +172,7 @@ typedef struct vpq_change
 	bool		sync;
 } vpq_change;
 
+extern bool vpq_iceberg_projected(const vpq_iceberg *snapshot);
 extern const char *vpq_iceberg_root(const vpq_iceberg *snapshot);
 extern const char *vpq_iceberg_type(const vpq_iceberg *snapshot, int id, bool *required);
 extern int	vpq_iceberg_commit(vpq_iceberg *snapshot, const vpq_change *change);

@@ -35,6 +35,7 @@ struct vpq_iceberg
 {
 	std::string metadata;
 	std::string root;
+	bool projected = false;
 	std::unordered_set<int> required;
 	struct Manifest
 	{

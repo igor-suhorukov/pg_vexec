@@ -506,3 +506,20 @@ count|sum
 2048|2098176
 (1 row)
 DROP TABLE ice_init_s3;
+-- Projected appends omit nullable fields. Never lose hidden values on UPDATE.
+CREATE TABLE ice_part (k bigint) USING vexec_parquet
+  WITH (iceberg_metadata = :'initial', iceberg_writable = true);
+INSERT INTO ice_part VALUES (11), (12);
+UPDATE ice_part SET k = 1;
+ERROR:  Iceberg UPDATE requires every field to preserve unmodified values
+DELETE FROM ice_part WHERE k = 12;
+SELECT option_value AS partial FROM pg_options_to_table(
+  (SELECT reloptions FROM pg_class WHERE oid = 'ice_part'::regclass))
+  WHERE option_name = 'iceberg_metadata' \gset
+CREATE TABLE ice_full (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_metadata = :'partial');
+SELECT k, d IS NULL, label IS NULL FROM ice_full;
+k|?column?|?column?
+11|t|t
+(1 row)
+DROP TABLE ice_full, ice_part;
