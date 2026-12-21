@@ -25,11 +25,45 @@ typedef struct LakefsPin
 
 static List *pins = NIL;
 
+/* The remote API can publish one operation atomically. Do not turn an
+ * explicit transaction into a sequence of irreversible API calls. */
+typedef struct LakefsMutation
+{
+	vpq_lakefs	api;
+	vpq_lakefs_op op;
+	char	   *repo;
+	char	   *first;
+	char	   *second;
+	int			parent;
+	SubTransactionId subid;
+} LakefsMutation;
+
+static LakefsMutation *mutation;
+
+static void
+lakefs_subxact(SubXactEvent event, SubTransactionId subid, SubTransactionId parent, void *arg)
+{
+	if (mutation && mutation->subid == subid)
+	{
+		if (event == SUBXACT_EVENT_ABORT_SUB)
+			mutation = NULL;
+		else if (event == SUBXACT_EVENT_COMMIT_SUB)
+			mutation->subid = parent;
+	}
+}
+
+static vpq_lakefs
+copy_api(void)
+{
+	return (vpq_lakefs) {pstrdup(api_url), pstrdup(api_token), pstrdup(api_access), pstrdup(api_secret)};
+}
+
 void
 vpq_lakefs_init(void)
 {
 	const int	hidden = GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE;
 
+	RegisterSubXactCallback(lakefs_subxact, NULL);
 	DefineCustomStringVariable("vexec_parquet.lakefs_api_url",
 							   "lakeFS API base URL including /api/v1.",
 							   NULL, &api_url, "", PGC_SUSET, 0, NULL, NULL, NULL);
@@ -48,6 +82,7 @@ void
 vpq_lakefs_xact_end(void)
 {
 	pins = NIL;
+	mutation = NULL;
 }
 
 /* A repository commit spans tables. Never resolve a moving branch per file,
@@ -79,10 +114,7 @@ pin_commit(const char *repo, const char *ref)
 	pin->repo = pstrdup(repo);
 	pin->ref = pstrdup(ref);
 	pin->endpoint = pstrdup(vpq_s3_endpoint);
-	pin->api.url = pstrdup(api_url);
-	pin->api.token = pstrdup(api_token);
-	pin->api.access = pstrdup(api_access);
-	pin->api.secret = pstrdup(api_secret);
+	pin->api = copy_api();
 	memcpy(pin->commit, commit, sizeof(commit));
 	pins = lappend(pins, pin);
 	MemoryContextSwitchTo(old);
@@ -121,6 +153,35 @@ vexec_parquet_lakefs_resolve(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(pin_commit(repo, ref)));
 }
 
+static void
+check_lakefs(int rc, bool uncertain)
+{
+	if (rc != VPQ_OK && uncertain)
+		ereport(ERROR, (errcode(ERRCODE_T_R_STATEMENT_COMPLETION_UNKNOWN),
+						errmsg("lakeFS mutation outcome is unknown"),
+						errhint("Check the repository before retrying.")));
+	if (rc != VPQ_OK)
+		vpq_engine_error(rc, "calling lakeFS API");
+}
+
+void
+vpq_lakefs_publish(XactEvent event, bool iceberg)
+{
+	LakefsMutation *m = mutation;
+	bool		uncertain = false;
+	char	   *out = NULL;
+	int			rc;
+
+	if (!m)
+		return;
+	if (event == XACT_EVENT_PRE_PREPARE || iceberg || TransactionIdIsValid(GetTopTransactionIdIfAny()))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot combine lakeFS publication with PREPARE, Iceberg commits or a PostgreSQL transaction ID")));
+	rc = vpq_lakefs_run(&m->api, m->op, m->repo, m->first, m->second, "", m->parent, &out, &uncertain);
+	free(out);
+	check_lakefs(rc, uncertain);
+}
+
 static Datum
 lakefs_run(FunctionCallInfo fcinfo, vpq_lakefs_op op)
 {
@@ -135,20 +196,36 @@ lakefs_run(FunctionCallInfo fcinfo, vpq_lakefs_op op)
 	Datum		result = (Datum) 0;
 	int			rc;
 
-	if (op != VPQ_LAKEFS_DIFF && (XactReadOnly || IsTransactionBlock() || IsSubTransaction()))
-		ereport(ERROR, (errcode(ERRCODE_ACTIVE_SQL_TRANSACTION),
-						errmsg("run lakeFS mutations outside a transaction block in a writable session")));
+	if (op != VPQ_LAKEFS_DIFF && XactReadOnly)
+		ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
+						errmsg("lakeFS mutations require a writable session")));
 	if (GetDatabaseEncoding() != PG_UTF8)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("lakeFS repository operations require UTF8")));
 	vpq_engine_ready();
+	if (op != VPQ_LAKEFS_DIFF && (IsTransactionBlock() || IsSubTransaction()))
+	{
+		MemoryContext old;
+		LakefsMutation *m;
+
+		if (mutation)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("only one lakeFS mutation can be deferred per transaction")));
+		old = MemoryContextSwitchTo(TopTransactionContext);
+		m = palloc(sizeof(*m));
+		m->api = copy_api();
+		m->op = op;
+		m->repo = pstrdup(repo);
+		m->first = pstrdup(first);
+		m->second = pstrdup(second);
+		m->parent = parent;
+		m->subid = GetCurrentSubTransactionId();
+		mutation = m;
+		MemoryContextSwitchTo(old);
+		PG_RETURN_NULL();
+	}
 	rc = vpq_lakefs_run(&api, op, repo, first, second, after, parent, &out, &uncertain);
-	if (rc != VPQ_OK && uncertain)
-		ereport(ERROR, (errcode(ERRCODE_T_R_STATEMENT_COMPLETION_UNKNOWN),
-						errmsg("lakeFS mutation outcome is unknown"),
-						errhint("Check the repository before retrying.")));
-	if (rc != VPQ_OK)
-		vpq_engine_error(rc, "calling lakeFS API");
+	check_lakefs(rc, uncertain);
 	PG_TRY();
 	{
 		if (op == VPQ_LAKEFS_DIFF)

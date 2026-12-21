@@ -170,6 +170,7 @@ typedef struct VpqOptions
 
 extern void vpq_lakefs_init(void);
 extern void vpq_lakefs_xact_end(void);
+extern void vpq_lakefs_publish(XactEvent event, bool iceberg);
 extern const char *vpq_lakefs_location(const VpqOptions *opts);
 
 extern void vpq_options_init(void);

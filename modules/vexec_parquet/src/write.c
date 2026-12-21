@@ -194,6 +194,7 @@ vpq_rest_publish(XactEvent event)
 	bool		conflict = false;
 	int			rc;
 
+	vpq_lakefs_publish(event, v != NULL);
 	if (!v)
 		return;
 	if (event == XACT_EVENT_PRE_PREPARE)

@@ -57,6 +57,8 @@ class Catalog(BaseHTTPRequestHandler):
                                     "results": [{"type": "added", "path": "events/1"}]})
         if path == "refs/main/diff/test?type=two_dot&after=events%2F1":
             return self.json_reply({"pagination": {"has_more": False}, "results": []})
+        if path == "branches/deferred" and self.server.deferred:
+            return self.json_reply({"id": "deferred", "commit_id": "b" * 64})
         if path == "branches/main":
             commit = self.server.branch
             self.server.branch = "b" * 64
@@ -133,6 +135,13 @@ class Catalog(BaseHTTPRequestHandler):
             return self.send_error(401)
         path = self.path.removeprefix("/api/v1/repositories/vpq-repo/")
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if path == "branches" and body == {"name": "deferred", "source": "main"}:
+            if self.server.deferred:
+                return self.send_error(409)
+            self.server.deferred = True
+            self.send_response(201)
+            self.end_headers()
+            return self.wfile.write(b"b" * 64)
         if path == "branches" and body == {"name": "test", "source": "main"}:
             self.send_response(201)
             self.end_headers()
@@ -233,6 +242,7 @@ class Catalog(BaseHTTPRequestHandler):
 
 
 with HTTPServer(("127.0.0.1", 0), Catalog) as server:
+    server.deferred = False
     server.branch = "a" * 64
     server.version = "v1.metadata.json"
     server.head = meta / "empty.metadata.json"

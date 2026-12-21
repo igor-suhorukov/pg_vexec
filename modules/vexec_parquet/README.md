@@ -101,9 +101,14 @@ merge return the resulting commit ID. `lakefs_revert(repo, branch, ref,
 parent_number)` creates a revert on the branch and returns void. The
 parent number defaults to 1.
 
-Mutations take effect immediately in lakeFS. Run each once as a standalone
-statement in a writable session outside an explicit transaction block.
-A PostgreSQL error cannot undo the API call. No automatic retries or
+Inside `BEGIN`, one mutation can be deferred to pre-commit. It returns
+SQL NULL because the remote commit ID does not exist yet. A rollback,
+including rollback to an earlier savepoint, discards the request. A
+standalone call executes immediately and returns its normal result. The
+remote API has no prepare phase. A deferred operation cannot share a
+transaction with a PostgreSQL XID, an Iceberg write or PREPARE TRANSACTION.
+Once lakeFS accepts the request a later local failure cannot undo it.
+No automatic retries or
 forced merges are performed. If SQLSTATE `40003` reports an unknown
 outcome, inspect the repository before retrying.
 

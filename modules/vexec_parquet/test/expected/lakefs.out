@@ -77,9 +77,48 @@ left
 bbbb
 (1 row)
 BEGIN;
-SELECT vexec_parquet.lakefs_create_branch('vpq-repo', 'test', 'main');
-ERROR:  run lakeFS mutations outside a transaction block in a writable session
+SELECT vexec_parquet.lakefs_create_branch('vpq-repo', 'deferred', 'main') IS NULL;
+?column?
+t
+(1 row)
 ROLLBACK;
+BEGIN;
+SAVEPOINT discard;
+SELECT vexec_parquet.lakefs_create_branch('vpq-repo', 'deferred', 'main') IS NULL;
+?column?
+t
+(1 row)
+ROLLBACK TO discard;
+COMMIT;
+BEGIN;
+SELECT vexec_parquet.lakefs_create_branch('vpq-repo', 'deferred', 'main') IS NULL;
+?column?
+t
+(1 row)
+SELECT pg_current_xact_id() IS NOT NULL;
+?column?
+t
+(1 row)
+COMMIT;
+ERROR:  cannot combine lakeFS publication with PREPARE, Iceberg commits or a PostgreSQL transaction ID
+BEGIN;
+SELECT vexec_parquet.lakefs_create_branch('vpq-repo', 'deferred', 'main') IS NULL;
+?column?
+t
+(1 row)
+SELECT vexec_parquet.lakefs_create_tag('vpq-repo', 'v1', 'test');
+ERROR:  only one lakeFS mutation can be deferred per transaction
+ROLLBACK;
+BEGIN;
+SELECT vexec_parquet.lakefs_create_branch('vpq-repo', 'deferred', 'main') IS NULL;
+?column?
+t
+(1 row)
+COMMIT;
+SELECT left(vexec_parquet.lakefs_resolve('vpq-repo', 'branch:deferred'), 4);
+left
+bbbb
+(1 row)
 SELECT left(vexec_parquet.lakefs_create_branch('vpq-repo', 'test', 'main'), 4);
 left
 bbbb
