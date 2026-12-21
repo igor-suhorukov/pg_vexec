@@ -48,7 +48,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.enable_condition_cache          | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_condition_cache_planning | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_consecutive_keys         | on                        |      | user       | bool    |         |              |                             | f
- vexec.enable_count_pruning            | off                       |      | user       | bool    |         |              |                             | t
+ vexec.enable_count_pruning            | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_count_under_quals        | on                        |      | user       | bool    |         |              |                             | f
  vexec.enable_exchange_area            | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_final_record_groups      | on                        |      | user       | bool    |         |              |                             | f

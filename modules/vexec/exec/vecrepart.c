@@ -209,6 +209,7 @@ static uint32 repart_wait_event = 0;
  * lower bound for one real key. Witnesses in different bins necessarily
  * refer to different keys. No estimates enter the decision to skip. */
 #define COUNT_BINS 65536
+#define COUNT_FINE_BINS (8 * COUNT_BINS)
 #define COUNT_BLOCK (256 * 1024)
 
 typedef struct CountShared
@@ -218,7 +219,9 @@ typedef struct CountShared
 	pg_atomic_uint32 failed;
 	pg_atomic_uint64 floor;
 	pg_atomic_uint64 skipped;
+	pg_atomic_uint64 records;
 	pg_atomic_uint64 bins[COUNT_BINS];
+	pg_atomic_uint64 fine[COUNT_FINE_BINS];
 } CountShared;
 
 typedef struct CountBlock
@@ -343,7 +346,7 @@ typedef struct VexecRepartState
 	Size		count_stateoff;
 	uint64		count_floor;
 	uint64		count_skipped;
-	bool		count_failed;
+	uint32		count_failed;
 	int64		pk_chunks_read;
 } VexecRepartState;
 
@@ -368,6 +371,7 @@ struct VexecPackSink
 	CountBlock *blocks;
 	Size		remaining;
 	bool		buffering;
+	bool		sampled;
 	bool		prefetch;		/* F34: vexec.enable_pack_prefetch, as it began */
 };
 
@@ -679,7 +683,7 @@ vexec_repart_count_bound(VexecNode *node, int bound, Size stateoff)
 	VexecRepartState *s = (VexecRepartState *) node;
 
 	Assert(node->kind == VEXEC_NODE_REPART && bound > 0 && bound <= 64);
-	if (work_mem >= 4096 && s->pack_ok)
+	if (work_mem >= 8192 && s->pack_ok)
 	{
 		s->count_bound = bound;
 		s->count_stateoff = stateoff;
@@ -702,8 +706,32 @@ count_init(RepartShared *sh, VexecRepartState *s)
 	pg_atomic_init_u32(&cs->failed, 0);
 	pg_atomic_init_u64(&cs->floor, 0);
 	pg_atomic_init_u64(&cs->skipped, 0);
+	pg_atomic_init_u64(&cs->records, 0);
+	for (int i = 0; i < COUNT_FINE_BINS; i++)
+		pg_atomic_init_u64(&cs->fine[i], 0);
 	for (int i = 0; i < COUNT_BINS; i++)
 		pg_atomic_init_u64(&cs->bins[i], 0);
+}
+
+/* A frozen table and the first groups sent past it give a cheap
+ * cardinality sample. If almost every row made a group, abandon staging.
+ * A misleading sample costs time only. All buffered entries are replayed. */
+void
+vexec_pack_count_sample(VexecPackSink *k, int64 groups, int64 rows)
+{
+	if (k->buffering)
+	{
+		CountShared *cs = count_shared(k->s->shared);
+
+		if (!k->sampled && rows >= 8192)
+		{
+			k->sampled = true;
+			if (groups >= rows - rows / 1000)
+				pg_atomic_write_u32(&cs->failed, 2);
+		}
+		if (pg_atomic_read_u32(&cs->failed))
+			k->buffering = false;
+	}
 }
 
 /* Use a single sequential log per writer. Do not move an entry until
@@ -928,6 +956,7 @@ count_publish(VexecPackSink *k, CountShared *cs)
 	uint64	   *totals = MemoryContextAllocZero(k->cxt, sizeof(uint64) * COUNT_BINS);
 	int			last = cs->bound - 1;
 	uint64		old;
+	uint64		records = 0;
 
 	for (CountBlock *b = k->blocks; b; b = b->next)
 	{
@@ -941,6 +970,7 @@ count_publish(VexecPackSink *k, CountShared *cs)
 
 			pos += ((const uint32 *) g)[1];
 			totals[bin] += n;
+			records++;
 			if (n <= best[last])
 				continue;
 			for (i = 0; i < last && best[i] && keys[i] != bin; i++)
@@ -961,9 +991,22 @@ count_publish(VexecPackSink *k, CountShared *cs)
 		if (totals[i])
 			pg_atomic_fetch_add_u64(&cs->bins[i], totals[i]);
 	pfree(totals);
+	pg_atomic_fetch_add_u64(&cs->records, records);
 	old = pg_atomic_read_u64(&cs->floor);
 	while (old < best[last] && !pg_atomic_compare_exchange_u64(&cs->floor, &old, best[last]))
 		;
+}
+
+/* Coarse bins cannot rule out many keys when even the average number
+ * of partial groups in a bin approaches the cutoff. Refine in that case
+ * only. All writers decide from the same snapshot after publication. */
+static bool
+count_refine(CountShared *cs, uint64 cut)
+{
+	uint64		records = pg_atomic_read_u64(&cs->records);
+
+	return cut > 1 && cut <= 2 * records / COUNT_BINS &&
+		cut > records / COUNT_FINE_BINS;
 }
 
 static void
@@ -973,6 +1016,8 @@ count_finish(VexecPackSink *k)
 	CountShared *cs = count_shared(s->shared);
 	uint64		skipped = 0;
 	uint64		cut;
+	pg_atomic_uint64 *bins = cs->bins;
+	uint32		mask = COUNT_BINS - 1;
 
 	k->buffering = false;
 	if (!pg_atomic_read_u32(&cs->failed))
@@ -981,6 +1026,24 @@ count_finish(VexecPackSink *k)
 	 * normal packed path they detach when they see phase > 0. */
 	BarrierArriveAndWait(&s->shared->barrier, repart_wait_event);
 	cut = pg_atomic_read_u32(&cs->failed) ? 0 : pg_atomic_read_u64(&cs->floor);
+	if (count_refine(cs, cut))
+	{
+		bins = cs->fine;
+		mask = COUNT_FINE_BINS - 1;
+		for (CountBlock *b = k->blocks; b; b = b->next)
+		{
+			CHECK_FOR_INTERRUPTS();
+			for (Size pos = MAXALIGN(offsetof(CountBlock, data)); pos < b->used;)
+			{
+				const char *g = (const char *) b + pos;
+
+				pg_atomic_fetch_add_u64(&bins[*(const uint32 *) g & mask],
+										*(const uint64 *) (g + cs->stateoff));
+				pos += ((const uint32 *) g)[1];
+			}
+		}
+		BarrierArriveAndWait(&s->shared->barrier, repart_wait_event);
+	}
 	while (k->blocks)
 	{
 		CountBlock *b = k->blocks;
@@ -992,7 +1055,7 @@ count_finish(VexecPackSink *k)
 			uint32		hash = *(const uint32 *) g;
 			uint32		len = ((const uint32 *) g)[1];
 
-			if (cut > 1 && pg_atomic_read_u64(&cs->bins[hash & (COUNT_BINS - 1)]) < cut)
+			if (cut > 1 && pg_atomic_read_u64(&bins[hash & mask]) < cut)
 				skipped++;
 			else
 				memcpy(vexec_pack_alloc(k, hash_partition(s, hash), len), g, len);
@@ -2119,7 +2182,8 @@ repart_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	{
 		ExplainPropertyUInteger("Count Lower Bound", NULL, s->count_floor, es);
 		ExplainPropertyUInteger("Partial Groups Pruned", NULL, s->count_skipped, es);
-		ExplainPropertyBool("Count Buffer Full", s->count_failed, es);
+		ExplainPropertyBool("Count Buffer Full", s->count_failed == 1, es);
+		ExplainPropertyBool("Count High Cardinality Bypass", s->count_failed == 2, es);
 	}
 	if (es->analyze && (s->pk_groups > 0 || s->pk_chunks_read > 0))
 	{

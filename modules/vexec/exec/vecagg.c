@@ -7425,6 +7425,8 @@ agg_fill(VexecAggState *s)
 					pack_batch_table(s);
 				batch_table_reset(s);
 			}
+			vexec_pack_count_sample(s->sink, s->ngroups + s->packed_groups,
+									s->rows_batched + s->rows_by_postgres);
 			vexec_pack_batch_end(s->sink);
 			bypass_decide(s);
 			continue;

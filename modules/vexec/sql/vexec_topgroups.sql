@@ -6,7 +6,7 @@ CREATE TABLE tg_input WITH (parallel_workers=3) AS
  SELECT i, k, CASE WHEN k IS NOT NULL THEN 'key-' || k END AS t
  FROM (SELECT i, CASE WHEN i%37=0 THEN NULL WHEN i%8<2 THEN i%80 ELSE i END AS k
        FROM generate_series(1,500000) i) s;
-ALTER TABLE tg_input ALTER k SET (n_distinct=30000), ALTER t SET (n_distinct=30000);
+ALTER TABLE tg_input ALTER i SET (n_distinct=30000), ALTER k SET (n_distinct=30000), ALTER t SET (n_distinct=30000);
 ANALYZE tg_input;
 SET cpu_operator_cost=0.25;
 SET max_parallel_workers_per_gather=3;
@@ -37,6 +37,9 @@ BEGIN
       IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION '% versus %',got,ref; END IF;
     END LOOP;
   END LOOP;
+  SET LOCAL vexec.repartition_shared_memory='64MB';
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT i,count(*) FROM tg_input GROUP BY i ORDER BY 2 DESC LIMIT 5' INTO plan;
+  IF plan::text NOT LIKE '%"Count High Cardinality Bypass": true%' THEN RAISE EXCEPTION 'expected unique bypass'; END IF;
   EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT t,count(*) FROM tg_input GROUP BY t ORDER BY 2 LIMIT 5' INTO plan;
   IF plan::text LIKE '%Count Lower Bound%' THEN RAISE EXCEPTION 'ascending order'; END IF;
 END $$;

@@ -94,7 +94,7 @@ bool		vexec_enable_adaptive_join = false;
 bool			vexec_enable_batch_lookup = false;
 bool			vexec_enable_robust_transfer = false;
 bool			vexec_enable_wide_comparison = true;
-bool			vexec_enable_count_pruning = false;
+bool			vexec_enable_count_pruning = true;
 int			vexec_adaptive_join_memory = 65536;
 bool		vexec_join_feedback = false;
 bool		vexec_enable_sort = true;
@@ -629,7 +629,7 @@ define_settings(void)
 							 NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.enable_count_pruning",
 							 "Filter packed partial groups using exact bounds for ORDER BY count(*) DESC LIMIT.",
-							 NULL, &vexec_enable_count_pruning, false, PGC_USERSET, GUC_EXPLAIN,
+							 NULL, &vexec_enable_count_pruning, true, PGC_USERSET, GUC_EXPLAIN,
 							 NULL, NULL, NULL);
 	DefineCustomIntVariable("vexec.adaptive_join_memory",
 							"Maximum memory for an adaptive inner build, also limited by work_mem.",

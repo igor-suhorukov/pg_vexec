@@ -902,6 +902,7 @@ extern void vexec_repart_plan_decode(CustomScan *cscan, VexecRepartPlan *plan);
 extern bool vexec_repart_hashes_keys(VexecNode *node, List *keycols, List *eqops,
 									 List *collations);
 extern const uint32 *vexec_repart_batch_hashes(VexecNode *node);
+extern void vexec_pack_count_sample(VexecPackSink *sink, int64 groups, int64 rows);
 extern void vexec_repart_count_bound(VexecNode *node, int bound, Size stateoff);
 extern VexecNode *vexec_repart_child_agg(VexecNode *node, bool prefix);
 extern bool vexec_repart_offer_unpack(VexecNode *node);
