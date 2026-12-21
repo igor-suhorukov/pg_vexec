@@ -662,6 +662,7 @@ extern void vpq_tuple_get_latest_tid(TableScanDesc scan, ItemPointer tid);
 extern void vpq_write_init(void);
 extern void vpq_buffer_insert(Relation rel, TupleTableSlot *slot, CommandId cid, bool counted);
 extern uint64 vpq_buffer_next_rowid(Relation rel, CommandId cid);
+extern TM_Result vpq_iceberg_delete(Relation rel, ItemPointer tid, CommandId cid, TM_FailureData *tmfd);
 extern void vpq_buffer_flush_rel(Oid relid);
 extern void vpq_buffer_flush_all(void);
 extern void vpq_buffer_flush_visible(Relation rel, Snapshot snapshot);

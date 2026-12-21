@@ -156,6 +156,10 @@ typedef struct vpq_change
 	const char *manifest;
 	int			nfiles;
 	vpq_data_file *files;
+	const char *delete_file;
+	const char *delete_manifest;
+	int			ndeletes;
+	uint64_t   *rowids;
 	bool		sync;
 } vpq_change;
 

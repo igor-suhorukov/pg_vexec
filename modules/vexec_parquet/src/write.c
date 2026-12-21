@@ -41,6 +41,7 @@
 #include "catalog/pg_authid.h"
 #include "storage/lmgr.h"
 #include "utils/acl.h"
+#include "utils/hsearch.h"
 #include "executor/executor.h"
 #include "executor/tuptable.h"
 #include "mb/pg_wchar.h"
@@ -99,6 +100,7 @@ typedef struct WriteBuffer
 	vpq_iceberg *iceberg;
 	char	   *base;
 	List	   *files;
+	HTAB	   *deleted;
 	bool		finished;
 	bool		utf8;
 } WriteBuffer;
@@ -621,6 +623,35 @@ after_rows(WriteBuffer *b)
 		buffer_flush(b);
 }
 
+/* A command may see a target tuple repeatedly through UPDATE ... FROM.
+ * Suppress duplicates before buffering its replacement. */
+TM_Result
+vpq_iceberg_delete(Relation rel, ItemPointer tid, CommandId cid, TM_FailureData *tmfd)
+{
+	WriteBuffer *b = buffer_for(rel, cid);
+	uint64		rowid;
+	bool		found;
+
+	if (!vpq_tid_rowid(tid, &rowid) || !b->iceberg)
+		elog(ERROR, "invalid Iceberg delete target");
+	if (!b->deleted)
+	{
+		HASHCTL		ctl = {0};
+
+		ctl.hcxt = b->cxt;
+		ctl.keysize = ctl.entrysize = sizeof(uint64);
+		b->deleted = hash_create("Iceberg delete positions", 128, &ctl,
+								 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	hash_search(b->deleted, &rowid, HASH_ENTER, &found);
+	if (!found)
+		return TM_Ok;
+	tmfd->ctid = *tid;
+	tmfd->xmax = GetCurrentTransactionId();
+	tmfd->cmax = cid;
+	return TM_SelfModified;
+}
+
 uint64
 vpq_buffer_next_rowid(Relation rel, CommandId cid)
 {
@@ -869,7 +900,7 @@ iceberg_finish(WriteBuffer *b)
 	int			n = 0;
 	char	   *dir;
 
-	if (!b->iceberg || b->finished || !b->files)
+	if (!b->iceberg || b->finished || (!b->files && !b->deleted))
 		return;
 	dir = psprintf("%smetadata", vpq_iceberg_root(b->iceberg));
 	if (!pg_strong_random(&change.id, sizeof(change.id)))
@@ -878,11 +909,28 @@ iceberg_finish(WriteBuffer *b)
 	change.timestamp_ms = (GetCurrentTimestamp() + VPQ_EPOCH_USECS) / 1000;
 	change.metadata = iceberg_path(dir, ".metadata.json");
 	change.list = iceberg_path(dir, "-list.avro");
-	change.manifest = iceberg_path(dir, "-m0.avro");
-	change.nfiles = list_length(b->files);
-	change.files = palloc_array(vpq_data_file, change.nfiles);
-	foreach(lc, b->files)
-		change.files[n++] = *(vpq_data_file *) lfirst(lc);
+	if (b->files)
+	{
+		change.manifest = iceberg_path(dir, "-m0.avro");
+		change.nfiles = list_length(b->files);
+		change.files = palloc_array(vpq_data_file, change.nfiles);
+		foreach(lc, b->files)
+			change.files[n++] = *(vpq_data_file *) lfirst(lc);
+	}
+	if (b->deleted)
+	{
+		HASH_SEQ_STATUS seq;
+		uint64	   *rowid;
+
+		if (!b->dir_made && !b->s3)
+			VPQ_CHECK(vpq_make_dir(b->dir), "making Iceberg data directory");
+		change.delete_file = iceberg_path(b->dir, "-pos.parquet");
+		change.delete_manifest = iceberg_path(dir, "-deletes.avro");
+		change.rowids = palloc_array(uint64_t, hash_get_num_entries(b->deleted));
+		hash_seq_init(&seq, b->deleted);
+		while ((rowid = hash_seq_search(&seq)))
+			change.rowids[change.ndeletes++] = *rowid;
+	}
 	change.sync = vpq_sync;
 	VPQ_CHECK(vpq_iceberg_commit(b->iceberg, &change), "writing Iceberg snapshot");
 	vpq_publish_metadata(b->relid, b->base, change.metadata);
@@ -1104,7 +1152,7 @@ vpq_write_pending(void)
 	{
 		WriteBuffer *b = lfirst(lc);
 
-		if (b->nrows > 0 || (!b->finished && b->files))
+		if (b->nrows > 0 || (!b->finished && (b->files || b->deleted)))
 			return true;
 	}
 	return false;

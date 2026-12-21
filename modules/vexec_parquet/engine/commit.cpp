@@ -121,6 +121,61 @@ list_schema()
 		field(514, "deleted_rows_count", "long")});
 }
 
+// Positions in a v2 delete file are ordered by original file URI, then
+// physical row offset. Preserve each writer's URI spelling, including file://.
+vpq_data_file
+write_positions(const vpq_iceberg &snapshot, const vpq_change &change, int spec)
+{
+	std::sort(change.rowids, change.rowids + change.ndeletes);
+	std::map<Text, std::vector<int64_t>> by_file;
+	uint64_t first = 0;
+	int i = 0;
+	for (auto &file : snapshot.files)
+	{
+		while (i < change.ndeletes && change.rowids[i] < first + file.rows)
+		{
+			if (file.spec != spec || !file.partition.empty())
+				throw std::runtime_error("cannot delete across Iceberg partition specs");
+			by_file[file.uri].push_back(change.rowids[i++] - first);
+		}
+		first += file.rows;
+	}
+	if (i != change.ndeletes)
+		throw std::runtime_error("invalid Iceberg delete position");
+	std::vector<int32_t> offsets{0};
+	std::vector<int64_t> positions;
+	std::string paths;
+	for (auto &[uri, rows] : by_file)
+		for (auto row : rows)
+		{
+			if (paths.size() + uri.size() > INT32_MAX)
+				throw std::runtime_error("Iceberg delete paths exceed 2 GiB");
+			paths.append(uri);
+			offsets.push_back(paths.size());
+			positions.push_back(row);
+		}
+	vpq_column_spec fields[2]{};
+	fields[0].name = "file_path";
+	fields[0].field_id = 2147483546;
+	fields[0].type.id = VPQ_T_STRING;
+	fields[1].name = "pos";
+	fields[1].field_id = 2147483545;
+	fields[1].type.id = VPQ_T_INT64;
+	vpq_column_data cols[2]{};
+	cols[0].values = reinterpret_cast<const uint8_t *>(offsets.data());
+	cols[0].values_size = offsets.size() * sizeof(int32_t);
+	cols[0].data = reinterpret_cast<const uint8_t *>(paths.data());
+	cols[0].data_size = paths.size();
+	cols[1].values = reinterpret_cast<const uint8_t *>(positions.data());
+	cols[1].values_size = positions.size() * sizeof(int64_t);
+	vpq_write_options opts{"zstd", INT32_MIN, 131072, 0, true, false, change.sync};
+	int64_t size;
+	if (vpq_write_file(change.delete_file, 2, fields, cols, change.ndeletes, &opts,
+					   &size, nullptr, nullptr, nullptr) != VPQ_OK)
+		throw std::runtime_error(vpq_error());
+	return {change.delete_file, size, change.ndeletes, 0, nullptr};
+}
+
 std::string
 sync_marker(const char *path)
 {
@@ -157,33 +212,45 @@ vpq::commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change)
 			list.number(v);
 	}
 
+	auto add_manifest = [&](const char *path, const vpq_data_file *files, int count, bool deletes) {
+		int64_t added = 0;
+		Avro manifest;
+		for (int i = 0; i < count; ++i)
+		{
+			auto &file = files[i];
+			added += file.rows;
+			manifest.number(1); // ADDED
+			manifest.number(1);
+			manifest.number(id);
+			manifest.number(0); // inherit sequence numbers from the list
+			manifest.number(0);
+			manifest.number(deletes ? 1 : 0);
+			manifest.bytes(file.path);
+			manifest.bytes("PARQUET");
+			manifest.number(file.rows);
+			manifest.number(file.size);
+			manifest.bounds(file, true);
+			manifest.bounds(file, false);
+		}
+		auto bytes = manifest.container(manifest_schema(),
+			{{"schema", schema->dump()}, {"partition-spec", "[]"}, {"partition-spec-id", std::to_string(spec)},
+			 {"format-version", "2"}, {"content", deletes ? "deletes" : "data"}}, count, sync_marker(path));
+		write_metadata(path, bytes, change.sync);
+		list.bytes(path);
+		for (auto v : std::array<int64_t, 12>{int64_t(bytes.size()), spec, deletes ? 1 : 0, seq, seq, id,
+											 count, 0, 0, added, 0, 0})
+			list.number(v);
+
+		return added;
+	};
 	int64_t added = 0;
-	Avro manifest;
-	for (int i = 0; i < change.nfiles; ++i)
+	if (change.nfiles)
+		added = add_manifest(change.manifest, change.files, change.nfiles, false);
+	if (change.ndeletes)
 	{
-		auto &file = change.files[i];
-		added += file.rows;
-		manifest.number(1); // ADDED
-		manifest.number(1);
-		manifest.number(id);
-		manifest.number(0); // inherit sequence numbers from the list
-		manifest.number(0);
-		manifest.number(0); // DATA
-		manifest.bytes(file.path);
-		manifest.bytes("PARQUET");
-		manifest.number(file.rows);
-		manifest.number(file.size);
-		manifest.bounds(file, true);
-		manifest.bounds(file, false);
+		auto file = write_positions(snapshot, change, spec);
+		add_manifest(change.delete_manifest, &file, 1, true);
 	}
-	auto bytes = manifest.container(manifest_schema(),
-		{{"schema", schema->dump()}, {"partition-spec", "[]"}, {"partition-spec-id", std::to_string(spec)},
-		 {"format-version", "2"}, {"content", "data"}}, change.nfiles, sync_marker(change.manifest));
-	write_metadata(change.manifest, bytes, change.sync);
-	list.bytes(change.manifest);
-	for (auto v : std::array<int64_t, 12>{int64_t(bytes.size()), spec, 0, seq, seq, id,
-										 change.nfiles, 0, 0, added, 0, 0})
-		list.number(v);
 
 	auto parent = table.contains("current-snapshot-id") && !table["current-snapshot-id"].is_null() ?
 		table["current-snapshot-id"].get<int64_t>() : -1;
@@ -192,12 +259,20 @@ vpq::commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change)
 				 {"manifest-list", change.list}, {"schema-id", schema_id},
 				 {"summary", {{"operation", "append"}, {"added-data-files", std::to_string(change.nfiles)},
 							  {"added-records", std::to_string(added)}}}};
+	if (change.ndeletes)
+	{
+		auto &summary = next["summary"];
+		summary["operation"] = change.nfiles ? "overwrite" : "delete";
+		summary["added-position-deletes"] = std::to_string(change.ndeletes);
+		summary["added-delete-files"] = "1";
+	}
 	if (parent >= 0)
 		next["parent-snapshot-id"] = parent;
 	auto entries = list.container(list_schema(),
 		{{"snapshot-id", std::to_string(id)}, {"parent-snapshot-id", parent < 0 ? "null" : std::to_string(parent)},
 		 {"sequence-number", std::to_string(seq)}, {"format-version", "2"}},
-		snapshot.manifests.size() + 1, sync_marker(change.list));
+		snapshot.manifests.size() + (change.nfiles > 0) + (change.ndeletes > 0),
+		sync_marker(change.list));
 	write_metadata(change.list, entries, change.sync);
 
 	table["metadata-log"].push_back({{"timestamp-ms", table.at("last-updated-ms")}, {"metadata-file", snapshot.metadata}});

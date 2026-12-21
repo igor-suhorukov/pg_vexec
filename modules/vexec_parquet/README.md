@@ -185,6 +185,10 @@ SELECT unnest(reloptions) FROM pg_class WHERE oid = 'daily'::regclass;
 ```
 
 INSERT and COPY write Parquet data, Avro manifests and versioned JSON.
+DELETE writes a sorted position delete file. UPDATE publishes both the
+position deletes and replacement rows in one snapshot. Memory for deleted
+row IDs and paths grows with the number of affected rows. Delete targets
+must use the current unpartitioned spec.
 PostgreSQL publishes the new `iceberg_metadata` in the table options.
 Savepoints and rollbacks restore the old pointer and clean up staged
 files. DROP TABLE leaves Iceberg files intact. Other catalogs and Hadoop

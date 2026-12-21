@@ -242,8 +242,13 @@ vpq_tuple_delete(Relation rel, ItemPointer tid, CommandId cid, uint32 options, S
 {
 	TM_Result	result;
 
-	check_writable(rel);
-	result = modify_row(rel, tid, cid, crosscheck, wait, tmfd, VPQ_TOMB_DELETED, 0, NULL);
+	if (vpq_table(rel)->opts.iceberg_writable)
+		result = vpq_iceberg_delete(rel, tid, cid, tmfd);
+	else
+	{
+		check_writable(rel);
+		result = modify_row(rel, tid, cid, crosscheck, wait, tmfd, VPQ_TOMB_DELETED, 0, NULL);
+	}
 	if (result == TM_Ok)
 		pgstat_count_heap_delete(rel);
 	return result;
@@ -266,9 +271,19 @@ vpq_tuple_update(Relation rel, ItemPointer otid, TupleTableSlot *slot, CommandId
 	TM_Result	result;
 	bool		lock_ours = false;
 
-	check_writable(rel);
 	*lockmode = LockTupleExclusive;
 	*update_indexes = TU_None;
+	if (vpq_table(rel)->opts.iceberg_writable)
+	{
+		result = vpq_iceberg_delete(rel, otid, cid, tmfd);
+		if (result == TM_Ok)
+		{
+			vpq_buffer_insert(rel, slot, cid, false);
+			pgstat_count_heap_update(rel, false, false);
+		}
+		return result;
+	}
+	check_writable(rel);
 	newid = vpq_buffer_next_rowid(rel, cid);
 	result = modify_row(rel, otid, cid, crosscheck, wait, tmfd, VPQ_TOMB_UPDATED, newid, &lock_ours);
 	if (result != TM_Ok)

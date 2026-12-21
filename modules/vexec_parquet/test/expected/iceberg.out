@@ -335,6 +335,29 @@ SELECT k FROM ice_write WHERE d = '2026-03-02' ORDER BY k;
 k
 4
 (1 row)
+-- Updates append new versions and position deletes in the same snapshot.
+UPDATE ice_write SET k = k + 10000 WHERE k IN (1, 4, 2999);
+SELECT count(*), sum(k), min(k), max(k) FROM ice_write;
+count|sum|min|max
+2995|4531465|2|12999
+(1 row)
+DELETE FROM ice_write WHERE k IN (2, 3, 2998, 10001);
+SELECT count(*), sum(k), min(k), max(k) FROM ice_write;
+count|sum|min|max
+2991|4518461|10|12999
+(1 row)
+BEGIN;
+DELETE FROM ice_write;
+SELECT count(*) FROM ice_write;
+count
+0
+(1 row)
+ROLLBACK;
+SET vexec.mode = off;
+SELECT count(*), sum(k), min(k), max(k) FROM ice_write;
+count|sum|min|max
+2991|4518461|10|12999
+(1 row)
 ALTER TABLE ice_write SET (iceberg_snapshot_id = 100);
 ERROR:  Iceberg writes require current iceberg_metadata
 CREATE TABLE ice_orig (k bigint) USING vexec_parquet WITH (iceberg_metadata = :'initial');

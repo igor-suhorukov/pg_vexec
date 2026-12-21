@@ -169,6 +169,17 @@ SELECT count(*), sum(k) FROM ice_write;
 INSERT INTO ice_write SELECT g, '2026-05-06'::date, 'new' FROM generate_series(10, 3000) g;
 SELECT count(*), sum(k), count(label) FROM ice_write;
 SELECT k FROM ice_write WHERE d = '2026-03-02' ORDER BY k;
+-- Updates append new versions and position deletes in the same snapshot.
+UPDATE ice_write SET k = k + 10000 WHERE k IN (1, 4, 2999);
+SELECT count(*), sum(k), min(k), max(k) FROM ice_write;
+DELETE FROM ice_write WHERE k IN (2, 3, 2998, 10001);
+SELECT count(*), sum(k), min(k), max(k) FROM ice_write;
+BEGIN;
+DELETE FROM ice_write;
+SELECT count(*) FROM ice_write;
+ROLLBACK;
+SET vexec.mode = off;
+SELECT count(*), sum(k), min(k), max(k) FROM ice_write;
 ALTER TABLE ice_write SET (iceberg_snapshot_id = 100);
 CREATE TABLE ice_orig (k bigint) USING vexec_parquet WITH (iceberg_metadata = :'initial');
 SELECT count(*) FROM ice_orig;
