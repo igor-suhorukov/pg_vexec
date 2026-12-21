@@ -103,6 +103,7 @@ extern char *vpq_client_id;
 extern char *vpq_client_secret;
 extern char *vpq_scope;
 extern char *vpq_catalog_token;
+extern char *vpq_token_directory;
 extern char *vpq_warehouse;
 extern char *vpq_s3_region;
 extern char *vpq_s3_access_key_id;

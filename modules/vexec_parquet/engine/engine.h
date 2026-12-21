@@ -182,6 +182,8 @@ typedef struct vpq_catalog
 {
 	const char *url;
 	const char *token;
+	const char *token_directory;
+	uint32_t	login;
 	const char *oauth_url;
 	const char *client_id;
 	const char *client_secret;

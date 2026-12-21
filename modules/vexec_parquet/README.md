@@ -171,6 +171,22 @@ Start a new transaction to obtain a fresh session.
 If a catalog returns a nonempty set of read restrictions, loading fails
 before any rows or file statistics are read.
 
+**Authenticate as the PostgreSQL login**
+
+Set `vexec_parquet.iceberg_token_directory` to a trusted absolute directory
+instead of configuring a shared bearer or OAuth client. Have the credential
+provider atomically install a private file owned by the PostgreSQL OS user
+(mode 0600), named by the session user's numeric role OID. Its contents are
+a single bearer token with an optional trailing newline. Remove stale files
+when dropping roles. Protect the directory and its parents from other writers.
+Use separate database logins for separate people, including in connection pools.
+The trusted provider is responsible for matching the token subject to the login.
+
+The first catalog access pins the token for the transaction. SET ROLE and
+definer functions keep the login's identity. Missing credentials cause an
+error, with no shared fallback. Refresh files between transactions. For S3
+also enable vending and remove ambient storage credentials.
+
 **Use OAuth client credentials**
 
 For OAuth 2.0, reset `iceberg_catalog_token` and configure

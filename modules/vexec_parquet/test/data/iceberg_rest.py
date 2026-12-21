@@ -75,6 +75,10 @@ class Catalog(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/api/v1/repositories/"):
             return self.lakefs_get()
+        if self.path == prefix + "personal":
+            if self.headers.get("Authorization") != "Bearer personal-token":
+                return self.send_error(403)
+            return self.respond(meta / "refs.metadata.json")
         if self.headers.get("Authorization") != "Bearer test-token":
             return self.send_error(401)
         if self.path == "/catalog/v1/config?warehouse=project%2Fmy%20warehouse":

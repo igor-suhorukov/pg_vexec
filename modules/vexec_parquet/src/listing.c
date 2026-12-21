@@ -26,6 +26,9 @@
 
 #include "access/xact.h"
 #include "miscadmin.h"
+#include <sys/stat.h>
+#include <unistd.h>
+#include "storage/fd.h"
 #include "storage/proc.h"
 #include "utils/date.h"
 #include "utils/guc.h"
@@ -74,7 +77,46 @@ same_catalog(const vpq_catalog *catalog)
 		strcmp(catalog->client_id, vpq_client_id) == 0 &&
 		strcmp(catalog->client_secret, vpq_client_secret) == 0 &&
 		strcmp(catalog->scope, vpq_scope) == 0 &&
-		strcmp(catalog->token, vpq_catalog_token) == 0;
+		strcmp(catalog->token_directory, vpq_token_directory) == 0 &&
+		(*vpq_token_directory ? (catalog->login == GetSessionUserId() && !*vpq_catalog_token) :
+		 strcmp(catalog->token, vpq_catalog_token) == 0);
+}
+
+/* SET ROLE and SECURITY DEFINER must never select another login's token. */
+static char *
+login_token(Oid login)
+{
+	const size_t limit = sizeof(((vpq_oauth *) 0)->bearer);
+	char	   *token = palloc(limit);
+	char	   *path = psprintf("%s/%u", vpq_token_directory, login);
+	FILE	   *file;
+	struct stat st;
+	size_t		n;
+	bool		valid;
+
+	if (!is_absolute_path(vpq_token_directory) || *vpq_catalog_token ||
+		*vpq_oauth_url || *vpq_client_id || *vpq_client_secret || *vpq_scope)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("per-login Iceberg authentication requires an absolute directory and no shared credentials")));
+	file = AllocateFile(path, PG_BINARY_R);
+	if (!file)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+						errmsg("no Iceberg credentials for session user %u", login)));
+	valid = fstat(fileno(file), &st) == 0 && S_ISREG(st.st_mode) &&
+		(st.st_mode & (S_IRWXG | S_IRWXO)) == 0 && st.st_uid == geteuid();
+	n = valid ? fread(token, 1, limit, file) : 0;
+	valid = valid && feof(file) && !ferror(file);
+	FreeFile(file);
+	if (n && token[n - 1] == '\n')
+		n--;
+	for (size_t i = 0; i < n; i++)
+		if ((unsigned char) token[i] <= 32 || (unsigned char) token[i] >= 127)
+			valid = false;
+	if (!valid || !n || n >= limit)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+						errmsg("invalid Iceberg token or file permissions for session user %u", login)));
+	token[n] = '\0';
+	return token;
 }
 
 /* Reuse one route for all tables in a transaction. A commit must use
@@ -105,7 +147,10 @@ pin_catalog(bool worker)
 	catalog->client_id = pstrdup(vpq_client_id);
 	catalog->client_secret = pstrdup(vpq_client_secret);
 	catalog->scope = pstrdup(vpq_scope);
-	catalog->token = pstrdup(vpq_catalog_token);
+	catalog->login = GetSessionUserId();
+	catalog->token_directory = pstrdup(vpq_token_directory);
+	catalog->token = *vpq_token_directory && !worker ?
+		login_token(catalog->login) : pstrdup(vpq_catalog_token);
 	if (*catalog->oauth_url)
 		catalog->oauth = palloc0(sizeof(vpq_oauth));
 	MemoryContextSwitchTo(old);
@@ -771,6 +816,8 @@ vpq_listing(Relation rel, VpqTable *t, Snapshot snapshot)
 		cache.iceberg == t->iceberg && (!t->opts.iceberg || t->iceberg) &&
 		strcmp(cache.location, t->opts.location) == 0)
 	{
+		if (t->opts.iceberg_table)
+			(void) vpq_check_rest_pin(t->opts.location);
 		cache.listing->refs++;
 		return cache.listing;
 	}

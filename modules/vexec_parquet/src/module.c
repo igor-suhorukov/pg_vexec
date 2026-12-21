@@ -62,6 +62,7 @@ char	   *vpq_client_id = NULL;
 char	   *vpq_client_secret = NULL;
 char	   *vpq_scope = NULL;
 char	   *vpq_catalog_token = NULL;
+char	   *vpq_token_directory = NULL;
 char	   *vpq_warehouse = NULL;
 char	   *vpq_s3_region = NULL;
 char	   *vpq_s3_access_key_id = NULL;
@@ -308,6 +309,9 @@ _PG_init(void)
 	DefineCustomStringVariable("vexec_parquet.iceberg_scope",
 							   "Space-separated OAuth scopes for Iceberg.", NULL,
 							   &vpq_scope, "", PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomStringVariable("vexec_parquet.iceberg_token_directory",
+							   "Directory of per-login Iceberg bearer tokens named by session role OID.",
+							   NULL, &vpq_token_directory, "", PGC_SUSET, GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomStringVariable("vexec_parquet.iceberg_catalog_token",
 							   "Bearer token for the Iceberg REST catalog.", NULL,
 							   &vpq_catalog_token, "", PGC_SUSET,
