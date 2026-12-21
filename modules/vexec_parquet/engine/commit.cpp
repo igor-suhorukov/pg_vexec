@@ -266,8 +266,18 @@ bounds_type(int id)
 }
 
 Json
-manifest_schema(const Json &partition)
+manifest_schema(const Json &partition, bool v1)
 {
+	if (v1)
+	{
+		auto data = record("r2", {
+			field(100, "file_path", "string"), field(101, "file_format", "string"),
+			field(102, "partition", record("r102", partition)), field(103, "record_count", "long"),
+			field(104, "file_size_in_bytes", "long"), field(105, "block_size_in_bytes", "long"),
+			field(125, "lower_bounds", bounds_type(126)), field(128, "upper_bounds", bounds_type(129))});
+		return record("manifest_entry", {field(0, "status", "int"), field(1, "snapshot_id", "long"),
+										 field(2, "data_file", data)});
+	}
 	auto file = record("r2", {
 		field(134, "content", "int"), field(100, "file_path", "string"), field(101, "file_format", "string"),
 		field(102, "partition", record("r102", partition)), field(103, "record_count", "long"),
@@ -280,8 +290,15 @@ manifest_schema(const Json &partition)
 }
 
 Json
-list_schema()
+list_schema(bool v1)
 {
+	if (v1)
+		return record("manifest_file", {
+			field(500, "manifest_path", "string"), field(501, "manifest_length", "long"),
+			field(502, "partition_spec_id", "int"), field(503, "added_snapshot_id", "long"),
+			field(504, "added_files_count", {"null", "int"}), field(505, "existing_files_count", {"null", "int"}),
+			field(506, "deleted_files_count", {"null", "int"}), field(512, "added_rows_count", {"null", "long"}),
+			field(513, "existing_rows_count", {"null", "long"}), field(514, "deleted_rows_count", {"null", "long"})});
 	return record("manifest_file", {
 		field(500, "manifest_path", "string"), field(501, "manifest_length", "long"),
 		field(502, "partition_spec_id", "int"), field(517, "content", "int"),
@@ -414,26 +431,44 @@ vpq::commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change)
 	MetadataFile base{snapshot.metadata, -1, {}};
 	read_metadata(&base, 1);
 	auto table = Json::parse(base.data);
-	const auto spec = table.at("default-spec-id").get<int>();
-	const auto schema_id = table.at("current-schema-id").get<int>();
-	auto seq = table.at("last-sequence-number").get<int64_t>();
+	const bool v1 = table.at("format-version") == 1;
+	if (v1 && change.ndeletes)
+		throw std::runtime_error("Iceberg position deletes require format version 2");
+	const auto spec = snapshot.spec;
+	const auto schema_id = v1 ? table.value("current-schema-id", 0) : table.at("current-schema-id").get<int>();
+	auto seq = v1 ? int64_t(0) : table.at("last-sequence-number").get<int64_t>();
 	if (seq < 0 || seq == INT64_MAX)
 		throw std::runtime_error("invalid Iceberg sequence number");
-	++seq;
+	if (!v1)
+		++seq;
 	const auto id = change.id;
-	auto &&schemas = table.at("schemas");
-	auto schema = std::find_if(schemas.begin(), schemas.end(), [&](const auto &s) {
-		return s.at("schema-id") == schema_id;
-	});
-	if (schema == schemas.end() || snapshot.root.empty())
+	const Json *schema = nullptr;
+	if (v1 && !table.contains("schemas"))
+		schema = &table.at("schema");
+	else
+		for (auto &candidate : table.at("schemas"))
+			if (candidate.at("schema-id") == schema_id)
+				schema = &candidate;
+	if (!schema || snapshot.root.empty())
 		throw std::runtime_error("invalid Iceberg write schema");
 	Avro list;
+	auto list_entry = [&](Text path, const std::array<int64_t, 12> &attrs) {
+		list.bytes(path);
+		for (size_t i = 0; i < attrs.size(); ++i)
+		{
+			if (v1 && i >= 2 && i < 5)
+				continue;
+			if (v1 && i >= 6)
+			{
+				list.number(attrs[i] < 0 ? 0 : 1);
+				if (attrs[i] < 0)
+					continue;
+			}
+			list.number(attrs[i]);
+		}
+	};
 	for (auto &m : snapshot.manifests)
-	{
-		list.bytes(m.uri);
-		for (auto v : m.attributes)
-			list.number(v);
-	}
+		list_entry(m.uri, m.attributes);
 
 	Json partition = Json::array(), spec_fields = Json::array();
 	for (auto &p : snapshot.transforms)
@@ -450,28 +485,31 @@ vpq::commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change)
 			auto &file = files[i];
 			added += file.rows;
 			manifest.number(1); // ADDED
-			manifest.number(1);
+			if (!v1)
+				manifest.number(1);
 			manifest.number(id);
-			manifest.number(0); // inherit sequence numbers from the list
-			manifest.number(0);
-			manifest.number(deletes ? 1 : 0);
+			if (!v1)
+			{
+				manifest.number(0); // inherit sequence numbers from the list
+				manifest.number(0);
+				manifest.number(deletes ? 1 : 0);
+			}
 			manifest.bytes(file.path);
 			manifest.bytes("PARQUET");
 			if (file.partition_size)
 				manifest.data.append(file.partition, file.partition_size);
 			manifest.number(file.rows);
 			manifest.number(file.size);
+			if (v1)
+				manifest.number(64 * 1024 * 1024); // deprecated block size, required in v1
 			manifest.bounds(file, true);
 			manifest.bounds(file, false);
 		}
-		auto bytes = manifest.container(manifest_schema(partition),
+		auto bytes = manifest.container(manifest_schema(partition, v1),
 			{{"schema", schema->dump()}, {"partition-spec", spec_fields.dump()}, {"partition-spec-id", std::to_string(spec)},
-			 {"format-version", "2"}, {"content", deletes ? "deletes" : "data"}}, count, sync_marker(path));
+			 {"format-version", v1 ? "1" : "2"}, {"content", deletes ? "deletes" : "data"}}, count, sync_marker(path));
 		write_metadata(path, bytes, change.sync);
-		list.bytes(path);
-		for (auto v : std::array<int64_t, 12>{int64_t(bytes.size()), spec, deletes ? 1 : 0, seq, seq, id,
-											 count, 0, 0, added, 0, 0})
-			list.number(v);
+		list_entry(path, {int64_t(bytes.size()), spec, deletes ? 1 : 0, seq, seq, id, count, 0, 0, added, 0, 0});
 
 		return added;
 	};
@@ -502,9 +540,11 @@ vpq::commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change)
 	}
 	if (parent >= 0)
 		next["parent-snapshot-id"] = parent;
-	auto entries = list.container(list_schema(),
+	if (v1)
+		next.erase("sequence-number");
+	auto entries = list.container(list_schema(v1),
 		{{"snapshot-id", std::to_string(id)}, {"parent-snapshot-id", parent < 0 ? "null" : std::to_string(parent)},
-		 {"sequence-number", std::to_string(seq)}, {"format-version", "2"}},
+		 {"sequence-number", std::to_string(seq)}, {"format-version", v1 ? "1" : "2"}},
 		snapshot.manifests.size() + (change.nfiles > 0) + (change.ndeletes > 0),
 		sync_marker(change.list));
 	write_metadata(change.list, entries, change.sync);
@@ -512,7 +552,8 @@ vpq::commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change)
 	table["metadata-log"].push_back({{"timestamp-ms", table.at("last-updated-ms")}, {"metadata-file", snapshot.metadata}});
 	table["last-updated-ms"] = ts;
 	table["current-snapshot-id"] = id;
-	table["last-sequence-number"] = seq;
+	if (!v1)
+		table["last-sequence-number"] = seq;
 	table["snapshots"].push_back(next);
 	table["snapshot-log"].push_back({{"timestamp-ms", ts}, {"snapshot-id", id}});
 	auto &main = table["refs"]["main"];

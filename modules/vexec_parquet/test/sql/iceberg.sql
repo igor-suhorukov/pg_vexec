@@ -309,3 +309,13 @@ UPDATE ice_split SET d = '2026-01-01', k = 3 WHERE k = -1 OR label IS NULL;
 DELETE FROM ice_split WHERE label IS NULL OR d = '2001-01-01';
 SELECT * FROM ice_split ORDER BY k, label;
 DROP TABLE ice_split;
+
+-- Carry the v1 direct manifest array into a list, then reuse the list.
+CREATE TABLE ice_v1 (k bigint, d date, label text) USING vexec_parquet
+  WITH (iceberg_metadata = :'legacy', iceberg_writable = true);
+INSERT INTO ice_v1 VALUES (100000, '2026-01-01', 'v1');
+INSERT INTO ice_v1 VALUES (100001, '2026-01-02', 'v1');
+SELECT count(*), max(k), count(label) FROM ice_v1;
+DELETE FROM ice_v1 WHERE k = 100001;
+SELECT k FROM ice_v1 WHERE k >= 100000 ORDER BY k;
+DROP TABLE ice_v1;

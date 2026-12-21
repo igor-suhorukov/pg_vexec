@@ -266,7 +266,7 @@ struct Type
 
 template<class F>
 void
-records(Bytes container, F visit, bool deletes = false)
+records(Bytes container, F visit, bool deletes = false, int64_t *spec = nullptr)
 {
 	Cursor in{container};
 	require(in.take(4) == "Obj\x01", "invalid Avro container");
@@ -279,6 +279,12 @@ records(Bytes container, F visit, bool deletes = false)
 			schema = value;
 		else if (key == "avro.codec")
 			codec = value;
+		else if (spec && key == "partition-spec-id")
+		{
+			auto end = value.data() + value.size();
+			auto parsed = std::from_chars(value.data(), end, *spec);
+			require(parsed.ec == std::errc() && parsed.ptr == end && *spec >= 0, "invalid Iceberg spec ID");
+		}
 		else if (key == "content")
 			require(value == (deletes ? "deletes" : "data"), "wrong Iceberg manifest content");
 	});
@@ -358,18 +364,22 @@ read_bounds(const Type &map, Cursor &in, const Widths &widths, bool lower,
 
 void
 read_manifest(const vpq::MetadataFile &manifest, const std::string &root, const Widths &widths,
-			  std::unordered_set<std::string> &seen, vpq_iceberg &result)
+			  std::unordered_set<std::string> &seen, vpq_iceberg &result,
+			  vpq_iceberg::Manifest *legacy = nullptr)
 {
 	records(manifest.data, [&](const Type &entry, Cursor &in) {
 		int64_t status = -1;
 		IcebergFile file;
-		file.spec = manifest.spec;
+		file.spec = legacy ? legacy->attributes[1] : manifest.spec;
+		int64_t added_by = -1;
 		Bytes format;
 		std::unordered_map<int, int64_t> lower, upper;
 
 		entry.fields(in, [&](int id, const Type &field) {
 			if (id == 0)
 				status = field.integer(in);
+			else if (legacy && id == 1)
+				added_by = field.integer(in);
 			else if (id == 3)
 			{
 				file.sequence = field.integer(in);
@@ -411,6 +421,8 @@ read_manifest(const vpq::MetadataFile &manifest, const std::string &root, const 
 			else
 				field.skip(in);
 		});
+		if (legacy && status == 1 && added_by >= 0)
+			legacy->attributes[5] = added_by;
 		if (status == 2)
 			return;
 		require(status == 0 || status == 1, "invalid Iceberg manifest entry status");
@@ -443,7 +455,7 @@ read_manifest(const vpq::MetadataFile &manifest, const std::string &root, const 
 			require(result.files.size() < INT32_MAX, "too many Iceberg files");
 			result.files.push_back(std::move(file));
 		}
-	}, manifest.deletes);
+	}, manifest.deletes, legacy ? &legacy->attributes[1] : nullptr);
 }
 
 const Json &
@@ -807,11 +819,13 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 													  snapshot->at("schema-id") : table.at("current-schema-id")));
 	auto widths = bind_schema(schema, ncols, names, ids);
 	// Unbound optional fields are null on append. A replacement must preserve them.
-	if (version == 2 && !historical && table.contains("partition-specs"))
+	if (!historical && (table.contains("partition-specs") || version == 1))
 	{
-		out->spec = table.at("default-spec-id").get<int>();
-		for (auto &p : by_id(table.at("partition-specs"), "spec-id", out->spec).at("fields"))
-			out->transforms.push_back({p.at("field-id").get<int>(), p.at("source-id").get<int>(),
+		out->spec = version == 1 ? table.value("default-spec-id", 0) : table.at("default-spec-id").get<int>();
+		auto &spec = table.contains("partition-specs") ?
+			by_id(table.at("partition-specs"), "spec-id", out->spec).at("fields") : table["partition-spec"];
+		for (auto &p : spec)
+			out->transforms.push_back({p.value("field-id", 1000 + int(out->transforms.size())), p.at("source-id").get<int>(),
 									   p.at("name").get<std::string>(), p.at("transform").get<std::string>()});
 		out->root = table.at("location").get<std::string>();
 		if (!out->root.ends_with('/'))
@@ -832,10 +846,9 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 				out->required.insert(id);
 		}
 	}
-	if (version == 2)
 	{
 		// Dropping a key from the current schema does not undo old deletes.
-		for (auto &s : table.at("schemas"))
+		for (auto &s : table["schemas"])
 			for (auto &f : s.at("fields"))
 				if (f.at("type").is_string())
 					out->types[number(f.at("id"))] = f.at("type").get<std::string>();
@@ -884,6 +897,8 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 		};
 		records(read(list), [&](const Type &entry, Cursor &in) {
 			auto &saved = out->manifests.emplace_back();
+			if (version == 1)
+				std::fill(saved.attributes.begin() + 6, saved.attributes.end(), -1);
 			constexpr int fields[] = {501, 502, 517, 515, 516, 503, 504, 505, 506, 512, 513, 514};
 			std::string manifest;
 			int64_t length = -1;
@@ -920,7 +935,15 @@ vpq::load_iceberg(const std::string &metadata, int64_t snapshot_id, int ncols,
 	{
 		require(version == 1 && snapshot->at("manifests").is_array(), "missing Iceberg manifest list");
 		for (auto &manifest : snapshot->at("manifests"))
-			read_manifest({"", -1, read(checked_path(manifest.get<std::string>(), root))}, root, widths, seen, *out);
+		{
+			auto &saved = out->manifests.emplace_back();
+			saved.uri = manifest.get<std::string>();
+			auto data = read(checked_path(saved.uri, root));
+			saved.attributes[0] = data.size();
+			saved.attributes[5] = snapshot_id;
+			std::fill(saved.attributes.begin() + 6, saved.attributes.end(), -1);
+			read_manifest({"", -1, std::move(data)}, root, widths, seen, *out, &saved);
+		}
 	}
 	if (!out->deletes.empty())
 	{

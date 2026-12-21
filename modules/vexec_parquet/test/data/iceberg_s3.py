@@ -93,7 +93,22 @@ try:
             SELECT k, name FROM historical ORDER BY k;
         """)
         assert rows == [f"{k}|{name}" for k, name in expected]
-    print("PyIceberg and PostgreSQL agree on all rows across three S3 snapshots. Rollback cleaned up.")
+    legacy = new_table_metadata(schema, PartitionSpec(), SortOrder(), location + "/legacy", {"format-version": "1"})
+    old = prefix + "legacy/metadata/initial.metadata.json"
+    s3.put_object(Bucket=bucket, Key=old, Body=legacy.model_dump_json(by_alias=True, exclude_none=True))
+    head, = sql(f"""
+        CREATE TABLE ice_legacy (k bigint, name text) USING vexec_parquet
+          WITH (iceberg_metadata='s3://{bucket}/{old}', iceberg_writable=true);
+        INSERT INTO ice_legacy VALUES (1, 'first');
+        INSERT INTO ice_legacy VALUES (2, 'second');
+        SELECT option_value FROM pg_options_to_table(
+            (SELECT reloptions FROM pg_class WHERE oid = 'ice_legacy'::regclass))
+        WHERE option_name = 'iceberg_metadata';
+    """)
+    legacy_table = StaticTable.from_metadata(head, properties=properties)
+    assert legacy_table.metadata.format_version == 1
+    assert sorted(legacy_table.scan().to_arrow()["k"].to_pylist()) == [1, 2]
+    print("PyIceberg and PostgreSQL agree on v1 and partitioned v2 S3 snapshots. Rollback cleaned up.")
 finally:
     for key in list(objects(include_markers=True)):
         s3.delete_object(Bucket=bucket, Key=key)

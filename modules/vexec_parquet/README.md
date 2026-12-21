@@ -184,7 +184,7 @@ metadata location and write flag in the table options. Creation rejects
 an occupied metadata directory. Rollback removes the new metadata file.
 DROP TABLE leaves the Iceberg files in place.
 
-To take over an existing v2 table as its sole catalog,
+To take over an existing Iceberg table as its sole catalog,
 register the current metadata file with writes enabled. Declare each
 required field with its corresponding PostgreSQL type. INSERT and COPY
 write nulls for omitted optional fields. UPDATE needs every field so
@@ -200,6 +200,9 @@ SELECT unnest(reloptions) FROM pg_class WHERE oid = 'daily'::regclass;
 ```
 
 INSERT and COPY write Parquet data, Avro manifests and versioned JSON.
+For v1 tables these operations preserve format version 1 and carry
+forward both direct manifest arrays and manifest lists. UPDATE and
+DELETE require a v2 table for position deletes.
 DELETE writes a sorted position delete file per affected partition. UPDATE publishes both the
 position deletes and replacement rows in one snapshot. Memory for deleted
 row IDs and paths grows with the number of affected rows. Delete targets
@@ -752,7 +755,8 @@ VPQ_ICEBERG_TEST_BUCKET=vpq-test-roundtrip test/vexec/iceberg-s3.sh
 
 `VPQ_PYTHON` selects the interpreter. The test starts its own PostgreSQL
 instance, writes under a unique prefix, checks rollback, reads every row
-of three snapshots with both engines, and deletes the test objects.
+of three partitioned v2 snapshots with both engines, verifies v1 appends
+and deletes the test objects.
 Versioned buckets may retain old versions. The test is separate from the
 default Moto suite and runs only when explicitly invoked.
 
