@@ -16,6 +16,7 @@
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "egress/egress.h"
+#include "vexec_object_access.h"
 
 static ProcessUtility_hook_type previous;
 static IntoClause *active_into;
@@ -30,6 +31,7 @@ typedef struct CtasCapture
 	int depth;
 } CtasCapture;
 static CtasCapture *capture;
+static object_access_hook_type prior_access;
 
 static void
 ctas_access(ObjectAccessType access, Oid classid, Oid objectid, int subid, void *arg)
@@ -38,12 +40,21 @@ ctas_access(ObjectAccessType access, Oid classid, Oid objectid, int subid, void 
 		access == OAT_POST_CREATE && classid == RelationRelationId && subid == 0 &&
 		(!arg || !((ObjectAccessPostCreate *) arg)->is_internal))
 	{
-		/* Heap CTAS creates its target before any auxiliary relation. There
-		 * is no earlier user callback here: other access hooks/custom AMs
-		 * keep the native path. The catalog tuple is not visible yet, so do
-		 * not look up its name or invoke a command-counter increment. */
+		/* Heap CTAS creates its target before any auxiliary relation. The
+		 * catalog tuple is not visible yet, so do not look up its name or
+		 * invoke a command-counter increment. */
 		capture->oid = objectid;
 	}
+	if (prior_access)
+		prior_access(access, classid, objectid, subid, arg);
+}
+
+/* Parquet only observes its own relation DDL. Any additional plugin keeps
+ * the native receiver path, including one installed by a DDL trigger. */
+static bool
+can_observe_ctas(void)
+{
+	return !vexec_other_access_hook() || (object_access_hook == ctas_access && capture);
 }
 
 static void
@@ -60,11 +71,8 @@ ctas_utility(PlannedStmt *pstmt, const char *text, bool readonly,
 	if (stmt && vexec_mode != VEXEC_MODE_OFF && vexec_enable_insert && IsA(stmt, CreateTableAsStmt))
 	{
 		CreateTableAsStmt *ctas = (CreateTableAsStmt *) stmt;
-		/* Other object-access plugins retain the complete native path. With
-		 * our own observer alone, heap creation has no arbitrary callback
-		 * before POST_CREATE; DDL-end triggers run after the OID is captured. */
 		if (ctas->objtype == OBJECT_TABLE && !ctas->into->skipData &&
-			(!object_access_hook || (object_access_hook == ctas_access && capture)) &&
+			can_observe_ctas() &&
 			strcmp(ctas->into->accessMethod ? ctas->into->accessMethod :
 				   GetConfigOption("default_table_access_method", false, false), "heap") == 0)
 			active_into = ctas->into;
@@ -92,7 +100,7 @@ vexec_ctas_pending(QueryDesc *query)
 	/* A DDL-start trigger may have changed the AM, hooks or settings after
 	 * ProcessUtility began. Recheck before entering native receiver startup. */
 	if (vexec_mode == VEXEC_MODE_OFF || !vexec_enable_insert ||
-		(object_access_hook && (object_access_hook != ctas_access || !capture)) ||
+		!can_observe_ctas() ||
 		strcmp(active_into->accessMethod ? active_into->accessMethod :
 			   GetConfigOption("default_table_access_method", false, false), "heap") != 0)
 		return false;
@@ -120,6 +128,10 @@ vexec_ctas_begin(DestReceiver *dest, TupleDesc desc)
 	CtasSink *s;
 	Relation rel;
 	capture = &current;
+	/* Nested CTAS already has the observer installed. Keep its predecessor
+	 * even if a newly loaded plugin retains our hook after startup. */
+	if (saved_access != ctas_access)
+		prior_access = saved_access;
 	object_access_hook = ctas_access;
 	PG_TRY();
 	{ dest->rStartup(dest, CMD_SELECT, desc); }

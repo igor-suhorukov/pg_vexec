@@ -86,6 +86,21 @@ END $$;
 DROP EVENT TRIGGER series_rename_trigger;
 DROP FUNCTION series_ddl_rename();
 DROP TABLE series_actual,series_rename;
+-- An additional object-access plugin must still get native CTAS.
+CREATE FUNCTION series_access(oid) RETURNS void AS '$libdir/vexec_test','vexec_test_vector_access_hook'
+LANGUAGE C VOLATILE;
+DO $$
+DECLARE p jsonb;
+BEGIN
+ PERFORM series_access(0::oid);
+ EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) CREATE TEMP TABLE series_native AS SELECT i FROM generate_series(1,10001) i' INTO p;
+ IF p::text LIKE '%CTAS Heap Batches%' OR (SELECT count(*) FROM series_native)<>10001 THEN
+  RAISE EXCEPTION 'expected native CTAS with an additional object hook';
+ END IF;
+ PERFORM series_access(NULL);
+ DROP TABLE series_native;
+END $$;
+DROP FUNCTION series_access(oid);
 CREATE ROLE series_denied;
 REVOKE EXECUTE ON FUNCTION pg_catalog.generate_series(integer,integer) FROM PUBLIC;
 SET ROLE series_denied;
