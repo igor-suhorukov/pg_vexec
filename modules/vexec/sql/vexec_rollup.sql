@@ -1,0 +1,21 @@
+-- SPDX-License-Identifier: Apache-2.0
+SET client_min_messages = warning;
+CREATE EXTENSION IF NOT EXISTS vexec;
+RESET client_min_messages;
+SET vexec.mode = auto;
+CREATE TABLE changes ("Group" int NOT NULL, amount int);
+INSERT INTO changes VALUES (1,NULL),(1,1),(2,NULL),(3,-2147483648);
+SELECT vexec.create_rollup('changes','Group','amount','Totals');
+TABLE "Totals" ORDER BY key;
+BEGIN;
+UPDATE changes SET "Group"=4, amount=5 WHERE "Group" IN (1,3);
+DELETE FROM changes WHERE "Group"=2;
+INSERT INTO changes VALUES (4,10),(4,NULL),(5,NULL);
+TABLE "Totals" ORDER BY key;
+ROLLBACK;
+DELETE FROM changes WHERE amount=1;
+UPDATE changes SET amount=NULL WHERE "Group"=3;
+TABLE "Totals" ORDER BY key;
+TRUNCATE changes;
+SELECT count(*) FROM "Totals";
+DROP TABLE changes, "Totals";

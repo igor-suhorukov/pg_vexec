@@ -52,3 +52,27 @@ For a million rows produced by `SELECT i AS id, CASE WHEN i%13<>0 THEN i%9000 EN
 When a partial aggregation sends fixed-width states through local Arrow frames it now fills each partition's columns directly. This removes the intermediate virtual tuple and two array copies per group. Ordered-set direct arguments and variable-width results keep the general path. The default packed-group transport remains available.
 
 Using the hc table above, FORCE, 3 workers, 128 MB work_mem, zero parallel setup cost and min_parallel_table_scan_size, parallel_tuple_cost 0.01, cpu_operator_cost 0.25 and enable_packed_groups off, time `SELECT id%250000 k, count(*),sum(v),min(id),max(v) FROM hc GROUP BY 1` with EXPLAIN (ANALYZE, VERBOSE, TIMING OFF). These settings deliberately exercise frame exchange. Both arms launched three workers. Leader frame preparation fell to zero slot rows. After one warmup pair the candidate won 15 of 20 alternating pairs, median 51.233 to 47.496 ms. Both arms matched OFF for the group count and four column totals. [Raw samples](exchange.csv) report the leader counter.
+
+## Incremental reports for local heaps
+
+Upgrade the extension to 1.6. For a trusted single writer that owns both tables, in READ COMMITTED, run the following once.
+
+```sql
+SELECT vexec.create_rollup('public.sales', 'store_id', 'amount', 'sales_summary');
+SELECT key, rows, nonnull, total FROM public.sales_summary;
+```
+
+The columns are the group key, count(*), count(amount) and sum(amount). The key is a non-null integer and the measure is a nullable integer. SQL clients query the summary explicitly. Installation takes a SHARE ROW EXCLUSIVE lock to coordinate the initial scan with writes. Four AFTER STATEMENT triggers maintain a single summary in the same schema. Transition tables combine all deltas per key in a statement, with row locks taken in key order. This adds write work and can create contention. The [regression](../../../modules/vexec/sql/vexec_rollup.sql) exercises NULLs, the minimum integer, key moves, rollback, deletion and truncation.
+
+Use only on permanent standalone heaps without RLS, with origin triggers enabled. Readers can be granted SELECT on the summary. Leave its data to the triggers. Writers must operate as the owner. Before changing these columns, partitioning, moving or replacing the tables, or doing a logical restore, plan to recreate the rollup. The trigger checks the summary OID to prevent a replacement table receiving changes. A logical restore changes OIDs. To detach, lock the source against writes and drop the four triggers named vexec_rollup_insert, vexec_rollup_update, vexec_rollup_delete and vexec_rollup_truncate on the source in one transaction. Retire the old summary before reusing its name.
+
+### Read and write costs
+
+Start with one million rows `(i%1000, nullif(i%13,0))`, with i from one. Compare the GROUP BY against the summary, then insert a batch of 10,000 rows `(i%1000, nullif(i%17,0))` on both the plain copy and the maintained table. Alternate the order, serial AUTO, 64 MB work_mem. Verify both EXCEPT ALL directions after every batch, then again after a multi-key UPDATE and DELETE. The test exercised an upgrade from 1.5. [Samples](rollup.csv) include the warmup as round 0.
+
+| Median of 11 executions | Plain | Maintained |
+|---|---:|---:|
+| Report over 1,000 groups | 10.270 | 0.038 |
+| INSERT including trigger | 1.292 | 5.685 |
+
+The extra 4.39 ms per batch cost less than one full report saved on this workload. EXPLAIN (ANALYZE, TIMING OFF) excludes client result transfer. Single-row writes and other cardinalities can have very different economics.

@@ -131,7 +131,7 @@ OBJS = \
 PGFILEDESC = "vexec - a vectorized planner and executor for PostgreSQL 19"
 
 EXTENSION = vexec
-DATA = vexec--1.0.sql vexec--1.0--1.1.sql vexec--1.1--1.2.sql vexec--1.2--1.3.sql vexec--1.3--1.4.sql vexec--1.4--1.5.sql
+DATA = vexec--1.0.sql vexec--1.0--1.1.sql vexec--1.1--1.2.sql vexec--1.2--1.3.sql vexec--1.3--1.4.sql vexec--1.4--1.5.sql vexec--1.5--1.6.sql
 
 # The batch-source contract, for storage modules built elsewhere, the
 # kernel packs' registry, for packs built elsewhere, and the egress API, for
@@ -168,6 +168,7 @@ REGRESS += vexec_dense_bigint
 REGRESS += vexec_bridge
 REGRESS += vexec_feedback
 REGRESS += vexec_heap_cache
+REGRESS += vexec_rollup
 
 PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 OBJS += expr/k_fused.o
