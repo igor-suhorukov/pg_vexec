@@ -655,3 +655,37 @@ k|region
 0|east
 (2 rows)
 DROP TABLE ice_partitioned;
+-- Per-file bounds must describe the selected partition, even when rows
+-- are interleaved. Read a range before files() can warm the footer cache.
+SET max_parallel_workers_per_gather = 0;
+SET vexec.mode = force;
+SET vexec_parquet.enable_pruning = on;
+SELECT :'data' || '/interleaved' AS interleaved \gset
+CREATE TABLE ice_interleaved (k bigint, d date, payload text) USING vexec_parquet
+  WITH (iceberg_create = :'interleaved', iceberg_partition_by = 'truncate(10000, k)');
+INSERT INTO ice_interleaved
+  SELECT (i%16)*10000 + (i/16), DATE '2022-01-01'+i%31, 'test-' || i
+  FROM generate_series(0,159999) i;
+SELECT count(*) FROM vexec_parquet.read_stats(true);
+count
+1
+(1 row)
+SELECT count(*), sum(k) FROM ice_interleaved WHERE k BETWEEN 29001 AND 29010;
+count|sum
+10|290055
+(1 row)
+SELECT footers_read FROM vexec_parquet.read_stats(true);
+footers_read
+1
+(1 row)
+SELECT count(*), sum(rows) FROM vexec_parquet.files('ice_interleaved');
+count|sum
+16|160000
+(1 row)
+UPDATE ice_interleaved SET k = k + 1000000 WHERE k%1000 = 42;
+DELETE FROM ice_interleaved WHERE k%1000 = 99;
+SELECT count(*), sum(k), count(DISTINCT k) FROM ice_interleaved;
+count|sum|count
+159840|12947184160|159840
+(1 row)
+DROP TABLE ice_interleaved;

@@ -156,6 +156,12 @@ number of footers read from 128 to one. These counts measure file selection
 on a local dataset with disjoint key ranges. They exclude Iceberg metadata
 reads.
 
+The write regression also checks pruning on 160,000 interleaved keys.
+With `iceberg_partition_by = 'truncate(10000, k)'` one flush produces
+16 files. A range query for keys 29001 through 29010 reads one footer
+with pruning enabled and returns ten rows with sum 290055. The test then
+moves rows between partitions and checks the remaining keys after deletes.
+
 **Merge-on-read deletes**
 
 Iceberg v2 Parquet position and equality delete files are applied to
@@ -205,8 +211,8 @@ SELECT unnest(reloptions) FROM pg_class WHERE oid = 'daily'::regclass;
 INSERT and COPY write Parquet data, Avro manifests and versioned JSON.
 For v1 tables these operations preserve format version 1 and carry
 forward both direct manifest arrays and manifest lists. UPDATE and
-DELETE require a v2 table for position deletes.
-DELETE writes a sorted position delete file per affected partition. UPDATE publishes both the
+DELETE require a v2 table for position deletes. DELETE writes a sorted
+position delete file per affected partition. UPDATE publishes both the
 position deletes and replacement rows in one snapshot. Memory for deleted
 row IDs and paths grows with the number of affected rows. Delete targets
 must use the current partition spec.
@@ -226,12 +232,13 @@ version hints do not advance. Do not use multiple writable registrations
 for the same table. Retain historical files as long as readers need them.
 
 Writers require `pg_read_server_files` and `pg_write_server_files` and
-take an exclusive table lock for PostgreSQL catalog writes through transaction end. REST catalog writers use optimistic concurrency. Retry a conflicting
+take an exclusive table lock for PostgreSQL catalog writes through
+transaction end. REST catalog writers use optimistic concurrency. Retry a conflicting
 write in a new transaction. Use UTF8 and matching types. Integer columns
 can use `smallint`, `integer` or `bigint` for Iceberg int or long. Values
 must fit the destination type on both reads and writes. Creation maps
-`smallint` to Iceberg int. Alongside primitive
-types, the writer supports one-dimensional, one-based `integer[]` and
+`smallint` to Iceberg int. Alongside primitive types, the writer
+supports one-dimensional, one-based `integer[]` and
 `bigint[]` lists and UTF8 `hstore` string maps. Child field IDs and
 nullability come from the Iceberg schema. Other nested types and writes
 to historical snapshots are unsupported.
