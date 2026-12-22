@@ -294,6 +294,8 @@ It reports SQL extension version `1.4.0`. The published
 
 Build on a full image from the same checkout to include the
 [single-server trajectory optimizations](doc/benchmarks/2026-12-22-mobilitydb/README.md).
+For long planar tracks, see the [grouped route minimum measurements](doc/benchmarks/2026-12-22-route-minimum/README.md)
+and the `EXPLAIN` counters for tree reuse, ties and crossings.
 The [image workflow](.github/workflows/publish-image.yml) builds the
 base, Parquet, cluster and full images in order. To add MobilityDB to
 an existing full image, set `BASE_IMAGE` to its tag. This keeps its
