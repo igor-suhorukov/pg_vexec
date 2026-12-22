@@ -3,7 +3,8 @@
 > **Experimental.** The SQL API for HDBSCAN and K-means may change in future releases.
 
 [PostgreSQL in Docker](#cluster-vectors-in-docker) ·
-[HDBSCAN with Vulkan](#run-hdbscan-with-vulkan)
+[HDBSCAN with Vulkan](#run-hdbscan-with-vulkan) ·
+[Analyze support tickets](#analyze-support-tickets-with-lance-and-sparql)
 
 This optional [pg_vexec](../../README.md) extension clusters a column of
 vectors on PostgreSQL 19 and the Cloudberry port. It reads the source with
@@ -54,10 +55,11 @@ repository, set the Actions secret `HDBSCAN_TOKEN` in pg_vexec to a token
 with read access to the contents of duckdb-hdbscan. The build mounts the
 credential only for `fetch-hdbscan`. Public access needs no secret.
 
-Install the same binaries on each Cloudberry node. Follow the [preload instructions
-for vexec](../../README.md) to use its vectorized planner. The clustering
-library loads on demand. On the port install `gp_core` before `vexec_cluster`
-so that the installer registers the segment worker.
+Install the same binaries on each Cloudberry node. Follow the
+[preload instructions for vexec](../../README.md#use-an-existing-postgresql-19-server)
+to use its vectorized planner. The clustering library loads on demand.
+On the port install `gp_core` before `vexec_cluster` so that the installer
+registers the segment worker.
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS vexec;
@@ -85,16 +87,15 @@ double-precision behavior.
 
 ## Cluster vectors in Docker
 
-The `19` and `19-parquet` images build and run without `vexec_cluster`.
-The `19-full` and `19-ml` images install it from a
-[separate package](../../cli/pgvexec/README.md#build-the-docker-images).
-Their [`pgvexec` profiles](../../cli/pgvexec/README.md#extensions-and-profiles)
-enable clustering automatically. Try the following command with `19-ml`
-and `--profile ml`, or substitute `19-full` and `--profile full`.
+The [full, ML and MobilityDB images](../../README.md#docker-image-tags)
+include `vexec_cluster` and support CPU execution without GPU drivers.
+The base and Parquet images omit it. The [full and ML profiles](../../cli/pgvexec/README.md#extensions-and-profiles)
+enable clustering automatically. Try the following command with
+`v0.7.0-ml` and `--profile ml`, or use `v0.7.0-full` and `--profile full`.
 
 ```sh
 docker run --rm --user postgres --entrypoint pgvexec \
-  ghcr.io/igor-suhorukov/pg_vexec:19-ml --profile ml -csv \
+  ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-ml --profile ml -csv \
   -c "CREATE TEMP TABLE samples AS
         SELECT i AS id, ARRAY[100*(i/6),i%6]::real[] AS v FROM generate_series(0,11) i;
       SELECT * FROM vexec_cluster.hdbscan_medoids('samples','id','v',3,2) ORDER BY medoid_id"
@@ -108,7 +109,7 @@ instead. Both examples use the same table and SQL.
 ```sh
 docker run -d --rm --name vexec-cluster --network none \
   -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" \
-  ghcr.io/igor-suhorukov/pg_vexec:19-ml -c vexec.mode=auto
+  ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-ml -c vexec.mode=auto
 ```
 
 ### Create sample data
@@ -145,8 +146,14 @@ SQL
 ```
 
 Expect groups 0–5 and 6–11 with medoids 2 and 8. Cluster numbers may
-differ between runs. Run `docker stop vexec-cluster` when finished or
-before starting a different container. This removes the sample data.
+differ between runs. [K-means](#k-means) uses FP32 by default. Pass
+`compute_precision => 'fp64'` for double precision. Run
+`docker stop vexec-cluster` when finished or before starting another
+container. This removes the sample data.
+
+To run on a GPU, give the PostgreSQL process access to the device at
+container startup. Follow the instructions for [Intel or AMD](#intel-or-amd)
+or [NVIDIA](#nvidia).
 
 ## Run HDBSCAN with Vulkan
 
@@ -223,6 +230,71 @@ are `{0,2}` and `{100,2}`. For a software test without GPU access, start
 the Vulkan image without device flags and explicitly select
 `device => 'llvmpipe'`. A device of type `cpu` runs shaders in software.
 Stop the disposable server with `docker stop vexec-cluster`.
+
+## Analyze support tickets with Lance and SPARQL
+
+Which issues do enterprise customers report most often? Use SPARQL to
+select customers from a knowledge graph, join their IDs to tickets in
+Lance, then cluster the matching tickets by embedding. An AI agent can
+use the counts and one representative subject per cluster to summarize
+the results. The agent and any [MCP server](../../mcp/README.md) run
+outside pg_vexec. If customer records already live in PostgreSQL,
+[R2RML mappings](https://github.com/igor-suhorukov/pg_knowledge_base#r2rml)
+can expose them as RDF without copying their rows.
+
+This example uses the [ML image](../../cli/pgvexec/README.md#ml-docker-image)
+and a temporary PostgreSQL database. The two-dimensional embeddings are
+illustrative. With your own data, supply embeddings from your model.
+Clustering works on `real[]` without pgvector. For
+[Lance nearest-neighbor search](https://github.com/igor-suhorukov/pg_lance_tam#vector-search)
+on `vector(n)` or `halfvec(n)` columns, install pgvector separately in the ML image.
+
+```sh
+docker run --rm -i --network none --user postgres --entrypoint pgvexec \
+  ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-ml --profile ml \
+  --preload lance_tam --extension lance_tam \
+  --extension pg_knowledge_base -bail -csv <<'SQL'
+SELECT kb.sparql_update('INSERT DATA { <urn:enterprise> <urn:customerId> 101, 102 }');
+
+CREATE TABLE tickets (id int, customer_id int, subject text, embedding real[]) USING lance;
+INSERT INTO tickets VALUES
+  (1, 101, 'Invoice missing',       '{0,0}'),
+  (2, 102, 'Cannot find invoice',   '{0,1}'),
+  (3, 101, 'No invoice for March',  '{0,2}'),
+  (4, 102, 'Sign-in takes forever', '{10,0}'),
+  (5, 101, 'Slow sign-in',          '{10,1}'),
+  (6, 102, 'Login is slow',         '{10,2}'),
+  (7, 101, 'Delay after sign-in',   '{10,3}'),
+  (8, 102, 'Login stalls',          '{10,4}'),
+  (9, 103, 'Login timed out',       '{10,5}');
+
+CREATE TEMP TABLE selected AS
+SELECT id, subject, embedding
+FROM tickets
+JOIN kb.sparql('SELECT ?customer_id WHERE { <urn:enterprise> <urn:customerId> ?customer_id }')
+  AS customers(customer_id int) USING (customer_id);
+
+SELECT count(*) AS tickets, max(subject) FILTER (WHERE is_medoid) AS example
+FROM vexec_cluster.hdbscan_with_medoids('selected', 'id', 'embedding', 3, 2, 'cpu')
+JOIN selected USING (id)
+WHERE cluster_id >= 0
+GROUP BY cluster_id
+ORDER BY tickets DESC, example;
+SQL
+```
+
+The join excludes customer 103. The final query counts the members of
+each cluster and returns the subject of its medoid, the ticket with the
+smallest sum of distances to the others in its cluster.
+
+| tickets | example |
+| ---: | --- |
+| 5 | Login is slow |
+| 3 | Cannot find invoice |
+
+[HDBSCAN](#hdbscan) is experimental. It keeps
+the input matrix in memory. The query excludes tickets it labels as noise
+(`cluster_id = -1`).
 
 ## Input and results
 

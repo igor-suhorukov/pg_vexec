@@ -22,24 +22,45 @@ Table options select how files are managed.
 - An [Iceberg table](#iceberg-snapshots) uses field IDs. It can follow
   a REST or Hadoop catalog, pin a version, or use PostgreSQL as its catalog.
 
-```sql
-CREATE EXTENSION vexec_parquet;
+## Quick start
 
-CREATE TABLE events (id int8, at timestamptz, kind text, amount numeric(12,2))
-	USING vexec_parquet;
-INSERT INTO events SELECT ...;
+Follow the [Docker quick start](../../README.md#quick-start-with-docker)
+with the `v0.7.0-parquet` tag. On an existing server, preload both
+libraries in `postgresql.conf` and restart PostgreSQL. Keep any other
+libraries already listed.
 
--- a table over another writer's files: its columns, as CREATE TABLE names them
-SELECT vexec_parquet.column_list('s3://bucket/events/');
-CREATE TABLE events_lake (id int8, at timestamptz, kind text)
-	USING vexec_parquet WITH (location = 's3://bucket/events/*.parquet');
+```ini
+shared_preload_libraries = 'vexec,vexec_parquet'
 ```
 
-The library must be preloaded, with vexec where vexec is to read its tables:
-`shared_preload_libraries = 'vexec,vexec_parquet'`.  The table options
-reach no parser of PostgreSQL's (19 has none for a table access method's
-options), and the end of a statement writes its buffered rows: both are the
-library's hooks.
+The library uses hooks to parse table options and write buffered rows
+at the end of each statement. Enable the extension once per database.
+This example stores two temperature readings and returns an average of
+21 °C.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vexec_parquet;
+CREATE TABLE readings (station text, temperature_c integer) USING vexec_parquet;
+INSERT INTO readings VALUES ('North', 18), ('South', 24);
+SELECT avg(temperature_c) FROM readings;
+```
+
+To query files written by another system, define a read-only table with
+a `location`. Inspect the columns first and adjust the example schema to
+match your files. For S3, configure [credentials and access](#options-and-settings)
+on the server.
+
+```sql
+SELECT vexec_parquet.column_list('s3://bucket/events/');
+CREATE TABLE events_lake (id int8, at timestamptz, kind text)
+    USING vexec_parquet WITH (location = 's3://bucket/events/*.parquet');
+SELECT kind, count(*) FROM events_lake GROUP BY kind;
+```
+
+For local files, the [pgvexec CLI](../../cli/pgvexec/README.md) can infer
+the schema and start a temporary server. See the [ClickBench](../../doc/benchmarks/README.md#clickbench-on-parquet)
+and [NYC Taxi](../../doc/benchmarks/README.md#nyc-taxi) measurements for
+examples of querying Parquet directly.
 
 ## lakeFS versions of Parquet exports
 

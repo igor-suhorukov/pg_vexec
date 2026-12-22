@@ -57,20 +57,8 @@ Arrow column. The SQL result type determines the schema even for empty results.
 | `vector`, `halfvec` | Variable-size list of `float32` or `float16` |
 | `real[]` | Struct with three lists. `values` contains the `float32` elements in PostgreSQL array order, including element NULLs. `dimensions` and `lower_bounds` contain one `int32` per axis. |
 
-For example, given a Flight SQL ADBC cursor and a `vector(768)` column,
-PyArrow exposes each batch as a two-dimensional CPU array sharing its values
-buffer. This example excludes SQL NULL embeddings before handing data to a model.
-
-```python
-cursor.execute("SELECT embedding FROM items WHERE embedding IS NOT NULL")
-for batch in cursor.fetch_record_batch():
-    matrix = batch.column(0).to_numpy_ndarray()
-    predictions = model(torch.from_numpy(matrix))
-```
-
-With PyArrow 26 and PyTorch, `torch.from_dlpack(batch.column(0))` exposes
-the same CPU buffer directly as a PyTorch tensor. The Flight SQL JDBC 19
-driver reads the underlying numeric list through `ResultSet.getArray()`.
+The Flight SQL JDBC 19 driver reads the underlying numeric list through
+`ResultSet.getArray()`.
 
 For one-dimensional `real[]` data, `batch.column(0).flatten()[0]` gives
 the numeric lists with SQL NULL rows preserved. For finite, non-NULL elements,
@@ -79,6 +67,46 @@ the same tensor representation. To request PostgreSQL text for an individual
 column, select `embedding::text`. To use the previous UTF-8 schemas for a
 session, set `vexec.arrow_embeddings = off` before preparing its queries.
 Prepared parameters for these types continue to accept PostgreSQL text.
+
+## Stream embeddings to ML frameworks
+
+Use SQL to select features and stream the results to a training or inference
+process over Arrow Flight SQL. The model runs in the client process. To
+store predictions in PostgreSQL, send an Arrow table of IDs and scores with
+the Flight SQL ADBC driver's `adbc_ingest()` method.
+
+On the server, preload `vexec` and `vexec_flight`, set
+`vexec_flight.listen_addresses`, and use `vexec.mode = auto` or `force`.
+See [server settings](#settings) and [embedding formats](#embeddings-and-real-arrays).
+Numeric embedding output is enabled by default.
+
+The example below uses a Flight SQL ADBC connection `conn`, an
+`items.embedding` column of type `vector(768)`, and a trained PyTorch model
+on the CPU. With PyArrow 26, each batch becomes a tensor of shape
+`(batch_rows, 768)` that shares the Arrow values buffer.
+
+```python
+import torch
+
+model.eval()
+with conn.cursor() as cur, torch.inference_mode():
+    cur.execute("SELECT id, embedding FROM items WHERE embedding IS NOT NULL")
+    for batch in cur.fetch_record_batch():
+        ids = batch.column(0)
+        features = torch.from_dlpack(batch.column(1))
+        scores = model(features)  # One score for each ID in this batch.
+```
+
+This PyTorch path has been tested end to end. For a NumPy view of the
+same CPU buffer, use `batch.column(1).to_numpy_ndarray()` and pass the
+result to `torch.from_numpy()`.
+
+Other frameworks can consume the data through their Python APIs.
+
+- **TensorFlow / Keras** can consume the fixed-shape column via
+  `tf.convert_to_tensor(batch.column(1).to_numpy_ndarray())`. [TensorFlow tensor conversion](https://www.tensorflow.org/api_docs/python/tf/convert_to_tensor)
+- **XGBoost** accepts a `pyarrow.Table` as input to `xgboost.DMatrix`.
+  Select one numeric SQL column per feature for tabular training or scoring. [XGBoost input types](https://xgboost.readthedocs.io/en/release_3.0.0/python/python_intro.html#supported-data-structures-for-various-xgboost-functions)
 
 ## Settings
 

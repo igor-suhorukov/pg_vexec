@@ -5,6 +5,21 @@ releases is not guaranteed. This applies to the pg_vexec SQL helpers, native
 callback interfaces, and PL/Python batch and buffer interfaces used by scalar,
 aggregate, window, and table functions.
 
+[Install and preload vexec](../../README.md#use-an-existing-postgresql-19-server)
+and run `CREATE EXTENSION vexec;` in the target database. To upgrade an
+existing installation, install the new library, restart PostgreSQL and
+run `ALTER EXTENSION vexec UPDATE;`.
+
+- For SQL or PL/Python, start with the scalar example below or
+  [score rows with scikit-learn](#scikit-learn).
+- For C or CUDA, see [native bit counting](#native-cpu-and-cuda) and
+  [direct vector functions](#direct-vector-functions) that read PostgreSQL
+  or Arrow buffers without packing columns into SQL arrays.
+- For grouped or ordered data, see [user-defined aggregates](#user-defined-aggregates)
+  and [ordered aggregates and windows](#ordered-aggregates-and-windows).
+
+## Run a scalar function in batches
+
 Use an ordinary PostgreSQL function for the batch implementation. Each
 argument is a one-dimensional array containing one input column. Return a
 one-dimensional array with one value per input row, in the same order.
@@ -96,7 +111,20 @@ values, and preserves NULLs. The C implementation uses PostgreSQL's array
 buffer directly. Its optional CUDA implementation runs one thread per
 non-NULL element. The same scalar call works with either implementation.
 
-Build in `examples/batch_udf/native` using the target server's `pg_config`.
+The [installation script](native/functions.sql) wraps the native
+`bit_counts(integer[])` implementation in a scalar SQL function.
+
+```sql
+CREATE FUNCTION count_bits(x integer) RETURNS integer
+LANGUAGE SQL STABLE PARALLEL RESTRICTED
+RETURN vexec.batch_value(bit_counts(ARRAY[x]));
+
+SELECT count_bits(flags) FROM events;
+```
+
+The wrapper also works in ordinary PostgreSQL plans, where each call
+receives a one-element array. Build in `examples/batch_udf/native` using
+the target server's `pg_config`. The final command installs both functions.
 
 ```sh
 make PG_CONFIG=/path/to/pg_config

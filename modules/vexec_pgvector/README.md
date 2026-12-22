@@ -25,16 +25,27 @@ with one prepared call frame, so every result is pgvector's.
   value's dimensions from the layout pgvector's headers document.
 - **Preloaded**, on every server -- a coordinator, each segment, one node --
   in any order with vexec: `shared_preload_libraries = 'vexec_pgvector,vexec'`.
-  `CREATE EXTENSION vexec_pgvector` adds only what a person and the tests
-  ask of it: `vexec_pgvector.declarations()` and the check,
-  `vexec_pgvector.dims_check()`.  vexec's `vexec.declared_calls()` lists
-  what binds in a database, and `EXPLAIN VERBOSE` names each declared call:
+  The SQL extension supplies `vexec_pgvector.declarations()`,
+  `vexec_pgvector.dims_check()` and [`batch_topk`](#exact-batch-nearest-neighbors).
+  The function `vexec.declared_calls()` lists what binds in a database.
+  For example, `EXPLAIN VERBOSE` names the pack and the check for L2 distance.
   `Declared Calls: l2_distance(vector,vector) [vexec_pgvector: check]`.
+
+## Enable pgvector
+
+The [full and MobilityDB images](../../README.md#docker-image-tags) include
+pgvector 1.0.0 and PostGIS. For other images, install pgvector separately.
+Enable pgvector in each database where you use it. Add the kernel pack's
+SQL extension for [exact batch nearest neighbors](#exact-batch-nearest-neighbors).
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS vexec_pgvector;
+```
 
 ## Upgrading to pgvector 1.0.0
 
-The `19-full` Docker image ships with pgvector 1.0.0. For a source
-installation, build and install v1.0.0 with the target server's `pg_config`.
+For a source installation, build and install v1.0.0 with the target server's `pg_config`.
 pgvector 1.0.0 requires PostgreSQL 15 or later.
 [pgvector installation instructions](https://github.com/pgvector/pgvector/blob/v1.0.0/README.md#installation)
 
@@ -79,12 +90,7 @@ The suites cover the following behavior.
 - `versions` -- `ALTER EXTENSION vector UPDATE` to a version the pack does
   not name, in another session, unbinds the declarations in this one.
 
-## Licence
-
-Apache-2.0.  pgvector is under the PostgreSQL licence; nothing of its code
-is copied here.
-
-### Exact batch nearest neighbors
+## Exact batch nearest neighbors
 
 `batch_topk` scans the candidate relation once and retains up to `k` rows for
 each query vector. It returns the array subscript, integer candidate ID and L2
@@ -97,3 +103,8 @@ SELECT * FROM vexec_pgvector.batch_topk(
   'items', 'id', 'embedding', ARRAY['[0,1]', '[1,0]']::vector[], 10)
 ORDER BY query_index, distance, id;
 ```
+
+## Licence
+
+Apache-2.0.  pgvector is under the PostgreSQL licence; nothing of its code
+is copied here.

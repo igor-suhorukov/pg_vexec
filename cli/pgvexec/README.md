@@ -15,6 +15,9 @@ cat sales.parquet | pgvexec --parquet sales=- -json -c \
 cat sales.jsonl | pgvexec --read-jsonl sales=- -csv -c \
   'SELECT region, sum(amount) FROM sales GROUP BY region ORDER BY region'
 
+cat sales.csv | pgvexec --read-csv sales=- --write-parquet result.parquet -c \
+  'SELECT * FROM sales WHERE amount > 0'
+
 cat sales.tsv | pgvexec --read-tsv sales=- --write-parquet result.parquet -c \
   'SELECT * FROM sales WHERE amount > 0'
 ```
@@ -23,6 +26,38 @@ The CLI is a native C executable using libpq. It supervises an ordinary
 PostgreSQL 19 child process with `vexec,vexec_parquet` and selected packs preloaded, connects
 over a private Unix socket, and disables TCP. Its own connection uses
 `vexec.mode=auto`, UTF-8, the C locale, and UTC timestamps.
+
+## Compare a sales report in Docker
+
+Compare the same sales report with pg_vexec off and on. This command
+creates a temporary PostgreSQL database with one million sample orders.
+Docker removes the container when the comparison finishes.
+
+```sh
+docker run --rm -i --network none --user postgres --entrypoint pgvexec \
+  ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-parquet -bail <<'SQL'
+SET temp_buffers = '64MB';
+CREATE TEMP TABLE orders AS
+SELECT i % 10 AS store_id, 100 + (i % 97) AS amount_cents
+FROM generate_series(1, 1000000) AS g(i);
+ANALYZE orders;
+
+SET vexec.mode = off;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)
+SELECT store_id, sum(amount_cents) FROM orders GROUP BY store_id;
+
+SET vexec.mode = auto;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)
+SELECT store_id, sum(amount_cents) FROM orders GROUP BY store_id;
+SQL
+```
+
+Compare the two `Execution Time` lines. In the second plan, look for
+`Vec Seq Scan` and `Vec HashAggregate`. PostgreSQL chooses which steps
+to run in batches based on their estimated cost.
+
+To keep a database running for your BI client, follow the
+[PostgreSQL server quick start](../../README.md#quick-start-with-docker).
 
 ## Agent skill
 
@@ -57,6 +92,9 @@ that directory, so one project copy there can serve all four clients.
 
 In a new session, try “Use the pgvexec skill to inspect the Parquet files
 in `./reports`, check the reporting period and summarize sales by region.”
+
+For a running PostgreSQL server, see the [read-only DBHub MCP
+configuration](../../mcp/README.md).
 
 ## Build and install
 
@@ -366,7 +404,9 @@ with `USING lance`. On a PostgreSQL server, run `CREATE EXTENSION lance_tam;`
 in the target database. New clusters initialized by the ML image preload
 `lance_tam` for vexec batch reads and writes. For existing clusters, append
 `lance_tam` to `shared_preload_libraries` and restart PostgreSQL.
-On AMD64 the Lance engine targets Haswell-compatible CPUs.
+On AMD64 the Lance engine targets Haswell-compatible CPUs. See the
+[support ticket example](../../modules/vexec_cluster/README.md#analyze-support-tickets-with-lance-and-sparql)
+for a query that joins Lance and SPARQL results and clusters embeddings.
 
 ```sh
 docker build -f docker/simple/Dockerfile.ml -t pg_vexec:19-ml .
