@@ -189,7 +189,18 @@ BEGIN
   IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION 'wrong unique slice'; END IF;
   EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO plan;
   IF (plan->0->'Vexec'->>'Bridge') IS DISTINCT FROM
-     'keep original join because reduction saved no leaf searches' THEN
+     'keep original join because reduction saved too few leaf searches' THEN
     RAISE EXCEPTION 'no backoff %',plan->0->'Vexec'->>'Bridge';
+  END IF;
+  -- Saving 5% of the lookups still leaves both DISTINCTs to pay for.
+  UPDATE edges SET ref=edges.ref-76000 WHERE edges.ref>=76000;
+  ANALYZE edges;
+  EXECUTE q INTO got;
+  EXECUTE q INTO got;
+  IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION 'wrong near-unique slice'; END IF;
+  EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO plan;
+  IF (plan->0->'Vexec'->>'Bridge') IS DISTINCT FROM
+     'keep original join because reduction saved too few leaf searches' THEN
+    RAISE EXCEPTION 'insufficient savings %',plan->0->'Vexec'->>'Bridge';
   END IF;
 END $$;

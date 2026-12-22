@@ -191,9 +191,11 @@ vexec_bridge_plan(Query *q, List *bindings, VexecPlanState *ps, Index leaf)
 	if (key && key == h->key && h->remaining > 0)
 	{
 		h->remaining--;
-		if (h->checked && h->reduced_searches >= h->searches)
+		/* Two DISTINCTs cost more than a small reduction in lookups.
+		 * The 80k-probe slice tests broke even around 20% savings. */
+		if (h->checked && h->reduced_searches > h->searches - h->searches / 5)
 		{
-			ps->bridge_reason = "keep original join because reduction saved no leaf searches";
+			ps->bridge_reason = "keep original join because reduction saved too few leaf searches";
 			return false;
 		}
 		if (!h->checked)
