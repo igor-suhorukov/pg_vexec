@@ -289,6 +289,11 @@ It also reports first-use costs for the year projection.
 
 ## Apache Sedona SpatialBench
 
+The [single-server spatial join experiments](2026-12-22-spatial-local/README.md)
+measure direct GeoParquet left joins, pruning with a runtime window
+and two consecutive point-in-polygon joins. They include a separate
+control with GiST indexes on the trips.
+
 Apache Sedona SpatialBench v0.1.0 SF1 ran on PostgreSQL 19 `REL_19_STABLE`
 with PostGIS 3.7.0, 128 MB `work_mem`, and up to eight parallel workers
 total and per Gather. Both modes used the same SQL and indexes. Indexed
