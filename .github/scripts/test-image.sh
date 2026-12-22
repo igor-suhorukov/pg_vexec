@@ -64,6 +64,10 @@ if [[ "$profile" == mobilitydb ]]; then
   test "$instants" = 2
 fi
 "${psql[@]}" -c 'CREATE EXTENSION vexec' -c 'SELECT count(*) FROM vexec.kernels()'
+if [[ "$profile" == mobilitydb ]]; then
+  docker exec -i "$container" psql -X -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 \
+    < test/vexec/mobilitydb.sql
+fi
 if [[ -z "$profile" || "$profile" == parquet ]]; then
   test "$("${psql[@]}" -Atc "SELECT count(*) FROM pg_available_extensions WHERE name='vexec_cluster'")" = 0
   docker exec "$container" sh -ec 'test ! -e "$(pg_config --pkglibdir)/vexec_cluster.so"'

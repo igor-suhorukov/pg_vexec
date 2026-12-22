@@ -170,7 +170,8 @@ vexec_infer_temporal_index_qual(Query *parse, PlannerGlobal *glob)
 	if (!OidIsValid(contains) || getExtensionOfObject(OperatorRelationId, contains) != ext)
 		return;
 	contains_fn = get_opcode(contains);
-	if (!vexec_mobility_function(contains_fn, "stboxcontains", "Contains_temporal_tstzspan") ||
+	if ((!vexec_mobility_function(contains_fn, "stboxcontains", "Contains_temporal_tstzspan") &&
+		 !vexec_mobility_function(contains_fn, "temporal_contains", "Contains_temporal_tstzspan")) ||
 		object_aclcheck(ProcedureRelationId, contains_fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK ||
 		!time_index(rte->relid, trip->varattno, contains))
 		return;

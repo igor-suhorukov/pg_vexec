@@ -156,7 +156,11 @@ vexec_mobility_function(Oid fn, const char *name, const char *symbol)
 		Datum library = SysCacheGetAttr(PROCOID, tuple, Anum_pg_proc_probin, &isnull);
 		char *libname = isnull ? NULL : TextDatumGetCString(library);
 
-		if (libname && !strcmp(libname, "$libdir/libMobilityDB-1.4"))
+		/* The image ships 1.3. Both series expose these immutable C
+		 * entry points. Keep checking the actual symbol and SQL properties
+		 * (in particular, some 1.3 overloads are not strict). */
+		if (libname && (!strcmp(libname, "$libdir/libMobilityDB-1.4") ||
+						!strcmp(libname, "$libdir/libMobilityDB-1.3")))
 		{
 			char *source = TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tuple, Anum_pg_proc_prosrc));
 
