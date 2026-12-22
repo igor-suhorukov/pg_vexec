@@ -77,7 +77,7 @@ plain_join_input(Query *parse, Node *node)
 }
 
 static bool
-time_index(Oid relid, AttrNumber attr, Oid op)
+time_index(Oid relid, AttrNumber attr, Oid op, int strategy)
 {
 	Relation	rel = table_open(relid, NoLock);
 	List	   *indexes = RelationGetIndexList(rel);
@@ -93,7 +93,7 @@ time_index(Oid relid, AttrNumber attr, Oid op)
 		found = index->rd_rel->relam == GIST_AM_OID && index->rd_index->indisvalid &&
 			!index->rd_index->indcheckxmin && index->rd_index->indkey.values[0] == attr &&
 			RelationGetIndexPredicate(index) == NIL &&
-			get_op_opfamily_strategy(op, index->rd_opfamily[0]) == RTContainsStrategyNumber;
+			get_op_opfamily_strategy(op, index->rd_opfamily[0]) == strategy;
 		index_close(index, AccessShareLock);
 		if (found)
 			break;
@@ -141,8 +141,11 @@ vexec_infer_temporal_index_qual(Query *parse, PlannerGlobal *glob)
 	trip = linitial_node(Var, value->args);
 	instant = lsecond_node(Var, value->args);
 	if (trip->varlevelsup || instant->varlevelsup || trip->varno == instant->varno ||
-		trip->varattno <= 0 || instant->varattno <= 0 || instant->vartype != TIMESTAMPTZOID ||
-		!vexec_mobility_function(value->funcid, "valueattimestamp", "Temporal_value_at_timestamptz"))
+		trip->varattno <= 0 || instant->varattno <= 0)
+		return;
+	if (instant->vartype == TIMESTAMPTZOID ?
+		!vexec_mobility_function(value->funcid, "valueattimestamp", "Temporal_value_at_timestamptz") :
+		!vexec_mobility_function(value->funcid, "attime", "Temporal_at_tstzspan"))
 		return;
 	core = vexec_gp_core();
 	if (core && !core->is_single_node())
@@ -160,6 +163,28 @@ vexec_infer_temporal_index_qual(Query *parse, PlannerGlobal *glob)
 		return;
 
 	schema = get_namespace_name(nsp);
+	/* A nonempty restriction requires temporal overlap. Keep the exact
+	 * restriction for sequence gaps, discrete values and open endpoints. */
+	if (instant->vartype != TIMESTAMPTZOID)
+	{
+		Oid			op = OpernameGetOprid(list_make2(makeString(schema), makeString("&&")),
+										  trip->vartype, instant->vartype);
+		Oid			fn;
+
+		if (!OidIsValid(op) || getExtensionOfObject(OperatorRelationId, op) != ext)
+			return;
+		fn = get_opcode(op);
+		if ((!vexec_mobility_function(fn, "stboxoverlaps", "Overlaps_temporal_tstzspan") &&
+			 !vexec_mobility_function(fn, "temporal_overlaps", "Overlaps_temporal_tstzspan")) ||
+			object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK ||
+			!time_index(rte->relid, trip->varattno, op, RTOverlapStrategyNumber))
+			return;
+		guard = make_opclause(op, BOOLOID, false, (Expr *) copyObject(trip),
+							  (Expr *) copyObject(instant), InvalidOid, InvalidOid);
+		jointree->quals = (Node *) makeBoolExpr(AND_EXPR, list_make2(guard, test), -1);
+		glob->dependsOnRole = true;
+		return;
+	}
 	span_fn = LookupFuncName(list_make2(makeString(schema), makeString("span")), 1, &argtype, true);
 	if (!vexec_mobility_function(span_fn, "span", "Value_to_span") ||
 		object_aclcheck(ProcedureRelationId, span_fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
@@ -173,7 +198,7 @@ vexec_infer_temporal_index_qual(Query *parse, PlannerGlobal *glob)
 	if ((!vexec_mobility_function(contains_fn, "stboxcontains", "Contains_temporal_tstzspan") &&
 		 !vexec_mobility_function(contains_fn, "temporal_contains", "Contains_temporal_tstzspan")) ||
 		object_aclcheck(ProcedureRelationId, contains_fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK ||
-		!time_index(rte->relid, trip->varattno, contains))
+		!time_index(rte->relid, trip->varattno, contains, RTContainsStrategyNumber))
 		return;
 
 	/* The MobilityDB span constructor rejects infinities. A temporal point

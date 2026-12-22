@@ -59,4 +59,38 @@ BEGIN
   END LOOP;
 END
 $$;
+-- Repeated spans with identical endpoints but different inclusivity.
+-- Only the closed upper bound includes the first instant of each route.
+SET LOCAL vexec.mode = off;
+CREATE TEMP TABLE windows AS
+SELECT i, CASE WHEN i % 3 <> 0 THEN
+  span('2020-01-01 00:00:00+00'::timestamptz,
+       '2020-01-01 00:00:01+00'::timestamptz, true, i % 2 = 0)
+  END AS period
+FROM generate_series(1,36) i;
+ANALYZE windows;
+CREATE TEMP VIEW clips AS
+SELECT id,i FROM routes,windows WHERE atTime(trip,period) IS NOT NULL;
+CREATE TEMP TABLE expected_clips AS TABLE clips;
+SET LOCAL vexec.mode = auto;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE clips' INTO p;
+  IF NOT jsonb_path_exists(p, '$.**."Temporal Clip Reuses" ? (@ > 0)') OR
+     (SELECT count(*) FROM expected_clips) <> 192 OR EXISTS (
+       (TABLE expected_clips EXCEPT ALL TABLE clips) UNION ALL
+       (TABLE clips EXCEPT ALL TABLE expected_clips)) THEN
+    RAISE EXCEPTION 'temporal clip cache or result mismatch %',p;
+  END IF;
+  CREATE INDEX ON routes USING gist(trip);
+  PERFORM set_config('enable_seqscan', 'off', true);
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+    SELECT id,i FROM routes,windows WHERE atTime(trip,period) IS NOT NULL' INTO p;
+  IF NOT jsonb_path_exists(p, '$.**."Index Cond"') OR
+     (SELECT count(*) FROM routes,windows WHERE atTime(trip,period) IS NOT NULL) <> 192 THEN
+    RAISE EXCEPTION 'temporal overlap or result mismatch %',p;
+  END IF;
+END
+$$;
 ROLLBACK;

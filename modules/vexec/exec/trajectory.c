@@ -40,6 +40,7 @@ typedef enum MobilityCacheKind
 {
 	MOBILITY_CACHE_NONE,
 	MOBILITY_CACHE_TRAJECTORY,
+	MOBILITY_CACHE_CLIP,
 	MOBILITY_CACHE_TIME_BOUNDS
 } MobilityCacheKind;
 
@@ -47,6 +48,9 @@ typedef struct MobilityCacheKey
 {
 	varatt_external toast;
 	uint32		kind;
+	/* tstzspan is a fixed-width, pass-by-reference SQL type. Compare the
+	 * entire value including inclusivity, without decoding its layout. */
+	char		window[24];
 } MobilityCacheKey;
 
 typedef struct TrajectoryEntry
@@ -76,6 +80,7 @@ typedef struct TrajectoryState
 	Size		used;
 	uint64		hits;
 	uint64		misses;
+	uint64		clips;
 	uint64		periods;
 	uint64		outside_period;
 	uint64		filter_reuses;
@@ -277,6 +282,15 @@ mobility_cache_kind(Node *node, bool cache_temporal_input)
 		lsecond_node(Var, func->args)->vartype == TIMESTAMPTZOID &&
 		vexec_mobility_function(func->funcid, "valueattimestamp", "Temporal_value_at_timestamptz"))
 		return MOBILITY_CACHE_TIME_BOUNDS;
+	if (cache_temporal_input && vexec_enable_shared_exprs &&
+		(IsA(lsecond(func->args), Var) || IsA(lsecond(func->args), Const)) &&
+		vexec_mobility_function(func->funcid, "attime", "Temporal_at_tstzspan"))
+	{
+		Oid			type = exprType(lsecond(func->args));
+
+		if (!get_typbyval(type) && get_typlen(type) == sizeof(((MobilityCacheKey *) 0)->window))
+			return MOBILITY_CACHE_CLIP;
+	}
 	if (!IsA(lsecond(func->args), Const))
 		return MOBILITY_CACHE_NONE;
 	merge = lsecond_node(Const, func->args);
@@ -485,7 +499,7 @@ cache_mobility_datum(TrajectoryCall *call, MobilityCacheKey *key,
 	TrajectoryEntry *entry;
 	Size		result_size = 0;
 
-	if (call->kind == MOBILITY_CACHE_TRAJECTORY && !isnull)
+	if (call->kind != MOBILITY_CACHE_TIME_BOUNDS && !isnull)
 		result_size = toast_raw_datum_size(value);
 	if (s->used + 128 + result_size > s->budget)
 		return;
@@ -533,11 +547,16 @@ cached_mobility_call(PG_FUNCTION_ARGS)
 	{
 		VARATT_EXTERNAL_GET_POINTER(key.toast, input);
 		key.kind = call->kind;
+		if (call->kind == MOBILITY_CACHE_CLIP)
+			memcpy(key.window, PG_GETARG_POINTER(1), sizeof(key.window));
 		entry = hash_search(s->values, &key, HASH_FIND, NULL);
 	}
-	if (entry && call->kind == MOBILITY_CACHE_TRAJECTORY)
+	if (entry && call->kind != MOBILITY_CACHE_TIME_BOUNDS)
 	{
-		s->hits++;
+		if (call->kind == MOBILITY_CACHE_CLIP)
+			s->clips++;
+		else
+			s->hits++;
 		fcinfo->isnull = entry->data.trajectory.isnull;
 		return entry->data.trajectory.value;
 	}
@@ -922,6 +941,8 @@ trajectory_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	{
 		ExplainPropertyInteger("Trajectory Cache Hits", NULL, s->hits, es);
 		ExplainPropertyInteger("Trajectory Cache Misses", NULL, s->misses, es);
+		if (s->clips)
+			ExplainPropertyUInteger("Temporal Clip Reuses", NULL, s->clips, es);
 		if (s->periods)
 		{
 			ExplainPropertyInteger("Temporal Bounds Cached", NULL, s->periods, es);
