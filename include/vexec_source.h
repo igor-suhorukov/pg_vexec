@@ -47,7 +47,7 @@
 
 #define VEXEC_SOURCE_RENDEZVOUS	"vexec/source_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_SOURCE_MINOR		25	/* 1: aggregate; 2: set_keys; 3:
+#define VEXEC_SOURCE_MINOR		26	/* 1: aggregate; 2: set_keys; 3:
 									 * dictionary_id, estimate_ex; 4:
 									 * fetch_columns, ordering, a fetch's
 									 * price; 5: columns in steps; 6:
@@ -69,7 +69,8 @@
 									 * qual by aggregate(); 20: TID fetch
 									 * locality; 21: flat fields of a named composite;
 									 * 22: per-unit distinct estimate; 23: year projection;
-									 * 24: spatial pruning; 25: runtime argument */
+									 * 24: spatial pruning; 25: runtime argument;
+									 * 26: runtime with static comparisons */
 
 /*
  * How a column holds its values (§3.4).  A format -- PostgreSQL's or
@@ -318,8 +319,9 @@ typedef struct VexecSourceSpec
 	VexecSourceYear *year;		/* minor 23, NULL for ordinary reads */
 	VexecSourceSpatial *spatial;	/* minor 24, NULL for ordinary reads */
 	/*
-	 * Minor 25. Sole restriction f(column, PARAM_EXEC) or its reverse,
-	 * same operand types. Only for symmetric functions verified by the
+	 * Minor 25. A required restriction f(column, PARAM_EXEC) or its reverse,
+	 * same operand types. Sole qual through minor 25. From minor 26 it
+	 * can accompany ordinary comparisons in quals. Only for symmetric functions verified by the
 	 * source. The value is NULL at planning, unreadable while execPlan
 	 * is set, and may change on every rescan. Never force evaluation.
 	 */

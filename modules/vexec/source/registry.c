@@ -22,8 +22,11 @@
 #include "access/table.h"
 #include "catalog/pg_am.h"
 #include "funcapi.h"
+#include "nodes/pathnodes.h"
 #include "utils/builtins.h"
+#include "utils/lsyscache.h"
 #include "utils/tuplestore.h"
+#include "utils/typcache.h"
 
 #include "vexec_sink.h"
 #include "vexec_source.h"
@@ -33,6 +36,107 @@
 
 PG_FUNCTION_INFO_V1(vexec_sources);
 PG_FUNCTION_INFO_V1(vexec_sinks);
+
+/* Keep executor parameters out of the ordinary constant pruning quals. */
+static void
+set_source_param(VexecSourceSpec *spec, Expr *qual, ParamExecData *params)
+{
+	FuncExpr   *fn;
+	Var		   *var;
+	Param	   *param;
+
+	if (!IsA(qual, FuncExpr))
+		return;
+	fn = (FuncExpr *) qual;
+	if (list_length(fn->args) != 2 || fn->funcretset)
+		return;
+	var = linitial(fn->args);
+	param = lsecond(fn->args);
+	if (IsA(var, Param))
+	{
+		var = lsecond(fn->args);
+		param = linitial(fn->args);
+	}
+	if (!IsA(var, Var) || var->varattno <= 0 || var->varlevelsup ||
+		!IsA(param, Param) || param->paramkind != PARAM_EXEC ||
+		param->paramtype != var->vartype)
+		return;
+	spec->param_func = fn->funcid;
+	spec->param_column = var->varattno;
+	if (params)
+		spec->param_value = &params[param->paramid];
+}
+
+/*
+ * Restrict sibling conjuncts to plain, non-throwing built-in comparisons.
+ * The source must never skip an error or a side effect to evaluate a
+ * later spatial condition. Neither casts nor user-defined operators qualify.
+ */
+static bool
+safe_sibling(OpExpr *op)
+{
+	Var		   *v;
+	Const	   *c;
+	TypeCacheEntry *tc;
+
+	if (op->opno >= FirstNormalObjectId || list_length(op->args) != 2)
+		return false;
+	v = linitial(op->args);
+	c = lsecond(op->args);
+	if (IsA(v, Const))
+	{
+		v = lsecond(op->args);
+		c = linitial(op->args);
+	}
+	if (!IsA(v, Var) || v->varattno <= 0 || v->varlevelsup ||
+		!IsA(c, Const) || v->vartype != c->consttype)
+		return false;
+	switch (v->vartype)
+	{
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case DATEOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			tc = lookup_type_cache(v->vartype, TYPECACHE_BTREE_OPFAMILY);
+			return get_op_opfamily_strategy(op->opno, tc->btree_opf) > 0;
+		default:
+			return false;
+	}
+}
+
+/* Use the same rule before and after setrefs. Only an entire top-level
+ * conjunct may supply the box. Leave the ordinary pruning quals intact. */
+void
+vexec_source_param(VexecSourceSpec *spec, List *clauses,
+				   const Bitmapset *relids, ParamExecData *params)
+{
+	Expr	   *candidate = NULL;
+	ListCell   *lc;
+
+	foreach(lc, clauses)
+	{
+		Expr	   *expr;
+
+		if (relids)
+		{
+			RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
+
+			if (ri->security_level || !bms_is_subset(ri->clause_relids, relids))
+				return;
+			expr = ri->clause;
+		}
+		else
+			expr = lfirst(lc);
+		if (!candidate && IsA(expr, FuncExpr))
+			candidate = expr;
+		else if (!IsA(expr, OpExpr) || !safe_sibling((OpExpr *) expr))
+			return;
+	}
+	if (candidate)
+		set_source_param(spec, candidate, params);
+}
 
 void
 vexec_source_registry_install(void)

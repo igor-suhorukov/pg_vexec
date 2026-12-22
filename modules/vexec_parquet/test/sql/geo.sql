@@ -288,6 +288,13 @@ WHERE key = 'vexec_parquet.units_pruned';
 SELECT value AS runtime_groups_pruned FROM vexec_test.otel_report(
   'SELECT sum(id) FROM distance_points WHERE ST_Intersects(g,(SELECT ST_MakeEnvelope(-1,-1,1,1,4326)))')
 WHERE key = 'vexec_parquet.units_pruned';
+-- Static comparisons may narrow the scan. Alternatives must keep their rows.
+SELECT value AS combined_groups_pruned FROM vexec_test.otel_report(
+  'SELECT sum(id) FROM distance_points WHERE 0::bigint <= id AND id < 10::bigint
+   AND ST_Intersects((SELECT ST_MakeEnvelope(-1,-1,1,1,4326)),g)')
+WHERE key = 'vexec_parquet.units_pruned';
+SELECT array_agg(id ORDER BY id) AS combined_hits FROM distance_points
+WHERE (id > 0::bigint AND ST_Intersects(g,(SELECT ST_MakeEnvelope(-1,-1,1,1,4326)))) OR id = 5;
 SELECT x, (SELECT array_agg(id ORDER BY id) FROM distance_points
            WHERE ST_Intersects(win,g)) AS hits
 FROM (VALUES (1,ST_MakeEnvelope(-1,-1,1,1,4326)), (2,ST_MakeEnvelope(19,19,22,22,4326)),
