@@ -52,11 +52,33 @@ test cases, total query time fell from 225 to 62 seconds (**3.63×**).
   [experimental ASOF join](doc/benchmarks/2026-12-14-asof/README.md#using-the-experimental-operator)
   handles this lookup in batches when enabled.
 
-### Recommendations and machine learning
+### Search and clustering
 
-- **Recommend similar products.** Find alternatives for every item in a
-  shopping cart with [one pgvector scan](modules/vexec_pgvector/README.md#exact-batch-nearest-neighbors).
-  Limit the search to products in stock by using a filtered view.
+- **Search a knowledge base by meaning.** Match a customer's question to
+  help articles using [pgvector](modules/vexec_pgvector/README.md) embeddings.
+  Filter by language and product version in SQL, then rank the matching
+  articles by cosine distance.
+- **Recommend products that are in stock.** Find alternatives for every
+  item in a shopping cart with [one scan of the catalog](modules/vexec_pgvector/README.md#exact-batch-nearest-neighbors).
+  Use a SQL view to limit the search to the customer's local inventory.
+- **Measure search quality as you tune an index.** Use `batch_topk` to
+  find the ten closest matches by Euclidean distance for each test query.
+  Check how many of those ten an approximate index retrieves at each setting.
+- **Discover recurring themes in product reviews.** Use [HDBSCAN](modules/vexec_cluster/README.md#hdbscan)
+  to group review embeddings without choosing the number of topics in advance.
+  [Cluster each product separately](modules/vexec_cluster/README.md#cluster-each-group)
+  and read one representative review from each group.
+- **Build customer segments for a campaign.** Choose how many segments
+  you want and use [K-means](modules/vexec_cluster/README.md#k-means) to
+  group customers by purchase frequency, spending and time since their
+  last order. Join the results to campaign responses by customer ID to
+  compare response rates across segments.
+
+[Try clustering in Docker](modules/vexec_cluster/README.md#cluster-vectors-in-docker)
+with sample data. HDBSCAN and K-means are experimental.
+
+### Machine learning
+
 - **Prioritize customers for follow-up.** Apply a trained churn model to
   account activity with [scikit-learn in PostgreSQL](examples/batch_udf/README.md#scikit-learn).
   The experimental batch functions let you rank accounts by predicted
