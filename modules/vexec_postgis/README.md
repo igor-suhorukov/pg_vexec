@@ -182,6 +182,24 @@ FROM districts d LEFT JOIN events e ON ST_Within(e.geom, d.boundary)
 GROUP BY d.id;
 ```
 
+An inner box join can feed a second inner box join when its output
+columns are plain variables. This preserves all combinations of matching
+zones for a route, including overlapping zones and repeated route IDs.
+For example, count cross-zone pairs with
+
+```sql
+SELECT count(*) FILTER (WHERE a.id <> b.id)
+FROM routes r
+JOIN districts a ON ST_Within(r.pickup, a.geom)
+JOIN districts b ON ST_Within(r.dropoff, b.geom);
+```
+
+Look for two `SpatialBoxJoin` nodes. At the default `vexec.min_rows`,
+the second join can qualify on the estimated number of pairs before
+filtering. The planner leaves two separate references to a routes table
+intact. Replacing a self-join by one reference requires a unique, non-null
+key and equivalent restrictions on both references.
+
 For a spatial `EXISTS`, the executor indexes a block of outer rows and
 returns each one at its first match. A match bit follows each physical row
 through its block, preserving duplicates when multiple shapes or partitions

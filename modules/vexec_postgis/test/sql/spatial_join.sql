@@ -264,6 +264,25 @@ SELECT tree, agrees FROM pg_temp.check_pairs(
   'SELECT a.id AS aid, p.id AS pid FROM areas a LEFT JOIN samples p ON ST_Contains(a.g,p.g)');
 SELECT tree, agrees FROM pg_temp.check_pairs(
   'SELECT a.id AS aid, p.id AS pid FROM samples p LEFT JOIN mixed_areas a ON ST_Within(p.g,a.g)');
+-- Keep every pair of zone memberships, even with identical route IDs.
+CREATE TEMP TABLE routes AS SELECT id, g AS pickup, g AS dropoff FROM samples;
+UPDATE routes SET dropoff=ST_Translate(dropoff,20,0) WHERE id>10;
+ANALYZE routes;
+CREATE TEMP VIEW memberships AS
+  SELECT p.id AS pid, d.id AS did, r.id FROM routes r
+  JOIN mixed_areas p ON ST_Within(r.pickup,p.g)
+  JOIN areas d ON ST_Contains(d.g,r.dropoff);
+CREATE FUNCTION pg_temp.two_trees() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) TABLE memberships' INTO p;
+  RETURN jsonb_array_length(jsonb_path_query_array(p,
+    'strict $.**."Custom Plan Provider" ? (@ == "SpatialBoxJoin")', '{}', true))=2;
+END $$;
+SELECT pg_temp.two_trees() AS chained, agrees FROM pg_temp.check_pairs('TABLE memberships');
+SET work_mem = '64kB';
+SELECT agrees FROM pg_temp.check_pairs('TABLE memberships');
+SET work_mem = '4MB';
 -- Boundary of the exterior, its vertex and boundary of the hole.
 SELECT array_agg(p.id ORDER BY p.id) AS covered FROM samples p JOIN areas a ON ST_Covers(a.g,p.g) WHERE a.id=0;
 SELECT array_agg(p.id ORDER BY p.id) AS contained FROM samples p JOIN areas a ON ST_Contains(a.g,p.g) WHERE a.id=0;

@@ -316,7 +316,28 @@ plain_input(PlannerInfo *root, RelOptInfo *rel)
 	}
 	foreach(lc, rel->cheapest_total_path->pathtarget->exprs)
 		if (!IsA(lfirst(lc), Var))
+			return false;
+	return true;
+}
+
+/* An inner box join over plain inputs can itself supply a point column.
+ * Keep its row multiplicity and projection. Do not fold a self-join on a
+ * trip ID, which would require proof that the ID is unique and non-null. */
+static bool
+spatial_probe_input(RelOptInfo *rel)
+{
+	Path	   *path = rel->cheapest_total_path;
+	CustomPath *child;
+	ListCell   *lc;
+
+	if (rel->reloptkind != RELOPT_JOINREL || !path || path->param_info || !IsA(path, CustomPath))
 		return false;
+	child = (CustomPath *) path;
+	if (child->methods != &spatial_path || intVal(list_nth(child->custom_private, 4)) != JOIN_INNER)
+		return false;
+	foreach(lc, path->pathtarget->exprs)
+		if (!IsA(lfirst(lc), Var))
+			return false;
 	return true;
 }
 
@@ -824,6 +845,7 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 			   *build;
 	double candidates;
 	bool below_min;
+	bool chained;
 
 	if ((ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE) ||
 		(type != JOIN_INNER && type != JOIN_LEFT && type != JOIN_ANTI && type != JOIN_SEMI) ||
@@ -862,8 +884,18 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 		return;
 	if (!predicate || (list_length(predicate->args) != 2 && list_length(predicate->args) != 3) ||
 		!IsA(linitial(predicate->args), Var) ||
-		!IsA(lsecond(predicate->args), Var) || !plain_input(root, outer) ||
-		!plain_input(root, inner))
+		!IsA(lsecond(predicate->args), Var))
+		return;
+	chained = outer->reloptkind == RELOPT_JOINREL;
+	if (chained)
+	{
+		if (type != JOIN_INNER || guard || limit || list_length(predicate->args) != 2 ||
+			!spatial_probe_input(outer))
+			return;
+	}
+	else if (!plain_input(root, outer))
+		return;
+	if (!plain_input(root, inner))
 		return;
 	a = linitial(predicate->args);
 	b = lsecond(predicate->args);
@@ -893,13 +925,18 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	probe = outer->cheapest_total_path;
 	build = inner->cheapest_total_path;
 	below_min = ps->mode == VEXEC_MODE_AUTO && Max(probe->rows, build->rows) < vexec_min_rows;
+	/* The first tree already passed its size gate. Its estimated output
+	 * can be small even when a nested loop would test millions of pairs. */
+	if (below_min && chained && vexec_min_rows == VEXEC_DEFAULT_MIN_ROWS &&
+		probe->rows * build->rows >= vexec_min_rows)
+		below_min = false;
 	/* One full batch against many anchors can still require hundreds
 	 * of thousands of exact tests. Respect a raised row cutoff. */
 	if (below_min && (vexec_min_rows > VEXEC_DEFAULT_MIN_ROWS ||
 					  probe->rows < VEXEC_BATCH_ROWS_SETTING_MAX || type != JOIN_INNER ||
 					  (!limit && list_length(predicate->args) != 3)))
 		return;
-	if (a->varno != outer->relid || b->varno != inner->relid ||
+	if (!bms_is_member(a->varno, outer->relids) || b->varno != inner->relid ||
 		a->varattno <= 0 || b->varattno <= 0 ||
 		!list_member(probe->pathtarget->exprs, a) || !list_member(build->pathtarget->exprs, b))
 		return;
@@ -941,7 +978,7 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	{
 		if (!box_reader(predicate, guard))
 			return;
-		if (!guard && type == JOIN_INNER)
+		if (!guard && type == JOIN_INNER && !chained)
 			consider_extent(root, join, outer, inner, a, b, ri, extra);
 	}
 
