@@ -123,6 +123,48 @@ BEGIN
  END LOOP;
 END $$;
 DROP TABLE metric_points;
+-- Reject mismatched types and SRIDs in SPI, then subdivide through CTAS.
+-- Compare binary results to preserve duplicate pieces and exact coordinates.
+CREATE TEMP TABLE metric_polys(g geometry(Polygon,4326));
+DO $$
+DECLARE
+ m text;
+ bad text;
+ native bytea[];
+ pieces bytea[];
+ p jsonb;
+BEGIN
+ FOREACH m IN ARRAY ARRAY['off','auto','force'] LOOP
+  PERFORM set_config('vexec.mode',m,true);
+  SET LOCAL vexec.min_rows=10000;
+  TRUNCATE metric_polys;
+  FOREACH bad IN ARRAY ARRAY['SRID=4326;POINT(0 0)','SRID=3857;POLYGON EMPTY'] LOOP
+   BEGIN
+    EXECUTE format('INSERT INTO metric_polys VALUES (%L)',bad);
+    RAISE EXCEPTION 'accepted mismatched geometry in %',m;
+   EXCEPTION WHEN invalid_parameter_value THEN NULL;
+   END;
+  END LOOP;
+  INSERT INTO metric_polys VALUES (ST_Buffer('SRID=4326;POINT(0 0)'::geometry,1,16));
+  INSERT INTO metric_polys SELECT g FROM metric_polys;
+  INSERT INTO metric_polys VALUES (NULL);
+  EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON,TIMING OFF) CREATE TEMP TABLE metric_parts AS
+           SELECT ST_Subdivide(g,10) AS g FROM metric_polys' INTO p;
+  IF p->0->'Plan'->>'Node Type' IS DISTINCT FROM 'ProjectSet' OR
+     (m='force' AND p::text NOT LIKE '%VecScan%') THEN
+   RAISE EXCEPTION 'unexpected subdivision plan in %: %',m,p;
+  END IF;
+  SELECT array_agg(ST_AsEWKB(g) ORDER BY ST_AsEWKB(g)) INTO pieces FROM metric_parts;
+  IF m='off' THEN
+   native := pieces;
+   IF coalesce(cardinality(native),0)<=2 THEN RAISE EXCEPTION 'missing pieces'; END IF;
+  ELSIF pieces IS DISTINCT FROM native THEN
+   RAISE EXCEPTION 'subdivision results differ in %',m;
+  END IF;
+  DROP TABLE metric_parts;
+ END LOOP;
+END $$;
+DROP TABLE metric_polys;
 DROP FUNCTION metric_result(text,text,text);
 DROP TABLE metric_geoms;
 RESET vexec.mode;

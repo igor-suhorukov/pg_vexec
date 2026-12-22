@@ -274,9 +274,12 @@ vexec_reasons_node(VexecPlanState *ps)
 static const VexecSourceRegistry *
 source_registry(void)
 {
-	VexecSourceRegistry **rv;
+	static VexecSourceRegistry **rv;
 
-	rv = (VexecSourceRegistry **) find_rendezvous_variable(VEXEC_SOURCE_RENDEZVOUS);
+	/* The rendezvous slot lives for the process. Even a rejected SPI
+	 * INSERT reaches this point before core folds its input casts. */
+	if (rv == NULL)
+		rv = (VexecSourceRegistry **) find_rendezvous_variable(VEXEC_SOURCE_RENDEZVOUS);
 	return (*rv != NULL && (*rv)->magic == VEXEC_SOURCE_MAGIC) ? *rv : NULL;
 }
 

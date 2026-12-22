@@ -314,12 +314,29 @@ plain_select(Query *q)
 	ListCell *lc;
 
 	if (q->commandType != CMD_SELECT || q->hasAggs || q->hasWindowFuncs ||
-		q->hasTargetSRFs || q->hasSubLinks || q->hasRowSecurity || q->cteList ||
+		q->hasSubLinks || q->hasRowSecurity || q->cteList ||
 		q->setOperations || q->groupClause || q->groupingSets || q->havingQual ||
 		q->windowClause || !q->jointree || list_length(q->jointree->fromlist) != 1 ||
 		!IsA(linitial(q->jointree->fromlist), RangeTblRef) || list_length(q->rtable) != 1 ||
 		linitial_node(RangeTblEntry, q->rtable)->rtekind != RTE_RELATION)
 		return false;
+	/* A bare set-returning projection such as ST_Subdivide(geom) needs
+	 * only core's ProjectSet above the costed scan. Do not look through
+	 * nested expressions or change the selective index probe shortcut. */
+	if (q->hasTargetSRFs)
+	{
+		Expr *expr;
+
+		if (q->jointree->quals || list_length(q->targetList) != 1)
+			return false;
+		expr = linitial_node(TargetEntry, q->targetList)->expr;
+		if (!IsA(expr, FuncExpr) || !((FuncExpr *) expr)->funcretset)
+			return false;
+		foreach(lc, ((FuncExpr *) expr)->args)
+			if (!plain_operand(lfirst(lc)))
+				return false;
+		return true;
+	}
 	foreach(lc, q->targetList)
 		if (!plain_operand((Node *) lfirst_node(TargetEntry, lc)->expr))
 			return false;
@@ -539,7 +556,8 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 				vexec_feedback_plan(parse, ps);
 		}
 		ps->layout = vexec_layout_config();
-		ps->statement = vexec_device_asked_token();
+		if (ps->gate_open)
+			ps->statement = vexec_device_asked_token();
 		vexec_planning_mark(ps);
 		SetPlannerGlobalExtensionState(glob, planner_id, ps);
 	}
@@ -1310,7 +1328,7 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 	 * compile/cost sequential and bitmap alternatives on every SPI probe.
 	 * EXPLAIN (VEXEC) still records the complete alternatives. */
 	if ((ps->mode == VEXEC_MODE_AUTO || ps->mode == VEXEC_MODE_FORCE) &&
-		!ps->record && plain_select(root->parse))
+		!ps->record && !root->parse->hasTargetSRFs && plain_select(root->parse))
 		foreach(lc, rel->pathlist)
 		{
 			Path *path = lfirst(lc);
