@@ -48,3 +48,16 @@ Run `python3 compare.py codes 11 code.q` on the same original ClickBench file. E
 | Q06 | 42.142 | 3.434 |
 
 One URL preparation took 2651 ms with maintenance_work_mem set to 1 GB. At the observed Q34 savings the cost is recovered after about 39 repeats. These timings exclude preparation and represent a repeated report experiment. The 43-query guard uses no projections. To test replacement, run swap.sql in DuckDB and replace.sql in psql in the same disposable /study directory. The cached plan reported active then inactive, and answered 11 then 7. The regression fixture uses different columns, repeated values, NULLs and multiple row groups.
+
+## Repeated immutable expressions
+
+Use `python3 compare.py expr 9 expr.q`. The projection keeps one truth bit for each row of a literal LIKE predicate or an int32 length with -1 representing NULL. It only matches the prepared relation, column, collation and exact pattern. The executor computes COUNT(*) over a matching LIKE predicate or an unfiltered scalar SUM or AVG of length(text) on each invocation. Additional filters, different patterns and DISTINCT lengths use their normal plans. The compact LIKE bitmap currently uses the same conservative row count guard as the code array.
+
+| Case | Baseline ms | Prepared ms | Faster pairs / 9 |
+|---|---:|---:|---:|
+| Q21 | 62.387 | 0.112 | 9 |
+| Other pattern, ordinary scan | 63.897 | 62.593 | 7 |
+| SUM of URL lengths | 64.518 | 3.464 | 9 |
+| AVG of URL lengths | 65.111 | 3.660 | 9 |
+
+In one separate run of prepare.sql the LIKE, length and phrase code preparations took 2137, 2499 and 1426 ms respectively. At these rates Q21 pays off after about 35 identical reports, length after about 41 and Q06 after about 37. These are single observations on a warm file. The grouped Q28 and conjunctions in Q23 are outside this path.

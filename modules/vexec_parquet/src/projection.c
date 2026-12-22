@@ -13,6 +13,8 @@
 #include "commands/explain.h"
 #include "commands/explain_format.h"
 #include "common/hashfn.h"
+#include "port/pg_bitutils.h"
+#include "utils/fmgrprotos.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "nodes/extensible.h"
@@ -58,6 +60,13 @@ typedef struct CodeEntry
 #define SH_DEFINE
 #include "lib/simplehash.h"
 
+typedef enum ProjectionKind
+{
+	PROJ_CODES,
+	PROJ_LIKE,
+	PROJ_LENGTH
+} ProjectionKind;
+
 typedef struct Projection
 {
 	MemoryContext context;
@@ -67,6 +76,11 @@ typedef struct Projection
 	char	   *path;
 	struct stat file;
 	int			generation;
+	ProjectionKind kind;
+	Oid			collation;
+	text	   *pattern;
+	uint8	   *matches;
+	int32	   *lengths;
 	uint32		rows;
 	uint32	   *codes;
 	uint32		nullcode;
@@ -116,9 +130,8 @@ vpq_clear_projection(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
-PG_FUNCTION_INFO_V1(vpq_prepare_codes);
-Datum
-vpq_prepare_codes(PG_FUNCTION_ARGS)
+static Datum
+prepare_projection(FunctionCallInfo fcinfo, ProjectionKind kind)
 {
 	Oid			oid = PG_GETARG_OID(0);
 	Relation	rel = table_open(oid, AccessShareLock);
@@ -152,6 +165,8 @@ vpq_prepare_codes(PG_FUNCTION_ARGS)
 	p->relid = oid;
 	p->user = GetUserId();
 	p->att = att;
+	p->kind = kind;
+	p->collation = t->cols[att - 1].collation;
 	p->nullcode = UINT32_MAX;
 	if (!t->external || t->opts.iceberg || t->opts.hive_partitioning ||
 		!t->opts.location || !is_absolute_path(t->opts.location) ||
@@ -166,9 +181,20 @@ vpq_prepare_codes(PG_FUNCTION_ARGS)
 		files->rows * sizeof(uint32) > (Size) work_mem * 1024)
 		elog(ERROR, "projection requires one unfiltered file with row codes fitting work_mem");
 	p->rows = files->rows;
-	p->codes = MemoryContextAlloc(context, sizeof(uint32) * p->rows);
+	if (kind == PROJ_LIKE)
+	{
+		text *pattern = PG_GETARG_TEXT_PP(2);
+
+		p->pattern = MemoryContextAlloc(context, VARSIZE_ANY(pattern));
+		memcpy(p->pattern, pattern, VARSIZE_ANY(pattern));
+		p->matches = MemoryContextAllocZero(context, (p->rows + 7) / 8);
+	}
+	else if (kind == PROJ_LENGTH)
+		p->lengths = MemoryContextAlloc(context, sizeof(int32) * p->rows);
+	else
+		p->codes = MemoryContextAlloc(context, sizeof(uint32) * p->rows);
 	build = AllocSetContextCreate(CurrentMemoryContext, "Parquet dictionary", ALLOCSET_DEFAULT_SIZES);
-	dict = code_create(build, 1024, NULL);
+	dict = kind == PROJ_CODES ? code_create(build, 1024, NULL) : NULL;
 	vpq_scan_index_columns(scan, bms_make_singleton(att - FirstLowInvalidHeapAttributeNumber));
 	slot = table_slot_create(rel, NULL);
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
@@ -184,7 +210,15 @@ vpq_prepare_codes(PG_FUNCTION_ARGS)
 			if (MemoryContextMemAllocated(build, true) > (Size) maintenance_work_mem * 1024)
 				elog(ERROR, "Parquet dictionary exceeds maintenance_work_mem");
 		}
-		if (isnull)
+		if (kind == PROJ_LIKE)
+		{
+			if (!isnull && DatumGetBool(DirectFunctionCall2Coll(textlike, p->collation,
+															   d, PointerGetDatum(p->pattern))))
+				p->matches[row >> 3] |= 1U << (row & 7);
+		}
+		else if (kind == PROJ_LENGTH)
+			p->lengths[row] = isnull ? -1 : DatumGetInt32(DirectFunctionCall1(textlen, d));
+		else if (isnull)
 		{
 			if (p->nullcode == UINT32_MAX)
 				p->nullcode = row;
@@ -221,6 +255,27 @@ vpq_prepare_codes(PG_FUNCTION_ARGS)
 	PG_RETURN_INT64(row);
 }
 
+PG_FUNCTION_INFO_V1(vpq_prepare_codes);
+Datum
+vpq_prepare_codes(PG_FUNCTION_ARGS)
+{
+	return prepare_projection(fcinfo, PROJ_CODES);
+}
+
+PG_FUNCTION_INFO_V1(vpq_prepare_like);
+Datum
+vpq_prepare_like(PG_FUNCTION_ARGS)
+{
+	return prepare_projection(fcinfo, PROJ_LIKE);
+}
+
+PG_FUNCTION_INFO_V1(vpq_prepare_lengths);
+Datum
+vpq_prepare_lengths(PG_FUNCTION_ARGS)
+{
+	return prepare_projection(fcinfo, PROJ_LENGTH);
+}
+
 typedef struct Winner
 {
 	uint32		row;
@@ -234,6 +289,8 @@ typedef struct ProjectionState
 	CustomScanState css;
 	bool		active;
 	bool		ready;
+	Datum		scalar;
+	bool		scalar_null;
 	int			n;
 	int			next;
 	Winner		top[MAX_WINNERS];
@@ -261,8 +318,43 @@ count_codes(ProjectionState *s, Projection *p)
 			CHECK_FOR_INTERRUPTS();
 		count += p->codes[i] == i;
 	}
-	s->top[0].count = count - (p->nullcode != UINT32_MAX);
+	s->scalar = Int64GetDatum(count - (p->nullcode != UINT32_MAX));
 	s->n = 1;
+}
+
+/* The cache contains individual expression values, never an aggregate. */
+static void
+scalar_projection(ProjectionState *s, Projection *p, CustomScan *plan)
+{
+	s->n = 1;
+	if (p->kind == PROJ_CODES)
+		count_codes(s, p);
+	else if (p->kind == PROJ_LIKE)
+		s->scalar = Int64GetDatum(pg_popcount((const char *) p->matches, (p->rows + 7) / 8));
+	else
+	{
+		Aggref *agg = (Aggref *) linitial_node(TargetEntry, plan->custom_scan_tlist)->expr;
+		int64 sum = 0;
+		int64 n = 0;
+
+		for (uint32 i = 0; i < p->rows; i++)
+		{
+			if ((i & 65535) == 0)
+				CHECK_FOR_INTERRUPTS();
+			if (p->lengths[i] >= 0)
+			{
+				sum += p->lengths[i];
+				n++;
+			}
+		}
+		s->scalar_null = n == 0;
+		if (n && agg->aggfnoid == F_AVG_INT4)
+			s->scalar = DirectFunctionCall2(numeric_div,
+								DirectFunctionCall1(int8_numeric, Int64GetDatum(sum)),
+								DirectFunctionCall1(int8_numeric, Int64GetDatum(n)));
+		else
+			s->scalar = Int64GetDatum(sum);
+	}
 }
 
 /* Count every row again on each invocation. Fetch only winning keys. */
@@ -347,7 +439,7 @@ next_projection(CustomScanState *css)
 			int limit = intVal(lsecond(plan->custom_private));
 
 			if (limit == 0)
-				count_codes(s, current);
+				scalar_projection(s, current, plan);
 			else
 				rank_codes(s, current, limit);
 			MemoryContextSwitchTo(old);
@@ -359,6 +451,13 @@ next_projection(CustomScanState *css)
 	ExecClearTuple(slot);
 	if (s->next == s->n)
 		return NULL;
+	if (intVal(lsecond(plan->custom_private)) == 0)
+	{
+		slot->tts_values[0] = s->scalar;
+		slot->tts_isnull[0] = s->scalar_null;
+		s->next++;
+		return ExecStoreVirtualTuple(slot);
+	}
 	w = &s->top[s->next++];
 	foreach_ptr(TargetEntry, t, plan->custom_scan_tlist)
 	{
@@ -450,6 +549,39 @@ static const CustomPathMethods path_methods = {
 	.PlanCustomPath = plan_projection
 };
 
+static bool
+projection_var(Node *n, Projection *p)
+{
+	Var *v = (Var *) n;
+
+	return IsA(n, Var) && v->varno == 1 && v->varattno == p->att &&
+		v->vartype == TEXTOID && v->varcollid == p->collation;
+}
+
+static bool
+matches_like(PlannerInfo *root, Projection *p)
+{
+	Node *quals = root->parse->jointree->quals;
+	OpExpr *op;
+	Const *c;
+	text *pattern;
+
+	if (!quals || !IsA(quals, List) || list_length((List *) quals) != 1 ||
+		list_length(root->simple_rel_array[1]->baserestrictinfo) != 1)
+		return false;
+	op = linitial((List *) quals);
+	if (!IsA(op, OpExpr) || get_opcode(op->opno) != F_TEXTLIKE ||
+		op->inputcollid != p->collation || list_length(op->args) != 2 ||
+		!projection_var(linitial(op->args), p))
+		return false;
+	c = lsecond(op->args);
+	if (!IsA(c, Const) || c->constisnull || c->consttype != TEXTOID)
+		return false;
+	pattern = DatumGetTextPP(c->constvalue);
+	return VARSIZE_ANY_EXHDR(pattern) == VARSIZE_ANY_EXHDR(p->pattern) &&
+		memcmp(VARDATA_ANY(pattern), VARDATA_ANY(p->pattern), VARSIZE_ANY_EXHDR(pattern)) == 0;
+}
+
 static int
 projection_limit(PlannerInfo *root, Projection *p)
 {
@@ -465,7 +597,7 @@ projection_limit(PlannerInfo *root, Projection *p)
 		q->cteList || q->rowMarks || q->distinctClause || q->groupingSets ||
 		root->hasHavingQual || q->setOperations || q->limitOffset ||
 		!q->jointree ||
-		q->jointree->quals || list_length(q->jointree->fromlist) != 1 ||
+		list_length(q->jointree->fromlist) != 1 ||
 		!IsA(linitial(q->jointree->fromlist), RangeTblRef) ||
 		linitial_node(RangeTblRef, q->jointree->fromlist)->rtindex != 1)
 		return -1;
@@ -473,22 +605,35 @@ projection_limit(PlannerInfo *root, Projection *p)
 	if (r->rtekind != RTE_RELATION || r->relid != p->relid || r->tablesample ||
 		r->securityQuals || r->inh || !r->perminfoindex ||
 		OidIsValid(getRTEPermissionInfo(q->rteperminfos, r)->checkAsUser) ||
-		root->simple_rel_array[1]->baserestrictinfo)
+		(p->kind == PROJ_LIKE ? !matches_like(root, p) :
+		 (q->jointree->quals || root->simple_rel_array[1]->baserestrictinfo)))
 		return -1;
 	if (!limit && !q->groupClause && !q->sortClause && list_length(root->processed_tlist) == 1)
 	{
 		Aggref *a = (Aggref *) linitial_node(TargetEntry, root->processed_tlist)->expr;
-		Var *v;
+		Node *arg;
 
-		if (!IsA(a, Aggref) || a->aggfnoid != F_COUNT_ANY || a->aggfilter ||
-			a->aggorder || list_length(a->args) != 1 || list_length(a->aggdistinct) != 1 ||
-			get_opcode(linitial_node(SortGroupClause, a->aggdistinct)->eqop) != F_TEXTEQ)
+		if (!IsA(a, Aggref) || a->aggfilter || a->aggorder)
 			return -1;
-		v = (Var *) linitial_node(TargetEntry, a->args)->expr;
-		return IsA(v, Var) && v->varno == 1 && v->varattno == p->att &&
-			v->vartype == TEXTOID ? 0 : -1;
+		if (p->kind == PROJ_LIKE)
+			return a->aggfnoid == F_COUNT_ && a->aggstar ? 0 : -1;
+		if (list_length(a->args) != 1)
+			return -1;
+		arg = (Node *) linitial_node(TargetEntry, a->args)->expr;
+		if (p->kind == PROJ_LENGTH)
+		{
+			FuncExpr *f = (FuncExpr *) arg;
+
+			if (a->aggdistinct || (a->aggfnoid != F_SUM_INT4 && a->aggfnoid != F_AVG_INT4) ||
+				!IsA(f, FuncExpr) || f->funcid != F_LENGTH_TEXT || list_length(f->args) != 1)
+				return -1;
+			return projection_var(linitial(f->args), p) ? 0 : -1;
+		}
+		return a->aggfnoid == F_COUNT_ANY && list_length(a->aggdistinct) == 1 &&
+			get_opcode(linitial_node(SortGroupClause, a->aggdistinct)->eqop) == F_TEXTEQ &&
+			projection_var(arg, p) ? 0 : -1;
 	}
-	if (q->limitOption != LIMIT_OPTION_COUNT || !limit || !IsA(limit, Const) ||
+	if (p->kind != PROJ_CODES || q->limitOption != LIMIT_OPTION_COUNT || !limit || !IsA(limit, Const) ||
 		limit->constisnull || limit->consttype != INT8OID ||
 		DatumGetInt64(limit->constvalue) < 1 || DatumGetInt64(limit->constvalue) > MAX_WINNERS ||
 		list_length(q->sortClause) != 1 || !q->groupClause)

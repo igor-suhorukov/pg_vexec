@@ -29,5 +29,15 @@ SELECT pg_temp.uses_projection('SELECT label,count(*) FROM events GROUP BY label
 SELECT vexec_parquet.clear_projection();
 SELECT pg_temp.uses_projection('EXECUTE top_labels');
 EXECUTE top_labels;
+SELECT vexec_parquet.prepare_like('events','label','%é');
+SELECT pg_temp.uses_projection($q$SELECT count(*) FROM events WHERE label LIKE '%é'$q$);
+SELECT count(*) FROM events WHERE label LIKE '%é';
+SELECT pg_temp.uses_projection($q$SELECT count(*) FROM events WHERE label LIKE '%e'$q$);
+SELECT pg_temp.uses_projection($q$SELECT count(*) FROM events WHERE label LIKE '%é' AND sequence_no > 10$q$);
+SELECT vexec_parquet.prepare_lengths('events','label');
+SELECT pg_temp.uses_projection('SELECT avg(length(label)) FROM events');
+SELECT avg(length(label)) FROM events;
+SELECT sum(length(label)) FROM events;
+SELECT pg_temp.uses_projection('SELECT sum(DISTINCT length(label)) FROM events');
 DEALLOCATE ALL;
 DROP TABLE events, events_source;

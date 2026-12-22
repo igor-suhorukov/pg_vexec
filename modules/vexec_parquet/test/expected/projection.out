@@ -74,5 +74,45 @@ café|936
 |702
 |585
 (4 rows)
+SELECT vexec_parquet.prepare_like('events','label','%é');
+prepare_like
+4096
+(1 row)
+SELECT pg_temp.uses_projection($q$SELECT count(*) FROM events WHERE label LIKE '%é'$q$);
+uses_projection
+t
+(1 row)
+SELECT count(*) FROM events WHERE label LIKE '%é';
+count
+936
+(1 row)
+SELECT pg_temp.uses_projection($q$SELECT count(*) FROM events WHERE label LIKE '%e'$q$);
+uses_projection
+f
+(1 row)
+SELECT pg_temp.uses_projection($q$SELECT count(*) FROM events WHERE label LIKE '%é' AND sequence_no > 10$q$);
+uses_projection
+f
+(1 row)
+SELECT vexec_parquet.prepare_lengths('events','label');
+prepare_lengths
+4096
+(1 row)
+SELECT pg_temp.uses_projection('SELECT avg(length(label)) FROM events');
+uses_projection
+t
+(1 row)
+SELECT avg(length(label)) FROM events;
+avg
+3.2002278553118770
+(1 row)
+SELECT sum(length(label)) FROM events;
+sum
+11236
+(1 row)
+SELECT pg_temp.uses_projection('SELECT sum(DISTINCT length(label)) FROM events');
+uses_projection
+f
+(1 row)
 DEALLOCATE ALL;
 DROP TABLE events, events_source;
