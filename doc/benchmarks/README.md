@@ -282,6 +282,11 @@ medians from five timed runs after a warmup. ClickHouse Local took
 0.384 s on the same input, making pg_vexec auto **1.80×** faster.
 [NYC Taxi Direct Parquet measurements](2026-12-18-nyc-taxi/direct-parquet-current.md)
 
+The [paired local follow-up](2026-12-22-nyc-taxi/README.md) compares two
+release builds in auto mode. Repeated queries fell from 214.811 to 121.559 ms
+with 15 local workers and from 1,778.282 to 836.301 ms with workers disabled.
+It also reports first-use costs for the year projection.
+
 ## Apache Sedona SpatialBench
 
 Apache Sedona SpatialBench v0.1.0 SF1 ran on PostgreSQL 19 `REL_19_STABLE`
