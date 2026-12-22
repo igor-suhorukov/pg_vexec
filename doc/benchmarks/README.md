@@ -13,14 +13,32 @@ and measures the effect of changes to pg_vexec.
 
 ## Benchmark setup
 
-- Local runs used PostgreSQL 19 and an AMD Ryzen 9 9955HX3D. The TSBS
-  run used pg_vexec `27f309f`. The original local runs used `7cf7d53`.
+The [December 22 measurements](2026-12-22-readme.csv) give times in
+milliseconds, excluding warmups. Each numbered column is one run.
+For ClickBench and BerlinMOD/R, sum each column before taking the median.
+For JOB, SpatialBench and NYC Taxi, take each query's median first, then
+sum those medians. The regression rows already cover whole suites.
+
+- Local runs used PostgreSQL 19 and an AMD Ryzen 9 9955HX3D. The December
+  22 single-server runs used PostgreSQL `29552d60514` and pg_vexec `eb5709b`.
+  The PostGIS rerun used `3c8aebe`, which includes the [planner changes for
+  typed inserts and subdivision](#postgis-single-row-inserts-and-subdivision).
+  The PostgreSQL regression archive labels the `eb5709b` extension code
+  `c7a7fed`. The TSBS run used pg_vexec `27f309f`.
 - TPC totals sum one timed sweep per mode on the project's Apache Cloudberry
-  port with ORCA, a coordinator, four segments and heap tables. All 121
-  answers in both modes matched DuckDB 1.5.5. [TPC runner](../../test/tpc/run.sh)
-- PostgreSQL and PostGIS report median suite wall times over five runs per
-  mode after a warmup. MobilityDB reports one full suite wall time per mode.
-  [Regression setup](2026-12-15-mobilitydb-local/README.md#release-regression-checks)
+  port with ORCA, a coordinator, four segments and heap tables. The December
+  22 run used pg_vexec `eb5709b` on PostgreSQL `64306823bd3`. All 121 answers
+  in both modes matched DuckDB 1.5.5. [TPC runner](../../test/tpc/run.sh)
+- PostgreSQL reports median suite wall time over three runs per mode after
+  a warmup. The [December 22 archive](2026-12-22-route-minimum/measurements.zip)
+  records `wall_s` for server `p1` in `opt/guards/released/pg.csv`.
+  MobilityDB reports one full suite wall time per mode from the
+  [December 15 run](2026-12-15-mobilitydb-local/README.md#release-regression-checks).
+- PostGIS reports median wall time for all 139 checks over six rounds
+  after a warmup. Each round used a different order for stock PostgreSQL,
+  `off` and `auto`. Both pg_vexec modes ran on the same server. `auto`
+  was faster in all six rounds. The three output differences in
+  `auto` were limited to scan names in `EXPLAIN`.
 - BerlinMOD/R uses all 17 range queries with the local indexed fixture of
   154 trips and five vehicles. The run derives query parameters from those
   trips and uses the array form of MobilityDB's `minDistance` for Q5.
@@ -32,17 +50,15 @@ and measures the effect of changes to pg_vexec.
   `vexec.enable_agg_split=off`. PostgreSQL planned 16 workers for 35 queries
   in `off`. In `auto`, 41 queries launched 16 workers each and Q01 and Q07
   used Parquet metadata. A [separate check with deterministic tie breakers](2026-12-21-topgroups/bench.py)
-  matched all 43 answers in `auto` on both builds and in `off` on `50d7c8c`.
+  matched all 43 PostgreSQL answers between `off` and `auto`.
 - ClickHouse Local used `File(Parquet)` with `max_threads=16`. Each engine
   used its local client timer and SQL dialect. Totals use one warm `off`
-  sweep and the median of five warm sweeps for each `auto` build and
-  ClickHouse. The two PostgreSQL builds alternated which ran first.
+  sweep and the median of five warm sweeps each for `auto` and ClickHouse.
   [Parquet fixture and SQL](2026-12-14-clickbench-parquet/README.md#reproduction)
 
 ## Changes since `052b71a`
 
-The JOB and ClickBench rows in the [totals](../../README.md#benchmark-totals)
-use `50d7c8c` for both modes. The
+The December 21
 [comparison between commits](https://github.com/igor-suhorukov/pg_vexec/compare/052b71a4d454677c3db96f59df0dc55bfda1ccee...50d7c8c0bfc4f569dacc9689833955071146468d)
 below keeps `auto` enabled on both builds. Each workload used identical
 inputs and the same PostgreSQL 19 `REL_19_STABLE` revision (`29552d60514`).
@@ -68,14 +84,16 @@ the [single-node TPC measurements](2026-12-15-local-batches/README.md).
 ## ClickBench on Parquet
 
 On a warm 10-million-row Parquet file, PostgreSQL with pg_vexec in `auto`
-ran all 43 queries in **2.055 s**. ClickHouse Local took **2.550 s** on
-the same file, a **1.24×** speedup with 16 physical cores available to
+ran all 43 queries in **2.133 s**. ClickHouse Local took **2.602 s** on
+the same file, a **1.22×** speedup with 16 physical cores available to
 each engine. See the [benchmark setup](#benchmark-setup) for worker
 counts, client timers and the number of runs.
 
 Both PostgreSQL modes used the same `vexec_parquet` table. The speedup
 over `off` includes changes in parallel worker selection and the use of
-Parquet metadata. In `auto`, [exact count pruning](2026-12-21-topgroups/README.md)
+Parquet metadata.
+
+In the [December 21 comparison](#changes-since-052b71a), [exact count pruning](2026-12-21-topgroups/README.md)
 let workers skip groups that could no longer reach the top ten. On Q19,
 the new plan discarded 5.14 million partial groups. Median client time
 fell from 109.10 ms to 92.97 ms. Some queries took longer, including Q37
@@ -129,14 +147,20 @@ The OFF/AUTO sweep used pg_vexec `e3067e1` in AUTO. A follow-up on
 
 Join Order Benchmark (JOB) ran all 113 original queries on the May 2013
 IMDb snapshot, with 74,190,187 rows across 21 heap tables and all 44 standard
-indexes. Both builds used copies of the same analyzed database, 128 MB
+indexes. Both modes used the same analyzed database, 128 MB
 `work_mem`, 2 GB `shared_buffers`, JIT off and up to three workers per Gather.
-Reloading and analyzing the data changed some plans from the earlier run
-on `4241ecd`, so the comparison uses a fresh baseline for `052b71a`.
-All 113 answers matched the [DuckDB-verified reference](2026-12-18-job-regression-fixes/03-off-auto-measurements.tar.gz)
-in `auto` on both builds and in `off` on `50d7c8c`. After the answer check,
-each query ran three times per configuration, rotating the order each round.
-Totals sum the median server execution times per query.
+The December 22 run kept one connection per query and mode for a warmup
+and three timed executions, alternating which mode ran first. This lets
+the planner [reuse join statistics](2026-12-22-bridge-feedback/README.md)
+on repeated executions. All 113 answers matched the
+[DuckDB-verified reference](2026-12-18-job-regression-fixes/03-off-auto-measurements.tar.gz)
+before and after timing. Totals sum median server execution times.
+
+The `off` baseline is sensitive to the join plan. On December 22, queries
+26a and 26c together took 32.977 s in `off` and 0.862 s in `auto`. On 26c,
+the `off` plan made 41.1 million lookups on `keyword_pkey`, compared with
+1.1 million on December 21. The rerun used freshly analyzed tables and
+`effective_cache_size=30GB` in both modes. The earlier run used 4 GB.
 
 In the [comparison between builds](#changes-since-052b71a), queries
 20a–20c and 26a–26c accounted for 33.18 s of the 33.87 s saved in `auto`. On 26a, `052b71a` made 12.7 million index lookups on `keyword`.
@@ -146,7 +170,7 @@ Median execution time fell from 7,886 ms to 123 ms. The largest saving
 was on 26c, which went from 25.425 s to 0.782 s.
 
 <details>
-<summary>Join Order Benchmark per-query timings</summary>
+<summary>Join Order Benchmark per-query timings on December 21 (<code>50d7c8c</code>)</summary>
 
 | Query | pg_vexec off (ms) | pg_vexec auto (ms) | Speedup |
 | --- | ---: | ---: | ---: |
@@ -277,10 +301,11 @@ was on 26c, which went from 25.425 s to 0.782 s.
 
 NYC Taxi ran all four queries on the twelve original 2024 yellow-taxi
 Parquet files, containing 41,169,720 rows. Both modes used the same
-`vexec_parquet` table and 16 physical cores. The total sums per-query
-medians from five timed runs after a warmup. ClickHouse Local took
-0.384 s on the same input, making pg_vexec auto **1.80×** faster.
-[NYC Taxi Direct Parquet measurements](2026-12-18-nyc-taxi/direct-parquet-current.md)
+`vexec_parquet` table and 16 physical cores. The total sums median client
+times from five alternating pairs per query after a warmup pair. All
+results matched the [December 18 reference](2026-12-18-nyc-taxi/direct-parquet-current.md)
+with a tolerance of `1e-10` for Q2 averages. Q3 and Q4 ran serially in
+`off`. In `auto` they launched 15 workers and reused cached pickup years.
 
 The [paired local follow-up](2026-12-22-nyc-taxi/README.md) compares two
 release builds in auto mode. Repeated queries fell from 214.811 to 121.559 ms
@@ -317,7 +342,7 @@ iteratively. The inline Q11 query uses one parallel hash join for the
 two indexed memberships. Q12 uses a cell-bounded nearest-neighbor search.
 
 <details>
-<summary>Apache Sedona SpatialBench SF1 per-query timings</summary>
+<summary>Apache Sedona SpatialBench SF1 per-query timings on December 16</summary>
 
 | Query | Heap off (ms) | Heap auto (ms) | GeoParquet off (ms) | GeoParquet auto (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -397,7 +422,37 @@ the median change in wall time was +0.10% for PostgreSQL (seven pairs)
 and −0.81% for PostGIS (three pairs). These samples are too small to
 resolve changes below 1% reliably.
 
+### PostGIS single-row inserts and subdivision
+
+The [December 22 paired timings](2026-12-22-postgis.csv) compare `eb5709b`
+with `3c8aebe` on PostgreSQL 19 and PostGIS 3.7.0. The two
+core tests ran on one CPU with a warmup and alternating execution order.
+Neither test showed a clear speedup in 12 pairs with `auto`.
+
+| Core test | Median before | Median after |
+| --- | ---: | ---: |
+| `typmod` | 580.5 ms | 581.5 ms |
+| `subdivide` | 1,235.5 ms | 1,238.5 ms |
+
+Each SPI sample timed 20,000 dynamic SQL statements in PL/pgSQL, including
+planning and execution. The CSV gives microseconds per statement. Across
+16 pairs, the median reduction was 4.3% for `ST_Subdivide(g)` on a table
+holding one two-point line and 1.0% for inserting a line into a
+`geometry(Point,4326)` column and catching the type error. The upstream
+subdivision test spends most of its time in the native PostGIS function
+on a large polygon.
+
+The [spatial join checks](2026-12-22-spatial-local/README.md) kept the same
+plan shapes, result rows and GeoParquet pruning counts across builds.
+The three-region join skipped 88 of 92 row groups. Its median went from
+40.17 to 41.71 ms in eight pairs with eight CPUs available and from
+40.04 to 39.01 ms in 40 pairs with 16 CPUs available. Both builds used
+a serial join. The timings show no consistent change in join speed.
+
 ## Selected queries and tests
+
+These examples come from the December 15–21 runs. The December 22
+[timings](2026-12-22-readme.csv) cover the refreshed totals.
 
 | Query or test | pg_vexec off | pg_vexec auto | Speedup |
 | --- | ---: | ---: | ---: |

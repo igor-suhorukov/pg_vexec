@@ -128,22 +128,23 @@ with sample data. HDBSCAN and K-means are experimental.
 
 These local measurements compare the same workloads with pg_vexec disabled
 (`vexec.mode = off`) and with cost-based batch execution enabled
-(`vexec.mode = auto`). Speedup is the `off` time divided by the `auto` time.
+(`vexec.mode = auto`). Speedup is the ratio of `off` to `auto` time,
+calculated before rounding.
 
 | Workload | pg_vexec off | pg_vexec auto | Speedup |
 | --- | ---: | ---: | ---: |
-| TPC-DS, SF1 with ORCA, all 99 queries | 43.11 s | 31.68 s | **1.36×** |
-| TPC-H, SF1 with ORCA, all 22 queries | 8.09 s | 3.86 s | **2.09×** |
+| TPC-DS, SF1 with ORCA, all 99 queries | 31.125 s | 24.041 s | **1.29×** |
+| TPC-H, SF1 with ORCA, all 22 queries | 5.747 s | 3.165 s | **1.82×** |
 | CH-benCHmark, 10 warehouses, all 22 analytical queries | 6.081 s | 5.431 s | **1.12×** |
-| Join Order Benchmark (JOB), IMDb 74.19 million rows, all 113 queries | 59.213 s | 56.340 s | **1.05×** |
-| PostgreSQL 19, 243 regression tests | 9.21 s | 8.46 s | **1.09×** |
-| PostGIS 3.7.0, 137 core tests and 2 uninstall checks | 10.44 s | 9.56 s | **1.09×** |
-| MobilityDB 1.4.0, 190 regression tests | 306.76 s | 122.36 s | **2.51×** |
-| BerlinMOD/R, all 17 range queries on 154 trips | 2.698 s | 1.852 s | **1.46×** |
-| Apache Sedona SpatialBench, SF1, all 12 queries, heap | 21.018 s | 6.951 s | **3.02×** |
-| Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 32.071 s | 8.023 s | **4.00×** |
-| ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 214.515 s | 2.055 s | **104.41×** |
-| NYC Taxi, Direct Parquet, 41.17 million rows, all 4 queries | 21.125 s | 0.213 s | **99.07×** |
+| Join Order Benchmark (JOB), IMDb 74.19 million rows, all 113 queries | 92.103 s | 50.296 s | **1.83×** |
+| PostgreSQL 19, 243 regression tests | 5.199 s | 5.189 s | **1.00×** |
+| PostGIS 3.7.0, 137 core tests and 2 uninstall checks | 8.269 s | 7.621 s | **1.09×** |
+| MobilityDB 1.4.0, 190 regression tests | 306.760 s | 122.356 s | **2.51×** |
+| BerlinMOD/R, all 17 range queries on 154 trips | 2.722 s | 1.698 s | **1.60×** |
+| Apache Sedona SpatialBench, SF1, all 12 queries, heap | 20.829 s | 6.776 s | **3.07×** |
+| Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 31.758 s | 7.592 s | **4.18×** |
+| ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 222.729 s | 2.133 s | **104.41×** |
+| NYC Taxi, direct Parquet, 41.17 million rows, all 4 queries, warm cache | 20.002 s | 0.116 s | **171.91×** |
 | TSBS, 4,000 hosts and 4,000 trucks over seven days, all 45 cases | 224.721 s | 61.937 s | **3.63×** |
 | TSBS, DevOps and IoT, all 29 distinct query types | 212.033 s | 55.689 s | **3.81×** |
 | Star Schema Benchmark, SF1, all 13 queries, serial | 4.440 s | 1.968 s | **2.26×** |
@@ -156,9 +157,10 @@ Some individual queries ran slower. The TPC results use the distributed
 Apache Cloudberry port with ORCA. ClickBench includes the effects of
 parallel worker selection and Parquet metadata. On the same warm file
 with 16 physical cores per engine, [all 43 ClickBench queries](doc/benchmarks/README.md#clickbench-on-parquet)
-took **2.055 s** with pg_vexec and **2.550 s** with ClickHouse Local.
+took **2.133 s** with pg_vexec and **2.602 s** with ClickHouse Local.
 
-[Benchmark setup and per-query timings](doc/benchmarks/README.md) ·
+[Benchmark setup](doc/benchmarks/README.md) ·
+[December 22 timings (CSV)](doc/benchmarks/2026-12-22-readme.csv) ·
 [Regression test differences](doc/benchmarks/README.md#regression-tests) ·
 [Compare your own workload](modules/vexec/README.md#compare-your-own-report)
 

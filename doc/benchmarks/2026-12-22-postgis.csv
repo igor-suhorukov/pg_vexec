@@ -1,0 +1,295 @@
+run,case,mode,unit,pair,eb5709b,patched
+PostGIS core,subdivide,auto,ms,1,1244,1285
+PostGIS core,subdivide,auto,ms,2,1234,1233
+PostGIS core,subdivide,auto,ms,3,1232,1244
+PostGIS core,subdivide,auto,ms,4,1239,1238
+PostGIS core,subdivide,auto,ms,5,1236,1239
+PostGIS core,subdivide,auto,ms,6,1230,1235
+PostGIS core,subdivide,auto,ms,7,1232,1232
+PostGIS core,subdivide,auto,ms,8,1233,1239
+PostGIS core,subdivide,auto,ms,9,1241,1239
+PostGIS core,subdivide,auto,ms,10,1235,1233
+PostGIS core,subdivide,auto,ms,11,1287,1236
+PostGIS core,subdivide,auto,ms,12,1267,1297
+PostGIS core,typmod,auto,ms,1,580,601
+PostGIS core,typmod,auto,ms,2,587,578
+PostGIS core,typmod,auto,ms,3,591,582
+PostGIS core,typmod,auto,ms,4,579,578
+PostGIS core,typmod,auto,ms,5,578,578
+PostGIS core,typmod,auto,ms,6,576,577
+PostGIS core,typmod,auto,ms,7,582,598
+PostGIS core,typmod,auto,ms,8,581,581
+PostGIS core,typmod,auto,ms,9,578,577
+PostGIS core,typmod,auto,ms,10,579,588
+PostGIS core,typmod,auto,ms,11,596,583
+PostGIS core,typmod,auto,ms,12,591,597
+PostGIS core,subdivide,off,ms,1,1267,1254
+PostGIS core,subdivide,off,ms,2,1261,1261
+PostGIS core,subdivide,off,ms,3,1265,1258
+PostGIS core,subdivide,off,ms,4,1251,1267
+PostGIS core,subdivide,off,ms,5,1240,1266
+PostGIS core,subdivide,off,ms,6,1262,1270
+PostGIS core,typmod,off,ms,1,591,616
+PostGIS core,typmod,off,ms,2,587,585
+PostGIS core,typmod,off,ms,3,583,584
+PostGIS core,typmod,off,ms,4,583,596
+PostGIS core,typmod,off,ms,5,588,590
+PostGIS core,typmod,off,ms,6,587,594
+SPI,subdivide,auto,us,1,6.1091,5.8509
+SPI,subdivide,auto,us,2,6.13965,5.86775
+SPI,subdivide,auto,us,3,6.1459,5.82905
+SPI,subdivide,auto,us,4,6.16885,5.8716
+SPI,subdivide,auto,us,5,6.1396,5.88645
+SPI,subdivide,auto,us,6,6.1533,5.84725
+SPI,subdivide,auto,us,7,6.11765,5.8482
+SPI,subdivide,auto,us,8,6.11305,5.89445
+SPI,subdivide,auto,us,9,6.0996,5.8958
+SPI,subdivide,auto,us,10,6.1541,5.87635
+SPI,subdivide,auto,us,11,6.0844,5.83985
+SPI,subdivide,auto,us,12,6.09035,5.84075
+SPI,subdivide,auto,us,13,6.13645,5.83725
+SPI,subdivide,auto,us,14,6.12605,5.86475
+SPI,subdivide,auto,us,15,6.1812,5.9104
+SPI,subdivide,auto,us,16,6.138,5.8801
+SPI,insert_bad,auto,us,1,3.64725,3.61185
+SPI,insert_bad,auto,us,2,4.01965,3.6118
+SPI,insert_bad,auto,us,3,3.651,3.59075
+SPI,insert_bad,auto,us,4,3.6365,3.5824
+SPI,insert_bad,auto,us,5,3.6488,3.58575
+SPI,insert_bad,auto,us,6,3.63095,3.5683
+SPI,insert_bad,auto,us,7,3.6282,3.6036
+SPI,insert_bad,auto,us,8,3.60755,3.5707
+SPI,insert_bad,auto,us,9,3.625,3.58885
+SPI,insert_bad,auto,us,10,3.60745,3.57415
+SPI,insert_bad,auto,us,11,3.64505,3.62165
+SPI,insert_bad,auto,us,12,3.6255,3.60655
+SPI,insert_bad,auto,us,13,3.6247,3.5954
+SPI,insert_bad,auto,us,14,3.606,3.5809
+SPI,insert_bad,auto,us,15,3.62235,3.584
+SPI,insert_bad,auto,us,16,3.63695,3.59985
+SPI,copy_bad,auto,us,1,5.4642,5.4027
+SPI,copy_bad,auto,us,2,5.42885,5.4444
+SPI,copy_bad,auto,us,3,5.43755,5.42
+SPI,copy_bad,auto,us,4,5.40805,5.39335
+SPI,copy_bad,auto,us,5,5.42915,5.39305
+SPI,copy_bad,auto,us,6,5.4164,5.413
+SPI,copy_bad,auto,us,7,5.4219,5.43325
+SPI,copy_bad,auto,us,8,5.42205,5.42925
+SPI,copy_bad,auto,us,9,5.45175,5.4173
+SPI,copy_bad,auto,us,10,5.45785,5.43375
+SPI,copy_bad,auto,us,11,5.4339,5.412
+SPI,copy_bad,auto,us,12,5.4116,5.3921
+SPI,copy_bad,auto,us,13,5.4275,5.37245
+SPI,copy_bad,auto,us,14,5.41,5.39765
+SPI,copy_bad,auto,us,15,5.4034,5.40955
+SPI,copy_bad,auto,us,16,5.3885,5.4202
+SPI,insert_ok,auto,us,1,4.6428,4.59685
+SPI,insert_ok,auto,us,2,4.661,4.5892
+SPI,insert_ok,auto,us,3,4.6678,4.5944
+SPI,insert_ok,auto,us,4,4.64055,4.5753
+SPI,insert_ok,auto,us,5,4.6552,4.5801
+SPI,insert_ok,auto,us,6,4.665,4.62125
+SPI,insert_ok,auto,us,7,4.6451,4.61625
+SPI,insert_ok,auto,us,8,4.6537,5.1314
+SPI,insert_ok,auto,us,9,4.6645,4.5944
+SPI,insert_ok,auto,us,10,4.6919,4.62625
+SPI,insert_ok,auto,us,11,4.66595,4.62555
+SPI,insert_ok,auto,us,12,4.6484,4.60135
+SPI,insert_ok,auto,us,13,4.6646,4.5806
+SPI,insert_ok,auto,us,14,4.64195,4.59415
+SPI,insert_ok,auto,us,15,4.67575,4.595
+SPI,insert_ok,auto,us,16,4.63025,4.57785
+Heap join,left,auto,ms,1,11.663,9.577
+Heap join,left,auto,ms,2,12.643,11.779
+Heap join,left,auto,ms,3,9.002,9.068
+Heap join,left,auto,ms,4,9.256,11.266
+Heap join,left,auto,ms,5,9.102,9.176
+Heap join,left,auto,ms,6,9.587,9.479
+Heap join,left,auto,ms,7,9.823,9.134
+Heap join,left,auto,ms,8,9.085,8.878
+Heap join,left,auto,ms,9,9.527,9.041
+Heap join,left,auto,ms,10,9.077,8.805
+Heap join,left,auto,ms,11,9.946,9.755
+Heap join,left,auto,ms,12,9.979,10.352
+Heap join,left,auto,ms,13,9.011,8.907
+Heap join,left,auto,ms,14,9.221,9.813
+Heap join,inner,auto,ms,1,9.303,8.834
+Heap join,inner,auto,ms,2,9.258,8.777
+Heap join,inner,auto,ms,3,9.32,9.001
+Heap join,inner,auto,ms,4,9.6,8.728
+Heap join,inner,auto,ms,5,9.127,9.363
+Heap join,inner,auto,ms,6,9.312,9.356
+Heap join,inner,auto,ms,7,8.948,9.395
+Heap join,inner,auto,ms,8,8.974,9.251
+Heap join,inner,auto,ms,9,8.914,9.726
+Heap join,inner,auto,ms,10,9.254,8.908
+Heap join,inner,auto,ms,11,8.683,8.833
+Heap join,inner,auto,ms,12,8.712,8.784
+Heap join,inner,auto,ms,13,8.826,8.62
+Heap join,inner,auto,ms,14,9.299,8.659
+Heap join,spill,auto,ms,1,16.362,17.723
+Heap join,spill,auto,ms,2,16.494,17.233
+Heap join,spill,auto,ms,3,16.219,17.206
+Heap join,spill,auto,ms,4,17.491,16.134
+Heap join,spill,auto,ms,5,18.247,16.598
+Heap join,spill,auto,ms,6,16.349,16.264
+Heap join,spill,auto,ms,7,16.683,17.79
+Heap join,spill,auto,ms,8,16.492,18.154
+Heap join,spill,auto,ms,9,16.2,16.355
+Heap join,spill,auto,ms,10,17.695,17.21
+Heap join,spill,auto,ms,11,17.817,16.555
+Heap join,spill,auto,ms,12,17.52,16.387
+Heap join,spill,auto,ms,13,17.498,16.501
+Heap join,spill,auto,ms,14,16.249,16.201
+GeoParquet serial,q2,auto,ms,1,27.528,27.132
+GeoParquet serial,q2,auto,ms,2,26.974,29.576
+GeoParquet serial,q2,auto,ms,3,25.322,28.275
+GeoParquet serial,q2,auto,ms,4,28.035,26.407
+GeoParquet serial,q2,auto,ms,5,26.168,26.829
+GeoParquet serial,q2,auto,ms,6,28.283,27.226
+GeoParquet serial,q2,auto,ms,7,27.856,25.74
+GeoParquet serial,q2,auto,ms,8,26.643,26.73
+GeoParquet serial,region,auto,ms,1,40.734,39.496
+GeoParquet serial,region,auto,ms,2,40.182,38.589
+GeoParquet serial,region,auto,ms,3,39.443,40.674
+GeoParquet serial,region,auto,ms,4,40.354,40.6
+GeoParquet serial,region,auto,ms,5,39.675,39.159
+GeoParquet serial,region,auto,ms,6,39.236,42.13
+GeoParquet serial,region,auto,ms,7,39.889,39.265
+GeoParquet serial,region,auto,ms,8,40.86,38.979
+GeoParquet 8 CPUs,q2,auto,ms,1,19.891,20.468
+GeoParquet 8 CPUs,q2,auto,ms,2,19.396,19.692
+GeoParquet 8 CPUs,q2,auto,ms,3,19.275,20.087
+GeoParquet 8 CPUs,q2,auto,ms,4,19.831,18.635
+GeoParquet 8 CPUs,q2,auto,ms,5,18.934,19.417
+GeoParquet 8 CPUs,q2,auto,ms,6,19.304,20.625
+GeoParquet 8 CPUs,q2,auto,ms,7,19.722,19.543
+GeoParquet 8 CPUs,q2,auto,ms,8,20.447,18.82
+GeoParquet 8 CPUs,region,auto,ms,1,39.76,41.869
+GeoParquet 8 CPUs,region,auto,ms,2,39.921,41.733
+GeoParquet 8 CPUs,region,auto,ms,3,40.233,41.582
+GeoParquet 8 CPUs,region,auto,ms,4,42.163,41.483
+GeoParquet 8 CPUs,region,auto,ms,5,41.943,42.236
+GeoParquet 8 CPUs,region,auto,ms,6,41.284,41.683
+GeoParquet 8 CPUs,region,auto,ms,7,40.099,42.236
+GeoParquet 8 CPUs,region,auto,ms,8,39.697,41.497
+GeoParquet 16 CPUs,q2,auto,ms,1,21.083,20.396
+GeoParquet 16 CPUs,q2,auto,ms,2,23.326,19.931
+GeoParquet 16 CPUs,q2,auto,ms,3,19.908,20.174
+GeoParquet 16 CPUs,q2,auto,ms,4,21.704,21.681
+GeoParquet 16 CPUs,q2,auto,ms,5,21.287,21.071
+GeoParquet 16 CPUs,q2,auto,ms,6,20.643,20.404
+GeoParquet 16 CPUs,q2,auto,ms,7,23.579,21.285
+GeoParquet 16 CPUs,q2,auto,ms,8,20.403,19.85
+GeoParquet 16 CPUs,q2,auto,ms,9,21.069,23.147
+GeoParquet 16 CPUs,q2,auto,ms,10,20.737,19.944
+GeoParquet 16 CPUs,q2,auto,ms,11,20.68,22.642
+GeoParquet 16 CPUs,q2,auto,ms,12,20.057,20.084
+GeoParquet 16 CPUs,q2,auto,ms,13,20.024,20.081
+GeoParquet 16 CPUs,q2,auto,ms,14,21.411,20.389
+GeoParquet 16 CPUs,q2,auto,ms,15,20.056,20.654
+GeoParquet 16 CPUs,q2,auto,ms,16,23.921,20.941
+GeoParquet 16 CPUs,q2,auto,ms,17,20.489,21.067
+GeoParquet 16 CPUs,q2,auto,ms,18,22.746,20.653
+GeoParquet 16 CPUs,q2,auto,ms,19,21.675,20.415
+GeoParquet 16 CPUs,q2,auto,ms,20,24.774,21.937
+GeoParquet 16 CPUs,q2,auto,ms,21,21.686,20.517
+GeoParquet 16 CPUs,q2,auto,ms,22,20.82,19.396
+GeoParquet 16 CPUs,q2,auto,ms,23,21.643,20.236
+GeoParquet 16 CPUs,q2,auto,ms,24,19.992,19.355
+GeoParquet 16 CPUs,q2,auto,ms,25,20.79,21.447
+GeoParquet 16 CPUs,q2,auto,ms,26,20.757,20.274
+GeoParquet 16 CPUs,q2,auto,ms,27,20.437,21.266
+GeoParquet 16 CPUs,q2,auto,ms,28,20.845,22.511
+GeoParquet 16 CPUs,q2,auto,ms,29,20.315,20.882
+GeoParquet 16 CPUs,q2,auto,ms,30,21.829,21.47
+GeoParquet 16 CPUs,q2,auto,ms,31,20.502,21.003
+GeoParquet 16 CPUs,q2,auto,ms,32,23.869,20.319
+GeoParquet 16 CPUs,q2,auto,ms,33,22.787,20.983
+GeoParquet 16 CPUs,q2,auto,ms,34,21.635,21.708
+GeoParquet 16 CPUs,q2,auto,ms,35,20.785,20.086
+GeoParquet 16 CPUs,q2,auto,ms,36,20.877,21.032
+GeoParquet 16 CPUs,q2,auto,ms,37,20.19,21.248
+GeoParquet 16 CPUs,q2,auto,ms,38,22.448,20.085
+GeoParquet 16 CPUs,q2,auto,ms,39,20.366,21.975
+GeoParquet 16 CPUs,q2,auto,ms,40,21.712,22.059
+GeoParquet 16 CPUs,region,auto,ms,1,39.81,39.72
+GeoParquet 16 CPUs,region,auto,ms,2,39.759,37.664
+GeoParquet 16 CPUs,region,auto,ms,3,38.315,38.536
+GeoParquet 16 CPUs,region,auto,ms,4,40.068,37.784
+GeoParquet 16 CPUs,region,auto,ms,5,41.366,38.502
+GeoParquet 16 CPUs,region,auto,ms,6,39.39,38.317
+GeoParquet 16 CPUs,region,auto,ms,7,39.559,41.52
+GeoParquet 16 CPUs,region,auto,ms,8,40.011,38.55
+GeoParquet 16 CPUs,region,auto,ms,9,40.551,40.947
+GeoParquet 16 CPUs,region,auto,ms,10,39.605,38.77
+GeoParquet 16 CPUs,region,auto,ms,11,38.765,39.028
+GeoParquet 16 CPUs,region,auto,ms,12,38.564,39.526
+GeoParquet 16 CPUs,region,auto,ms,13,39.736,39.115
+GeoParquet 16 CPUs,region,auto,ms,14,40.026,38.119
+GeoParquet 16 CPUs,region,auto,ms,15,40.469,38.961
+GeoParquet 16 CPUs,region,auto,ms,16,41.671,39.202
+GeoParquet 16 CPUs,region,auto,ms,17,39.609,39.439
+GeoParquet 16 CPUs,region,auto,ms,18,41.098,39.762
+GeoParquet 16 CPUs,region,auto,ms,19,38.49,39.581
+GeoParquet 16 CPUs,region,auto,ms,20,41.329,39.302
+GeoParquet 16 CPUs,region,auto,ms,21,40.24,38.601
+GeoParquet 16 CPUs,region,auto,ms,22,41.153,39.178
+GeoParquet 16 CPUs,region,auto,ms,23,40.614,38.99
+GeoParquet 16 CPUs,region,auto,ms,24,39.569,39.466
+GeoParquet 16 CPUs,region,auto,ms,25,40.05,38.848
+GeoParquet 16 CPUs,region,auto,ms,26,39.074,42.07
+GeoParquet 16 CPUs,region,auto,ms,27,38.827,38.408
+GeoParquet 16 CPUs,region,auto,ms,28,40.209,38.343
+GeoParquet 16 CPUs,region,auto,ms,29,38.471,38.447
+GeoParquet 16 CPUs,region,auto,ms,30,38.389,37.898
+GeoParquet 16 CPUs,region,auto,ms,31,39.13,40.161
+GeoParquet 16 CPUs,region,auto,ms,32,40.193,40.096
+GeoParquet 16 CPUs,region,auto,ms,33,40.632,39.136
+GeoParquet 16 CPUs,region,auto,ms,34,40.401,37.806
+GeoParquet 16 CPUs,region,auto,ms,35,40.162,40.02
+GeoParquet 16 CPUs,region,auto,ms,36,40.405,38.439
+GeoParquet 16 CPUs,region,auto,ms,37,40.272,38.548
+GeoParquet 16 CPUs,region,auto,ms,38,39.932,41.028
+GeoParquet 16 CPUs,region,auto,ms,39,40.528,39.705
+GeoParquet 16 CPUs,region,auto,ms,40,41.105,38.379
+Heap chain,chain,auto,ms,1,14.224,13.787
+Heap chain,chain,auto,ms,2,15.514,13.282
+Heap chain,chain,auto,ms,3,16.251,13.793
+Heap chain,chain,auto,ms,4,15.825,13.264
+Heap chain,chain,auto,ms,5,13.995,15.02
+Heap chain,chain,auto,ms,6,14.403,14.3
+Heap chain,chain,auto,ms,7,13.727,13.759
+Heap chain,chain,auto,ms,8,14.521,13.357
+Heap chain,chain,auto,ms,9,15.002,15.222
+Heap chain,chain,auto,ms,10,13.995,13.326
+Heap chain,chain,auto,ms,11,13.522,14.093
+Heap chain,chain,auto,ms,12,14.366,15.883
+Heap chain,chain,auto,ms,13,13.483,13.99
+Heap chain,chain,auto,ms,14,14.207,14.034
+Heap chain,chain,auto,ms,15,16.257,14.24
+Heap chain,chain,auto,ms,16,14.11,13.355
+Heap chain,chain,auto,ms,17,13.593,14.71
+Heap chain,chain,auto,ms,18,14.391,14.569
+Heap chain,chain,auto,ms,19,13.714,13.389
+Heap chain,chain,auto,ms,20,14.999,13.157
+Heap chain,spill,auto,ms,1,27.732,26.166
+Heap chain,spill,auto,ms,2,27.995,26.02
+Heap chain,spill,auto,ms,3,27.073,25.885
+Heap chain,spill,auto,ms,4,27.429,28.063
+Heap chain,spill,auto,ms,5,26.708,26.054
+Heap chain,spill,auto,ms,6,28.156,27.013
+Heap chain,spill,auto,ms,7,26.367,27.14
+Heap chain,spill,auto,ms,8,26.859,29.641
+Heap chain,spill,auto,ms,9,26.232,27.702
+Heap chain,spill,auto,ms,10,26.628,26.358
+Heap chain,spill,auto,ms,11,28.689,27.104
+Heap chain,spill,auto,ms,12,27.364,27.244
+Heap chain,spill,auto,ms,13,27.999,26.245
+Heap chain,spill,auto,ms,14,28.5,25.968
+Heap chain,spill,auto,ms,15,27.698,25.954
+Heap chain,spill,auto,ms,16,28.613,25.903
+Heap chain,spill,auto,ms,17,27.61,26.644
+Heap chain,spill,auto,ms,18,26.745,27.833
+Heap chain,spill,auto,ms,19,28.077,27.519
+Heap chain,spill,auto,ms,20,27.784,27.904
