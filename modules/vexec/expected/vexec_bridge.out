@@ -109,6 +109,29 @@ BEGIN
   EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO plan;
   IF plan::text LIKE '%reduce keys after%' THEN RAISE EXCEPTION 'stale statistics'; END IF;
 END $$;
+-- Explicit inner joins keep their range table numbers. Test both ON and
+-- WHERE predicates and make sure rejection doesn't change the original tree.
+DO $$
+DECLARE
+  q text := 'SELECT min(u.name),max(u.name) FROM labels d JOIN tagged t ON d.id=t.tag
+             JOIN edges e ON t.k=e.k JOIN users u ON u.id=e.ref
+             WHERE d.label=''L1'' AND u.name LIKE ''%''';
+  plan json;
+  ref record;
+  got record;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE q INTO ref;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE q INTO got;
+  IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION 'cold explicit join'; END IF;
+  EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO plan;
+  IF plan::text NOT LIKE '%reduce keys after%' THEN RAISE EXCEPTION 'no explicit join reduction'; END IF;
+  EXECUTE q INTO got;
+  IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION 'reduced explicit join'; END IF;
+  EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||replace(q,'JOIN edges','LEFT JOIN edges') INTO plan;
+  IF plan->0->'Vexec'->>'Bridge' IS NOT NULL THEN RAISE EXCEPTION 'outer join'; END IF;
+END $$;
 -- The whole bridge has repeated keys, but L1 visits each output key once.
 TRUNCATE edges;
 INSERT INTO edges

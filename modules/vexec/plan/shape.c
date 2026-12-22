@@ -35,6 +35,14 @@ shape_type(Node *expr)
 }
 
 bool
+shape_base_input(Query *q, RangeTblEntry *r)
+{
+	return r->rtekind == RTE_RELATION && r->relkind == RELKIND_RELATION &&
+		!r->lateral && !r->tablesample && !r->securityQuals && r->perminfoindex &&
+		!OidIsValid(getRTEPermissionInfo(q->rteperminfos, r)->checkAsUser);
+}
+
+bool
 shape_base_inputs(Query *q)
 {
 	ListCell   *lc;
@@ -45,9 +53,7 @@ shape_base_inputs(Query *q)
 
 		if (r->rtekind == RTE_GROUP)
 			continue;
-		if (r->rtekind != RTE_RELATION || r->relkind != RELKIND_RELATION || r->lateral ||
-			r->tablesample || r->securityQuals || !r->perminfoindex ||
-			OidIsValid(getRTEPermissionInfo(q->rteperminfos, r)->checkAsUser))
+		if (!shape_base_input(q, r))
 			return false;
 	}
 	return true;

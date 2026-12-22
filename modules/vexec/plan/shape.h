@@ -8,6 +8,7 @@
  * are already analyzed, including their permission records and collations. */
 extern bool shape_plain(Query *q);
 extern bool shape_type(Node *expr);
+extern bool shape_base_input(Query *q, RangeTblEntry *r);
 extern bool shape_base_inputs(Query *q);
 extern Query *shape_rows(Query *q);
 extern void shape_column(Query *q, Expr *expr);

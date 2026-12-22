@@ -859,9 +859,14 @@ reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs, VexecPlanSt
 	bool selective = false;
 	Query *domain, *matches;
 
-	if (!bms_get_singleton_member(outputs, &leaf) || !shape_base_inputs(q) ||
-		list_length(from) != list_length(q->rtable))
+	if (!bms_get_singleton_member(outputs, &leaf))
 		return;
+	/* vexec_inner_from accepted only unaliased INNER JOIN ... ON. Its
+	 * join entries occupy range table slots but are not extra inputs.
+	 * Preserve the numbering and permission records in both copies. */
+	foreach_ptr(RangeTblEntry, r, q->rtable)
+		if (r->rtekind != RTE_JOIN && !shape_base_input(q, r))
+			return;
 	foreach_ptr(TargetEntry, tle, q->targetList)
 		if (((Aggref *) tle->expr)->aggfnoid == F_COUNT_ANY)
 			return;
@@ -870,7 +875,8 @@ reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs, VexecPlanSt
 		RangeTblEntry *r = rt_fetch(ref->rtindex, q->rtable);
 		Relation rel;
 
-		if ((r->inh && has_subclass(r->relid)) || get_rel_relam(r->relid) != HEAP_TABLE_AM_OID)
+		if (r->rtekind != RTE_RELATION || (r->inh && has_subclass(r->relid)) ||
+			get_rel_relam(r->relid) != HEAP_TABLE_AM_OID)
 			return;
 		rel = table_open(r->relid, NoLock);
 		rows[ref->rtindex] = rel->rd_rel->reltuples;
@@ -983,7 +989,9 @@ vexec_filter_bridge(Query *q, VexecPlanState *ps)
 	foreach_ptr(TargetEntry, tle, q->targetList)
 		if (!set_target(tle))
 			return;
-	quals = make_ands_implicit((Expr *) q->jointree->quals);
+	/* Appending ON clauses must not mutate the original WHERE list when
+	 * we keep the original tree for the first execution or decline it. */
+	quals = list_copy(make_ands_implicit((Expr *) q->jointree->quals));
 	foreach_ptr(Node, n, q->jointree->fromlist)
 		if (!vexec_inner_from(n, NULL, &from, &quals))
 			return;
