@@ -91,6 +91,7 @@ typedef struct TrajectoryState
 	uint64		distance_skips;
 	uint64		tree_builds;
 	uint64		tree_reuses;
+	uint64		leaf_tests;
 	uint64		full_distances;
 	uint64		metrics;
 	VexecGeographyDistance *distance;
@@ -958,7 +959,7 @@ route_distance(PG_FUNCTION_ARGS)
 			VexecRouteTree *b = prepared_route(call->inputs[1], right);
 			double		best = DatumGetFloat8(group->transValue);
 
-			if (a && b ? vexec_route_tree_excluded(a, b, best) :
+			if (a && b ? vexec_route_tree_excluded(a, b, best, &call->owner->leaf_tests) :
 				vexec_route_min_excluded(left, right, best))
 			{
 				call->owner->distance_skips++;
@@ -1108,6 +1109,8 @@ trajectory_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyUInteger("Route Trees Built", NULL, s->tree_builds, es);
 			ExplainPropertyUInteger("Route Tree Reuses", NULL, s->tree_reuses, es);
 		}
+		if (s->leaf_tests)
+			ExplainPropertyUInteger("Route Leaf Tests", NULL, s->leaf_tests, es);
 		if (s->full_distances)
 			ExplainPropertyUInteger("Route Full Distances", NULL, s->full_distances, es);
 		if (s->metrics)

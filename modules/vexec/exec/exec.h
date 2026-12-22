@@ -590,7 +590,7 @@ extern const CustomScanMethods *vexec_trajectory_methods(void);
 typedef struct VexecRouteTree VexecRouteTree;
 extern VexecRouteTree *vexec_route_tree(Datum line, Size available);
 extern bool vexec_route_tree_excluded(const VexecRouteTree *a, const VexecRouteTree *b,
-									  double minimum);
+									  double minimum, uint64 *leaf_tests);
 extern bool vexec_route_min_excluded(Datum left, Datum right, double minimum);
 extern bool vexec_repeated_motion_metric(List *targets);
 extern void vexec_share_motion_metrics(ExprState *state, uint64 *hits);

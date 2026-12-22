@@ -208,20 +208,125 @@ boxes_excluded(const VexecBox2D *a, int na, const VexecBox2D *b, int nb, double 
 	return true;
 }
 
-bool
-vexec_route_tree_excluded(const VexecRouteTree *a, const VexecRouteTree *b, double minimum)
+/* Search two trees against the current aggregate bound. Exhausting the work
+ * budget is inconclusive, as is any edge pair that could improve the bound. */
+typedef struct RouteSearch
 {
-	uint32		na = Min(MAX_FRAGMENTS, a->leaves);
-	uint32		nb = Min(MAX_FRAGMENTS, b->leaves);
+	double		limit2;
+	int			remaining;
+	uint64	   *leaf_tests;
+} RouteSearch;
+
+static inline double
+box_distance2(const VexecBox2D *x, const VexecBox2D *y)
+{
+	double		dx = Max(0.0, Max(x->xmin - y->xmax, y->xmin - x->xmax));
+	double		dy = Max(0.0, Max(x->ymin - y->ymax, y->ymin - x->ymax));
+
+	return dx * dx + dy * dy;
+}
+
+static inline VexecBox2D
+edge_box(const RouteLine *line, uint32 index)
+{
+	double		xy[4];
+
+	memcpy(xy, line->xy + index * 16, sizeof(xy));
+	return (VexecBox2D) {Min(xy[0], xy[2]), Max(xy[0], xy[2]),
+						 Min(xy[1], xy[3]), Max(xy[1], xy[3])};
+}
+
+static bool
+leaves_excluded(RouteSearch *search, const VexecRouteTree *a, uint32 i,
+				const VexecRouteTree *b, uint32 j)
+{
+	uint32		begin_a = leaf_start(a, i - a->leaves);
+	uint32		end_a = leaf_start(a, i - a->leaves + 1);
+	uint32		begin_b = leaf_start(b, j - b->leaves);
+	uint32		end_b = leaf_start(b, j - b->leaves + 1);
+
+	(*search->leaf_tests)++;
+	for (uint32 s = begin_a; s < end_a; s++)
+	{
+		VexecBox2D	x = edge_box(&a->line, s);
+
+		if (box_distance2(&x, &b->boxes[j]) > search->limit2)
+			continue;
+		for (uint32 t = begin_b; t < end_b; t++)
+		{
+			VexecBox2D	y = edge_box(&b->line, t);
+
+			if (box_distance2(&x, &y) <= search->limit2)
+				return false;
+		}
+	}
+	return true;
+}
+
+/* The caller has already checked the node pair. Split the side with more
+ * leaves left, visiting the nearer child first to find counterexamples
+ * quickly. Depth is at most twice log2(ROUTE_MAX_SEGMENTS / 16). */
+static bool
+nodes_excluded(RouteSearch *search, const VexecRouteTree *a, uint32 i,
+			   const VexecRouteTree *b, uint32 j)
+{
+	uint32		first, second;
+	double		near2, far2;
+
+	if (--search->remaining < 0)
+		return false;
+	if ((search->remaining & 255) == 0)
+		CHECK_FOR_INTERRUPTS();
+	if (i >= a->leaves && j >= b->leaves)
+		return leaves_excluded(search, a, i, b, j);
+	if (i * b->leaves > j * a->leaves)
+	{
+		const VexecRouteTree *tmp = a;
+		uint32		index = i;
+
+		a = b;
+		i = j;
+		b = tmp;
+		j = index;
+	}
+	first = 2 * i;
+	second = first + 1;
+	near2 = box_distance2(&a->boxes[first], &b->boxes[j]);
+	far2 = box_distance2(&a->boxes[second], &b->boxes[j]);
+	if (near2 > far2)
+	{
+		double		tmp = near2;
+
+		near2 = far2;
+		far2 = tmp;
+		first++;
+		second--;
+	}
+	return (near2 > search->limit2 || nodes_excluded(search, a, first, b, j)) &&
+		(far2 > search->limit2 || nodes_excluded(search, a, second, b, j));
+}
+
+bool
+vexec_route_tree_excluded(const VexecRouteTree *a, const VexecRouteTree *b,
+						  double minimum, uint64 *leaf_tests)
+{
+	double		scale = Max(a->scale, b->scale);
 	double		limit;
+	RouteSearch	search;
 
 	if (!isfinite(minimum) || minimum < 0 ||
 		memcmp(a->line.srid, b->line.srid, sizeof(a->line.srid)) != 0)
 		return false;
 	if (minimum == 0)
 		return true;
-	limit = minimum + 64 * DBL_EPSILON * Max(a->scale, b->scale);
-	return boxes_excluded(a->boxes + na, na, b->boxes + nb, nb, limit);
+	if (scale > 1e48 || minimum > 1e48)
+		return false;
+	limit = minimum + 128 * DBL_EPSILON * scale;
+	search.limit2 = limit * limit;
+	search.remaining = 32768;
+	search.leaf_tests = leaf_tests;
+	return box_distance2(&a->boxes[1], &b->boxes[1]) > search.limit2 ||
+		nodes_excluded(&search, a, 1, b, 1);
 }
 
 bool
