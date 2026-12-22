@@ -974,24 +974,27 @@ route_distance(PG_FUNCTION_ARGS)
 	if (groups)
 	{
 		AggStatePerGroup group = &groups[call->transno];
+		bool		has_minimum = !group->noTransValue && !group->transValueIsNull;
+		Datum		left = PG_GETARG_DATUM(0);
+		Datum		right = PG_GETARG_DATUM(1);
+		VexecRouteTree *a = prepared_route(call->inputs[0], left);
+		VexecRouteTree *b = prepared_route(call->inputs[1], right);
+		VexecRouteStats *stats = &call->owner->route_stats;
+		FunctionCallInfo probe = call->probe_fragments ? native : NULL;
 
-		if (!group->noTransValue && !group->transValueIsNull)
+		if (has_minimum)
 		{
-			Datum		left = PG_GETARG_DATUM(0);
-			Datum		right = PG_GETARG_DATUM(1);
-			VexecRouteTree *a = prepared_route(call->inputs[0], left);
-			VexecRouteTree *b = prepared_route(call->inputs[1], right);
 			double		best = DatumGetFloat8(group->transValue);
 
-			if (a && b ? vexec_route_tree_excluded(a, b, best,
-													 call->probe_fragments ? native : NULL,
-													 &call->owner->route_stats) :
+			if (a && b ? vexec_route_tree_excluded(a, b, best, probe, stats) :
 				vexec_route_min_excluded(left, right, best))
 			{
 				call->owner->distance_skips++;
 				return group->transValue;
 			}
 		}
+		if (probe && a && b && vexec_route_crosses(a, b, probe, stats))
+			PG_RETURN_FLOAT8(0.0);
 	}
 	call->owner->full_distances++;
 	native->isnull = false;
@@ -1139,6 +1142,8 @@ trajectory_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyUInteger("Route Leaf Tests", NULL, s->route_stats.leaf_tests, es);
 		if (s->route_stats.ties)
 			ExplainPropertyUInteger("Route Ties Excluded", NULL, s->route_stats.ties, es);
+		if (s->route_stats.crossings)
+			ExplainPropertyUInteger("Route Crossings", NULL, s->route_stats.crossings, es);
 		if (s->full_distances)
 			ExplainPropertyUInteger("Route Full Distances", NULL, s->full_distances, es);
 		if (s->metrics)

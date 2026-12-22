@@ -96,6 +96,42 @@ BEGIN
 END
 $$;
 
+-- With no prior group minimum, only a proper interior crossing may
+-- short-circuit. An endpoint touch and a near miss must go through PostGIS.
+SET LOCAL vexec.mode = off;
+INSERT INTO route_pairs
+SELECT kind,id,tgeompointSeq(array_agg(tgeompoint(
+  ST_Point(i, (i%2)*0.03125 + CASE WHEN id=0 THEN 0
+    WHEN kind=3 THEN 63.75-i WHEN kind=4 THEN 127-i
+    ELSE abs(i-64)+1e-12 END),
+  '2020-01-01'::timestamptz + i*interval '1 second') ORDER BY i))
+FROM generate_series(3,5) kind, generate_series(0,1) id, generate_series(0,127) i
+GROUP BY kind,id;
+CREATE TEMP TABLE crossing_reference AS TABLE route_results;
+SET LOCAL vexec.mode = auto;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE route_results' INTO p;
+  IF (EXISTS (SELECT FROM pg_extension WHERE extname='postgis' AND extversion='3.7.0')
+      AND NOT jsonb_path_exists(p, '$.**."Route Crossings" ? (@ == 1)')) OR EXISTS (
+        (TABLE crossing_reference EXCEPT ALL TABLE route_results) UNION ALL
+        (TABLE route_results EXCEPT ALL TABLE crossing_reference)) THEN
+    RAISE EXCEPTION 'route crossing mismatch %',p;
+  END IF;
+END
+$$;
+-- A geometric crossing must never mask a mixed-SRID error.
+UPDATE route_pairs SET trip = setSRID(trip,3857) WHERE kind=3 AND id=1;
+DO $$
+BEGIN
+  PERFORM * FROM route_results WHERE kind=3;
+  RAISE EXCEPTION 'expected a mixed-SRID error';
+EXCEPTION WHEN OTHERS THEN
+  IF SQLERRM NOT ILIKE '%mixed SRID%' THEN RAISE; END IF;
+END
+$$;
+
 -- Both arguments can be external, inline or NULL. The instant is outside
 -- every sequence. Test the native three-valued predicates in a join filter.
 SET LOCAL vexec.mode = off;

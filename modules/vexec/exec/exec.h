@@ -592,11 +592,14 @@ typedef struct VexecRouteStats
 {
 	uint64		leaf_tests;
 	uint64		ties;
+	uint64		crossings;
 } VexecRouteStats;
 extern VexecRouteTree *vexec_route_tree(Datum line, Size available);
 extern bool vexec_route_tree_excluded(const VexecRouteTree *a, const VexecRouteTree *b,
 									  double minimum, FunctionCallInfo probe,
 									  VexecRouteStats *stats);
+extern bool vexec_route_crosses(const VexecRouteTree *a, const VexecRouteTree *b,
+								FunctionCallInfo probe, VexecRouteStats *stats);
 extern bool vexec_route_min_excluded(Datum left, Datum right, double minimum);
 extern bool vexec_repeated_motion_metric(List *targets);
 extern void vexec_share_motion_metrics(ExprState *state, uint64 *hits);

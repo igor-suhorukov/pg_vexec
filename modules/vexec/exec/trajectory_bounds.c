@@ -228,6 +228,8 @@ typedef struct RouteSearch
 	int			calls_left;
 	bool		tie;
 	bool		overlap;
+	double		crossing_margin;
+	bool		crossed;
 	const VexecRouteTree *left;
 	int			ncandidates;
 	RouteCandidate candidates[4];
@@ -374,6 +376,39 @@ candidate_excluded(RouteSearch *search, const VexecRouteTree *a, uint32 first, u
 	return true;
 }
 
+/* Reject uncertain orientation signs, including endpoint and collinear
+ * contacts. This filter only selects candidates for a native zero check. */
+static int
+side(const double *line, const double *point, double margin)
+{
+	double		det = (line[2] - line[0]) * (point[1] - line[1]) -
+		(line[3] - line[1]) * (point[0] - line[0]);
+
+	return det > margin ? 1 : (det < -margin ? -1 : 0);
+}
+
+static bool
+proper_crossing(RouteSearch *search, const VexecRouteTree *a, uint32 i,
+				const VexecRouteTree *b, uint32 j)
+{
+	double		x[4], y[4];
+	double		margin = search->crossing_margin;
+	RouteFragment left, right;
+	double		d;
+
+	memcpy(x, a->line.xy + 16 * i, sizeof(x));
+	memcpy(y, b->line.xy + 16 * j, sizeof(y));
+	if (side(x, y, margin) * side(x, y + 2, margin) >= 0 ||
+		side(y, x, margin) * side(y, x + 2, margin) >= 0)
+		return false;
+
+	/* The boxes overlap. The whole-line brute-force path will inspect
+	 * these exact segments in this order, or find an earlier zero. */
+	fragment(&left, &a->line, i, i + 1);
+	fragment(&right, &b->line, j, j + 1);
+	return probe_distance(search, &left, &right, &d) && d == 0;
+}
+
 static bool
 leaves_excluded(RouteSearch *search, const VexecRouteTree *a, uint32 i,
 				const VexecRouteTree *b, uint32 j)
@@ -394,7 +429,16 @@ leaves_excluded(RouteSearch *search, const VexecRouteTree *a, uint32 i,
 		{
 			VexecBox2D	y = edge_box(&b->line, t);
 
-			if (box_distance2(&x, &y) <= search->limit2)
+			if (box_distance2(&x, &y) > search->limit2)
+				continue;
+			if (search->crossing_margin > 0)
+			{
+				search->crossed = a == search->left ?
+					proper_crossing(search, a, s, b, t) : proper_crossing(search, b, t, a, s);
+				if (search->crossed || search->calls_left <= 0)
+					return false;
+			}
+			else
 				return candidate_excluded(search, a, begin_a, end_a, b, begin_b, end_b);
 		}
 	}
@@ -450,7 +494,7 @@ vexec_route_tree_excluded(const VexecRouteTree *a, const VexecRouteTree *b,
 {
 	double		scale = Max(a->scale, b->scale);
 	double		limit;
-	RouteSearch	search;
+	RouteSearch	search = {0};
 
 	if (!isfinite(minimum) || minimum < 0 ||
 		memcmp(a->line.srid, b->line.srid, sizeof(a->line.srid)) != 0)
@@ -464,11 +508,8 @@ vexec_route_tree_excluded(const VexecRouteTree *a, const VexecRouteTree *b,
 	search.remaining = 32768;
 	search.stats = stats;
 	search.minimum = minimum;
-	search.tie = false;
 	search.calls_left = 256;
 	search.left = a;
-	search.ncandidates = 0;
-	search.probe = NULL;
 	if (box_distance2(&a->boxes[1], &b->boxes[1]) > search.limit2)
 		return true;
 	if (probe && a->line.bbox && b->line.bbox)
@@ -477,7 +518,10 @@ vexec_route_tree_excluded(const VexecRouteTree *a, const VexecRouteTree *b,
 
 		memcpy(x, a->line.bbox, sizeof(x));
 		memcpy(y, b->line.bbox, sizeof(y));
+		/* Large overlapping tracks can have many near misses. */
 		search.overlap = x[0] <= y[1] && y[0] <= x[1] && x[2] <= y[3] && y[2] <= x[3];
+		if (search.overlap)
+			search.calls_left = 4096;
 		search.probe = probe;
 	}
 	if (!nodes_excluded(&search, a, 1, b, 1))
@@ -495,6 +539,31 @@ vexec_route_tree_excluded(const VexecRouteTree *a, const VexecRouteTree *b,
 	if (search.tie)
 		stats->ties++;
 	return true;
+}
+
+/* A zero needs no incumbent. Visit only overlapping nodes and stop at
+ * the first certified crossing. An exhausted search proves nothing. */
+bool
+vexec_route_crosses(const VexecRouteTree *a, const VexecRouteTree *b,
+					FunctionCallInfo probe, VexecRouteStats *stats)
+{
+	double		scale = Max(a->scale, b->scale);
+	RouteSearch	search = {0};
+
+	if (a == b || !a->line.bbox || !b->line.bbox || scale > 1e48 ||
+		memcmp(a->line.srid, b->line.srid, sizeof(a->line.srid)) != 0 ||
+		box_distance2(&a->boxes[1], &b->boxes[1]) > 0)
+		return false;
+	search.stats = stats;
+	search.left = a;
+	search.probe = probe;
+	search.remaining = 32768;
+	search.calls_left = 8;
+	search.crossing_margin = 128 * DBL_EPSILON * scale * scale;
+	(void) nodes_excluded(&search, a, 1, b, 1);
+	if (search.crossed)
+		stats->crossings++;
+	return search.crossed;
 }
 
 bool
