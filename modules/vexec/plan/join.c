@@ -1303,6 +1303,38 @@ as_entries_mutator(Node *node, NullingContext *ctx)
 	return expression_tree_mutator(node, as_entries_mutator, ctx);
 }
 
+/*
+ * setrefs requires one version of each column in the custom scan tuple.
+ * Use the output's nulling relids, including columns of a projection that
+ * create_projection_plan() can put on this node after it is constructed.
+ */
+static void
+join_scan_columns(RelOptInfo *rel, List *entries, List *target, List *otherclauses)
+{
+	NullingContext ctx = {entries, NIL};
+	ListCell   *lc;
+
+	(void) collect_above_walker((Node *) rel->reltarget->exprs, &ctx);
+	(void) collect_above_walker((Node *) target, &ctx);
+	(void) collect_above_walker((Node *) otherclauses, &ctx);
+	foreach(lc, entries)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		tle->expr = entry_as_above(tle->expr, ctx.above);
+	}
+}
+
+/* A spatial join tests ON on candidate pairs, before null extension. */
+void
+vexec_spatial_join_columns(RelOptInfo *rel, CustomScan *scan)
+{
+	NullingContext ctx = {scan->custom_scan_tlist, NIL};
+
+	join_scan_columns(rel, ctx.entries, scan->scan.plan.targetlist, NIL);
+	scan->scan.plan.qual = (List *) as_entries_mutator((Node *) scan->scan.plan.qual, &ctx);
+}
+
 /* The plan of a VecHashJoin path. */
 static Plan *
 plan_vechashjoin(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
@@ -1323,7 +1355,6 @@ plan_vechashjoin(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 	List	   *okeys = NIL;
 	List	   *ikeys = NIL;
 	List	   *scan_tlist = NIL;
-	List	   *above;
 	VexecJoinPlan plan;
 	ListCell   *lc;
 	int			resno = 1;
@@ -1375,27 +1406,7 @@ plan_vechashjoin(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 	plan.ninner = list_length(inner_plan->targetlist);
 	plan.inner_rows = inner_path->rows;
 
-	/*
-	 * One version of each column: the one the join's output reads.  The
-	 * join relation's target has them all: a projection core puts on the
-	 * plan after it is made (createplan.c, create_projection_plan(), which
-	 * asks for no target list here) reads only its columns.
-	 */
-	{
-		NullingContext ctx = {scan_tlist, NIL};
-		ListCell   *lc2;
-
-		(void) collect_above_walker((Node *) rel->reltarget->exprs, &ctx);
-		(void) collect_above_walker((Node *) tlist, &ctx);
-		(void) collect_above_walker((Node *) otherclauses, &ctx);
-		above = ctx.above;
-		foreach(lc2, scan_tlist)
-		{
-			TargetEntry *tle = lfirst_node(TargetEntry, lc2);
-
-			tle->expr = entry_as_above(tle->expr, above);
-		}
-	}
+	join_scan_columns(rel, scan_tlist, tlist, otherclauses);
 
 	cscan->scan.plan.targetlist = tlist;
 	cscan->scan.plan.qual = otherclauses;

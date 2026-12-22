@@ -135,7 +135,7 @@ limit. EXPLAIN ANALYZE reports `Detoasted Probe Rows` when this happens.
 See the [Thailand measurements](../../doc/benchmarks/2026-12-13-osm/README.md#reusing-toasted-lines)
 for the difference between a fresh load and an analyzed join.
 
-`SpatialBoxJoin` also supports inner joins, `EXISTS`, and `NOT EXISTS` with these
+`SpatialBoxJoin` also supports inner and left joins, `EXISTS`, and `NOT EXISTS` with these
 PostGIS predicates on columns declaring the same positive SRID.
 
 - `ST_Touches`, `ST_Crosses`, and `ST_Overlaps` use overlapping boxes to
@@ -143,7 +143,8 @@ PostGIS predicates on columns declaring the same positive SRID.
   including shared endpoints, shared edges, and overlapping interiors.
 - `ST_Contains(area.geom, point.geom)`, `ST_Covers(area.geom, point.geom)`,
   `ST_Within(point.geom, area.geom)` and `ST_CoveredBy(point.geom, area.geom)`
-  accept 2-D `Point` and `Polygon` or `MultiPolygon` columns. The executor
+  accept a point or multipoint and a polygon, multipolygon or generic
+  geometry column. Only eligible shapes use the prepared polygon test. The executor
   keeps SQL argument order whichever input it indexes. An eligible build
   polygon can decide an interior point using its prepared edge index.
   PostGIS checks boundary points, including points on the edge of a hole.
@@ -168,6 +169,18 @@ For these selective point joins and `ST_DWithin` on the same point types,
 auto mode can consider a tree with as few as 4,096 estimated rows on the
 larger side. Raising `vexec.min_rows` above its default of 10,000 disables
 this exception. Scan thresholds and the rules for other joins stay the same.
+
+For a spatial `LEFT JOIN`, the executor indexes the preserved side.
+It emits every matching pair, then each unmatched physical row once with
+NULLs on the right. This works for unindexed PostGIS and GeoParquet
+inputs, including duplicate rows and zones with no events. A post-join
+filter that needs the null-extended rows keeps PostgreSQL's ordinary plan.
+
+```sql
+SELECT d.id, count(e.id)
+FROM districts d LEFT JOIN events e ON ST_Within(e.geom, d.boundary)
+GROUP BY d.id;
+```
 
 For a spatial `EXISTS`, the executor indexes a block of outer rows and
 returns each one at its first match. A match bit follows each physical row

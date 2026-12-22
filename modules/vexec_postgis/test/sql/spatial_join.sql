@@ -245,6 +245,25 @@ FROM (VALUES ('contains','ST_Contains(a.g,p.g)'),('covers','ST_Covers(a.g,p.g)')
              ('reverse within','ST_Within(a.g,p.g)'),('reverse covered by','ST_CoveredBy(a.g,p.g)')) preds(name,onclause),
 LATERAL pg_temp.check_pairs('SELECT p.id AS pid,a.id AS aid FROM samples p JOIN areas a ON ' || onclause)
 ORDER BY name;
+-- Each matching pair survives, including duplicate points and duplicated
+-- areas. Emit each empty or unmatched area once, even across spilled blocks.
+CREATE TEMP TABLE mixed_areas(id int, g geometry(Geometry,4326));
+INSERT INTO mixed_areas SELECT * FROM areas;
+INSERT INTO mixed_areas SELECT * FROM areas WHERE id IN (0,-1);
+INSERT INTO mixed_areas VALUES (70,'SRID=4326;MULTIPOLYGON(((0 0,8 0,8 8,0 8,0 0)))'),
+  (71,'SRID=4326;LINESTRING(0 0,8 8)');
+INSERT INTO mixed_areas SELECT i, ST_MakeEnvelope(i,0,i+1,1,4326) FROM generate_series(2001,2800) i;
+ANALYZE mixed_areas;
+SET work_mem = '64kB';
+SELECT tree, agrees FROM pg_temp.check_pairs(
+  'SELECT a.id AS aid, p.id AS pid, p.g FROM mixed_areas a LEFT JOIN samples p ON ST_Within(p.g,a.g)');
+SELECT tree, agrees FROM pg_temp.check_pairs(
+  'SELECT a.id AS aid, p.id AS pid FROM mixed_areas a LEFT JOIN samples p ON ST_Covers(a.g,p.g) WHERE p.id IS NULL');
+SET work_mem = '4MB';
+SELECT tree, agrees FROM pg_temp.check_pairs(
+  'SELECT a.id AS aid, p.id AS pid FROM areas a LEFT JOIN samples p ON ST_Contains(a.g,p.g)');
+SELECT tree, agrees FROM pg_temp.check_pairs(
+  'SELECT a.id AS aid, p.id AS pid FROM samples p LEFT JOIN mixed_areas a ON ST_Within(p.g,a.g)');
 -- Boundary of the exterior, its vertex and boundary of the hole.
 SELECT array_agg(p.id ORDER BY p.id) AS covered FROM samples p JOIN areas a ON ST_Covers(a.g,p.g) WHERE a.id=0;
 SELECT array_agg(p.id ORDER BY p.id) AS contained FROM samples p JOIN areas a ON ST_Contains(a.g,p.g) WHERE a.id=0;

@@ -536,8 +536,10 @@ join_boxes(const VexecKernelDecl *decl, int32 a, int32 b)
 		int lt = left >> 2, rt = right >> 2;
 		int poly = lt == GS_POINT || lt == GS_MULTIPOINT ? rt : lt;
 
+		/* A generic geometry with this SRID has the same necessary
+		 * box condition. Preparation checks the actual shape. */
 		if ((lt == GS_POINT || lt == GS_MULTIPOINT || rt == GS_POINT || rt == GS_MULTIPOINT) &&
-			(poly == GS_POLYGON || poly == GS_MULTIPOLYGON))
+			(poly == 0 || poly == GS_POLYGON || poly == GS_MULTIPOLYGON))
 			return read_join_box;
 	}
 	return NULL;

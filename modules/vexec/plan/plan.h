@@ -288,6 +288,7 @@ extern void vexec_consider_spatial_count(PlannerInfo *root, RelOptInfo *input, R
 										 GroupPathExtraData *extra);
 extern void vexec_consider_pair_count(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output,
 									 GroupPathExtraData *extra, VexecPlanState *ps);
+extern void vexec_spatial_join_columns(RelOptInfo *rel, CustomScan *scan);
 extern void vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 								   RelOptInfo *inner, JoinType type, JoinPathExtraData *extra,
 								   VexecPlanState *ps);

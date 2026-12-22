@@ -245,6 +245,8 @@ spatial_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *target,
 	scan->custom_private = lappend_int(scan->custom_private, intVal(llast(keys)));
 	scan->scan.plan.qual = lfourth(keys) ?
 		list_make2(lfourth(keys), lthird(keys)) : list_make1(lthird(keys));
+	if (intVal(list_nth(keys, 4)) == JOIN_LEFT)
+		vexec_spatial_join_columns(rel, scan);
 	scan->scan.plan.lefttree = linitial(children);
 	scan->scan.plan.righttree = lsecond(children);
 	scan->methods = vexec_spatial_methods();
@@ -809,13 +811,14 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 	bool below_min;
 
 	if ((ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE) ||
-		(type != JOIN_INNER && type != JOIN_ANTI && type != JOIN_SEMI) || IS_GROUPED_REL(join) || join->lateral_relids ||
+		(type != JOIN_INNER && type != JOIN_LEFT && type != JOIN_ANTI && type != JOIN_SEMI) ||
+		IS_GROUPED_REL(join) || join->lateral_relids ||
 		root->parse->hasRowSecurity || extra->restrictlist == NIL ||
 		list_length(extra->restrictlist) > 2)
 		return;
-	/* An anti join may also carry post-join filters. Only its ON
-	 * conditions participate in deciding whether an outer row survives. */
-	if (type == JOIN_ANTI)
+	/* A post-join filter must see null-extended rows. We only implement
+	 * ON clauses here, so leave any pushed-down filters to core. */
+	if (type == JOIN_ANTI || type == JOIN_LEFT)
 	{
 		ListCell *lc;
 
@@ -927,14 +930,14 @@ vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 			consider_extent(root, join, outer, inner, a, b, ri, extra);
 	}
 
-	/* Pack preserved rows for EXISTS and NOT EXISTS. Each physical outer
+	/* Pack preserved rows for LEFT, EXISTS and NOT EXISTS. Each physical outer
 	 * row owns one match bit in its block, including when partitions spill. */
 	if (type != JOIN_INNER)
 	{
 		Var *tmp = a;
 
-		/* Filling a semi-join block can read beyond a LIMIT's first match. */
-		if (type == JOIN_SEMI && root->tuple_fraction > 0 &&
+		/* Filling a block can read beyond a LIMIT's first match. */
+		if ((type == JOIN_SEMI || type == JOIN_LEFT) && root->tuple_fraction > 0 &&
 			vexec_expr_may_raise((Node *) extract_actual_clauses(outer->baserestrictinfo, false)))
 			return;
 		a = b;
@@ -1296,7 +1299,7 @@ partition_inputs(SpatialState *s, TupleTableSlot *extra)
 			MemoryContextSwitchTo(query);
 			if (!matchable)
 			{
-				if (s->jointype != JOIN_ANTI)
+				if (s->jointype != JOIN_ANTI && s->jointype != JOIN_LEFT)
 					continue;
 				box = (VexecBox2D){INFINITY, -INFINITY, INFINITY, -INFINITY};
 			}
@@ -1467,7 +1470,7 @@ next_partition:
 		MemoryContextSwitchTo(old);
 		if (!matchable)
 		{
-			if (s->jointype != JOIN_ANTI)
+			if (s->jointype != JOIN_ANTI && s->jointype != JOIN_LEFT)
 				continue;
 			row->box = (VexecBox2D){INFINITY, -INFINITY, INFINITY, -INFINITY};
 		}
@@ -1706,7 +1709,7 @@ spatial_exec(CustomScanState *css)
 			bool match = false;
 			bool key_loaded = false;
 
-			if (row->matched)
+			if (row->matched && s->jointype != JOIN_LEFT)
 				continue;
 			if (row->visits_to_prepare && --row->visits_to_prepare == 0 &&
 				s->prepare_budget > ALLOCSET_SMALL_INITSIZE && s->undecided < MAX_UNDECIDED)
@@ -1762,7 +1765,11 @@ spatial_exec(CustomScanState *css)
 			}
 			if (match)
 			{
-				if (s->jointype != JOIN_INNER)
+				/* LEFT emits every true pair. Only its unmatched pass uses
+				 * the bit. Semi/anti can stop after the first true pair. */
+				if (s->jointype == JOIN_LEFT)
+					row->matched = true;
+				else if (s->jointype != JOIN_INNER)
 				{
 					row->matched = true;
 					if (--s->remaining == 0)
@@ -1810,7 +1817,7 @@ spatial_exec(CustomScanState *css)
 		if (TupIsNull(s->probe))
 		{
 			s->block_ready = false;
-			s->emitting = s->jointype == JOIN_ANTI;
+			s->emitting = s->jointype == JOIN_ANTI || s->jointype == JOIN_LEFT;
 			s->next_unmatched = 0;
 			continue;
 		}
@@ -1864,6 +1871,8 @@ spatial_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 
 	if (s->jointype == JOIN_ANTI)
 		ExplainPropertyText("Join Type", "Anti", es);
+	else if (s->jointype == JOIN_LEFT)
+		ExplainPropertyText("Join Type", "Left", es);
 	else if (s->jointype == JOIN_SEMI)
 		ExplainPropertyText("Join Type", "Semi", es);
 	if (es->analyze)
