@@ -63,6 +63,8 @@ typedef struct TrajectoryEntry
 		{
 			Datum		value;
 			bool		isnull;
+			bool		prepared;
+			VexecRouteTree *tree;
 		} trajectory;
 		struct
 		{
@@ -87,6 +89,9 @@ typedef struct TrajectoryState
 	uint64		outside_period;
 	uint64		filter_reuses;
 	uint64		distance_skips;
+	uint64		tree_builds;
+	uint64		tree_reuses;
+	uint64		full_distances;
 	uint64		metrics;
 	VexecGeographyDistance *distance;
 } TrajectoryState;
@@ -98,6 +103,7 @@ typedef struct TrajectoryCall
 	MobilityCacheKind kind;
 	FmgrInfo   *start;
 	FmgrInfo   *end;
+	TrajectoryEntry *projection;
 } TrajectoryCall;
 
 typedef struct MobilityJoinQual
@@ -519,7 +525,7 @@ time_accessor(Oid type, const char *name, const char *symbol)
 	return info;
 }
 
-static void
+static TrajectoryEntry *
 cache_mobility_datum(TrajectoryCall *call, MobilityCacheKey *key,
 					 Datum input, Datum value, bool isnull)
 {
@@ -530,7 +536,7 @@ cache_mobility_datum(TrajectoryCall *call, MobilityCacheKey *key,
 	if (call->kind != MOBILITY_CACHE_TIME_BOUNDS && !isnull)
 		result_size = toast_raw_datum_size(value);
 	if (s->used + 128 + result_size > s->budget)
-		return;
+		return NULL;
 	entry = hash_search(s->values, key, HASH_ENTER, NULL);
 	s->used += 128;
 	if (call->kind == MOBILITY_CACHE_TIME_BOUNDS)
@@ -547,6 +553,8 @@ cache_mobility_datum(TrajectoryCall *call, MobilityCacheKey *key,
 	{
 		entry->data.trajectory.isnull = isnull;
 		entry->data.trajectory.value = (Datum) 0;
+		entry->data.trajectory.prepared = false;
+		entry->data.trajectory.tree = NULL;
 		if (!isnull)
 		{
 			MemoryContext old = MemoryContextSwitchTo(s->storage);
@@ -557,6 +565,7 @@ cache_mobility_datum(TrajectoryCall *call, MobilityCacheKey *key,
 			MemoryContextSwitchTo(old);
 		}
 	}
+	return entry;
 }
 
 static Datum
@@ -620,6 +629,7 @@ cached_mobility_call(PG_FUNCTION_ARGS)
 	Datum		value;
 	bool		external = VARATT_IS_EXTERNAL_ONDISK(input);
 
+	call->projection = NULL;
 	if (external)
 	{
 		VARATT_EXTERNAL_GET_POINTER(key.toast, input);
@@ -633,7 +643,10 @@ cached_mobility_call(PG_FUNCTION_ARGS)
 		if (call->kind == MOBILITY_CACHE_CLIP)
 			s->clips++;
 		else
+		{
 			s->hits++;
+			call->projection = entry;
+		}
 		fcinfo->isnull = entry->data.trajectory.isnull;
 		return entry->data.trajectory.value;
 	}
@@ -659,7 +672,14 @@ cached_mobility_call(PG_FUNCTION_ARGS)
 	value = FunctionCallInvoke(native);
 	fcinfo->isnull = native->isnull;
 	if (!entry && external)
-		cache_mobility_datum(call, &key, native->args[0].value, value, native->isnull);
+	{
+		entry = cache_mobility_datum(call, &key, native->args[0].value, value, native->isnull);
+		if (entry && call->kind == MOBILITY_CACHE_TRAJECTORY)
+		{
+			call->projection = entry;
+			return entry->data.trajectory.value;
+		}
+	}
 	return value;
 }
 
@@ -699,6 +719,7 @@ patch_mobility_expr(TrajectoryState *s, ExprState *state, bool cache_temporal_in
 		call->owner = s;
 		call->native = step->d.func.finfo;
 		call->kind = kind;
+		call->projection = NULL;
 		call->start = start;
 		call->end = end;
 		info = palloc(sizeof(*info));
@@ -882,7 +903,38 @@ typedef struct RouteMinimum
 	AggState   *agg;
 	int			transno;
 	FmgrInfo   *native;
+	TrajectoryCall *inputs[2];
 } RouteMinimum;
+
+/* Only cache trees over the query-owned geometry. A tuple-context address
+ * can be reused on the very next row, including during hash spill replay. */
+static VexecRouteTree *
+prepared_route(TrajectoryCall *input, Datum value)
+{
+	TrajectoryEntry *entry = input ? input->projection : NULL;
+	TrajectoryState *s;
+
+	if (!entry || entry->data.trajectory.value != value)
+		return NULL;
+	s = input->owner;
+	if (!entry->data.trajectory.prepared)
+	{
+		MemoryContext old = MemoryContextSwitchTo(s->storage);
+		VexecRouteTree *tree = vexec_route_tree(value, s->budget - Min(s->used, s->budget));
+
+		MemoryContextSwitchTo(old);
+		entry->data.trajectory.prepared = true;
+		entry->data.trajectory.tree = tree;
+		if (tree)
+		{
+			s->used += GetMemoryChunkSpace(tree);
+			s->tree_builds++;
+		}
+	}
+	else if (entry->data.trajectory.tree)
+		s->tree_reuses++;
+	return entry->data.trajectory.tree;
+}
 
 static Datum
 route_distance(PG_FUNCTION_ARGS)
@@ -898,14 +950,23 @@ route_distance(PG_FUNCTION_ARGS)
 	{
 		AggStatePerGroup group = &groups[call->transno];
 
-		if (!group->noTransValue && !group->transValueIsNull &&
-			vexec_route_min_excluded(PG_GETARG_DATUM(0), PG_GETARG_DATUM(1),
-									 DatumGetFloat8(group->transValue)))
+		if (!group->noTransValue && !group->transValueIsNull)
 		{
-			call->owner->distance_skips++;
-			return group->transValue;
+			Datum		left = PG_GETARG_DATUM(0);
+			Datum		right = PG_GETARG_DATUM(1);
+			VexecRouteTree *a = prepared_route(call->inputs[0], left);
+			VexecRouteTree *b = prepared_route(call->inputs[1], right);
+			double		best = DatumGetFloat8(group->transValue);
+
+			if (a && b ? vexec_route_tree_excluded(a, b, best) :
+				vexec_route_min_excluded(left, right, best))
+			{
+				call->owner->distance_skips++;
+				return group->transValue;
+			}
 		}
 	}
+	call->owner->full_distances++;
 	InitFunctionCallInfoData(*native, call->native, 2, fcinfo->fncollation,
 							 fcinfo->context, fcinfo->resultinfo);
 	native->args[0] = fcinfo->args[0];
@@ -941,11 +1002,23 @@ patch_route_aggregate(TrajectoryState *s, AggState *agg)
 				!equal(step->d.func.finfo->fn_expr,
 					   linitial_node(TargetEntry, trans->aggref->args)->expr))
 				continue;
-			call = palloc(sizeof(*call));
+			call = palloc0(sizeof(*call));
 			call->owner = s;
 			call->agg = agg;
 			call->transno = t;
 			call->native = step->d.func.finfo;
+			/* Link only the two steps writing this exact call's arguments. */
+			for (int j = 0; j < i; j++)
+			{
+				ExprEvalStep *arg = &state->steps[j];
+
+				if (ExecEvalStepOp(state, arg) != EEOP_FUNCEXPR_STRICT_2 ||
+					arg->d.func.fn_addr != cached_mobility_call)
+					continue;
+				for (int k = 0; k < 2; k++)
+					if (arg->resvalue == &step->d.func.fcinfo_data->args[k].value)
+						call->inputs[k] = arg->d.func.finfo->fn_extra;
+			}
 			info = palloc(sizeof(*info));
 			*info = *call->native;
 			info->fn_extra = call;
@@ -1030,6 +1103,13 @@ trajectory_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		}
 		if (s->distance_skips)
 			ExplainPropertyUInteger("Route Distances Pruned", NULL, s->distance_skips, es);
+		if (s->tree_builds)
+		{
+			ExplainPropertyUInteger("Route Trees Built", NULL, s->tree_builds, es);
+			ExplainPropertyUInteger("Route Tree Reuses", NULL, s->tree_reuses, es);
+		}
+		if (s->full_distances)
+			ExplainPropertyUInteger("Route Full Distances", NULL, s->full_distances, es);
 		if (s->metrics)
 			ExplainPropertyUInteger("Motion Metric Reuses", NULL, s->metrics, es);
 		if (s->filter_reuses)

@@ -51,7 +51,8 @@ BEGIN
   FOR i IN 1..2 LOOP
     PERFORM set_config('enable_hashagg', CASE i WHEN 1 THEN 'on' ELSE 'off' END, true);
     EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE min_routes' INTO p;
-    IF NOT jsonb_path_exists(p, '$.**."Route Distances Pruned" ? (@ > 0)') OR EXISTS (
+    IF NOT jsonb_path_exists(p, '$.**."Route Distances Pruned" ? (@ > 0)') OR
+       NOT jsonb_path_exists(p, '$.**."Route Tree Reuses" ? (@ > 0)') OR EXISTS (
          (TABLE expected_min EXCEPT ALL TABLE min_routes) UNION ALL
          (TABLE min_routes EXCEPT ALL TABLE expected_min)) THEN
       RAISE EXCEPTION 'route minimum mismatch %',p;
