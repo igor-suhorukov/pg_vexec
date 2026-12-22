@@ -1513,7 +1513,7 @@ begin_scan(VexecScanState *s)
 		spec->quals = pruning_quals((CustomScan *) s->node.css.ss.ps.plan);
 		if (s->src->minor >= (spec->quals ? 26 : 25) &&
 			list_length(s->node.css.ss.ps.plan->qual) == list_length(spec->quals) + 1)
-			vexec_source_param(spec, s->node.css.ss.ps.plan->qual, NULL, estate->es_param_exec_vals);
+			vexec_source_param(spec, s->src->minor, s->node.css.ss.ps.plan->qual, NULL, estate->es_param_exec_vals);
 		spec->max_rows = s->batch_rows;
 		spec->flags = s->need_tid ? VEXEC_SRC_TIDS : 0;
 		if (s->want_order)

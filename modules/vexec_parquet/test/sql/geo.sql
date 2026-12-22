@@ -295,6 +295,13 @@ SELECT value AS combined_groups_pruned FROM vexec_test.otel_report(
 WHERE key = 'vexec_parquet.units_pruned';
 SELECT array_agg(id ORDER BY id) AS combined_hits FROM distance_points
 WHERE (id > 0::bigint AND ST_Intersects(g,(SELECT ST_MakeEnvelope(-1,-1,1,1,4326)))) OR id = 5;
+SELECT value AS radius_groups_pruned FROM vexec_test.otel_report(
+  'SELECT sum(id) FROM distance_points WHERE ST_DWithin((SELECT ST_SetSRID(ST_Point(0,0),4326)),g,1)')
+WHERE key = 'vexec_parquet.units_pruned';
+SELECT x, (SELECT array_agg(id ORDER BY id) FROM distance_points
+           WHERE ST_DWithin(g,win,1)) AS near_hits
+FROM (VALUES (1,ST_SetSRID(ST_Point(0,0),4326)), (2,ST_MakeEnvelope(19,19,20,20,4326)),
+             (3,NULL::geometry)) w(x,win) ORDER BY x;
 SELECT x, (SELECT array_agg(id ORDER BY id) FROM distance_points
            WHERE ST_Intersects(win,g)) AS hits
 FROM (VALUES (1,ST_MakeEnvelope(-1,-1,1,1,4326)), (2,ST_MakeEnvelope(19,19,22,22,4326)),
@@ -317,6 +324,9 @@ SELECT pg_temp.direct_error(q,'off') = pg_temp.direct_error(q,'force') AS same_e
 FROM (VALUES
  ('SELECT sum(id) FROM distance_points WHERE ST_Intersects(g,(SELECT ST_MakeEnvelope(-10,-10,-5,-5,3857)))'),
  ('SELECT sum(ST_X(g)) FROM bad_distance WHERE ST_Intersects(g,(SELECT ST_MakeEnvelope(-10,-10,-5,-5,4326)))'),
+ ('SELECT sum(id) FROM distance_points WHERE ST_DWithin(g,(SELECT ST_SetSRID(ST_Point(-10,-10),3857)),1)'),
+ ('SELECT sum(id) FROM distance_points WHERE ST_DWithin(g,(SELECT ST_SetSRID(ST_Point(-10,-10),4326)),-1)'),
+ ('SELECT sum(ST_X(g)) FROM bad_distance WHERE ST_DWithin(g,(SELECT ST_SetSRID(ST_Point(-10,-10),4326)),1)'),
  ('SELECT sum(id) FROM distance_points WHERE ST_DWithin(g,ST_SetSRID(ST_Point(-10,-10),3857),1)'),
  ('SELECT sum(id) FROM distance_points WHERE ST_DWithin(g,ST_SetSRID(ST_Point(-10,-10),4326),-1)'),
  ('SELECT sum(ST_X(g)) FROM bad_distance WHERE ST_DWithin(g,ST_SetSRID(ST_Point(-10,-10),4326),1)')) AS tests(q);

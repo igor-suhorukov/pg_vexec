@@ -47,7 +47,7 @@
 
 #define VEXEC_SOURCE_RENDEZVOUS	"vexec/source_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_SOURCE_MINOR		27	/* 1: aggregate; 2: set_keys; 3:
+#define VEXEC_SOURCE_MINOR		28	/* 1: aggregate; 2: set_keys; 3:
 									 * dictionary_id, estimate_ex; 4:
 									 * fetch_columns, ordering, a fetch's
 									 * price; 5: columns in steps; 6:
@@ -71,7 +71,8 @@
 									 * 22: per-unit distinct estimate; 23: year projection;
 									 * 24: spatial pruning; 25: runtime argument;
 									 * 26: runtime with static comparisons;
-									 * 27: packed spatial probe */
+									 * 27: packed spatial probe;
+									 * 28: constant distance */
 
 /*
  * How a column holds its values (§3.4).  A format -- PostgreSQL's or
@@ -334,6 +335,9 @@ typedef struct VexecSourceSpec
 	AttrNumber	param_column;
 	const ParamExecData *param_value;
 	Size		spatial_size;	/* minor 27, bytes available at spatial */
+	/* Minor 28. Optional third argument of the symmetric predicate.
+	 * When present, a finite nonnegative float8 constant. */
+	const Const *param_radius;
 } VexecSourceSpec;
 
 /* One batch from a source. */

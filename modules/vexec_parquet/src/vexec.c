@@ -205,6 +205,7 @@ typedef struct SrcState
 	bool		spatial_index;
 	const ParamExecData *param;
 	Oid			param_func;
+	const Const *param_radius;
 	bool		resolved;
 	int64		pruned;
 	int64		bloom_hits;
@@ -313,10 +314,10 @@ src_cleanup(void *arg)
 
 /* Only PostGIS's symmetric, planar geometry overload can use this box. */
 static bool
-runtime_intersects(VpqTable *t, VpqListing *l, const VexecSourceSpec *spec)
+runtime_spatial(VpqTable *t, VpqListing *l, const VexecSourceSpec *spec)
 {
 	VpqColumn  *col;
-	Oid			types[2];
+	Oid			types[3];
 
 	if (spec->size < offsetof(VexecSourceSpec, param_value) + sizeof(spec->param_value) ||
 		!OidIsValid(spec->param_func) || spec->param_column <= 0 || spec->param_column > t->natts ||
@@ -324,9 +325,18 @@ runtime_intersects(VpqTable *t, VpqListing *l, const VexecSourceSpec *spec)
 		return false;
 	col = &t->cols[spec->param_column - 1];
 	types[0] = types[1] = col->typid;
-	return col->geo == VPQ_GEO_GEOMETRY && check_enable_rls(t->relid, InvalidOid, true) == RLS_NONE &&
-		spec->param_func == vexec_geo_postgis_function("st_intersects", 2, types) &&
-		vexec_geo_typmod_srid(col->typmod) > 0;
+	if (col->geo != VPQ_GEO_GEOMETRY || vexec_geo_typmod_srid(col->typmod) <= 0 ||
+		check_enable_rls(t->relid, InvalidOid, true) != RLS_NONE)
+		return false;
+	if (spec->size >= offsetof(VexecSourceSpec, param_radius) + sizeof(spec->param_radius) &&
+		spec->param_radius)
+	{
+		types[2] = FLOAT8OID;
+		/* Only a planar XY Point column is eligible for the distance box. */
+		return (col->typmod & 255) == (1 << 2) &&
+			spec->param_func == vexec_geo_postgis_function("st_dwithin", 3, types);
+	}
+	return spec->param_func == vexec_geo_postgis_function("st_intersects", 2, types);
 }
 
 static void *
@@ -407,10 +417,12 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 		st->spatial_index = spec->size >= offsetof(VexecSourceSpec, spatial_size) + sizeof(spec->spatial_size) &&
 			spec->spatial_size >= offsetof(VexecSourceSpatial, arg) + sizeof(st->spatial->arg);
 	}
-	else if (runtime_intersects(st->t, st->listing, spec) && spec->param_value)
+	else if (runtime_spatial(st->t, st->listing, spec) && spec->param_value)
 	{
 		st->param = spec->param_value;
 		st->param_func = spec->param_func;
+		if (spec->size >= offsetof(VexecSourceSpec, param_radius) + sizeof(spec->param_radius))
+			st->param_radius = spec->param_radius;
 		st->spatial = palloc0(sizeof(VexecSourceSpatial));
 		st->spatial->attnum = spec->param_column;
 	}
@@ -977,10 +989,18 @@ unit_may_match(SrcState *st, int unit)
 		VpqColumn  *col = &st->t->cols[st->spatial->attnum - 1];
 		MemoryContext old = MemoryContextSwitchTo(st->unit_cxt);
 
-		if (!st->param->isnull &&
-			vpq_geo_intersects_literal(st->param_func, col, st->param->value) &&
-			vpq_geo_const_box(st->param->value, col->typid, st->spatial->boxes[0]))
-			st->spatial->nboxes = 1;
+		if (!st->param->isnull)
+		{
+			Datum		value = st->param->value;
+			double	   *box = st->spatial->boxes[0];
+
+			if (st->param_radius)
+				st->spatial->nboxes = vpq_geo_dwithin_box(st->param_func, col, value,
+											 DatumGetFloat8(st->param_radius->constvalue), box);
+			else if (vpq_geo_intersects_literal(st->param_func, col, value) &&
+					 vpq_geo_const_box(value, col->typid, box))
+				st->spatial->nboxes = 1;
+		}
 		st->resolved = true;
 		MemoryContextSwitchTo(old);
 	}
@@ -2237,7 +2257,7 @@ estimate_units(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, dou
 	VpqPruner  *pruner = vpq_pruner_make(t, spec->quals, spec->nkeys, spec->keys);
 	bool		all_exact = spec->quals == NIL && spec->nkeys == 0 && (!l->any_dead || spec->ncolumns == 0);
 	bool		all_covered = vpq_pruner_can_count(pruner);
-	bool		runtime = runtime_intersects(t, l, spec);
+	bool		runtime = runtime_spatial(t, l, spec);
 	const VpqStat *first = NULL;
 	bool		distinct_boxes = false;
 

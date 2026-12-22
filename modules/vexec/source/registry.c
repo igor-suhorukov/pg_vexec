@@ -17,6 +17,8 @@
  */
 #include "postgres.h"
 
+#include <math.h>
+
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
@@ -39,16 +41,26 @@ PG_FUNCTION_INFO_V1(vexec_sinks);
 
 /* Keep executor parameters out of the ordinary constant pruning quals. */
 static void
-set_source_param(VexecSourceSpec *spec, Expr *qual, ParamExecData *params)
+set_source_param(VexecSourceSpec *spec, int minor, Expr *qual, ParamExecData *params)
 {
 	FuncExpr   *fn;
 	Var		   *var;
 	Param	   *param;
+	Const	   *radius = NULL;
 
 	if (!IsA(qual, FuncExpr))
 		return;
 	fn = (FuncExpr *) qual;
-	if (list_length(fn->args) != 2 || fn->funcretset)
+	if (fn->funcretset)
+		return;
+	if (minor >= 28 && list_length(fn->args) == 3)
+	{
+		radius = lthird(fn->args);
+		if (!IsA(radius, Const) || radius->consttype != FLOAT8OID || radius->constisnull ||
+			!isfinite(DatumGetFloat8(radius->constvalue)) || DatumGetFloat8(radius->constvalue) < 0)
+			return;
+	}
+	else if (list_length(fn->args) != 2)
 		return;
 	var = linitial(fn->args);
 	param = lsecond(fn->args);
@@ -62,6 +74,7 @@ set_source_param(VexecSourceSpec *spec, Expr *qual, ParamExecData *params)
 		param->paramtype != var->vartype)
 		return;
 	spec->param_func = fn->funcid;
+	spec->param_radius = radius;
 	spec->param_column = var->varattno;
 	if (params)
 		spec->param_value = &params[param->paramid];
@@ -109,7 +122,7 @@ safe_sibling(OpExpr *op)
 /* Use the same rule before and after setrefs. Only an entire top-level
  * conjunct may supply the box. Leave the ordinary pruning quals intact. */
 void
-vexec_source_param(VexecSourceSpec *spec, List *clauses,
+vexec_source_param(VexecSourceSpec *spec, int minor, List *clauses,
 				   const Bitmapset *relids, ParamExecData *params)
 {
 	Expr	   *candidate = NULL;
@@ -135,7 +148,7 @@ vexec_source_param(VexecSourceSpec *spec, List *clauses,
 			return;
 	}
 	if (candidate)
-		set_source_param(spec, candidate, params);
+		set_source_param(spec, minor, candidate, params);
 }
 
 void

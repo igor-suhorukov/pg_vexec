@@ -693,7 +693,7 @@ source_estimate(RelOptInfo *rel, Relation relation, const VexecSourceRoutine *sr
 	spec.quals = quals;
 	if (src->minor >= (quals ? 26 : 25) &&
 		list_length(rel->baserestrictinfo) == list_length(quals) + 1)
-		vexec_source_param(&spec, rel->baserestrictinfo, rel->relids, NULL);
+		vexec_source_param(&spec, src->minor, rel->baserestrictinfo, rel->relids, NULL);
 	spec.max_rows = vexec_batch_rows;
 	spec.flags = need_tid ? VEXEC_SRC_TIDS : 0;
 	memset(est, 0, sizeof(*est));

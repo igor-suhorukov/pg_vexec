@@ -5,7 +5,7 @@ and written by [Apache Arrow C++](https://arrow.apache.org/docs/cpp/) alone
 (26.0, its Parquet and S3 libraries), on the local filesystem or S3, with
 [vexec](../../README.md)'s batch source and batch sink.  It serves vexec the
 same internal contracts as ch_table_engines' `parquet` access method does
-(`include/vexec_source.h` at minor 27, `include/vexec_sink.h` at minor 0),
+(`include/vexec_source.h` at minor 28, `include/vexec_sink.h` at minor 0),
 without ClickHouse: no engine library, no ClickHouse code, no ClickHouse
 setting.
 
@@ -1033,7 +1033,8 @@ footer for them.  For `geometry`:
   then PostGIS evaluates the exact distance on the remaining rows. The first
   scan of an unvalidated group checks its WKB. Both native and vector scans
   can record that validation.
-- A required `ST_Intersects` restriction can also take a scalar subquery
+- A required `ST_Intersects` or the above `ST_DWithin` with constant
+  radius can also take a scalar subquery
   or a correlated executor parameter on either side. Once PostgreSQL
   supplies the geometry, a vector scan can skip validated groups outside
   its XY bounds. Top-level AND conditions can also compare a date,
