@@ -2,6 +2,12 @@
 
 The control is pg_vexec 9797ee7, PostgreSQL 29552d60514, GCC 14, no assertions, JIT off, C locale, UTF8. The two local clusters share the same external files. Both run on CPUs 0–15 with up to 16 workers, AUTO, Arrow and 64 MB work_mem unless indicated. Times are server execution milliseconds from EXPLAIN ANALYZE with TIMING OFF. The CSV includes a warmup (-1) excluded from medians. Each successive pair reverses order. The driver also checks sorted CSV results including duplicates in separate sessions.
 
+## Choosing a local optimization
+
+For recurring scans of one immutable local file, choose the preparation that matches the repeated report. Use the [SQL API](../../../modules/vexec_parquet/README.md#repeated-reports-on-one-local-file) on the connection that will run it. For a one-off scan, the full build usually costs more than the saving. The [final suite checks and reproduction guide](validation.md) separate ordinary execution from prepared sessions. The [sparse text grouping experiment](sparse.md) covers the second planner change to grouped distinct.
+
+For heap joins with high fanout, the opt-in bridge rewrite is independent of Parquet. It is most useful when the query wants a minimum or maximum over one table and the other tables only decide which rows qualify.
+
 ## Grouped distinct on integer codes
 
 Run pair.sql in DuckDB from a directory beside spatialbench-followup with the project's ClickBench 10M file. Mount the output as /study. Run init-pair.sql on both clusters. With sockets /tmp/s0 and /tmp/s1, run `python3 compare.py pair 11 pairs.q`. The encoded fixture is a separate diagnostic, outside the original 43 queries.
@@ -19,7 +25,7 @@ The first four and last plans drop from two VecRepartition nodes to one. The sev
 
 ## MIN and MAX across a many-to-many bridge
 
-The same candidate cluster ran the seven IMDb tables for JOB 17 from the [JOB data setup](../2026-12-18-job/), with primary and foreign key indexes and VACUUM FREEZE ANALYZE. Use `DB=job SOCKET=1 python3 compare.py job 3 job.q`. The statements explicitly switch robust transfer off and on. Both sessions use three workers per gather, PostgreSQL batches and 128 MB work_mem.
+The same candidate cluster ran the seven IMDb tables for JOB 17 from [JOB revision a396036](https://github.com/gregrahn/join-order-benchmark/tree/a39603662e023e449cb2121997a5034df9e02ebf) and the [CWI IMDb archive](https://event.cwi.nl/da/job/imdb.tgz), with primary and foreign key indexes and VACUUM FREEZE ANALYZE. Use `DB=job SOCKET=1 python3 compare.py job 3 job.q`. The statements explicitly switch robust transfer off and on. Both sessions use three workers per gather, PostgreSQL batches and 128 MB work_mem.
 
 | JOB | Off ms | On ms |
 |---|---:|---:|
@@ -77,4 +83,4 @@ Use `python3 compare.py unique-test 11 unique.q`. In Q32 and Q33 every row ties,
 | Q32 with tie breaker | 50.040 | 49.306 | 7 |
 | Q33 with tie breaker | 132.219 | 140.703 | 3 |
 
-One verification took 1890 ms for 10 million keys. At these savings that takes about 40 Q32 or 16 Q33 repetitions to recover. The ordered controls both kept their full scans. The slower ordered Q33 is included in the follow-up measurements.
+One verification took 1890 ms for 10 million keys. At these savings that takes about 40 Q32 or 16 Q33 repetitions to recover. The ordered controls both kept their full scans. The slower ordered Q33 is included in the [follow-up measurements](validation.md#what-changed-during-testing).

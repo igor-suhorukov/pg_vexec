@@ -62,6 +62,49 @@ the schema and start a temporary server. See the [ClickBench](../../doc/benchmar
 and [NYC Taxi](../../doc/benchmarks/README.md#nyc-taxi) measurements for
 examples of querying Parquet directly.
 
+## Repeated reports on one local file
+
+Version 1.5 adds optional session-local projections. After installing the
+updated libraries and restarting PostgreSQL, use
+`ALTER EXTENSION vexec_parquet UPDATE` on an existing installation.
+For example, given an immutable local file with a text column named
+`category`, prepare the projection once and repeat the report on the
+same connection.
+
+```sql
+SET vexec.mode = auto;
+CREATE TABLE activity (category text COLLATE "C") USING vexec_parquet
+  WITH (location = '/data/activity.parquet');
+SELECT vexec_parquet.prepare_codes('activity', 'category');
+EXPLAIN (ANALYZE, TIMING OFF)
+SELECT category, count(*) AS n FROM activity
+GROUP BY category ORDER BY n DESC LIMIT 10;
+SELECT vexec_parquet.clear_projection();
+```
+
+Look for `Projection Active` and `Keys Fetched`. The original plan remains
+available for fallback. Prepare before planning a statement. Replacing or
+clearing the projection disables its use in existing prepared plans.
+End the session or clear the projection when it is no longer needed.
+
+| Preparation function | Eligible reports |
+|---|---|
+| `prepare_codes(table, column)` | Exact count of distinct text values, or top groups by count with LIMIT 1–64 |
+| `prepare_like(table, column, pattern)` | COUNT(*) with that exact LIKE predicate |
+| `prepare_lengths(table, column)` | Unfiltered SUM or AVG of length(column) |
+| `verify_unique(table, column)` | Grouping by a verified integer or bigint key with COUNT(*) DESC and LIMIT 1–64 |
+
+Preparation requires table SELECT and explicit function EXECUTE privileges.
+It reads the full column and replaces the session's previous projection.
+Text columns require C collation. Use a single immutable local file, without
+row security, partitions or Hive discovery. Keep the file unchanged during
+queries. A changed file identity disables reuse. The projection is a
+session cache and survives transaction rollback. Budget at least four
+bytes per row in `work_mem` and allow space in `maintenance_work_mem` for
+the temporary dictionary or unique key sort. See the
+[paired experiments](../../doc/benchmarks/2026-12-22-local/README.md)
+for preparation costs, memory use and query restrictions.
+
 ## lakeFS versions of Parquet exports
 
 Use the gateway credentials in the normal S3 settings. Configure the
