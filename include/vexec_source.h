@@ -47,7 +47,7 @@
 
 #define VEXEC_SOURCE_RENDEZVOUS	"vexec/source_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_SOURCE_MINOR		28	/* 1: aggregate; 2: set_keys; 3:
+#define VEXEC_SOURCE_MINOR		29	/* 1: aggregate; 2: set_keys; 3:
 									 * dictionary_id, estimate_ex; 4:
 									 * fetch_columns, ordering, a fetch's
 									 * price; 5: columns in steps; 6:
@@ -72,7 +72,8 @@
 									 * 24: spatial pruning; 25: runtime argument;
 									 * 26: runtime with static comparisons;
 									 * 27: packed spatial probe;
-									 * 28: constant distance */
+									 * 28: constant distance;
+									 * 29: spatial instrumentation */
 
 /*
  * How a column holds its values (§3.4).  A format -- PostgreSQL's or
@@ -256,6 +257,20 @@ typedef struct VexecSourceSpatial
 	void	   *arg;
 } VexecSourceSpatial;
 
+/* Minor 29. One outcome for each claimed unit (a row group or a
+ * parallel range). The covering counter measures rows, independently. */
+typedef enum VexecSpatialEvent
+{
+	VEXEC_SPATIAL_PENDING,
+	VEXEC_SPATIAL_NO_WINDOW,
+	VEXEC_SPATIAL_UNCHECKED,
+	VEXEC_SPATIAL_NO_BOUNDS,
+	VEXEC_SPATIAL_DISJOINT,
+	VEXEC_SPATIAL_OVERLAP,
+	VEXEC_SPATIAL_COVER_ROWS,
+	VEXEC_SPATIAL_EVENTS
+} VexecSpatialEvent;
+
 /* What a scan asks of a source. */
 typedef struct VexecSourceSpec
 {
@@ -338,6 +353,9 @@ typedef struct VexecSourceSpec
 	/* Minor 28. Optional third argument of the symmetric predicate.
 	 * When present, a finite nonnegative float8 constant. */
 	const Const *param_radius;
+	/* Minor 29. Optional, for instrumented scans only. */
+	void		(*spatial_report) (void *arg, VexecSpatialEvent event, uint64 n);
+	void	   *spatial_report_arg;
 } VexecSourceSpec;
 
 /* One batch from a source. */

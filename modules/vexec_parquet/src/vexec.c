@@ -203,6 +203,7 @@ typedef struct SrcState
 	SrcOut	   *out;
 	VexecSourceSpatial *spatial;
 	bool		spatial_index;
+	const VexecSourceSpec *spatial_metrics;
 	const ParamExecData *param;
 	Oid			param_func;
 	const Const *param_radius;
@@ -426,6 +427,9 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 		st->spatial = palloc0(sizeof(VexecSourceSpatial));
 		st->spatial->attnum = spec->param_column;
 	}
+	if (st->spatial && spec->size >= offsetof(VexecSourceSpec, spatial_report_arg) +
+		sizeof(spec->spatial_report_arg) && spec->spatial_report)
+		st->spatial_metrics = spec;
 	st->pruner = vpq_pruner_make(st->t, spec->quals, spec->nkeys, spec->keys);
 	st->cut_pruner = vpq_pruner_make(st->t, spec->quals, spec->nkeys, spec->keys);
 	if (st->t->opts.iceberg)
@@ -703,6 +707,15 @@ intersect_spans(SrcState *st, SrcPart *spans, int count)
 	st->nspans = count;
 }
 
+static inline void
+report_spatial(SrcState *st, VexecSpatialEvent event, uint64 n)
+{
+	const VexecSourceSpec *spec = st->spatial_metrics;
+
+	if (spec)
+		spec->spatial_report(spec->spatial_report_arg, event, n);
+}
+
 /* Limit work and fragmentation before scheduling payload reads. */
 static void
 cover_spans(SrcState *st, VpqReadCol *col, AttrNumber att, int unit, int64 lo, int64 end)
@@ -767,6 +780,8 @@ cover_spans(SrcState *st, VpqReadCol *col, AttrNumber att, int unit, int64 lo, i
 
 			memcpy(copy, spans, sizeof(SrcPart) * used);
 			intersect_spans(st, copy, used);
+			if (box == extent)
+				report_spatial(st, VEXEC_SPATIAL_COVER_ROWS, end - lo - kept);
 		}
 	}
 	pfree(keep);
@@ -1045,10 +1060,18 @@ unit_may_match(SrcState *st, int unit)
 									   !filter->may_match(filter->arg, stat->box)))
 			{
 				filter->skipped++;
+				report_spatial(st, VEXEC_SPATIAL_DISJOINT, 1);
 				return false;
 			}
+			report_spatial(st, VEXEC_SPATIAL_OVERLAP, 1);
 		}
+		else
+			report_spatial(st, stat && !stat->geo_checked ? VEXEC_SPATIAL_UNCHECKED :
+						   VEXEC_SPATIAL_NO_BOUNDS, 1);
 	}
+	else if (st->spatial_metrics)
+		report_spatial(st, st->param && !st->resolved ? VEXEC_SPATIAL_PENDING :
+					   VEXEC_SPATIAL_NO_WINDOW, 1);
 	if (st->manifest_counts || !vpq_pruner_active(st->pruner))
 		return true;
 	a.t = st->t;

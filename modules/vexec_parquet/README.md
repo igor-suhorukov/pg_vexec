@@ -5,7 +5,7 @@ and written by [Apache Arrow C++](https://arrow.apache.org/docs/cpp/) alone
 (26.0, its Parquet and S3 libraries), on the local filesystem or S3, with
 [vexec](../../README.md)'s batch source and batch sink.  It serves vexec the
 same internal contracts as ch_table_engines' `parquet` access method does
-(`include/vexec_source.h` at minor 28, `include/vexec_sink.h` at minor 0),
+(`include/vexec_source.h` at minor 29, `include/vexec_sink.h` at minor 0),
 without ClickHouse: no engine library, no ClickHouse code, no ClickHouse
 setting.
 
@@ -1040,13 +1040,13 @@ footer for them.  For `geometry`:
   its XY bounds. Top-level AND conditions can also compare a date,
   timestamp, timestamptz or integer column with a constant of the same
   type using a built-in B-tree comparison. The source forgets the box
-  on rescan. This requires a
-  known matching SRID and excludes row security and policy filters.
+  on rescan. This requires a known matching SRID and excludes row
+  security and policy filters.
   Validated GeoParquet 1.1 covering columns can then skip disjoint
   ranges within groups. A window covering the entire group avoids
   reading these columns. The first group may be needed to evaluate
-  a lazy subquery. When two
-  validated groups are disjoint, the planner discounts at most one
+  a lazy subquery. When two validated groups are disjoint, the planner
+  discounts at most one
   average group, capped at 5% of the scan.
 - A direct vector scan on the probe side of a two-argument
   `SpatialBoxJoin` can skip validated groups outside the current block.
@@ -1056,6 +1056,15 @@ footer for them.  For `geometry`:
   drops a preserved row from a left join. Look for `Spatial Probe Units
   Skipped` in EXPLAIN ANALYZE. Set `vexec.enable_source_join_keys=off`
   to compare with the same join reading all groups.
+- In `EXPLAIN ANALYZE`, the vector scan reports nonzero counts across
+  participants and rescans. Each claimed unit (a group or a parallel
+  range) has one dynamic outcome before any ordinary filters. Look for
+  `Spatial Units Skipped`, `Spatial Units Overlapping`, `Spatial Units
+  Before Parameter`, `Spatial Units Without Window` (including NULL),
+  `Spatial Units Awaiting Validation` or `Spatial Units Without Bounds`.
+  The join's skip count refers to the same exclusions. `Spatial Covering
+  Rows Excluded` separately counts physical rows ruled out by the
+  dynamic window within surviving units, before combining page indexes.
 - `vexec_parquet.columns()` and `column_list()` declare such a column
   `geometry`, of GeoParquet's `geometry_types` and the SRID where they are
   known, wherever PostGIS is installed; `bytea` for spherical edges.

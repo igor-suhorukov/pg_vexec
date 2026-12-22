@@ -295,6 +295,17 @@ WHERE key = 'vexec_parquet.units_pruned';
 SELECT value AS runtime_groups_pruned FROM vexec_test.otel_report(
   'SELECT sum(id) FROM distance_points WHERE ST_Intersects(g,(SELECT ST_MakeEnvelope(-1,-1,1,1,4326)))')
 WHERE key = 'vexec_parquet.units_pruned';
+DO $$
+DECLARE plan jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+           SELECT sum(id) FROM distance_points
+           WHERE ST_Intersects(g,(SELECT ST_MakeEnvelope(-1,-1,1,1,4326)))' INTO plan;
+  IF NOT jsonb_path_exists(plan, '$.** ? (@."Spatial Units Before Parameter" == 1 &&
+                                         @."Spatial Units Skipped" == 1)') THEN
+    RAISE EXCEPTION 'unexpected spatial counters %', plan;
+  END IF;
+END $$;
 -- Static comparisons may narrow the scan. Alternatives must keep their rows.
 SELECT value AS combined_groups_pruned FROM vexec_test.otel_report(
   'SELECT sum(id) FROM distance_points WHERE 0::bigint <= id AND id < 10::bigint

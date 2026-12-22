@@ -257,6 +257,8 @@ typedef struct VexecScanState
 	StrategyNumber bound_strategy;
 	uint64		bound_given;
 	VexecSourceSpatial *spatial;	/* current SpatialBoxJoin build block */
+	uint64		spatial_counts[VEXEC_SPATIAL_EVENTS];
+	pg_atomic_uint64 *spatial_shared;
 
 	/*
 	 * VC3: a VecHashJoin's inner keys given to the source as its join keys
@@ -1477,6 +1479,21 @@ ask_year(VexecScanState *s, VexecSourceSpec *spec)
 	}
 }
 
+/* Count at unit boundaries only. A parallel scan can have a leader
+ * that reads no units, so keep the total in the scan's DSM. */
+static void
+report_spatial(void *arg, VexecSpatialEvent event, uint64 n)
+{
+	VexecScanState *s = arg;
+
+	if ((unsigned) event >= VEXEC_SPATIAL_EVENTS)
+		return;
+	if (s->spatial_shared)
+		pg_atomic_fetch_add_u64(&s->spatial_shared[event], n);
+	else
+		s->spatial_counts[event] += n;
+}
+
 static void
 begin_scan(VexecScanState *s)
 {
@@ -1522,6 +1539,11 @@ begin_scan(VexecScanState *s)
 		if (s->src->minor >= (spec->quals ? 26 : 25) &&
 			list_length(s->node.css.ss.ps.plan->qual) == list_length(spec->quals) + 1)
 			vexec_source_param(spec, s->src->minor, s->node.css.ss.ps.plan->qual, NULL, estate->es_param_exec_vals);
+		if (estate->es_instrument && (spec->spatial || spec->param_value))
+		{
+			spec->spatial_report = report_spatial;
+			spec->spatial_report_arg = s;
+		}
 		spec->max_rows = s->batch_rows;
 		spec->flags = s->need_tid ? VEXEC_SRC_TIDS : 0;
 		if (s->want_order)
@@ -4140,6 +4162,9 @@ scan_shutdown(CustomScanState *css)
 {
 	VexecScanState *s = (VexecScanState *) css;
 
+	if (s->spatial_shared)
+		for (int i = 0; i < VEXEC_SPATIAL_EVENTS; i++)
+			s->spatial_counts[i] = pg_atomic_read_u64(&s->spatial_shared[i]);
 	if (s->dev_claim != 1 && s->dev_shared != NULL && pg_atomic_read_u32(&s->dev_shared->set) != 0)
 	{
 		pg_read_barrier();
@@ -4315,6 +4340,23 @@ scan_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	if (es->analyze && es->verbose && s->node.ran && s->node.bound != NULL &&
 		(s->node.bound->typed > 0 || es->format != EXPLAIN_FORMAT_TEXT))
 		ExplainPropertyInteger("Rows Bound as Integers", NULL, s->node.bound->typed, es);
+	if (es->analyze)
+	{
+		static const char *const names[] = {
+			"Spatial Units Before Parameter",
+			"Spatial Units Without Window",
+			"Spatial Units Awaiting Validation",
+			"Spatial Units Without Bounds",
+			"Spatial Units Skipped",
+			"Spatial Units Overlapping",
+			"Spatial Covering Rows Excluded"
+		};
+
+		StaticAssertDecl(lengthof(names) == VEXEC_SPATIAL_EVENTS, "missing spatial counter");
+		for (int i = 0; i < VEXEC_SPATIAL_EVENTS; i++)
+			if (s->spatial_counts[i])
+				ExplainPropertyUInteger(names[i], NULL, s->spatial_counts[i], es);
+	}
 	if (es->analyze && s->stats_units > 0)
 	{
 		ExplainPropertyInteger("Units From Statistics", NULL, s->stats_units, es);
@@ -4402,6 +4444,7 @@ typedef struct ScanShared
 	pg_atomic_uint32 device_owner;	/* W13: the participant reading the units
 									 * on the device, plus one; 0 none yet */
 	ScanDevShared device_figures;	/* and its figures */
+	pg_atomic_uint64 spatial[VEXEC_SPATIAL_EVENTS];
 } ScanShared;
 
 #define SCAN_SHARED_SIZE	MAXALIGN(sizeof(ScanShared))
@@ -4449,6 +4492,12 @@ scan_initialize_dsm(CustomScanState *css, ParallelContext *pcxt, void *coordinat
 	pg_atomic_init_u32(s->dev_owner, 0);
 	s->dev_shared = &ss->device_figures;
 	pg_atomic_init_u32(&s->dev_shared->set, 0);
+	if (css->ss.ps.state->es_instrument && s->src && s->src->minor >= 29)
+	{
+		s->spatial_shared = ss->spatial;
+		for (int i = 0; i < VEXEC_SPATIAL_EVENTS; i++)
+			pg_atomic_init_u64(&ss->spatial[i], s->spatial_counts[i]);
+	}
 	s->pscan = (ParallelTableScanDesc) ((char *) coordinate + SCAN_SHARED_SIZE);
 	table_parallelscan_initialize(s->rel, s->pscan, css->ss.ps.state->es_snapshot);
 	ss->late_off = 0;
@@ -4493,6 +4542,8 @@ scan_initialize_worker(CustomScanState *css, shm_toc *toc, void *coordinate)
 	ScanShared *ss = (ScanShared *) coordinate;
 
 	(void) toc;
+	if (css->ss.ps.state->es_instrument && s->src && s->src->minor >= 29)
+		s->spatial_shared = ss->spatial;
 	s->shared_bound = &ss->bound;
 	s->dev_owner = &ss->device_owner;
 	s->dev_shared = &ss->device_figures;
