@@ -716,7 +716,28 @@ cover_spans(SrcState *st, VpqReadCol *col, AttrNumber att, int unit, int64 lo, i
 	int64 kept = 0;
 	uint8 *keep;
 	int status;
+	double		extent[4];
 
+	/* Bound the per-row work to one overlap test. For a join, a union
+	 * still rules out ranges outside the whole build block. */
+	if (st->spatial && st->spatial->attnum == att && st->spatial->nboxes &&
+		stat && stat->geo_checked)
+	{
+		memcpy(extent, st->spatial->boxes[0], sizeof(extent));
+		for (int i = 1; i < st->spatial->nboxes; i++)
+		{
+			const double *b = st->spatial->boxes[i];
+
+			extent[0] = Min(extent[0], b[0]);
+			extent[1] = Max(extent[1], b[1]);
+			extent[2] = Min(extent[2], b[2]);
+			extent[3] = Max(extent[3], b[3]);
+		}
+		/* No benefit from decoding four covering leaves for full extents. */
+		if (!stat->has_box || extent[0] > stat->box[0] || extent[1] < stat->box[1] ||
+			extent[2] > stat->box[2] || extent[3] < stat->box[3])
+			box = extent;
+	}
 	if (!box || end <= lo || file->unit_rows[ref->rg] > 2 * 1024 * 1024)
 		return;
 	keep = palloc(end - lo);
@@ -760,8 +781,10 @@ plan_page_spans(SrcState *st, int unit, int64 lo, int64 hi)
 	VpqUnitRef *ref = &st->listing->units[unit];
 	VpqFileEntry *file = &st->listing->files[ref->file];
 	int64		end = hi < 0 ? file->unit_rows[ref->rg] : hi;
+	bool		active = vpq_pruner_active(st->pruner);
+	AttrNumber	dynamic = st->spatial && st->spatial->nboxes ? st->spatial->attnum : 0;
 
-	if (!vpq_enable_row_ranges || !vpq_pruner_active(st->pruner))
+	if (!vpq_enable_row_ranges || !vpq_enable_pruning || (!active && !dynamic))
 		return false;
 	for (int i = 0; i < st->ncols && (!st->page_spans || st->nspans > 0); i++)
 	{
@@ -775,7 +798,7 @@ plan_page_spans(SrcState *st, int unit, int64 lo, int64 hi)
 		int			n;
 		int			status;
 
-		if (att < 1 || !vpq_pruner_uses_column(st->pruner, att))
+		if (att < 1 || (att != dynamic && (!active || !vpq_pruner_uses_column(st->pruner, att))))
 			continue;
 		open_file(st, ref->file);
 		rc = &st->rcols[i];

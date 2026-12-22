@@ -273,6 +273,13 @@ WHERE ST_Intersects(ST_MakeEnvelope(1024,-1,1026,1,4326),g);
 SELECT units_cut > 0 AS warm_cut FROM vexec_parquet.scan_stats();
 SELECT array_agg(id ORDER BY id) AS disjunction FROM typed_points
 WHERE id=0 OR ST_Intersects(g,ST_MakeEnvelope(1024,-1,1026,1,4326));
+-- A correlated parameter is available even for the first group.
+SELECT * FROM vexec_parquet.scan_stats(true) \gset
+SELECT x, (SELECT array_agg(id ORDER BY id) FROM typed_points
+           WHERE ST_Intersects(g,win)) AS range_hits
+FROM (VALUES (1,ST_MakeEnvelope(1024,-1,1026,1,4326)),
+             (2,ST_MakeEnvelope(2000,-1,2001,1,4326))) w(x,win) ORDER BY x;
+SELECT units_cut > 0 AS runtime_cut FROM vexec_parquet.scan_stats();
 DROP TABLE typed_points;
 -- A native full scan validates the point column for later distance pruning.
 SELECT :'data' || '/geo/distance.parquet' AS distance_file \gset

@@ -1042,7 +1042,10 @@ footer for them.  For `geometry`:
   type using a built-in B-tree comparison. The source forgets the box
   on rescan. This requires a
   known matching SRID and excludes row security and policy filters.
-  The first group may be needed to evaluate a lazy subquery. When two
+  Validated GeoParquet 1.1 covering columns can then skip disjoint
+  ranges within groups. A window covering the entire group avoids
+  reading these columns. The first group may be needed to evaluate
+  a lazy subquery. When two
   validated groups are disjoint, the planner discounts at most one
   average group, capped at 5% of the scan.
 - A direct, unfiltered vector scan on the probe side of a two-argument
