@@ -40,7 +40,7 @@ SELECT pg_temp.check_regions(true);
 SET LOCAL vexec.enable_source_join_keys=off;
 SELECT pg_temp.check_regions(false);
 SET LOCAL vexec.enable_source_join_keys=on;
--- A larger build uses the packed tree's root. Widen it on the last row.
+-- Widen the tree on the last row. Its root overlaps both groups.
 INSERT INTO spatial_regions SELECT i, ST_MakeEnvelope(-1,-1,1,1,4326) FROM generate_series(7,50) i;
 SET LOCAL vexec.mode=off;
 TRUNCATE baseline;
@@ -53,4 +53,12 @@ TRUNCATE baseline;
 INSERT INTO baseline TABLE joined;
 SET LOCAL vexec.mode=force;
 SELECT pg_temp.check_regions(false);
+-- Both groups are now inside the root, but the second is in a gap.
+INSERT INTO spatial_regions VALUES (51,ST_MakeEnvelope(40,40,41,41,4326));
+DELETE FROM spatial_regions WHERE id = 6;
+SET LOCAL vexec.mode=off;
+TRUNCATE baseline;
+INSERT INTO baseline TABLE joined;
+SET LOCAL vexec.mode=force;
+SELECT pg_temp.check_regions(true);
 ROLLBACK;

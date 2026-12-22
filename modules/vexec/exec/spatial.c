@@ -43,6 +43,7 @@
 
 #include "vexec.h"
 #include "vexec_kernels.h"
+#include "vexec_geo_bounds.h"
 #include "pg_otel_probe_api.h"
 #include "exec/exec.h"
 #include "exec/spatial.h"
@@ -1442,6 +1443,46 @@ partition_inputs(SpatialState *s, TupleTableSlot *extra)
 	MemoryContextSwitchTo(caller);
 }
 
+/* The broad root has already matched. Descend without disturbing the
+ * join's probe cursor. Use the same outward rounding as the source. */
+static inline bool
+unit_overlaps(const double unit[4], const VexecBox2D *b)
+{
+	const double box[4] = {b->xmin, b->xmax, b->ymin, b->ymax};
+
+	return vexec_geo_boxes_overlap(unit, box);
+}
+
+static bool
+probe_unit(void *arg, const double unit[4])
+{
+	const SpatialState *s = arg;
+	int			node = 1;
+
+	while (node)
+	{
+		if (node == 1 || unit_overlaps(unit, &s->tree[node]))
+		{
+			int			first;
+
+			if (node < s->leaves)
+			{
+				node *= 2;
+				continue;
+			}
+			first = (node - s->leaves) * LEAF_ROWS;
+			for (int i = first; i < Min(first + LEAF_ROWS, s->nrows); i++)
+				if (unit_overlaps(unit, &s->rows[i].box))
+					return true;
+		}
+		while (node & 1)
+			node >>= 1;
+		if (node)
+			node++;
+	}
+	return false;
+}
+
 /* Publish one conservative cover of this block, never a subset of its
  * rows. Small, dispersed groups benefit from separate bounds. Unknown
  * boxes cover all space and disable pruning. A routed probe is already
@@ -1453,6 +1494,7 @@ probe_filter(SpatialState *s)
 	bool separate = s->nrows <= VEXEC_MAX_JOIN_BOXES;
 
 	f->nboxes = 0;
+	f->may_match = NULL;
 	/* A large packed tree already has the union in its root. */
 	if (!separate && s->leaves == 0)
 		return;
@@ -1474,6 +1516,11 @@ probe_filter(SpatialState *s)
 		dest[1] = box.xmax;
 		dest[2] = box.ymin;
 		dest[3] = box.ymax;
+	}
+	if (!separate && f->nboxes)
+	{
+		f->may_match = probe_unit;
+		f->arg = s;
 	}
 }
 

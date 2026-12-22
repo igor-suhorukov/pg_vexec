@@ -47,7 +47,7 @@
 
 #define VEXEC_SOURCE_RENDEZVOUS	"vexec/source_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_SOURCE_MINOR		26	/* 1: aggregate; 2: set_keys; 3:
+#define VEXEC_SOURCE_MINOR		27	/* 1: aggregate; 2: set_keys; 3:
 									 * dictionary_id, estimate_ex; 4:
 									 * fetch_columns, ordering, a fetch's
 									 * price; 5: columns in steps; 6:
@@ -70,7 +70,8 @@
 									 * locality; 21: flat fields of a named composite;
 									 * 22: per-unit distinct estimate; 23: year projection;
 									 * 24: spatial pruning; 25: runtime argument;
-									 * 26: runtime with static comparisons */
+									 * 26: runtime with static comparisons;
+									 * 27: packed spatial probe */
 
 /*
  * How a column holds its values (§3.4).  A format -- PostgreSQL's or
@@ -248,6 +249,10 @@ typedef struct VexecSourceSpatial
 	int			nboxes;
 	double		boxes[VEXEC_MAX_JOIN_BOXES][4];
 	uint64		skipped;
+	/* Minor 27, gated by spec.spatial_size. Optional tighter test after
+	 * a box matches. Synchronous, in this backend only, valid until rescan. */
+	bool		(*may_match) (void *arg, const double box[4]);
+	void	   *arg;
 } VexecSourceSpatial;
 
 /* What a scan asks of a source. */
@@ -328,6 +333,7 @@ typedef struct VexecSourceSpec
 	Oid			param_func;
 	AttrNumber	param_column;
 	const ParamExecData *param_value;
+	Size		spatial_size;	/* minor 27, bytes available at spatial */
 } VexecSourceSpec;
 
 /* One batch from a source. */

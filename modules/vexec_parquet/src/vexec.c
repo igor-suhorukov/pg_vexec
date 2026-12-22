@@ -202,6 +202,7 @@ typedef struct SrcState
 	bool		one_unit;		/* the unit's rows alone, then false */
 	SrcOut	   *out;
 	VexecSourceSpatial *spatial;
+	bool		spatial_index;
 	const ParamExecData *param;
 	Oid			param_func;
 	bool		resolved;
@@ -401,7 +402,11 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 		spec->spatial && spec->spatial->attnum > 0 && spec->spatial->attnum <= st->t->natts &&
 		st->t->cols[spec->spatial->attnum - 1].geo == VPQ_GEO_GEOMETRY &&
 		st->t->external && !st->listing->policy)
+	{
 		st->spatial = spec->spatial;
+		st->spatial_index = spec->size >= offsetof(VexecSourceSpec, spatial_size) + sizeof(spec->spatial_size) &&
+			spec->spatial_size >= offsetof(VexecSourceSpatial, arg) + sizeof(st->spatial->arg);
+	}
 	else if (runtime_intersects(st->t, st->listing, spec) && spec->param_value)
 	{
 		st->param = spec->param_value;
@@ -993,7 +998,8 @@ unit_may_match(SrcState *st, int unit)
 			for (i = 0; i < filter->nboxes; i++)
 				if (vpq_geo_boxes_overlap(stat->box, filter->boxes[i]))
 					break;
-			if (i == filter->nboxes)
+			if (i == filter->nboxes || (st->spatial_index && filter->may_match &&
+									   !filter->may_match(filter->arg, stat->box)))
 			{
 				filter->skipped++;
 				return false;

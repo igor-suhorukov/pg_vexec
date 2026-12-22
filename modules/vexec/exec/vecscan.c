@@ -1509,6 +1509,7 @@ begin_scan(VexecScanState *s)
 		spec->attnums = s->spec_attnums;
 		spec->layouts = layouts;
 		spec->spatial = s->spatial;
+		spec->spatial_size = sizeof(VexecSourceSpatial);
 		spec->quals = pruning_quals((CustomScan *) s->node.css.ss.ps.plan);
 		if (s->src->minor >= (spec->quals ? 26 : 25) &&
 			list_length(s->node.css.ss.ps.plan->qual) == list_length(spec->quals) + 1)
