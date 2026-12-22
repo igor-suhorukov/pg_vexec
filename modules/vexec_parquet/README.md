@@ -5,7 +5,7 @@ and written by [Apache Arrow C++](https://arrow.apache.org/docs/cpp/) alone
 (26.0, its Parquet and S3 libraries), on the local filesystem or S3, with
 [vexec](../../README.md)'s batch source and batch sink.  It serves vexec the
 same internal contracts as ch_table_engines' `parquet` access method does
-(`include/vexec_source.h` at minor 22, `include/vexec_sink.h` at minor 0),
+(`include/vexec_source.h` at minor 23, `include/vexec_sink.h` at minor 0),
 without ClickHouse: no engine library, no ClickHouse code, no ClickHouse
 setting.
 
@@ -61,6 +61,25 @@ For local files, the [pgvexec CLI](../../cli/pgvexec/README.md) can infer
 the schema and start a temporary server. See the [ClickBench](../../doc/benchmarks/README.md#clickbench-on-parquet)
 and [NYC Taxi](../../doc/benchmarks/README.md#nyc-taxi) measurements for
 examples of querying Parquet directly.
+
+## Calendar years across local files
+
+For an unfiltered vector scan whose only use of a timestamp column is
+`date_part('year', column)`, the reader can skip the timestamp chunk
+when trusted bounds prove a single calendar year with no NULLs. On a full
+read of other chunks, it can remember one year and up to 256 exceptions
+in the shared footer cache. Subsequent queries on the same local files
+can reuse this information across connections and parallel workers.
+Each query still processes the rows and computes its own aggregates.
+
+This applies to immutable external files, including globs, with microsecond
+timestamps without time zone. A nullable chunk containing NULLs, infinities
+or too many exceptions keeps the ordinary path. Replace files between
+queries only. Reuse checks the file version, database, user, table, physical
+column and row group. `SET vexec_parquet.enable_year_cache = off` disables
+learning and reuse while retaining the optimization based on footer bounds.
+`EXPLAIN (ANALYZE, VERBOSE)` reports groups from statistics, built or reused
+groups, exceptions and compressed bytes skipped for the reporting process.
 
 ## Repeated reports on one local file
 

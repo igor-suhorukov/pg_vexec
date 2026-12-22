@@ -49,6 +49,7 @@ int			vpq_footer_threads = 8;
 int			vpq_read_memory_mb = 256;
 bool		vpq_enable_row_ranges = true;
 bool		vpq_enable_step_pages = true;
+bool		vpq_enable_year_cache = true;
 bool		vpq_enable_text_marks = true;
 bool		vpq_enable_projected_footers = true;
 char	   *vpq_s3_endpoint = NULL;
@@ -276,6 +277,9 @@ _PG_init(void)
 	DefineCustomBoolVariable("vexec_parquet.enable_step_pages",
 							 "Whether a scan's later steps decode only the data pages their batches need.",
 							 NULL, &vpq_enable_step_pages, true, PGC_USERSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec_parquet.enable_year_cache",
+							 "Keep sparse calendar years of immutable local files in the shared footer cache.",
+							 NULL, &vpq_enable_year_cache, true, PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec_parquet.enable_text_marks",
 							 "Whether another writer's text a scan found UTF-8 whole is marked so, and not checked again.",
 							 "A column chunk's, every value checked, in the file's facts in the shared footer cache.",

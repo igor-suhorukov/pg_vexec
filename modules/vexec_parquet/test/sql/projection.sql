@@ -53,3 +53,30 @@ SELECT vexec_parquet.verify_unique('events','bucket');
 SELECT vexec_parquet.verify_unique('events','nullable');
 DEALLOCATE ALL;
 DROP TABLE events, events_source;
+
+-- Two files. One constant year, one mixed group with a sparse exception.
+SET vexec.mode = force;
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE year_source (id int, ts timestamp, k bigint) USING vexec_parquet WITH (row_group_rows=65536);
+INSERT INTO year_source SELECT i, timestamp '2024-02-01' + i * interval '1 second', i%3 FROM generate_series(1,65536) i;
+INSERT INTO year_source SELECT i, CASE WHEN i=65535 THEN timestamp '0001-12-31 BC' ELSE timestamp '2025-07-01' END, i%5 FROM generate_series(1,65536) i;
+SELECT regexp_replace(min(path), '/[^/]+$', '') AS year_dir FROM vexec_parquet.files('year_source') \gset
+CREATE TABLE year_data (id int, ts timestamp, k bigint) USING vexec_parquet WITH (location=:'year_dir');
+CREATE FUNCTION pg_temp.year_stats(q text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON, TIMING OFF) ' || q INTO p;
+  RETURN concat_ws('/', jsonb_path_query_first(p, '$.**."Year Groups From Statistics"'),
+                        jsonb_path_query_first(p, '$.**."Year Groups Built"'),
+                        jsonb_path_query_first(p, '$.**."Year Groups Reused"'));
+END $$;
+SELECT pg_temp.year_stats($q$SELECT date_part('year',ts), count(*) FROM year_data GROUP BY 1$q$);
+SET vexec.batch_format = arrow;
+SELECT pg_temp.year_stats($q$SELECT date_part('year',ts), k, count(*) FROM year_data GROUP BY 1,2$q$);
+SELECT date_part('year',ts), count(*), sum(k) FROM year_data GROUP BY 1 ORDER BY 1;
+SELECT pg_temp.year_stats($q$SELECT date_part('year',ts), ts FROM year_data$q$) = '' AS raw_timestamp;
+SELECT pg_temp.year_stats($q$SELECT date_part('year',ts), date_part('month',ts) FROM year_data$q$) = '' AS other_field;
+SET vexec_parquet.enable_year_cache = off;
+SELECT pg_temp.year_stats($q$SELECT date_part('year',ts), count(*) FROM year_data GROUP BY 1$q$);
+RESET vexec_parquet.enable_year_cache;
+DROP TABLE year_data, year_source;

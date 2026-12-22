@@ -218,6 +218,7 @@ typedef struct VexecScanState
 	uint8	   *length_cols;
 	int			nlength_cols;
 	int64		length_batches;
+	VexecSourceYear year;
 	int			maxattr;
 	bool		done;
 
@@ -1394,6 +1395,52 @@ plan_steps(VexecScanState *s)
 
 static void ask_nested(VexecScanState *s, uint8 *layouts);
 
+/* Offer a year projection only for a literal built-in call. A second
+ * consumer of the timestamp, including a whole-row Var, needs the original. */
+static void
+ask_year(VexecScanState *s, VexecSourceSpec *spec)
+{
+	VexecNode  *node = &s->node;
+	Plan	   *plan = node->css.ss.ps.plan;
+	ListCell   *lc;
+
+	if (!vexec_enable_source_layouts || s->need_tid || s->dev_planned ||
+		node->bound || node->jfilter || plan->qual || s->nsteps > 0 ||
+		s->rel->rd_rel->relrowsecurity)
+		return;
+	foreach(lc, plan->targetlist)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		FuncExpr   *fn;
+		Const	   *unit;
+		Var		   *v;
+		Bitmapset  *used = NULL;
+		ListCell   *other;
+
+		if (!IsA(tle->expr, FuncExpr))
+			continue;
+		fn = (FuncExpr *) tle->expr;
+		if (fn->funcid != F_DATE_PART_TEXT_TIMESTAMP || list_length(fn->args) != 2 ||
+			!IsA(linitial(fn->args), Const) || !IsA(lsecond(fn->args), Var))
+			continue;
+		unit = linitial_node(Const, fn->args);
+		v = lsecond_node(Var, fn->args);
+		if (unit->constisnull || unit->consttype != TEXTOID || v->varattno <= 0 ||
+			v->varno != node->input_varno || v->vartype != TIMESTAMPOID ||
+			pg_strcasecmp(TextDatumGetCString(unit->constvalue), "year") != 0)
+			continue;
+		foreach(other, plan->targetlist)
+			if (other != lc)
+				pull_varattnos((Node *) lfirst(other), node->input_varno, &used);
+		if (bms_is_member(-FirstLowInvalidHeapAttributeNumber, used) ||
+			bms_is_member(v->varattno - FirstLowInvalidHeapAttributeNumber, used))
+			continue;
+		s->year.attnum = v->varattno;
+		spec->year = &s->year;
+		return;
+	}
+}
+
 static void
 begin_scan(VexecScanState *s)
 {
@@ -1476,6 +1523,8 @@ begin_scan(VexecScanState *s)
 				s->dict_ids = palloc0(sizeof(uint64) * Max(s->nattrs, 1));
 			}
 		}
+		if (s->src->minor >= 23)
+			ask_year(s, spec);
 		s->srcstate = s->src->begin(s->scan, spec);
 		return;
 	}
@@ -4263,6 +4312,14 @@ scan_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	if (es->analyze && es->verbose && s->kept_cols > 0)
 		ExplainPropertyInteger("Text Columns Kept as Handed", NULL, s->kept_cols, es);
 	/* F35 and F37 */
+	if (es->analyze && es->verbose && (s->year.from_stats || s->year.built || s->year.hits))
+	{
+		ExplainPropertyInteger("Year Groups From Statistics", NULL, s->year.from_stats, es);
+		ExplainPropertyInteger("Year Groups Built", NULL, s->year.built, es);
+		ExplainPropertyInteger("Year Groups Reused", NULL, s->year.hits, es);
+		ExplainPropertyInteger("Year Exceptions", NULL, s->year.exceptions, es);
+		ExplainPropertyInteger("Year Bytes Skipped", NULL, s->year.bytes_skipped, es);
+	}
 	if (es->analyze && es->verbose && s->length_batches > 0)
 		ExplainPropertyInteger("Text Columns Read for Their Lengths", NULL, s->nlength_cols, es);
 	/* VC5: likewise, only where the source handed a dictionary */

@@ -101,6 +101,7 @@
 
 #include "vexec_parquet.h"
 #include "convert.h"
+#include "year.h"
 
 #define MAX_STEPS VEXEC_SRC_MAX_STEPS
 
@@ -152,6 +153,10 @@ typedef struct SrcState
 	AttrNumber *attnums;
 	uint8	   *want;
 	bool		allow_dict;
+	VexecSourceYear *year_request;
+	int			year_col;
+	VpqYear    *year;
+	bool		skip_year;
 	uint64	   *batch_dict_ids;	/* last handoff, independent of batch retention */
 	uint64	   *dict_ids;		/* identity of each resident unit dictionary */
 	bool		any_nested;		/* PQ21: a nested layout asked for */
@@ -232,7 +237,13 @@ release_unit(SrcState *st)
 {
 	/* PQ14: not as the scan is cleaned up, an error's perhaps */
 	if (!st->ended)
+	{
 		mark_checked_columns(st);
+		if (st->year && !st->skip_year)
+			vpq_year_finish(st->year);
+	}
+	st->year = NULL;
+	st->skip_year = false;
 	if (st->stream)
 		vpq_stream_close(st->stream);
 	st->stream = NULL;
@@ -349,6 +360,18 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 				s++;
 			st->col_step[i] = s;
 		}
+	}
+	if (spec->size >= offsetof(VexecSourceSpec, year) + sizeof(spec->year) && spec->year &&
+		st->nsteps == 1 && st->t->external && !st->t->opts.iceberg &&
+		!st->t->opts.hive_partitioning && !st->listing->policy && !st->listing->any_dead)
+	{
+		for (int i = 0; i < st->ncols; i++)
+			if (st->attnums[i] == spec->year->attnum)
+			{
+				st->year_request = spec->year;
+				st->year_col = i;
+				break;
+			}
 	}
 	st->pruner = vpq_pruner_make(st->t, spec->quals, spec->nkeys, spec->keys);
 	st->cut_pruner = vpq_pruner_make(st->t, spec->quals, spec->nkeys, spec->keys);
@@ -806,11 +829,41 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi, bool indexed)
 	}
 	/* Amortize decoder calls over a few executor batches, while allowing
 	 * an early LIMIT to stop well before the end of a large row group. */
-	if (lo == 0 && hi == rg_rows && st->step_nfcols[0] && rg_rows > 4 * (int64) st->max_rows)
+	if (lo == 0 && hi == rg_rows && st->step_nfcols[0] &&
+		(rg_rows > 4 * (int64) st->max_rows || st->year_request))
 	{
-		open_reader(st);
-		VPQ_CHECK(vpq_stream_open(st->reader, ref->rg, st->step_fcols[0], st->step_nfcols[0],
-								  4 * st->max_rows, &st->stream), "opening Parquet record batches");
+		int		   *cols = st->step_fcols[0];
+		int			ncols = st->step_nfcols[0];
+
+		if (st->year_request)
+		{
+			VpqReadCol *rc = &st->rcols[st->year_col];
+
+			if (rc->mode == VPQ_RM_TIMESTAMP && rc->ftype.unit == VPQ_UNIT_US &&
+				rc->col->typid == TIMESTAMPOID && rc->fcol >= 0)
+			{
+				old = MemoryContextSwitchTo(st->unit_cxt);
+				st->year = vpq_year_begin(st->year_request, st->rel, f, st->handle,
+										  ref->rg, rc->fcol, &st->skip_year);
+				if (st->skip_year)
+				{
+					int			skip = st->chunk_pos[st->year_col];
+
+					cols = palloc_array(int, ncols);
+					memcpy(cols, st->step_fcols[0], skip * sizeof(int));
+					memcpy(cols + skip, st->step_fcols[0] + skip + 1, (ncols - skip - 1) * sizeof(int));
+					ncols--;
+					st->year_request->bytes_skipped += vpq_file_column_bytes(st->handle, ref->rg, rc->fcol);
+				}
+				MemoryContextSwitchTo(old);
+			}
+		}
+		if (ncols)
+		{
+			open_reader(st);
+			VPQ_CHECK(vpq_stream_open(st->reader, ref->rg, cols, ncols,
+									  4 * st->max_rows, &st->stream), "opening Parquet record batches");
+		}
 	}
 	else if (st->chunks[0] == NULL)
 		read_step(st, 0);
@@ -1486,6 +1539,16 @@ src_dictionary_id(void *state, int column)
 	return st->batch_dict_ids[column];
 }
 
+/* Keep the file reader's column list intact. Only this group's stream
+ * omitted the timestamp, so later dictionary identities move with it. */
+static inline int
+stream_column(SrcState *st, int i)
+{
+	int			pos = st->chunk_pos[i];
+
+	return pos - (st->skip_year && pos > st->chunk_pos[st->year_col]);
+}
+
 /* Column i of the spec for rows [pos, pos + n) of the unit, into the batch */
 static void
 fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
@@ -1498,6 +1561,11 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 	int64		start;
 	int64		upos = pos;		/* PQ14: the rows' place in the unit */
 
+	if (st->skip_year && i == st->year_col)
+	{
+		vpq_year_read(st->year, out->cxt, vc, pos, n);
+		return;
+	}
 	if (rc->mode == VPQ_RM_MISSING)
 	{
 		if (col->mask)
@@ -1514,7 +1582,7 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 	}
 	else
 	{
-		a = vpq_chunk_array(st->chunks[st->col_step[i]], st->chunk_pos[i]);
+		a = vpq_chunk_array(st->chunks[st->col_step[i]], stream_column(st, i));
 		pos += st->base[st->col_step[i]];
 	}
 	/* Whole chunks can arrive as dictionaries while page reads of the
@@ -1642,6 +1710,8 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 									(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
 									 errmsg("timestamp out of range in column \"%s\"", col->name)));
 				}
+				if (st->year && i == st->year_col)
+					vpq_year_observe(st->year, a, start, n);
 				set_shape(vc, VEXEC_FIXED, 8, 0);
 				vc->arrow_values = true;
 				vc->values = a->values + start * 8;
@@ -1890,7 +1960,7 @@ src_next(void *arg, VexecSourceBatch *batch)
 			st->stream_end += vpq_chunk_rows(st->chunks[0]);
 			/* Retain identities only for the exact same code-to-value mapping. */
 			for (int i = 0; i < st->ncols; i++)
-				if (st->col_step[i] == 0 && st->dict_ids[i] && !same_dictionary[st->chunk_pos[i]])
+				if (st->col_step[i] == 0 && st->dict_ids[i] && !same_dictionary[stream_column(st, i)])
 					st->dict_ids[i] = 0;
 		}
 		n = Min(n, st->stream_end - st->pos);

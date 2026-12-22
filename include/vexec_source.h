@@ -46,7 +46,7 @@
 
 #define VEXEC_SOURCE_RENDEZVOUS	"vexec/source_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_SOURCE_MINOR		22	/* 1: aggregate; 2: set_keys; 3:
+#define VEXEC_SOURCE_MINOR		23	/* 1: aggregate; 2: set_keys; 3:
 									 * dictionary_id, estimate_ex; 4:
 									 * fetch_columns, ordering, a fetch's
 									 * price; 5: columns in steps; 6:
@@ -67,7 +67,7 @@
 									 * units; 19: count(*) under a scan's
 									 * qual by aggregate(); 20: TID fetch
 									 * locality; 21: flat fields of a named composite;
-									 * 22: per-unit distinct estimate */
+									 * 22: per-unit distinct estimate; 23: year projection */
 
 /*
  * How a column holds its values (§3.4).  A format -- PostgreSQL's or
@@ -217,6 +217,21 @@ typedef struct VexecColumn
 /* At most this many steps */
 #define VEXEC_SRC_MAX_STEPS	8
 
+/*
+ * Minor 23. Only date_part('year', timestamp) consumes this attribute.
+ * The source may return any timestamp in the same calendar year, preserving
+ * NULLs, infinities and errors. The request and counters live with the scan.
+ */
+typedef struct VexecSourceYear
+{
+	AttrNumber	attnum;
+	int64		from_stats;
+	int64		built;
+	int64		hits;
+	int64		exceptions;
+	int64		bytes_skipped;
+} VexecSourceYear;
+
 /* What a scan asks of a source. */
 typedef struct VexecSourceSpec
 {
@@ -283,6 +298,7 @@ typedef struct VexecSourceSpec
 	 * that keeps none hands the values as ever.
 	 */
 	const uint8 *length_columns;
+	VexecSourceYear *year;		/* minor 23, NULL for ordinary reads */
 } VexecSourceSpec;
 
 /* One batch from a source. */
