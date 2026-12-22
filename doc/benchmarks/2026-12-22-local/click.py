@@ -38,7 +38,7 @@ def command(proc, statement):
 
 def connect(arm, suite, storage, mode, result_format=False):
     proc = subprocess.Popen(['/tmp/p0/bin/psql', '-Xqt', '--csv' if result_format else '-A',
-        '-vON_ERROR_STOP=1', '-U','postgres','-d','click','-h','/tmp/s'+arm],
+        '-vON_ERROR_STOP=1', '-U','postgres','-d',suite if suite=='job' else 'click','-h','/tmp/s'+arm],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     command(proc, f'SET vexec.mode={mode}')
     if suite == 'taxi':

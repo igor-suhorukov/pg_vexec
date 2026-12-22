@@ -812,6 +812,152 @@ filtered_keys(Query *q, int dim, Var *key, List *quals)
 	return keys;
 }
 
+/*
+ * For MIN/MAX over one leaf of an inner join, only the existence of
+ * a match matters. Reduce the remaining graph to distinct joining keys,
+ * then the bridge to distinct leaf keys. Keep every equality, including
+ * cycles: if B.x = D.x AND B.x = E.x, retain D.x = E.x inside the first
+ * set and join B.x to the projected D.x outside. Both are strict.
+ */
+static Query *
+distinct_keys(Query *q, List *from, List *quals, Var *key)
+{
+	Query *rows = shape_rows(q);
+	SortGroupClause *sort = makeNode(SortGroupClause);
+
+	rows->jointree = makeFromExpr(from, (Node *) make_ands_explicit(quals));
+	shape_column(rows, (Expr *) key);
+	sort->tleSortGroupRef = 1;
+	get_sort_group_operators(key->vartype, true, true, false,
+							 &sort->sortop, &sort->eqop, NULL, &sort->hashable);
+	linitial_node(TargetEntry, rows->targetList)->ressortgroupref = 1;
+	rows->distinctClause = list_make1(sort);
+	return rows;
+}
+
+static OpExpr *
+key_link(OpExpr *op, Var *replace, Index subquery)
+{
+	OpExpr *link = copyObject(op);
+	Var *key = replace == linitial(op->args) ? linitial(link->args) : lsecond(link->args);
+
+	key->varno = key->varnosyn = subquery;
+	key->varattno = key->varattnosyn = 1;
+	return link;
+}
+
+static void
+reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs)
+{
+	int leaf;
+	int sub = list_length(q->rtable) + 1;
+	Var *fk = NULL, *key = NULL, *source = NULL;
+	OpExpr *edge = NULL, *join = NULL;
+	List *inner = NIL, *outer = NIL, *rest = NIL;
+	double rows[MAX_JOIN_INPUTS] = {0};
+	bool selective = false;
+	Query *domain, *matches;
+
+	if (!bms_get_singleton_member(outputs, &leaf) || !shape_base_inputs(q) ||
+		list_length(from) != list_length(q->rtable))
+		return;
+	foreach_ptr(TargetEntry, tle, q->targetList)
+		if (((Aggref *) tle->expr)->aggfnoid == F_COUNT_ANY)
+			return;
+	foreach_ptr(RangeTblRef, ref, from)
+	{
+		RangeTblEntry *r = rt_fetch(ref->rtindex, q->rtable);
+		Relation rel;
+
+		if ((r->inh && has_subclass(r->relid)) || get_rel_relam(r->relid) != HEAP_TABLE_AM_OID)
+			return;
+		rel = table_open(r->relid, NoLock);
+		rows[ref->rtindex] = rel->rd_rel->reltuples;
+		table_close(rel, NoLock);
+	}
+	foreach_ptr(Node, n, quals)
+	{
+		Var *a, *b;
+
+		if (unsafe_restriction(n, NULL) || !IsA(n, OpExpr))
+			return;
+		if (bms_is_member(leaf, pull_varnos(NULL, n)))
+		{
+			if (join_keys(n, &a, &b))
+			{
+				if (edge)
+					return;
+				edge = (OpExpr *) n;
+				fk = a->varno == leaf ? b : a;
+			}
+			else if (bms_equal(outputs, pull_varnos(NULL, n)) &&
+					 (get_opcode(((OpExpr *) n)->opno) == F_TEXTLIKE ||
+					  get_opcode(((OpExpr *) n)->opno) == F_TEXTNLIKE))
+				outer = lappend(outer, n);
+			else
+				return;
+		}
+	}
+	if (!fk || rows[leaf] < 100000 || !vexec_repeated_key(q, fk, rows[fk->varno], 4))
+		return;
+	foreach_ptr(Node, n, quals)
+	{
+		Bitmapset *rels = pull_varnos(NULL, n);
+		Var *a, *b;
+		int dim;
+
+		if (bms_is_member(leaf, rels))
+			continue;
+		if (bms_is_member(fk->varno, rels))
+		{
+			Var *v, *other;
+			OpExpr *op;
+
+			if (!join_keys(n, &a, &b))
+				return;
+			v = a->varno == fk->varno ? a : b;
+			other = v == a ? b : a;
+			if (!key)
+			{
+				key = v;
+				source = other;
+				join = (OpExpr *) n;
+				continue;
+			}
+			if (v->varattno != key->varattno)
+				return;
+			op = copyObject((OpExpr *) n);
+			op->args = list_make2(copyObject(source), copyObject(other));
+			n = (Node *) op;
+		}
+		else if (!join_keys(n, &a, &b))
+		{
+			/* A narrow range on a fact key favors direct index probes. */
+			if (!bms_get_singleton_member(rels, &dim) ||
+				get_opcode(((OpExpr *) n)->opno) != F_TEXTEQ)
+				return;
+			if (selective_filter(q, n, dim, rows[dim], 256))
+				selective = true;
+		}
+		inner = lappend(inner, n);
+	}
+	if (!selective || !key || key->varattno == fk->varattno ||
+		!vexec_repeated_key(q, key, rows[key->varno], 8))
+		return;
+	foreach_ptr(RangeTblRef, ref, from)
+		if (ref->rtindex != leaf && ref->rtindex != fk->varno)
+			rest = lappend(rest, ref);
+
+	domain = distinct_keys(q, rest, inner, source);
+	matches = distinct_keys(q, list_make2(shape_ref(fk->varno), shape_ref(sub)),
+							list_make1(key_link(join, source, sub)), fk);
+	matches->rtable = lappend(matches->rtable, shape_subquery(domain, "vexec_domain"));
+	q->rtable = lappend(q->rtable, shape_subquery(matches, "vexec_matches"));
+	outer = lappend(outer, key_link(edge, fk, sub));
+	q->jointree = makeFromExpr(list_make2(shape_ref(leaf), shape_ref(sub)),
+							   (Node *) make_ands_explicit(outer));
+}
+
 void
 vexec_filter_bridge(Query *q)
 {
@@ -846,12 +992,18 @@ vexec_filter_bridge(Query *q)
 			filter = n;
 		}
 	}
-	if (!filter || list_length(from) < 4)
+	if (list_length(from) < 4 || (!filter && (!vexec_enable_robust_transfer ||
+		vexec_mode != VEXEC_MODE_AUTO)))
 		return;
 	core = vexec_gp_core();
 	if (core && !core->is_single_node())
 		return;
 	outputs = pull_varnos(NULL, (Node *) q->targetList);
+	if (!filter)
+	{
+		reduce_bridge(q, quals, from, outputs);
+		return;
+	}
 	if (bms_is_member(dim, outputs))
 		return;
 	foreach_ptr(RangeTblRef, ref, from)
