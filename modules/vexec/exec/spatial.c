@@ -267,6 +267,20 @@ block_capacity(void)
 			   (sizeof(SpatialRow) + sizeof(VexecBox2D)));
 }
 
+/* A wide polygon that spills may be read on every matching point.
+ * For wide LEFT builds target 40% of work_mem for tuples, leaving room
+ * for prepared edges and the tree. Keep small blocks unchanged. Width
+ * is an estimate only. load_block still enforces the actual budget. */
+static int
+join_capacity(JoinType type, int width)
+{
+	int capacity = block_capacity();
+
+	if (type == JOIN_LEFT && width > 1024)
+		capacity = Min(capacity, Max(256, (int64) work_mem * 1024 * 2 / (5 * (int64) width)));
+	return capacity;
+}
+
 /* Each partition can own two buffered temporary files. Leave most of
  * work_mem available for the block index, tuples and recheck state. */
 static int
@@ -506,7 +520,7 @@ add_box_join(PlannerInfo *root, RelOptInfo *join, JoinType type, Path *probe, Pa
 		candidates = Max(candidates, pairs);
 		rechecks = candidates - pairs + matched;
 	}
-	blocks = Max(1, ceil(build->rows / block_capacity()));
+	blocks = Max(1, ceil(build->rows / join_capacity(type, build->pathtarget->width)));
 	levels = log2(Max(2.0, build->rows / blocks));
 	cost_qual_eval(&test, extra->restrictlist, root);
 	/* Charge a sequential write and random reads for spilled payload.
@@ -1611,7 +1625,7 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 		}
 	}
 	s->build = ExecInitExtraTupleSlot(estate, ExecGetResultType(innerPlanState(css)), &TTSOpsMinimalTuple);
-	s->capacity = block_capacity();
+	s->capacity = join_capacity(s->jointype, innerPlan(scan)->plan_width);
 	while (max_leaves * LEAF_ROWS < s->capacity)
 		max_leaves *= 2;
 	s->tree = palloc(sizeof(VexecBox2D) * 2 * max_leaves);
