@@ -587,7 +587,7 @@ extern int	vpq_reader_read(vpq_reader *reader, int rg, const int *cols, int ncol
 
 /* A forward-only reader of projected columns, one bounded Arrow batch per chunk. */
 typedef struct vpq_stream vpq_stream;
-extern int vpq_stream_open(vpq_reader *reader, int rg, const int *cols, int ncols, int batch_rows, vpq_stream **out);
+extern int vpq_stream_open(vpq_reader *reader, int rg, const int *cols, int ncols, int batch_rows, bool numeric_dict, vpq_stream **out);
 extern int vpq_stream_next(vpq_stream *stream, vpq_chunk **out, const uint8_t **same_dictionary);
 extern void vpq_stream_close(vpq_stream *stream);
 

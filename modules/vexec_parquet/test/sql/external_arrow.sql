@@ -310,3 +310,24 @@ RESET enable_mergejoin;
 RESET enable_nestloop;
 RESET vexec.batch_varlena_layout;
 DROP TABLE categories;
+-- Numeric dictionary and plain pages. Check row alignment, NULLs and both layouts.
+SELECT :'data' || '/numbers-*.parquet' AS numbers \gset
+CREATE TABLE arrow_numbers (id bigint, measure float8, part bigint)
+  USING vexec_parquet WITH (location=:'numbers');
+SET max_parallel_workers_per_gather=0;
+SET vexec.mode=force;
+DO $$
+DECLARE fmt text;
+BEGIN
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    IF EXISTS (SELECT part FROM arrow_numbers GROUP BY part
+               HAVING count(*)<>131101 OR count(*) FILTER (WHERE measure IS DISTINCT FROM
+                 CASE WHEN id>=8192 AND id%17<>0 THEN (id%353-200)*0.25::float8 END)<>0)
+       OR (SELECT count(DISTINCT part) FROM arrow_numbers)<>3
+    THEN RAISE EXCEPTION 'misaligned doubles for %',fmt; END IF;
+  END LOOP;
+END $$;
+RESET max_parallel_workers_per_gather;
+RESET vexec.mode;
+DROP TABLE arrow_numbers;

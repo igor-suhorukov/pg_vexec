@@ -363,3 +363,16 @@ for i in reversed(range(17)):
     values = [100 * i + j for j in range(i + 1)]
     pq.write_table(pa.table({"id": values}), os.path.join(many, f"{i:02}.parquet"),
                    row_group_size=3)
+
+# A sparse nullable dictionary spanning many pages, in different positions.
+# Include a short last batch, an all-NULL page and a plain file.
+ids = list(range(131101))
+measure = pa.array([None if i < 8192 or i % 17 == 0 else (i % 353 - 200) * 0.25
+                    for i in ids], pa.float64())
+for part, version in enumerate(("1.0", "2.0", "1.0")):
+    data = {"id": ids, "measure": measure, "part": [part] * len(ids)}
+    if part == 1:
+        data = {"measure": measure, "id": ids, "part": data["part"]}
+    pq.write_table(pa.table(data), os.path.join(out, f"numbers-{part}.parquet"),
+                   use_dictionary=part != 2, data_page_size=2048,
+                   data_page_version=version, row_group_size=len(ids))

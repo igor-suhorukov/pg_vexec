@@ -92,6 +92,7 @@ extern int	vpq_read_memory_mb;
 extern bool vpq_enable_row_ranges;
 extern bool vpq_enable_step_pages;
 extern bool vpq_enable_year_cache;
+extern bool vpq_enable_double_dict;
 extern bool vpq_enable_text_marks;
 extern bool vpq_enable_projected_footers;
 extern char *vpq_s3_endpoint;

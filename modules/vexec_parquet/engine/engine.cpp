@@ -4937,8 +4937,81 @@ describe_chunk(vpq_chunk *c)
 	}
 }
 
+/* Decode one low-cardinality DOUBLE column alongside the record batches.
+ * The dictionary belongs to the Parquet decoder. Copy its values into a
+ * flat Arrow array owned by the output chunk, never its pointers or codes.
+ * The decoder can return fewer rows than requested at each page boundary. */
+struct DoubleDictionary
+{
+	std::shared_ptr<parquet::DoubleReader> reader;
+	int			position = -1;
+	std::vector<int16_t> levels;
+	std::vector<int32_t> codes;
+
+	arrow::Result<std::shared_ptr<arrow::Array>> read(int64_t n)
+	{
+		ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> values, arrow::AllocateBuffer(n * sizeof(double), pool()));
+		auto		out = reinterpret_cast<double *>(values->mutable_data());
+		std::shared_ptr<arrow::Buffer> valid;
+		int64_t		nulls = 0;
+
+		levels.resize(n);
+		codes.resize(n);
+		for (int64_t at = 0; at < n;)
+		{
+			const double *dict = nullptr;
+			int32_t		size = 0;
+			int64_t		count = 0;
+			int64_t		rows = reader->ReadBatchWithDictionary(n - at, levels.data(), nullptr,
+															  codes.data(), &count, &dict, &size);
+
+			if (rows <= 0 || rows > n - at || count < 0 || count > rows || (count && (!dict || size <= 0)))
+				return arrow::Status::Invalid("invalid Parquet double dictionary batch");
+			if (rows == count)
+			{
+				for (int64_t i = 0; i < rows; ++i)
+				{
+					if (uint32_t(codes[i]) >= uint32_t(size))
+						return arrow::Status::Invalid("invalid Parquet double dictionary index");
+					out[at + i] = dict[codes[i]];
+				}
+			}
+			else
+			{
+				if (!valid)
+				{
+					ARROW_ASSIGN_OR_RAISE(valid, arrow::AllocateBitmap(n, pool()));
+					memset(valid->mutable_data(), 0xff, valid->size());
+				}
+				nulls += rows - count;
+				int64_t		j = 0;
+
+				for (int64_t i = 0; i < rows; ++i)
+				{
+					if (levels[i] == 0)
+					{
+						arrow::bit_util::ClearBit(valid->mutable_data(), at + i);
+						out[at + i] = 0;
+					}
+					else
+					{
+						if (levels[i] != 1 || j >= count || uint32_t(codes[j]) >= uint32_t(size))
+							return arrow::Status::Invalid("invalid nullable Parquet double dictionary index");
+						out[at + i] = dict[codes[j++]];
+					}
+				}
+				if (j != count)
+					return arrow::Status::Invalid("wrong number of Parquet double dictionary indices");
+			}
+			at += rows;
+		}
+		return std::make_shared<arrow::DoubleArray>(n, values, valid, nulls);
+	}
+};
+
 struct vpq_stream
 {
+	DoubleDictionary numbers;
 	std::unique_ptr<arrow::RecordBatchReader> batches;
 	int columns;
 	int64_t remaining;
@@ -4947,7 +5020,7 @@ struct vpq_stream
 };
 
 extern "C" int
-vpq_stream_open(vpq_reader *reader, int rg, const int *cols, int ncols, int batch_rows, vpq_stream **out)
+vpq_stream_open(vpq_reader *reader, int rg, const int *cols, int ncols, int batch_rows, bool numeric_dict, vpq_stream **out)
 {
 	ENGINE_TRY
 	{
@@ -4958,7 +5031,40 @@ vpq_stream_open(vpq_reader *reader, int rg, const int *cols, int ncols, int batc
 		stream->columns = ncols;
 		stream->dictionaries.resize(ncols);
 		stream->same_dictionary.resize(ncols);
-		stream->remaining = reader->md->RowGroup(rg)->num_rows();
+		auto group = reader->md->RowGroup(rg);
+		stream->remaining = group->num_rows();
+		/* Keep the record reader as the source of batch boundaries. Limit
+		 * scratch space to one column. Preserve remote prefetch and nested
+		 * projections. Mixed encodings stay with the normal Arrow reader. */
+		if (numeric_dict && ncols > 1 && leaves.size() == size_t(ncols) && !reader->file->loc.s3 &&
+			stream->remaining >= 65536)
+		{
+			for (int i = 0; i < ncols; ++i)
+			{
+				int			leaf = leaves[i];
+				int			field = reader->projected ? leaf : cols[i];
+				auto		descr = reader->md->schema()->Column(leaf);
+
+				if (descr->physical_type() != parquet::Type::DOUBLE ||
+					descr->max_repetition_level() || descr->max_definition_level() > 1 ||
+					field < 0 || field >= reader->schema->num_fields() ||
+					reader->schema->field(field)->type()->id() != arrow::Type::DOUBLE)
+					continue;
+				auto col = group->ColumnChunk(leaf);
+				if (!col->has_dictionary_page() || col->crypto_metadata() ||
+					col->dictionary_page_offset() < 0 || col->data_page_offset() <= col->dictionary_page_offset() ||
+					col->data_page_offset() - col->dictionary_page_offset() > stream->remaining)
+					continue;
+				auto rg_reader = reader->reader->parquet_reader()->RowGroup(rg);
+				auto num = rg_reader->ColumnWithExposeEncoding(leaf, parquet::ExposedEncoding::DICTIONARY);
+				if (num->GetExposedEncoding() != parquet::ExposedEncoding::DICTIONARY)
+					continue;
+				stream->numbers.reader = std::static_pointer_cast<parquet::DoubleReader>(num);
+				stream->numbers.position = i;
+				leaves.erase(leaves.begin() + i);
+				break;
+			}
+		}
 		reader->reader->set_batch_size(batch_rows);
 		ASSIGN_OR_FAIL(stream->batches, reader->reader->GetRecordBatchReader({rg}, leaves));
 		*out = stream.release();
@@ -4979,11 +5085,16 @@ vpq_stream_next(vpq_stream *stream, vpq_chunk **out, const uint8_t **same_dictio
 			CHECK_OK(stream->batches->ReadNext(&batch));
 		} while (batch && batch->num_rows() == 0);
 		if (!batch || batch->num_rows() > stream->remaining ||
-			batch->num_columns() != stream->columns)
+			batch->num_columns() + (stream->numbers.reader ? 1 : 0) != stream->columns)
 			return fail("record batch does not match its Parquet row group");
 		auto chunk = std::make_unique<vpq_chunk>();
 		chunk->rows = batch->num_rows();
 		chunk->arrays = batch->columns();
+		if (stream->numbers.reader)
+		{
+			ASSIGN_OR_FAIL(auto values, stream->numbers.read(chunk->rows));
+			chunk->arrays.insert(chunk->arrays.begin() + stream->numbers.position, std::move(values));
+		}
 		/* Only the dictionary buffers outlive the current record batch. The
 		 * same code in two Arrow arrays is interchangeable only if every
 		 * entry has the same value at the same index. */

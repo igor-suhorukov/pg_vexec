@@ -62,6 +62,16 @@ the schema and start a temporary server. See the [ClickBench](../../doc/benchmar
 and [NYC Taxi](../../doc/benchmarks/README.md#nyc-taxi) measurements for
 examples of querying Parquet directly.
 
+## Dictionary-encoded doubles
+
+On a local scan of multiple columns, the streaming reader can decode one
+small Parquet `DOUBLE` dictionary directly. The row group must contain at
+least 65,536 rows. The reader validates the codes and fills a flat Arrow
+array in row order. PostgreSQL still computes `round`, `avg` and other
+expressions on the original values. Mixed encodings, nested fields and
+remote reads use Arrow's regular record batch reader. Use
+`SET vexec_parquet.enable_double_dict = off` to compare the two paths.
+
 ## Calendar years across local files
 
 For an unfiltered vector scan whose only use of a timestamp column is

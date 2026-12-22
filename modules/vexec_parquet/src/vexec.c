@@ -862,7 +862,7 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi, bool indexed)
 		{
 			open_reader(st);
 			VPQ_CHECK(vpq_stream_open(st->reader, ref->rg, cols, ncols,
-									  4 * st->max_rows, &st->stream), "opening Parquet record batches");
+									  4 * st->max_rows, vpq_enable_double_dict, &st->stream), "opening Parquet record batches");
 		}
 	}
 	else if (st->chunks[0] == NULL)
