@@ -1082,7 +1082,7 @@ vexec_scan_add_heap_join_filter(PlanState *ps, VexecJoinFilter *filter)
 		vexec_heap_reader_set_join_filters(s->heap, s->heap_join_filters);
 }
 
-/* Only skip rows on an unfiltered scan with plain column outputs.
+/* Only skip rows on a scan with safe comparisons and plain outputs.
  * A projection or filter could otherwise lose an error or side effect. */
 VexecSourceSpatial *
 vexec_scan_spatial_filter(PlanState *ps, AttrNumber key)
@@ -1095,9 +1095,17 @@ vexec_scan_spatial_filter(PlanState *ps, AttrNumber key)
 		((CustomScanState *) ps)->methods != &scan_exec_methods)
 		return NULL;
 	s = (VexecScanState *) ps;
-	if (!s->src || s->src->minor < 24 || ps->plan->qual ||
+	if (!s->src || s->src->minor < 24 ||
 		((CustomScan *) ps->plan)->custom_exprs || ps->plan->parallel_aware)
 		return NULL;
+	foreach(lc, ps->plan->qual)
+	{
+		expr = lfirst(lc);
+
+		if (s->src->minor < 26 || !IsA(expr, OpExpr) ||
+			!vexec_source_safe_comparison((OpExpr *) expr))
+			return NULL;
+	}
 	foreach(lc, ps->plan->targetlist)
 		if (!IsA(lfirst_node(TargetEntry, lc)->expr, Var))
 			return NULL;

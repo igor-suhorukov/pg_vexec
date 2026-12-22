@@ -18,6 +18,7 @@
 
 extern const VexecSourceRoutine *vexec_source_for(Relation rel, const char **how);
 
+extern bool vexec_source_safe_comparison(OpExpr *op);
 extern void vexec_source_param(VexecSourceSpec *spec, int minor, List *clauses,
                                const Bitmapset *relids, ParamExecData *params);
 

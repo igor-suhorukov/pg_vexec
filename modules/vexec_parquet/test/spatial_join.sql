@@ -61,4 +61,13 @@ TRUNCATE baseline;
 INSERT INTO baseline TABLE joined;
 SET LOCAL vexec.mode=force;
 SELECT pg_temp.check_regions(true);
+-- The probe restriction and the join both remain in effect.
+CREATE OR REPLACE TEMP VIEW joined AS
+  SELECT a.id AS region, b.id AS event FROM spatial_regions a
+  LEFT JOIN spatial_events b ON ST_Within(b.g,a.g) AND b.id >= 1::bigint;
+SET LOCAL vexec.mode=off;
+TRUNCATE baseline;
+INSERT INTO baseline TABLE joined;
+SET LOCAL vexec.mode=force;
+SELECT pg_temp.check_regions(true);
 ROLLBACK;

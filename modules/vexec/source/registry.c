@@ -85,8 +85,8 @@ set_source_param(VexecSourceSpec *spec, int minor, Expr *qual, ParamExecData *pa
  * The source must never skip an error or a side effect to evaluate a
  * later spatial condition. Neither casts nor user-defined operators qualify.
  */
-static bool
-safe_sibling(OpExpr *op)
+bool
+vexec_source_safe_comparison(OpExpr *op)
 {
 	Var		   *v;
 	Const	   *c;
@@ -144,7 +144,7 @@ vexec_source_param(VexecSourceSpec *spec, int minor, List *clauses,
 			expr = lfirst(lc);
 		if (!candidate && IsA(expr, FuncExpr))
 			candidate = expr;
-		else if (!IsA(expr, OpExpr) || !safe_sibling((OpExpr *) expr))
+		else if (!IsA(expr, OpExpr) || !vexec_source_safe_comparison((OpExpr *) expr))
 			return;
 	}
 	if (candidate)

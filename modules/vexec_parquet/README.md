@@ -1048,8 +1048,9 @@ footer for them.  For `geometry`:
   a lazy subquery. When two
   validated groups are disjoint, the planner discounts at most one
   average group, capped at 5% of the scan.
-- A direct, unfiltered vector scan on the probe side of a two-argument
+- A direct vector scan on the probe side of a two-argument
   `SpatialBoxJoin` can skip validated groups outside the current block.
+  The probe can have the same safe comparisons as a runtime window.
   Up to 32 build rows use separate boxes. Larger builds check the
   packed tree for a matching box after testing the root. This never
   drops a preserved row from a left join. Look for `Spatial Probe Units
