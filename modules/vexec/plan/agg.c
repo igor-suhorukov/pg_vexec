@@ -1875,6 +1875,7 @@ static bool
 distribute_by_group(PlannerInfo *root, RelOptInfo *rel, Path *scan, List *keys)
 {
 	Var		   *key = linitial(keys);
+	double		unit_distinct;
 
 	if (!vexec_enable_packed_groups || !vexec_is_scan_path(scan) ||
 		rel->reloptkind != RELOPT_BASEREL || rel->rtekind != RTE_RELATION ||
@@ -1883,8 +1884,27 @@ distribute_by_group(PlannerInfo *root, RelOptInfo *rel, Path *scan, List *keys)
 		exprType(lsecond(keys)) != INT8OID)
 		return false;
 
-	return vexec_scan_unit_distinct(root, rel, key->varattno) >=
-		Max(4096, 256 * scan->parallel_workers);
+	unit_distinct = vexec_scan_unit_distinct(root, rel, key->varattno);
+	if (unit_distinct >= Max(4096, 256 * scan->parallel_workers))
+		return true;
+
+	/* A selective filter can leave so few pairs that a second exchange
+	 * costs more than local deduplication. Bound the input per worker
+	 * and the estimated distinct values even a hot group could receive.
+	 * Keep the full pair distribution for near-unique IDs or absent stats. */
+	if (key->vartype == TEXTOID && unit_distinct >= Max(32, 2 * scan->parallel_workers) &&
+		rel->rows <= rel->tuples / 20 && rel->rows <= 32768 * scan->parallel_workers)
+	{
+		VariableStatData arg;
+		bool		isdefault;
+		double		distinct;
+
+		examine_variable(root, lsecond(keys), rel->relid, &arg);
+		distinct = get_variable_numdistinct(&arg, &isdefault);
+		ReleaseVariableStats(arg);
+		return !isdefault && distinct <= rel->rows / 2;
+	}
+	return false;
 }
 
 /*
