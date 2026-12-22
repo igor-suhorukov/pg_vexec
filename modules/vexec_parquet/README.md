@@ -1080,6 +1080,34 @@ SELECT count(*) FROM ways WHERE linestring && ST_MakeEnvelope(100.50, 13.70, 100
 Without PostGIS a column of WKB is `bytea`, or any type with a receive
 function of its own.
 
+#### Clustering a local GeoParquet file
+
+For repeated spatial queries, [cluster_geoparquet.py](tools/cluster_geoparquet.py)
+can write a new file with tighter group bounds. Run it offline with NumPy,
+Shapely 2 and PyArrow 26. It reads one file into memory and needs room for
+the reordered copy and sort keys. It requires GeoParquet 1.x with planar
+binary WKB and the default CRS (no explicit `crs` key) for every geometry
+column. It keeps the GeoParquet metadata, writes Parquet GEOMETRY statistics
+and compresses with Zstandard. It refuses an existing destination.
+
+```sh
+python3 modules/vexec_parquet/tools/cluster_geoparquet.py input.parquet sorted.parquet --row-group-size 65536
+```
+
+The default `--order auto` compares the input order, Morton (`z`) and Hilbert
+order on the primary geometry's bounding box center. It counts how many
+output groups intersect each window and chooses the lowest total, preferring
+input order on ties. The JSON report shows these counts. By default it
+samples up to 128 centers with a fixed seed and uses windows spanning 1%
+of each axis. Supply `--windows queries.json` with an array such as
+`[[-112, 34, -110, 36], [-75, 40, -73, 42]]` to score your own workload.
+You can force `--order input`, `--order z` or `--order hilbert`.
+
+Measure your date and full scans as well. Spatial ordering can spread
+timestamps across more groups. Point a separate external table at the new
+file for comparison. Keeping both files in a directory read as one dataset
+would duplicate the rows.
+
 ### Lists and maps
 
 Set `vexec_parquet.write_nested = on` in loading sessions to write integer arrays
