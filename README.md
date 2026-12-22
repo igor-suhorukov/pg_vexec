@@ -285,21 +285,34 @@ to build the Parquet, full and ML images.
 ### Build and run the MobilityDB image
 
 <details>
-<summary>Start the published image or build it locally</summary>
+<summary>Build and start MobilityDB 1.4 on PostgreSQL 19</summary>
 
 Use the MobilityDB image to [query vehicle trajectories](doc/benchmarks/2026-12-15-berlinmod-executor/README.md).
 The Dockerfile in this checkout pins [MobilityDB 1.4.0-beta1](https://github.com/MobilityDB/MobilityDB/releases/tag/v1.4.0-beta1).
-The published `v0.7.0-mobilitydb` image below contains 1.3.3. Use the
-local build instructions below for 1.4 and start with a fresh data volume.
-Changing the image alone does not upgrade an existing extension.
-Replace the example password before starting the server.
+It reports SQL extension version `1.4.0`. The published
+`v0.7.0-mobilitydb` image contains 1.3.3.
+
+Build on a full image from the same checkout to include the
+[single-server trajectory optimizations](doc/benchmarks/2026-12-22-mobilitydb/README.md).
+The [image workflow](.github/workflows/publish-image.yml) builds the
+base, Parquet, cluster and full images in order. To add MobilityDB to
+an existing full image, set `BASE_IMAGE` to its tag. This keeps its
+installed pg_vexec version.
+
+```sh
+docker build --build-arg BASE_IMAGE=pg_vexec:19-full \
+  -t pg_vexec:19-mobilitydb - < docker/simple/Dockerfile.mobilitydb
+```
+
+Use a fresh data volume and replace the example password. Changing the
+container image alone does not upgrade an existing extension.
 
 ```sh
 docker run -d --name vexec-mobilitydb \
   -e POSTGRES_PASSWORD='replace-with-your-password' \
   -p 127.0.0.1:5434:5432 \
-  -v vexec-mobilitydb-data:/var/lib/postgresql \
-  ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-mobilitydb -c vexec.mode=auto
+  -v vexec-mobilitydb-14-data:/var/lib/postgresql \
+  pg_vexec:19-mobilitydb -c vexec.mode=auto
 ```
 
 The image preloads PostGIS alongside pg_vexec and enables PostGIS and MobilityDB
@@ -315,15 +328,6 @@ For an existing PostgreSQL 19 volume, add `postgis-3` to your existing
 `shared_preload_libraries`, restart PostgreSQL, then run
 `CREATE EXTENSION IF NOT EXISTS postgis;` and
 `CREATE EXTENSION IF NOT EXISTS mobilitydb;` in each database that needs them.
-
-To build the [image](docker/simple/Dockerfile.mobilitydb) locally, run this
-command from the repository root and use `pg_vexec:local-mobilitydb` in
-the `docker run` command above.
-
-```sh
-docker build --build-arg BASE_IMAGE=ghcr.io/igor-suhorukov/pg_vexec:v0.7.0-full \
-  -t pg_vexec:local-mobilitydb - < docker/simple/Dockerfile.mobilitydb
-```
 
 </details>
 

@@ -287,6 +287,13 @@ release builds in auto mode. Repeated queries fell from 214.811 to 121.559 ms
 with 15 local workers and from 1,778.282 to 836.301 ms with workers disabled.
 It also reports first-use costs for the year projection.
 
+## MobilityDB on one server
+
+The [paired trajectory experiments](2026-12-22-mobilitydb/README.md)
+cover MobilityDB 1.3.3 and 1.4. They separate the grouped route minimum
+from the 1.4 array distance API, compare time-window and proximity joins,
+and measure repeated speed and length inputs in native and vector aggregates.
+
 ## Apache Sedona SpatialBench
 
 The [single-server spatial join experiments](2026-12-22-spatial-local/README.md)
