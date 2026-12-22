@@ -35,6 +35,23 @@ test cases, total query time fell from 225 to 62 seconds (**3.63×**).
   Compare that version with today's figures to see how late orders and
   corrections changed the totals.
 
+### Data lake analytics with Lakekeeper
+
+Connect [`vexec_parquet`](modules/vexec_parquet/README.md#iceberg-snapshots)
+to Lakekeeper's Iceberg REST catalog. Lakekeeper can issue temporary S3
+credentials so PostgreSQL can read the data directly from storage.
+
+- **Report on revenue by country.** Join orders in an Iceberg table with
+  customer records in PostgreSQL. Run the query from your existing BI tool
+  without importing the order history.
+- **Manage access for each analyst.** Configure a separate Lakekeeper token
+  for each PostgreSQL login. You can then grant or revoke access to Iceberg
+  tables and registered Parquet exports in Lakekeeper. Changes take effect
+  when the next transaction loads the table.
+- **Investigate a change in report totals.** Enable catalog auditing to
+  match a PostgreSQL query ID to the Lakekeeper request and Iceberg snapshot.
+  Compare snapshot IDs to see whether two runs used the same table version.
+
 ### Time series and location data
 
 - **Investigate a spike in CPU usage.** Find the busiest hosts during an
