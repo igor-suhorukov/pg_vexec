@@ -3489,6 +3489,45 @@ run_key_kind(const VexecAggKeyCol *k, const VexecVec *v)
 	return RUN_KEY_NONE;
 }
 
+/*
+ * For a dense batch of a single 64-bit integer key, gather existing
+ * groups directly. On a miss no state has changed, so the normal path
+ * can create the group, grow the array or spill. Preserve row order for
+ * the floating transition.
+ */
+static pg_noinline bool
+array_float_groups(VexecAggState *s, int n)
+{
+	const VexecVec *key = &s->node.in->cols[s->keys[0].col];
+	const uint64 *valid = key->validity;
+	const int64 *values = key->values;
+	uint64		lo = (uint64) s->alo[0];
+	uint64		span = s->nslots - 1;
+
+	if (run_key_kind(s->keys, key) != RUN_KEY_INT)
+		return false;
+	for (int row = 0; row < n; row++)
+	{
+		uint64		slot = 0;
+
+		if (!valid || vexec_bit(valid, row))
+		{
+			uint64		offset = (uint64) values[row] - lo;
+
+			if (offset >= span)
+				return false;
+			slot = offset + 1;
+		}
+		s->groups[row] = s->slots[slot];
+		if (!s->groups[row])
+			return false;
+	}
+	s->array_hits += n;
+	s->vector_key_batches++;
+	CHECK_FOR_INTERRUPTS();
+	return true;
+}
+
 /* Existing array entries already contain the canonical hash needed by
  * spill and repartition. Only a miss needs a hashed probe. A miss may
  * resize the array, start spilling or freeze the table within this batch. */
@@ -4612,6 +4651,15 @@ agg_batch(VexecAggState *s)
 	if (s->count_cache_ok && vexec_enable_vector_keys && all_batched &&
 		!any_redo && count_key_cache(s, nlist))
 		return;
+	if (s->array_mode && !s->frozen && !s->topk_skip && !s->sorted &&
+		!s->spilling && !s->reading && !s->bypass && all_batched && !any_redo &&
+		!s->any_lazy && vexec_enable_vector_keys && nlist == n && n >= 128 &&
+		s->nkeys == 1 && s->keys[0].typlen == 8 && s->ntrans == 1 &&
+		s->trans[0].kind == VEXEC_AGG_ACCUM_FLOAT && array_float_groups(s, n))
+	{
+		taken = node->candidates;
+		goto batched;
+	}
 
 	/*
 	 * F32: where every row only finds its group, the batch's rows cut into

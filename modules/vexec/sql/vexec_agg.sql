@@ -1759,3 +1759,39 @@ BEGIN
   END LOOP;
 END $$;
 ROLLBACK;
+-- Dense batches can gather existing int8 groups in input order. Late
+-- groups, a NULL key and a wide range exercise the regular path as well.
+BEGIN;
+SET LOCAL max_parallel_workers_per_gather=0;
+SET LOCAL enable_sort=off;
+CREATE TABLE array_avg AS
+SELECT CASE WHEN i=65535 THEN '-9223372036854775808'::bigint
+            WHEN i=65536 THEN '9223372036854775807'::bigint
+            WHEN i%11=0 THEN NULL WHEN i=40000 THEN 15 ELSE i%8-3 END::bigint k,
+       CASE WHEN i%13<>0 THEN (i%137-60)::float8/17 END x
+FROM generate_series(1,65537) i;
+ANALYZE array_avg;
+DO $$
+DECLARE q text; p jsonb;
+BEGIN
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT k,avg(x) FROM array_avg GROUP BY k',
+    'SELECT k,avg(x) FILTER (WHERE x>0) FROM array_avg GROUP BY k',
+    'SELECT k,variance(x) FROM array_avg WHERE x IS NOT NULL GROUP BY k'
+  ] LOOP
+    SET LOCAL vexec.mode=off;
+    EXECUTE 'CREATE TEMP TABLE avg_ref AS '||q;
+    SET LOCAL vexec.mode=force;
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,TIMING OFF,FORMAT JSON) '||q INTO p;
+    IF q LIKE '%avg(x) FROM%' AND p::text NOT LIKE '%Direct Group Hits%' THEN
+      RAISE EXCEPTION 'no direct group hits for %',q;
+    END IF;
+    EXECUTE 'CREATE TEMP TABLE avg_got AS '||q;
+    SET LOCAL vexec.mode=off;
+    IF EXISTS ((TABLE avg_ref EXCEPT ALL TABLE avg_got)
+      UNION ALL (TABLE avg_got EXCEPT ALL TABLE avg_ref))
+    THEN RAISE EXCEPTION 'array aggregation differs for %',q; END IF;
+    DROP TABLE avg_ref,avg_got;
+  END LOOP;
+END $$;
+ROLLBACK;
