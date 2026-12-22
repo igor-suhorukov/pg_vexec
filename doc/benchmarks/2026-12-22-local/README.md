@@ -32,3 +32,19 @@ The same candidate cluster ran the seven IMDb tables for JOB 17 from the [JOB da
 | 17a with a narrow key range | 13.44 | 13.51 |
 
 Summed medians for the six original queries were 18.445 and 10.360 seconds. All 18 measured pairs improved. The range predicate prevents the rewrite. A selective dimension can still match few bridge rows, so the feature stays under the existing opt-in vexec.enable_robust_transfer flag. Look for two distinct sets in the plan. No result depends on a foreign key constraint.
+
+## Exact text codes and late reads
+
+Install vexec_parquet 1.5 or use `ALTER EXTENSION vexec_parquet UPDATE` after installing the libraries and restarting PostgreSQL. Use `SELECT vexec_parquet.prepare_codes('events','label')` with vexec.mode set to auto or force. The function returns the number of rows. Reuse that connection for reports, then use `SELECT vexec_parquet.clear_projection()` or close the session to release memory. A new projection replaces the previous one. Preparation requires explicit EXECUTE and table SELECT privileges. Grant it only to trusted users. Prepare before planning the report.
+
+The supported source is a single immutable local file and a C-collated text column. The build checks exact bytes across all row groups. It temporarily uses maintenance_work_mem for a dictionary, checked every 8192 rows. The retained array uses four bytes per row and the counting scratch array uses another four per row. Each must fit work_mem. Unfiltered COUNT(DISTINCT column) scans first occurrences and excludes NULL. GROUP BY with descending COUNT(*) and LIMIT 1–64 reads the winning strings from the original file. Secondary sorts, joins and filters retain the original plan. Prepared plans recheck the projection generation, user, budget and file identity. Relcache invalidation disables the projection. File metadata checks are a safeguard for replacements between statements. Never modify files in place or during queries.
+
+Run `python3 compare.py codes 11 code.q` on the same original ClickBench file. Every pair was faster and all answers matched. EXPLAIN ANALYZE reported 10 keys fetched for both Top-N queries.
+
+| Query | Baseline ms | Prepared ms |
+|---|---:|---:|
+| Q34 | 145.545 | 76.860 |
+| Q35 | 135.945 | 76.454 |
+| Q06 | 42.142 | 3.434 |
+
+One URL preparation took 2651 ms with maintenance_work_mem set to 1 GB. At the observed Q34 savings the cost is recovered after about 39 repeats. These timings exclude preparation and represent a repeated report experiment. The 43-query guard uses no projections. To test replacement, run swap.sql in DuckDB and replace.sql in psql in the same disposable /study directory. The cached plan reported active then inactive, and answered 11 then 7. The regression fixture uses different columns, repeated values, NULLs and multiple row groups.

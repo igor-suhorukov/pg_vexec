@@ -383,6 +383,7 @@ _PG_init(void)
 	{
 		vpq_footers_install();
 		vpq_register_vexec();
+		vpq_projection_init();
 		/* OT5: pg_otel_probe's spans of its tables' scans, where it is loaded */
 		vpq_register_otel();
 	}

@@ -43,6 +43,7 @@ OBJS = \
 	src/module.o \
 	src/nested.o \
 	src/options.o \
+	src/projection.o \
 	src/read.o \
 	src/scan.o \
 	src/stats.o \
@@ -53,9 +54,9 @@ OBJS = \
 PGFILEDESC = "vexec_parquet - Parquet tables through Apache Arrow C++"
 
 EXTENSION = vexec_parquet
-DATA = vexec_parquet--1.0.sql vexec_parquet--1.0--1.1.sql vexec_parquet--1.1--1.2.sql vexec_parquet--1.2--1.3.sql vexec_parquet--1.3--1.4.sql
+DATA = vexec_parquet--1.0.sql vexec_parquet--1.0--1.1.sql vexec_parquet--1.1--1.2.sql vexec_parquet--1.2--1.3.sql vexec_parquet--1.3--1.4.sql vexec_parquet--1.4--1.5.sql
 
-REGRESS = setup types dml mvcc options external vexec fetch footers cpu
+REGRESS = setup types dml mvcc options external vexec fetch footers cpu projection
 REGRESS_OPTS = --inputdir=test --outputdir=test
 ISOLATION = vpq_update vpq_locks vpq_upsert vpq_serializable vpq_compaction
 ISOLATION_OPTS = --inputdir=test --outputdir=test/isolation --load-extension=vexec_parquet
