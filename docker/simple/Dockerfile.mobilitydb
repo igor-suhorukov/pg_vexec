@@ -3,26 +3,37 @@
 # docker build -t pg_vexec:19-mobilitydb - < docker/simple/Dockerfile.mobilitydb
 ARG BASE_IMAGE=pg_vexec:19-full
 FROM ${BASE_IMAGE} AS build
-ARG MOBILITYDB_TAG=v1.3.3
-ARG MOBILITYDB_COMMIT=8c8e047114e05baccdcfadf00e08d42b45347a7f
+ARG MOBILITYDB_TAG=v1.4.0-beta1
+ARG MOBILITYDB_COMMIT=5093da48f5dc205b16fc5423679e48c3b1508e06
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential cmake git ca-certificates \
         "postgresql-server-dev-$PG_MAJOR=$PG_VERSION" \
-        libgeos-dev libproj-dev libjson-c-dev libgsl-dev \
+        libproj-dev libjson-c-dev libxml2-dev \
  && git clone --quiet --depth 1 --branch "$MOBILITYDB_TAG" https://github.com/MobilityDB/MobilityDB.git /tmp/mobilitydb \
- && test "$(git -C /tmp/mobilitydb rev-parse HEAD)" = "$MOBILITYDB_COMMIT" \
+ && test "$(git -C /tmp/mobilitydb rev-parse HEAD)" = "$MOBILITYDB_COMMIT"
+# PG19 size accessors require pointers. Backport the three Datum conversions
+# from the 1.4 development branch without disabling compiler diagnostics.
+RUN cd /tmp/mobilitydb \
+ && sed -i 's/VARSIZE_ANY(last)/VARSIZE_ANY(DatumGetPointer(last))/' meos/src/temporal/set_aggfuncs.c \
+ && sed -i 's/VARSIZE_ANY(newvalues\[i\])/VARSIZE_ANY(DatumGetPointer(newvalues[i]))/' meos/src/temporal/set.c \
+ && sed -i 's/VARSIZE(value)/VARSIZE(DatumGetPointer(value))/' mobilitydb/src/temporal/temporal_analyze.c
+# beta1 sorts 052_tgeo before 052_tpoint. Declare the two shared result
+# types before the first unnest() that references them.
+RUN cd /tmp/mobilitydb/mobilitydb/sql/geo \
+ && sed -n '/^CREATE TYPE geo[gm]_tstzspanset AS (/,/^);/p' 052_tpoint.in.sql > /tmp/types.sql \
+ && test "$(grep -c '^CREATE TYPE' /tmp/types.sql)" = 2 \
+ && sed -i '/^CREATE TYPE geo[gm]_tstzspanset AS (/,/^);/d' 052_tpoint.in.sql \
+ && sed -i '/^CREATE FUNCTION unnest(tgeometry)/e cat /tmp/types.sql' 052_tgeo.in.sql \
  && cmake -S /tmp/mobilitydb -B /tmp/mobilitydb/build -DCMAKE_BUILD_TYPE=Release \
         -DPOSTGRESQL_PG_CONFIG="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
  && cmake --build /tmp/mobilitydb/build --parallel "$(nproc)" \
  && DESTDIR=/out cmake --install /tmp/mobilitydb/build
 
 FROM ${BASE_IMAGE}
-RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libgsl28 \
- && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /
 RUN test -f "$(pg_config --sharedir)/extension/mobilitydb.control" \
+ && test -f "$(pg_config --pkglibdir)/libMobilityDB-1.4.so" \
  && linked_libraries="$(ldd "$(pg_config --pkglibdir)"/libMobilityDB-*.so)" \
  && ! printf '%s\n' "$linked_libraries" | grep -Fq 'not found' \
  && sed -Ei --follow-symlinks "/^shared_preload_libraries[[:space:]]*=/s/'/'postgis-3,/" \

@@ -288,6 +288,10 @@ to build the Parquet, full and ML images.
 <summary>Start the published image or build it locally</summary>
 
 Use the MobilityDB image to [query vehicle trajectories](doc/benchmarks/2026-12-15-berlinmod-executor/README.md).
+The Dockerfile in this checkout pins [MobilityDB 1.4.0-beta1](https://github.com/MobilityDB/MobilityDB/releases/tag/v1.4.0-beta1).
+The published `v0.7.0-mobilitydb` image below contains 1.3.3. Use the
+local build instructions below for 1.4 and start with a fresh data volume.
+Changing the image alone does not upgrade an existing extension.
 Replace the example password before starting the server.
 
 ```sh
@@ -304,7 +308,7 @@ PostgreSQL accepts connections, verify the installation.
 
 ```sh
 docker exec vexec-mobilitydb psql -U postgres -d postgres \
-  -c 'SELECT mobilitydb_full_version();'
+  -c "SELECT extversion FROM pg_extension WHERE extname = 'mobilitydb';"
 ```
 
 For an existing PostgreSQL 19 volume, add `postgis-3` to your existing

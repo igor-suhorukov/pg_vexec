@@ -60,6 +60,9 @@ if [[ "$profile" == full ]]; then
   grep -q '^postgis,3.7.0,3.7.0,t,compatible pack loaded$' <<< "$integrations"
 fi
 if [[ "$profile" == mobilitydb ]]; then
+  test "$("${psql[@]}" -Atc "SELECT extversion FROM pg_extension WHERE extname='mobilitydb'")" = 1.4.0
+  test "$("${psql[@]}" -Atc "SELECT minDistance(ARRAY[tgeompoint 'Point(0 0)@2020-01-01'],
+    ARRAY[tgeompoint 'Point(3 4)@2020-02-01'])")" = 5
   instants=$("${psql[@]}" -Atc "SELECT numInstants(tgeompoint '[Point(0 0)@2026-01-01 00:00:00+00, Point(1 1)@2026-01-01 00:01:00+00]')")
   test "$instants" = 2
 fi
