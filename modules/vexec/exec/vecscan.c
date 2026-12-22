@@ -256,6 +256,7 @@ typedef struct VexecScanState
 	ScanKeyData bound_key;
 	StrategyNumber bound_strategy;
 	uint64		bound_given;
+	VexecSourceSpatial *spatial;	/* current SpatialBoxJoin build block */
 
 	/*
 	 * VC3: a VecHashJoin's inner keys given to the source as its join keys
@@ -1081,6 +1082,33 @@ vexec_scan_add_heap_join_filter(PlanState *ps, VexecJoinFilter *filter)
 		vexec_heap_reader_set_join_filters(s->heap, s->heap_join_filters);
 }
 
+/* Only skip rows on an unfiltered scan with plain column outputs.
+ * A projection or filter could otherwise lose an error or side effect. */
+VexecSourceSpatial *
+vexec_scan_spatial_filter(PlanState *ps, AttrNumber key)
+{
+	VexecScanState *s;
+	Expr	   *expr;
+	ListCell   *lc;
+
+	if (!vexec_enable_source_join_keys || !IsA(ps, CustomScanState) ||
+		((CustomScanState *) ps)->methods != &scan_exec_methods)
+		return NULL;
+	s = (VexecScanState *) ps;
+	if (!s->src || s->src->minor < 24 || ps->plan->qual ||
+		((CustomScan *) ps->plan)->custom_exprs || ps->plan->parallel_aware)
+		return NULL;
+	foreach(lc, ps->plan->targetlist)
+		if (!IsA(lfirst_node(TargetEntry, lc)->expr, Var))
+			return NULL;
+	expr = vexec_scan_output_expr(&s->node, key - 1);
+	if (!expr || !IsA(expr, Var) || ((Var *) expr)->varattno <= 0)
+		return NULL;
+	s->spatial = palloc0(sizeof(VexecSourceSpatial));
+	s->spatial->attnum = ((Var *) expr)->varattno;
+	return s->spatial;
+}
+
 /*
  * VC3: whether the scan's source takes a join's inner keys on attribute
  * attno, a column it reads (vexec_source.h, set_join_keys): one that has
@@ -1480,6 +1508,7 @@ begin_scan(VexecScanState *s)
 		spec->ncolumns = s->nattrs;
 		spec->attnums = s->spec_attnums;
 		spec->layouts = layouts;
+		spec->spatial = s->spatial;
 		spec->quals = pruning_quals((CustomScan *) s->node.css.ss.ps.plan);
 		spec->max_rows = s->batch_rows;
 		spec->flags = s->need_tid ? VEXEC_SRC_TIDS : 0;

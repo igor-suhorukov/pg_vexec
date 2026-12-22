@@ -911,6 +911,7 @@ extern bool vexec_scan_can_filter_heap_pairs(PlanState *ps);
 extern bool vexec_scan_can_filter_heap_key(PlanState *ps, AttrNumber attno);
 extern void vexec_scan_add_heap_join_filter(PlanState *ps, VexecJoinFilter *filter);
 extern bool vexec_scan_set_join_filter(PlanState *ps, VexecJoinFilter *filter);
+extern VexecSourceSpatial *vexec_scan_spatial_filter(PlanState *ps, AttrNumber key);
 extern bool vexec_scan_takes_join_keys(PlanState *ps, AttrNumber attno);
 
 /* vecrepart.c */

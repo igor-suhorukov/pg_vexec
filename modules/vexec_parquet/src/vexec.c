@@ -199,6 +199,7 @@ typedef struct SrcState
 	int			deadpos;
 	bool		one_unit;		/* the unit's rows alone, then false */
 	SrcOut	   *out;
+	VexecSourceSpatial *spatial;
 	int64		pruned;
 	int64		bloom_hits;
 	int64		units_read;		/* OT5: units read here, again where a device lost them */
@@ -373,6 +374,11 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 				break;
 			}
 	}
+	if (spec->size >= offsetof(VexecSourceSpec, spatial) + sizeof(spec->spatial) &&
+		spec->spatial && spec->spatial->attnum > 0 && spec->spatial->attnum <= st->t->natts &&
+		st->t->cols[spec->spatial->attnum - 1].geo == VPQ_GEO_GEOMETRY &&
+		st->t->external && !st->listing->policy)
+		st->spatial = spec->spatial;
 	st->pruner = vpq_pruner_make(st->t, spec->quals, spec->nkeys, spec->keys);
 	st->cut_pruner = vpq_pruner_make(st->t, spec->quals, spec->nkeys, spec->keys);
 	if (st->t->opts.iceberg)
@@ -929,6 +935,27 @@ unit_may_match(SrcState *st, int unit)
 	VpqUnitRef *ref = &st->listing->units[unit];
 	StatArg		a;
 
+	if (st->spatial && st->spatial->nboxes > 0)
+	{
+		VexecSourceSpatial *filter = st->spatial;
+		const VpqStat *stat = vpq_unit_stat(st->t, &st->listing->files[ref->file], ref->rg,
+											 filter->attnum);
+
+		/* Unvalidated WKB may still raise in the PostGIS receiver. */
+		if (stat && stat->geo_checked && stat->has_box)
+		{
+			int i;
+
+			for (i = 0; i < filter->nboxes; i++)
+				if (vpq_geo_boxes_overlap(stat->box, filter->boxes[i]))
+					break;
+			if (i == filter->nboxes)
+			{
+				filter->skipped++;
+				return false;
+			}
+		}
+	}
 	if (st->manifest_counts || !vpq_pruner_active(st->pruner))
 		return true;
 	a.t = st->t;

@@ -46,7 +46,7 @@
 
 #define VEXEC_SOURCE_RENDEZVOUS	"vexec/source_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_SOURCE_MINOR		23	/* 1: aggregate; 2: set_keys; 3:
+#define VEXEC_SOURCE_MINOR		24	/* 1: aggregate; 2: set_keys; 3:
 									 * dictionary_id, estimate_ex; 4:
 									 * fetch_columns, ordering, a fetch's
 									 * price; 5: columns in steps; 6:
@@ -67,7 +67,8 @@
 									 * units; 19: count(*) under a scan's
 									 * qual by aggregate(); 20: TID fetch
 									 * locality; 21: flat fields of a named composite;
-									 * 22: per-unit distinct estimate; 23: year projection */
+									 * 22: per-unit distinct estimate; 23: year projection;
+									 * 24: spatial pruning */
 
 /*
  * How a column holds its values (§3.4).  A format -- PostgreSQL's or
@@ -232,6 +233,21 @@ typedef struct VexecSourceYear
 	int64		bytes_skipped;
 } VexecSourceYear;
 
+/*
+ * Minor 24. A spatial join can rule out a probe unit disjoint from ALL
+ * boxes (xmin,xmax,ymin,ymax). Zero boxes disables pruning. The request
+ * lives with the scan. Bounds may change between rescans and must never
+ * influence the assignment of units to workers. Count excluded units.
+ */
+#define VEXEC_MAX_JOIN_BOXES 32
+typedef struct VexecSourceSpatial
+{
+	AttrNumber	attnum;
+	int			nboxes;
+	double		boxes[VEXEC_MAX_JOIN_BOXES][4];
+	uint64		skipped;
+} VexecSourceSpatial;
+
 /* What a scan asks of a source. */
 typedef struct VexecSourceSpec
 {
@@ -299,6 +315,7 @@ typedef struct VexecSourceSpec
 	 */
 	const uint8 *length_columns;
 	VexecSourceYear *year;		/* minor 23, NULL for ordinary reads */
+	VexecSourceSpatial *spatial;	/* minor 24, NULL for ordinary reads */
 } VexecSourceSpec;
 
 /* One batch from a source. */

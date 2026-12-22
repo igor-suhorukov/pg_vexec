@@ -96,6 +96,7 @@ typedef struct SpatialState
 	int			hits[HIT_BATCH];
 	int			walk_node, leaf_offset;
 	VexecBox2D	probe_box;
+	VexecSourceSpatial *filter;
 	uint64		candidate_batches, candidates, tuples_formed;
 	int			capacity,
 				nrows,
@@ -1404,6 +1405,41 @@ partition_inputs(SpatialState *s, TupleTableSlot *extra)
 	MemoryContextSwitchTo(caller);
 }
 
+/* Publish one conservative cover of this block, never a subset of its
+ * rows. Small, dispersed groups benefit from separate bounds. Unknown
+ * boxes cover all space and disable pruning. A routed probe is already
+ * on disk, so there is nothing to send to its source. */
+static void
+probe_filter(SpatialState *s)
+{
+	VexecSourceSpatial *f = s->filter;
+	bool separate = s->nrows <= VEXEC_MAX_JOIN_BOXES;
+
+	f->nboxes = 0;
+	/* A large packed tree already has the union in its root. */
+	if (!separate && s->leaves == 0)
+		return;
+	for (int i = 0; i < (separate ? s->nrows : 1); i++)
+	{
+		VexecBox2D box = separate ? s->rows[i].box : s->tree[1];
+		double *dest;
+
+		if (box.xmin > box.xmax || box.ymin > box.ymax)
+			continue;
+		if (!isfinite(box.xmin) || !isfinite(box.xmax) ||
+			!isfinite(box.ymin) || !isfinite(box.ymax))
+		{
+			f->nboxes = 0;
+			return;
+		}
+		dest = f->boxes[f->nboxes++];
+		dest[0] = box.xmin;
+		dest[1] = box.xmax;
+		dest[2] = box.ymin;
+		dest[3] = box.ymax;
+	}
+}
+
 static bool
 load_block(SpatialState *s)
 {
@@ -1566,6 +1602,8 @@ next_partition:
 		rewind_file(s->parts[s->part].probe);
 	else if (s->probed)
 		ExecReScan(outerPlanState(&s->css));
+	if (!s->nparts && s->filter)
+		probe_filter(s);
 	s->probed = true;
 	s->block_ready = true;
 	return true;
@@ -1601,6 +1639,7 @@ spatial_begin(CustomScanState *css, EState *estate, int flags)
 		Var *first = linitial_node(Var, f->args);
 		TupleDesc desc = ExecGetResultType(outerPlanState(css));
 
+		s->filter = vexec_scan_spatial_filter(outerPlanState(css), s->probe_key);
 		if (vexec_declared_find(f->funcid, &binding))
 		{
 			const VexecKernelPack *pack = binding.pack;
@@ -1856,6 +1895,8 @@ spatial_rescan(CustomScanState *css)
 	SpatialState *s = (SpatialState *) css;
 
 	close_partitions(s);
+	if (s->filter)
+		s->filter->nboxes = 0;
 	s->emitting = s->block_ready = s->probed = s->build_done = false;
 	s->next_hit = s->nhits = s->walk_node = s->leaf_offset = 0;
 	if (!outerPlanState(css)->chgParam)
@@ -1892,6 +1933,8 @@ spatial_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	if (es->analyze)
 	{
 		ExplainPropertyUInteger("Build Blocks", NULL, s->blocks_built, es);
+		if (s->filter && s->filter->skipped)
+			ExplainPropertyUInteger("Spatial Probe Units Skipped", NULL, s->filter->skipped, es);
 		if (s->partition_count)
 		{
 			ExplainPropertyUInteger("Spatial Partitions", NULL, s->partition_count, es);

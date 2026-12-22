@@ -5,7 +5,7 @@ and written by [Apache Arrow C++](https://arrow.apache.org/docs/cpp/) alone
 (26.0, its Parquet and S3 libraries), on the local filesystem or S3, with
 [vexec](../../README.md)'s batch source and batch sink.  It serves vexec the
 same internal contracts as ch_table_engines' `parquet` access method does
-(`include/vexec_source.h` at minor 23, `include/vexec_sink.h` at minor 0),
+(`include/vexec_source.h` at minor 24, `include/vexec_sink.h` at minor 0),
 without ClickHouse: no engine library, no ClickHouse code, no ClickHouse
 setting.
 
@@ -1033,6 +1033,13 @@ footer for them.  For `geometry`:
   then PostGIS evaluates the exact distance on the remaining rows. The first
   scan of an unvalidated group checks its WKB. Both native and vector scans
   can record that validation.
+- A direct, unfiltered vector scan on the probe side of a two-argument
+  `SpatialBoxJoin` can skip validated groups outside the current block.
+  Up to 32 build rows use separate boxes. Larger packed trees use the
+  root bounds. This keeps dispersed small areas selective and never
+  drops a preserved row from a left join. Look for `Spatial Probe Units
+  Skipped` in EXPLAIN ANALYZE. Set `vexec.enable_source_join_keys=off`
+  to compare with the same join reading all groups.
 - `vexec_parquet.columns()` and `column_list()` declare such a column
   `geometry`, of GeoParquet's `geometry_types` and the SRID where they are
   known, wherever PostGIS is installed; `bytea` for spherical edges.
