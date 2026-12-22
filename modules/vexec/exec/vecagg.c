@@ -10529,6 +10529,8 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 	}
 	node->target_inexact = inexact;
 	vexec_node_compile(node, NIL, inputs);
+	if (s->ntrans > 1 && s->split == AGGSPLIT_SIMPLE)
+		vexec_share_batch_metrics(node);
 	/*
 	 * PQ21 (pg_vector_executor.md §3.40): a scan child's nested columns as it
 	 * hands them, where the inputs' kernels alone read them -- not a key's,

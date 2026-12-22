@@ -83,6 +83,33 @@ BEGIN
 END
 $$;
 
+-- Evaluate the same movement input under different aggregate FILTERs.
+-- The 1.3 speed function rejects instants. Keep it behind FILTER.
+SET LOCAL vexec.mode = off;
+SET LOCAL enable_hashagg = on;
+CREATE TEMP VIEW movement AS
+SELECT id % 3 AS grp, sum(length(trip)) AS distance,
+  max(length(trip)) FILTER (WHERE id <> 4) AS longest,
+  tCount(speed(trip)) FILTER (WHERE id <> 18)::text AS active,
+  tMax(speed(trip)) FILTER (WHERE id < 14)::text AS fastest
+FROM routes GROUP BY 1;
+CREATE TEMP TABLE expected_movement AS TABLE movement;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  FOR i IN 1..2 LOOP
+    PERFORM set_config('vexec.mode', CASE i WHEN 1 THEN 'auto' ELSE 'force' END, true);
+    EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE movement' INTO p;
+    IF (i = 1 AND NOT jsonb_path_exists(p, '$.**."Motion Metric Reuses" ? (@ > 0)')) OR
+       (i = 2 AND NOT jsonb_path_exists(p, '$.**."Custom Plan Provider" ? (@ == "VecAgg")')) OR
+       EXISTS ((TABLE expected_movement EXCEPT ALL TABLE movement) UNION ALL
+               (TABLE movement EXCEPT ALL TABLE expected_movement)) THEN
+      RAISE EXCEPTION 'motion aggregate mismatch %',p;
+    END IF;
+  END LOOP;
+END
+$$;
+
 -- Repeated spans with identical endpoints but different inclusivity.
 -- Only the closed upper bound includes the first instant of each route.
 SET LOCAL vexec.mode = off;

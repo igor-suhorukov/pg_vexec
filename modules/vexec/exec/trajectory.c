@@ -87,6 +87,7 @@ typedef struct TrajectoryState
 	uint64		outside_period;
 	uint64		filter_reuses;
 	uint64		distance_skips;
+	uint64		metrics;
 	VexecGeographyDistance *distance;
 } TrajectoryState;
 
@@ -406,7 +407,7 @@ route_aggregate(Agg *agg)
 	foreach_node(TargetEntry, tle, agg->plan.targetlist)
 		if (IsA(tle->expr, Aggref) && route_min((Aggref *) tle->expr))
 			return true;
-	return false;
+	return vexec_repeated_motion_metric(agg->plan.targetlist);
 }
 
 static Plan *
@@ -922,6 +923,7 @@ patch_route_aggregate(TrajectoryState *s, AggState *agg)
 	if (!state || !(state->flags & EEO_FLAG_INTERPRETER_INITIALIZED))
 		return;
 	patch_mobility_expr(s, state, false);
+	vexec_share_motion_metrics(state, &s->metrics);
 	for (int t = 0; t < agg->numtrans; t++)
 	{
 		AggStatePerTrans trans = &agg->pertrans[t];
@@ -1028,6 +1030,8 @@ trajectory_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		}
 		if (s->distance_skips)
 			ExplainPropertyUInteger("Route Distances Pruned", NULL, s->distance_skips, es);
+		if (s->metrics)
+			ExplainPropertyUInteger("Motion Metric Reuses", NULL, s->metrics, es);
 		if (s->filter_reuses)
 			ExplainPropertyInteger("Temporal Join Filter Reuses", NULL, s->filter_reuses, es);
 		ExplainPropertyInteger("Trajectory Cache Bytes", NULL, s->used, es);
