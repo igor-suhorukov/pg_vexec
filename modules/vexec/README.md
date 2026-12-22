@@ -59,6 +59,31 @@ SELECT sum(amount_cents) FROM demo_orders;
 RESET vexec.mode;
 ```
 
+## Repeated MIN and MAX reports on local tables
+
+If many paths through a join reach the same row, a minimum or maximum only
+needs to see that row once. In `auto` mode, `vexec.enable_bridge_feedback`
+defaults to `on`. It applies to eligible inner joins of at least four local
+heap tables with integer keys, a selective text equality and extrema from
+one table. Keep `vexec.enable_robust_transfer` at its default of `off` to
+let the observed workload guide this choice.
+
+The first complete serial execution uses the original join. After at least
+65,536 index searches on the table supplying the extrema, a fresh plan in
+the same session can try two sets of distinct keys. The next plans revert
+if that trial saves less than about a fifth of the searches. This measures
+index work, so even a retained plan may cost more time on some data.
+
+Run the report again on the same connection. Use `EXPLAIN (VEXEC)` on
+the SQL to see the `Bridge` decision. Observations expire after eight
+fresh planning decisions, including plain EXPLAIN. A custom plan can
+distinguish constant text parameters. Generic plans with unresolved
+parameters keep their original path. No statement is replayed or forced
+to replan. To disable this choice, run
+`SET vexec.enable_bridge_feedback = off` before planning the query.
+
+See the [paired experiments and limitations](../../doc/benchmarks/2026-12-22-bridge-feedback/README.md).
+
 ## Compare your own report
 
 Choose a read-only query that scans, joins or aggregates many rows.
