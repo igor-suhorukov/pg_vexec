@@ -61,6 +61,41 @@ BEGIN
   END LOOP;
 END
 $$;
+-- Repeat positive distances with overlapping and disjoint parent boxes.
+-- Change direction and move the first candidate by one float8 step at x=129.
+SET LOCAL vexec.mode = off;
+CREATE TEMP TABLE route_pairs (kind int, id int, trip tgeompoint);
+ALTER TABLE route_pairs ALTER COLUMN trip SET STORAGE EXTERNAL;
+INSERT INTO route_pairs
+SELECT kind,id,tgeompointSeq(array_agg(tgeompoint(
+  ST_Point(i + CASE WHEN kind=1 AND id>0 THEN
+                CASE id WHEN 1 THEN 129.00000000000003::float8 ELSE 129 END ELSE 0 END,
+           (i%2)*0.03125 + CASE WHEN kind=2 THEN i + CASE WHEN id>0 THEN 5 ELSE 0 END
+                               ELSE 0 END),
+  '2020-01-01'::timestamptz + t*interval '1 second') ORDER BY t))
+FROM generate_series(1,2) kind, generate_series(0,4) id, generate_series(0,127) t,
+     LATERAL (SELECT CASE id WHEN 3 THEN 127-t ELSE t END AS i) pos
+GROUP BY kind,id ORDER BY kind,id;
+ANALYZE route_pairs;
+CREATE TEMP VIEW route_results AS
+SELECT a.kind, min(ST_Distance(trajectory(a.trip),trajectory(b.trip))) AS d
+FROM route_pairs a JOIN route_pairs b ON a.kind=b.kind
+WHERE a.id=0 AND b.id>0 GROUP BY a.kind;
+CREATE TEMP TABLE reference_routes AS TABLE route_results;
+SET LOCAL vexec.mode = auto;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE route_results' INTO p;
+  IF (EXISTS (SELECT FROM pg_extension WHERE extname='postgis' AND extversion='3.7.0')
+      AND NOT jsonb_path_exists(p, '$.**."Route Ties Excluded" ? (@ > 0)')) OR EXISTS (
+        (TABLE reference_routes EXCEPT ALL TABLE route_results) UNION ALL
+        (TABLE route_results EXCEPT ALL TABLE reference_routes)) THEN
+    RAISE EXCEPTION 'route tie mismatch %',p;
+  END IF;
+END
+$$;
+
 -- Both arguments can be external, inline or NULL. The instant is outside
 -- every sequence. Test the native three-valued predicates in a join filter.
 SET LOCAL vexec.mode = off;

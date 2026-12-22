@@ -6,6 +6,7 @@
 
 #include "access/detoast.h"
 #include "catalog/dependency.h"
+#include "catalog/pg_extension.h"
 #include "catalog/pg_language_d.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
@@ -91,7 +92,7 @@ typedef struct TrajectoryState
 	uint64		distance_skips;
 	uint64		tree_builds;
 	uint64		tree_reuses;
-	uint64		leaf_tests;
+	VexecRouteStats route_stats;
 	uint64		full_distances;
 	uint64		metrics;
 	VexecGeographyDistance *distance;
@@ -905,7 +906,28 @@ typedef struct RouteMinimum
 	int			transno;
 	FmgrInfo   *native;
 	TrajectoryCall *inputs[2];
+	bool		probe_fragments;
 } RouteMinimum;
+
+/* The fragment checks rely on the point/segment implementation in this
+ * release. Other versions still benefit from the box-only search. */
+static bool
+route_probe_supported(void)
+{
+	Oid			ext = get_extension_oid("postgis", true);
+	HeapTuple	tuple = SearchSysCache1(EXTENSIONOID, ObjectIdGetDatum(ext));
+	char	   *version;
+	bool		ok;
+
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	version = TextDatumGetCString(SysCacheGetAttrNotNull(EXTENSIONOID, tuple,
+													   Anum_pg_extension_extversion));
+	ok = strcmp(version, "3.7.0") == 0;
+	pfree(version);
+	ReleaseSysCache(tuple);
+	return ok;
+}
 
 /* Only cache trees over the query-owned geometry. A tuple-context address
  * can be reused on the very next row, including during hash spill replay. */
@@ -945,6 +967,8 @@ route_distance(PG_FUNCTION_ARGS)
 	LOCAL_FCINFO(native, 2);
 	Datum		value;
 
+	InitFunctionCallInfoData(*native, call->native, 2, fcinfo->fncollation,
+							 fcinfo->context, fcinfo->resultinfo);
 	/* PostgreSQL selects a fresh group before evaluating the arguments.
 	 * Never retain a group pointer across tuples, spill or rescan. */
 	if (groups)
@@ -959,7 +983,9 @@ route_distance(PG_FUNCTION_ARGS)
 			VexecRouteTree *b = prepared_route(call->inputs[1], right);
 			double		best = DatumGetFloat8(group->transValue);
 
-			if (a && b ? vexec_route_tree_excluded(a, b, best, &call->owner->leaf_tests) :
+			if (a && b ? vexec_route_tree_excluded(a, b, best,
+													 call->probe_fragments ? native : NULL,
+													 &call->owner->route_stats) :
 				vexec_route_min_excluded(left, right, best))
 			{
 				call->owner->distance_skips++;
@@ -968,8 +994,7 @@ route_distance(PG_FUNCTION_ARGS)
 		}
 	}
 	call->owner->full_distances++;
-	InitFunctionCallInfoData(*native, call->native, 2, fcinfo->fncollation,
-							 fcinfo->context, fcinfo->resultinfo);
+	native->isnull = false;
 	native->args[0] = fcinfo->args[0];
 	native->args[1] = fcinfo->args[1];
 	value = FunctionCallInvoke(native);
@@ -1007,6 +1032,7 @@ patch_route_aggregate(TrajectoryState *s, AggState *agg)
 			call->owner = s;
 			call->agg = agg;
 			call->transno = t;
+			call->probe_fragments = route_probe_supported();
 			call->native = step->d.func.finfo;
 			/* Link only the two steps writing this exact call's arguments. */
 			for (int j = 0; j < i; j++)
@@ -1109,8 +1135,10 @@ trajectory_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyUInteger("Route Trees Built", NULL, s->tree_builds, es);
 			ExplainPropertyUInteger("Route Tree Reuses", NULL, s->tree_reuses, es);
 		}
-		if (s->leaf_tests)
-			ExplainPropertyUInteger("Route Leaf Tests", NULL, s->leaf_tests, es);
+		if (s->route_stats.leaf_tests)
+			ExplainPropertyUInteger("Route Leaf Tests", NULL, s->route_stats.leaf_tests, es);
+		if (s->route_stats.ties)
+			ExplainPropertyUInteger("Route Ties Excluded", NULL, s->route_stats.ties, es);
 		if (s->full_distances)
 			ExplainPropertyUInteger("Route Full Distances", NULL, s->full_distances, es);
 		if (s->metrics)

@@ -22,6 +22,7 @@
 typedef struct RouteLine
 {
 	const char *xy;
+	const char *bbox;
 	uint32		nsegments;
 	uint8		srid[3];
 } RouteLine;
@@ -67,6 +68,7 @@ route_line(Datum value, RouteLine *line)
 		return false;
 	data += 4;
 	len -= 4;
+	line->bbox = (flags & 4) ? data : NULL;
 	if (flags & 4)
 	{
 		if (len < 24)
@@ -210,11 +212,25 @@ boxes_excluded(const VexecBox2D *a, int na, const VexecBox2D *b, int nb, double 
 
 /* Search two trees against the current aggregate bound. Exhausting the work
  * budget is inconclusive, as is any edge pair that could improve the bound. */
+typedef struct RouteCandidate
+{
+	uint32		first_a, last_a;
+	uint32		first_b, last_b;
+} RouteCandidate;
+
 typedef struct RouteSearch
 {
 	double		limit2;
 	int			remaining;
-	uint64	   *leaf_tests;
+	VexecRouteStats *stats;
+	FunctionCallInfo probe;
+	double		minimum;
+	int			calls_left;
+	bool		tie;
+	bool		overlap;
+	const VexecRouteTree *left;
+	int			ncandidates;
+	RouteCandidate candidates[4];
 } RouteSearch;
 
 static inline double
@@ -236,6 +252,128 @@ edge_box(const RouteLine *line, uint32 index)
 						 Min(xy[1], xy[3]), Max(xy[1], xy[3])};
 }
 
+/* Stack-backed GSERIALIZED v2 XY point or LineString. The parent box
+ * encloses the fragment. Keeping it preserves the whole pair's choice
+ * of distance algorithm in PostGIS 3.7.0 (lw_dist2d_recursive). */
+typedef struct RouteFragment
+{
+	int32		vl_len_;
+	uint8		srid[3];
+	uint8		flags;
+	float		bbox[4];
+	uint32		type;
+	uint32		count;
+	double		xy[2 * (ROUTE_LEAF_SEGMENTS + 1)];
+} RouteFragment;
+
+static void
+fragment(RouteFragment *out, const RouteLine *line, uint32 first, uint32 last)
+{
+	uint32		n = last - first + 1;
+
+	StaticAssertStmt(offsetof(RouteFragment, xy) == 32, "unexpected geometry layout");
+	Assert(n <= ROUTE_LEAF_SEGMENTS + 1);
+	SET_VARSIZE(out, 32 + n * 16);
+	memcpy(out->srid, line->srid, 3);
+	out->flags = 0x44;
+	memcpy(out->bbox, line->bbox, sizeof(out->bbox));
+	out->type = n == 1 ? 1 : 2;
+	out->count = n;
+	memcpy(out->xy, line->xy + 16 * first, 16 * n);
+}
+
+static bool
+probe_distance(RouteSearch *search, RouteFragment *a, RouteFragment *b, double *distance)
+{
+	FunctionCallInfo fc = search->probe;
+	Datum		value;
+
+	if (--search->calls_left < 0)
+		return false;
+	fc->args[0] = (NullableDatum) {PointerGetDatum(a), false};
+	fc->args[1] = (NullableDatum) {PointerGetDatum(b), false};
+	fc->isnull = false;
+	value = FunctionCallInvoke(fc);
+	if (fc->isnull)
+		return false;
+	*distance = DatumGetFloat8(value);
+	return isfinite(*distance) && *distance >= 0;
+}
+
+/* With disjoint boxes PostGIS 3.7.0 seeds the search with a vertex pair,
+ * then tests selected edges in either direction (lw_dist2d_pre_seg_seg).
+ * Point vs chain visits every stored edge. Check both orientations and
+ * both roles, plus possible point seeds. A smaller value in ANY check
+ * requires the original whole lines, even for a single ULP difference. */
+static bool
+vertices_excluded(RouteSearch *search, const RouteLine *a, uint32 first, uint32 last,
+				  const RouteLine *b, uint32 start, uint32 end, bool seeds)
+{
+	RouteFragment point, chain, seed;
+	double		d;
+
+	fragment(&chain, b, start, end);
+	for (int reverse = 0; reverse < 2; reverse++)
+	{
+		if (reverse)
+			for (uint32 j = 0; j < chain.count; j++)
+				memcpy(chain.xy + 2 * j, b->xy + 16 * (end - j), 16);
+		for (uint32 i = first; i <= last; i++)
+		{
+			fragment(&point, a, i, i);
+			if (!probe_distance(search, &point, &chain, &d) || d < search->minimum)
+				return false;
+			search->tie |= d == search->minimum;
+			if (!seeds || reverse)
+				continue;
+			for (uint32 j = 0; j < chain.count; j++)
+			{
+				double		dx = point.xy[0] - chain.xy[2 * j];
+				double		dy = point.xy[1] - chain.xy[2 * j + 1];
+
+				if (dx * dx + dy * dy > search->limit2)
+					continue;
+				fragment(&seed, b, start + j, start + j);
+				if (!probe_distance(search, &point, &seed, &d) || d < search->minimum)
+					return false;
+				search->tie |= d == search->minimum;
+			}
+		}
+	}
+	return true;
+}
+
+/* For overlapping parent boxes PostGIS compares every pair of segments
+ * in storage order. Preserve argument order even after swapping tree
+ * levels. A fragment can disprove exclusion, never supply a new minimum. */
+static bool
+candidate_excluded(RouteSearch *search, const VexecRouteTree *a, uint32 first, uint32 last,
+				   const VexecRouteTree *b, uint32 start, uint32 end)
+{
+	RouteFragment x, y;
+	double		d;
+
+	if (!search->probe)
+		return false;
+	if (a != search->left)
+		return candidate_excluded(search, b, start, end, a, first, last);
+	if (!search->overlap)
+	{
+		/* Dense ties on disjoint lines favor the whole-line fast path.
+		 * Defer the expensive point checks until we know the pair is sparse. */
+		if (search->ncandidates == lengthof(search->candidates))
+			return false;
+		search->candidates[search->ncandidates++] = (RouteCandidate) {first, last, start, end};
+		return true;
+	}
+	fragment(&x, &a->line, first, last);
+	fragment(&y, &b->line, start, end);
+	if (!probe_distance(search, &x, &y, &d) || d < search->minimum)
+		return false;
+	search->tie |= d == search->minimum;
+	return true;
+}
+
 static bool
 leaves_excluded(RouteSearch *search, const VexecRouteTree *a, uint32 i,
 				const VexecRouteTree *b, uint32 j)
@@ -245,7 +383,7 @@ leaves_excluded(RouteSearch *search, const VexecRouteTree *a, uint32 i,
 	uint32		begin_b = leaf_start(b, j - b->leaves);
 	uint32		end_b = leaf_start(b, j - b->leaves + 1);
 
-	(*search->leaf_tests)++;
+	search->stats->leaf_tests++;
 	for (uint32 s = begin_a; s < end_a; s++)
 	{
 		VexecBox2D	x = edge_box(&a->line, s);
@@ -257,7 +395,7 @@ leaves_excluded(RouteSearch *search, const VexecRouteTree *a, uint32 i,
 			VexecBox2D	y = edge_box(&b->line, t);
 
 			if (box_distance2(&x, &y) <= search->limit2)
-				return false;
+				return candidate_excluded(search, a, begin_a, end_a, b, begin_b, end_b);
 		}
 	}
 	return true;
@@ -308,7 +446,7 @@ nodes_excluded(RouteSearch *search, const VexecRouteTree *a, uint32 i,
 
 bool
 vexec_route_tree_excluded(const VexecRouteTree *a, const VexecRouteTree *b,
-						  double minimum, uint64 *leaf_tests)
+						  double minimum, FunctionCallInfo probe, VexecRouteStats *stats)
 {
 	double		scale = Max(a->scale, b->scale);
 	double		limit;
@@ -324,9 +462,39 @@ vexec_route_tree_excluded(const VexecRouteTree *a, const VexecRouteTree *b,
 	limit = minimum + 128 * DBL_EPSILON * scale;
 	search.limit2 = limit * limit;
 	search.remaining = 32768;
-	search.leaf_tests = leaf_tests;
-	return box_distance2(&a->boxes[1], &b->boxes[1]) > search.limit2 ||
-		nodes_excluded(&search, a, 1, b, 1);
+	search.stats = stats;
+	search.minimum = minimum;
+	search.tie = false;
+	search.calls_left = 256;
+	search.left = a;
+	search.ncandidates = 0;
+	search.probe = NULL;
+	if (box_distance2(&a->boxes[1], &b->boxes[1]) > search.limit2)
+		return true;
+	if (probe && a->line.bbox && b->line.bbox)
+	{
+		float		x[4], y[4];
+
+		memcpy(x, a->line.bbox, sizeof(x));
+		memcpy(y, b->line.bbox, sizeof(y));
+		search.overlap = x[0] <= y[1] && y[0] <= x[1] && x[2] <= y[3] && y[2] <= x[3];
+		search.probe = probe;
+	}
+	if (!nodes_excluded(&search, a, 1, b, 1))
+		return false;
+	for (int i = 0; i < search.ncandidates; i++)
+	{
+		RouteCandidate *p = &search.candidates[i];
+
+		if (!vertices_excluded(&search, &a->line, p->first_a, p->last_a,
+							   &b->line, p->first_b, p->last_b, true) ||
+			!vertices_excluded(&search, &b->line, p->first_b, p->last_b,
+							   &a->line, p->first_a, p->last_a, false))
+			return false;
+	}
+	if (search.tie)
+		stats->ties++;
+	return true;
 }
 
 bool
