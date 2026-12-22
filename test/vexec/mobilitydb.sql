@@ -107,6 +107,16 @@ SELECT kind,id,tgeompointSeq(array_agg(tgeompoint(
   '2020-01-01'::timestamptz + i*interval '1 second') ORDER BY i))
 FROM generate_series(3,5) kind, generate_series(0,1) id, generate_series(0,127) i
 GROUP BY kind,id;
+-- The last long diagonal edge has a loose box. The second candidate
+-- approaches the box more closely, but stays farther from the line.
+INSERT INTO route_pairs
+SELECT 6,id,tgeompointSeq(array_agg(tgeompoint(
+  ST_Point(CASE id WHEN 0 THEN CASE WHEN i=127 THEN 1000 ELSE i END
+                   WHEN 1 THEN 1000+i ELSE 180+i END,
+           CASE id WHEN 0 THEN CASE WHEN i=127 THEN 70 ELSE (i%2)*0.03125 END
+                   WHEN 1 THEN 115+(i%2)*0.03125 ELSE 100+(i%2)*0.03125 END),
+  '2020-01-01'::timestamptz + i*interval '1 second') ORDER BY i))
+FROM generate_series(0,2) id, generate_series(0,127) i GROUP BY id ORDER BY id;
 CREATE TEMP TABLE crossing_reference AS TABLE route_results;
 SET LOCAL vexec.mode = auto;
 DO $$

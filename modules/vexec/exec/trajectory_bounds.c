@@ -410,6 +410,25 @@ proper_crossing(RouteSearch *search, const VexecRouteTree *a, uint32 i,
 }
 
 static bool
+separated_by_normal(const double *x, const double *y, double limit2)
+{
+	double		dx = x[2] - x[0];
+	double		dy = x[3] - x[1];
+	double		length2 = dx * dx + dy * dy;
+	double		bound, p, q;
+
+	/* Project both endpoints onto the normal of x. A common strict
+	 * separation bounds the entire segment, including either endpoint.
+	 * Keep the scale slack in limit2 and decline ill-scaled normals. */
+	if (length2 * limit2 < DBL_MIN)
+		return false;
+	bound = sqrt(length2 * limit2);
+	p = dx * (y[1] - x[1]) - dy * (y[0] - x[0]);
+	q = dx * (y[3] - x[1]) - dy * (y[2] - x[0]);
+	return (p > bound && q > bound) || (p < -bound && q < -bound);
+}
+
+static bool
 leaves_excluded(RouteSearch *search, const VexecRouteTree *a, uint32 i,
 				const VexecRouteTree *b, uint32 j)
 {
@@ -439,7 +458,21 @@ leaves_excluded(RouteSearch *search, const VexecRouteTree *a, uint32 i,
 					return false;
 			}
 			else
+			{
+				/* Long oblique edges can have very loose boxes. Refine
+				 * them before scheduling costly disjoint point checks. */
+				if (search->probe && !search->overlap)
+				{
+					double		u[4], v[4];
+
+					memcpy(u, a->line.xy + 16 * s, sizeof(u));
+					memcpy(v, b->line.xy + 16 * t, sizeof(v));
+					if (separated_by_normal(u, v, search->limit2) ||
+						separated_by_normal(v, u, search->limit2))
+						continue;
+				}
 				return candidate_excluded(search, a, begin_a, end_a, b, begin_b, end_b);
+			}
 		}
 	}
 	return true;
