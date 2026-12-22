@@ -32,4 +32,31 @@ BEGIN
   END IF;
 END
 $$;
+
+-- Verify both grouping strategies, NULL propagation and independence of
+-- concurrent aggregates. The two distance consumers must not share a bound.
+SET LOCAL vexec.mode = off;
+INSERT INTO routes VALUES (17, NULL);
+CREATE TEMP VIEW min_routes AS
+SELECT a.id, min(ST_Distance(trajectory(a.trip),trajectory(b.trip))) AS d,
+       max(ST_Distance(trajectory(a.trip),trajectory(b.trip))) AS far,
+       min(ST_Distance(trajectory(a.trip),trajectory(b.trip)))
+         FILTER (WHERE a.id <> b.id) AS other
+FROM routes a CROSS JOIN routes b GROUP BY a.id;
+CREATE TEMP TABLE expected_min AS TABLE min_routes;
+SET LOCAL vexec.mode = auto;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  FOR i IN 1..2 LOOP
+    PERFORM set_config('enable_hashagg', CASE i WHEN 1 THEN 'on' ELSE 'off' END, true);
+    EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE min_routes' INTO p;
+    IF NOT jsonb_path_exists(p, '$.**."Route Distances Pruned" ? (@ > 0)') OR EXISTS (
+         (TABLE expected_min EXCEPT ALL TABLE min_routes) UNION ALL
+         (TABLE min_routes EXCEPT ALL TABLE expected_min)) THEN
+      RAISE EXCEPTION 'route minimum mismatch %',p;
+    END IF;
+  END LOOP;
+END
+$$;
 ROLLBACK;

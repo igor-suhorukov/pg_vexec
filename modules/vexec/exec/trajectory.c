@@ -14,6 +14,8 @@
 #include "commands/extension.h"
 #include "executor/executor.h"
 #include "executor/execExpr.h"
+#include "executor/nodeAgg.h"
+#include "utils/fmgroids.h"
 #include "miscadmin.h"
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
@@ -77,6 +79,7 @@ typedef struct TrajectoryState
 	uint64		periods;
 	uint64		outside_period;
 	uint64		filter_reuses;
+	uint64		distance_skips;
 	VexecGeographyDistance *distance;
 } TrajectoryState;
 
@@ -132,15 +135,15 @@ vexec_mobility_extension(void)
 	return mobilitydb;
 }
 
-bool
-vexec_mobility_function(Oid fn, const char *name, const char *symbol)
+static bool
+extension_function(Oid fn, const char *name, const char *symbol, Oid ext, const char *library_name)
 {
 	HeapTuple	tuple;
 	Form_pg_proc proc;
 	bool		isnull;
 	bool		match = false;
 
-	if (!OidIsValid(fn) || !OidIsValid(vexec_mobility_extension()))
+	if (!OidIsValid(fn) || !OidIsValid(ext))
 		return false;
 	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
 	if (!HeapTupleIsValid(tuple))
@@ -151,16 +154,17 @@ vexec_mobility_function(Oid fn, const char *name, const char *symbol)
 		proc->provolatile == PROVOLATILE_IMMUTABLE && proc->proisstrict &&
 		!proc->prosecdef && !proc->proretset && isnull &&
 		!strcmp(NameStr(proc->proname), name) &&
-		getExtensionOfObject(ProcedureRelationId, fn) == mobilitydb)
+		getExtensionOfObject(ProcedureRelationId, fn) == ext)
 	{
 		Datum library = SysCacheGetAttr(PROCOID, tuple, Anum_pg_proc_probin, &isnull);
 		char *libname = isnull ? NULL : TextDatumGetCString(library);
 
-		/* The image ships 1.3. Both series expose these immutable C
+		/* Both MobilityDB series expose these immutable C
 		 * entry points. Keep checking the actual symbol and SQL properties
 		 * (in particular, some 1.3 overloads are not strict). */
-		if (libname && (!strcmp(libname, "$libdir/libMobilityDB-1.4") ||
-						!strcmp(libname, "$libdir/libMobilityDB-1.3")))
+		if (libname && (library_name ? !strcmp(libname, library_name) :
+						(!strcmp(libname, "$libdir/libMobilityDB-1.4") ||
+						 !strcmp(libname, "$libdir/libMobilityDB-1.3"))))
 		{
 			char *source = TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tuple, Anum_pg_proc_prosrc));
 
@@ -172,6 +176,12 @@ vexec_mobility_function(Oid fn, const char *name, const char *symbol)
 	}
 	ReleaseSysCache(tuple);
 	return match;
+}
+
+bool
+vexec_mobility_function(Oid fn, const char *name, const char *symbol)
+{
+	return extension_function(fn, name, symbol, vexec_mobility_extension(), NULL);
 }
 
 /* Each argument is fixed for a single evaluation of a join filter. The
@@ -323,6 +333,41 @@ rescan_has_trajectory(Plan *plan)
 	}
 }
 
+/* Only the direct input of a built-in, unordered MIN may be replaced by
+ * its current transition value. In particular, never patch another consumer
+ * of the same distance expression or a DISTINCT comparison. */
+static bool
+route_min(Aggref *ref)
+{
+	FuncExpr   *fn;
+	Node	   *arg;
+
+	if (ref->aggfnoid != F_MIN_FLOAT8 || ref->aggdistinct || ref->aggorder ||
+		list_length(ref->args) != 1)
+		return false;
+	arg = (Node *) linitial_node(TargetEntry, ref->args)->expr;
+	if (!IsA(arg, FuncExpr))
+		return false;
+	fn = (FuncExpr *) arg;
+	return list_length(fn->args) == 2 &&
+		mobility_cache_kind(linitial(fn->args), false) == MOBILITY_CACHE_TRAJECTORY &&
+		mobility_cache_kind(lsecond(fn->args), false) == MOBILITY_CACHE_TRAJECTORY &&
+		extension_function(fn->funcid, "st_distance", "ST_Distance",
+						   get_extension_oid("postgis", true), "$libdir/postgis-3");
+}
+
+static bool
+route_aggregate(Agg *agg)
+{
+	if (!vexec_enable_shared_exprs || agg->groupingSets || agg->chain ||
+		agg->aggsplit != AGGSPLIT_SIMPLE || agg->aggstrategy == AGG_MIXED)
+		return false;
+	foreach_node(TargetEntry, tle, agg->plan.targetlist)
+		if (IsA(tle->expr, Aggref) && route_min((Aggref *) tle->expr))
+			return true;
+	return false;
+}
+
 static Plan *
 wrap_trajectory_cache(PlannerGlobal *glob, Plan *plan)
 {
@@ -376,6 +421,8 @@ add_trajectory_cache(PlannerGlobal *glob, Plan *plan)
 		foreach(lc, ((CustomScan *) plan)->custom_plans)
 			lfirst(lc) = add_trajectory_cache(glob, lfirst(lc));
 
+	if (IsA(plan, Agg) && route_aggregate((Agg *) plan))
+		return wrap_trajectory_cache(glob, plan);
 	if (!IsA(plan, NestLoop))
 		return plan;
 	joinqual = (Node *) ((NestLoop *) plan)->join.joinqual;
@@ -733,6 +780,86 @@ share_join_temporal_calls(TrajectoryState *s, NestLoopState *loop)
 	list_free(calls);
 }
 
+typedef struct RouteMinimum
+{
+	TrajectoryState *owner;
+	AggState   *agg;
+	int			transno;
+	FmgrInfo   *native;
+} RouteMinimum;
+
+static Datum
+route_distance(PG_FUNCTION_ARGS)
+{
+	RouteMinimum *call = fcinfo->flinfo->fn_extra;
+	AggStatePerGroup groups = call->agg->all_pergroups[0];
+	LOCAL_FCINFO(native, 2);
+	Datum		value;
+
+	/* PostgreSQL selects a fresh group before evaluating the arguments.
+	 * Never retain a group pointer across tuples, spill or rescan. */
+	if (groups)
+	{
+		AggStatePerGroup group = &groups[call->transno];
+
+		if (!group->noTransValue && !group->transValueIsNull &&
+			vexec_route_min_excluded(PG_GETARG_DATUM(0), PG_GETARG_DATUM(1),
+									 DatumGetFloat8(group->transValue)))
+		{
+			call->owner->distance_skips++;
+			return group->transValue;
+		}
+	}
+	InitFunctionCallInfoData(*native, call->native, 2, fcinfo->fncollation,
+							 fcinfo->context, fcinfo->resultinfo);
+	native->args[0] = fcinfo->args[0];
+	native->args[1] = fcinfo->args[1];
+	value = FunctionCallInvoke(native);
+	fcinfo->isnull = native->isnull;
+	return value;
+}
+
+static void
+patch_route_aggregate(TrajectoryState *s, AggState *agg)
+{
+	ExprState  *state = agg->phase->evaltrans;
+
+	if (!state || !(state->flags & EEO_FLAG_INTERPRETER_INITIALIZED))
+		return;
+	patch_mobility_expr(s, state, false);
+	for (int t = 0; t < agg->numtrans; t++)
+	{
+		AggStatePerTrans trans = &agg->pertrans[t];
+
+		if (!route_min(trans->aggref))
+			continue;
+		for (int i = 0; i < state->steps_len; i++)
+		{
+			ExprEvalStep *step = &state->steps[i];
+			RouteMinimum *call;
+			FmgrInfo   *info;
+
+			if (ExecEvalStepOp(state, step) != EEOP_FUNCEXPR_STRICT_2 ||
+				step->resvalue != &trans->transfn_fcinfo->args[1].value ||
+				!equal(step->d.func.finfo->fn_expr,
+					   linitial_node(TargetEntry, trans->aggref->args)->expr))
+				continue;
+			call = palloc(sizeof(*call));
+			call->owner = s;
+			call->agg = agg;
+			call->transno = t;
+			call->native = step->d.func.finfo;
+			info = palloc(sizeof(*info));
+			*info = *call->native;
+			info->fn_extra = call;
+			info->fn_addr = route_distance;
+			step->d.func.finfo = info;
+			step->d.func.fcinfo_data->flinfo = info;
+			step->d.func.fn_addr = route_distance;
+		}
+	}
+}
+
 static void
 trajectory_begin(CustomScanState *css, EState *estate, int flags)
 {
@@ -743,18 +870,25 @@ trajectory_begin(CustomScanState *css, EState *estate, int flags)
 	outerPlanState(css) = child = ExecInitNode(outerPlan(css->ss.ps.plan), estate, flags);
 	if (vexec_mode == VEXEC_MODE_OFF || needs_fmgr_hook || (flags & EXEC_FLAG_EXPLAIN_ONLY))
 		return;
-	if (!IsA(child, NestLoopState))
+	if (!IsA(child, NestLoopState) &&
+		!(IsA(child, AggState) && route_aggregate((Agg *) child->plan)))
 	{
 		s->distance = vexec_geography_distance_begin(child);
 		return;
 	}
-	s->distance = vexec_geography_distance_begin(innerPlanState(child));
+	if (IsA(child, NestLoopState))
+		s->distance = vexec_geography_distance_begin(innerPlanState(child));
 	s->storage = AllocSetContextCreate(estate->es_query_cxt, "trajectory cache", ALLOCSET_SMALL_SIZES);
 	s->budget = Min((Size) work_mem * 512, 32 * 1024 * 1024);
 	ctl.keysize = sizeof(MobilityCacheKey);
 	ctl.entrysize = sizeof(TrajectoryEntry);
 	ctl.hcxt = s->storage;
 	s->values = hash_create("trajectory cache", 32, &ctl, HASH_BLOBS | HASH_ELEM | HASH_CONTEXT);
+	if (IsA(child, AggState))
+	{
+		patch_route_aggregate(s, (AggState *) child);
+		return;
+	}
 	patch_mobility_expr(s, ((NestLoopState *) child)->js.joinqual, true);
 	share_join_temporal_calls(s, (NestLoopState *) child);
 	patch_rescan(s, innerPlanState(child));
@@ -793,6 +927,8 @@ trajectory_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyInteger("Temporal Bounds Cached", NULL, s->periods, es);
 			ExplainPropertyInteger("Lookups Outside Temporal Bounds", NULL, s->outside_period, es);
 		}
+		if (s->distance_skips)
+			ExplainPropertyUInteger("Route Distances Pruned", NULL, s->distance_skips, es);
 		if (s->filter_reuses)
 			ExplainPropertyInteger("Temporal Join Filter Reuses", NULL, s->filter_reuses, es);
 		ExplainPropertyInteger("Trajectory Cache Bytes", NULL, s->used, es);

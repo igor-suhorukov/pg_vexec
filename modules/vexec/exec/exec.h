@@ -587,6 +587,7 @@ extern const CustomScanMethods *vexec_asof_methods(void);
 extern const CustomScanMethods *vexec_interval_methods(void);
 extern const CustomScanMethods *vexec_adaptive_methods(void);
 extern const CustomScanMethods *vexec_trajectory_methods(void);
+extern bool vexec_route_min_excluded(Datum left, Datum right, double minimum);
 typedef struct VexecGeographyDistance VexecGeographyDistance;
 extern bool vexec_geography_distance_plan(Plan *plan);
 extern VexecGeographyDistance *vexec_geography_distance_begin(PlanState *state);

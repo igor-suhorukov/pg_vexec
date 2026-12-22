@@ -66,6 +66,7 @@ OBJS = \
 	exec/interval.o \
 	exec/indexreuse.o \
 	exec/trajectory.o \
+	exec/trajectory_bounds.o \
 	exec/vecwindow.o \
 	expr/batch_udf.o \
 	expr/compile.o \
