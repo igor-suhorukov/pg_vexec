@@ -297,6 +297,9 @@ CREATE UNLOGGED TABLE cost_star_date AS SELECT i AS id FROM generate_series(1,10
 ALTER TABLE cost_star_date ADD PRIMARY KEY(id);
 CREATE UNLOGGED TABLE cost_star_other AS SELECT i AS id FROM generate_series(1,97) i;
 ALTER TABLE cost_star_other ADD PRIMARY KEY(id);
+-- Sample all 2M rows. A random sample can move the e<23 estimate
+-- across the planner's threshold for partial filter credit.
+ALTER TABLE cost_star_fact ALTER COLUMN e SET STATISTICS 7000;
 ANALYZE cost_star_fact,cost_star_key,cost_star_date,cost_star_other;
 DO $$
 DECLARE q text := 'SELECT sum(f.amount) FROM cost_star_fact f, cost_star_key k,cost_star_date d,cost_star_other e
