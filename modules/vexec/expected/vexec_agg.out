@@ -3845,3 +3845,36 @@ BEGIN
   IF p::text LIKE '%Count Group Cache Hits%' THEN RAISE EXCEPTION 'group cache stayed enabled'; END IF;
 END $$;
 ROLLBACK;
+-- Within-batch constant float key, including new groups and non-bin values.
+BEGIN;
+SET LOCAL max_parallel_workers_per_gather=0;
+SET LOCAL enable_sort=off;
+CREATE TABLE count_bins AS
+SELECT CASE WHEN i%15001=0 THEN -1 WHEN i%13001=0 THEN 32
+            WHEN i%17=0 THEN NULL ELSE i%9 END::bigint AS a,
+       CASE WHEN i>60000 THEN 'NaN'::float8 ELSE (i/30000)::float8 END AS b
+FROM generate_series(1,65537) i;
+ANALYZE count_bins;
+DO $$
+DECLARE q text; p jsonb;
+BEGIN
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT a,b,count(*) FROM count_bins GROUP BY a,b',
+    'SELECT b,a,count(*) FROM count_bins WHERE a IS NULL OR a<>4 GROUP BY b,a'
+  ] LOOP
+    SET LOCAL vexec.mode=off;
+    EXECUTE 'CREATE TEMP TABLE bin_ref AS '||q;
+    SET LOCAL vexec.mode=force;
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,TIMING OFF,FORMAT JSON) '||q INTO p;
+    IF p::text NOT LIKE '%Count Histogram Rows%' THEN
+      RAISE EXCEPTION 'histogram not exercised for %',q;
+    END IF;
+    EXECUTE 'CREATE TEMP TABLE bin_got AS '||q;
+    SET LOCAL vexec.mode=off;
+    IF EXISTS ((TABLE bin_ref EXCEPT ALL TABLE bin_got)
+      UNION ALL (TABLE bin_got EXCEPT ALL TABLE bin_ref))
+    THEN RAISE EXCEPTION 'histogram counts differ for %',q; END IF;
+    DROP TABLE bin_ref,bin_got;
+  END LOOP;
+END $$;
+ROLLBACK;

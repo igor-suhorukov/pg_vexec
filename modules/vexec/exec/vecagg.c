@@ -423,6 +423,7 @@ struct VexecAggState
 	bool		count_cache_ok;
 	bool		count_cache_disabled;
 	int64		count_cache_hits;
+	int64		histogram_rows;
 
 	/* the columns a group keeps from its first row */
 	int			nextra;
@@ -4237,6 +4238,75 @@ agg_sum_expr_targets(VexecNode *node, const uint64 *active, const uint64 *redo)
 }
 
 /*
+ * A constant float8 key within a batch can leave just a small integer
+ * domain (e.g. calendar year and category). Count into local bins and
+ * resolve their representatives in the SQL group table. Commit nothing
+ * until every group is found: new keys, including the first NULL, take
+ * the ordinary path with its existing spill and freeze checks.
+ */
+static bool
+count_histogram(VexecAggState *s, int nlist, Size stateoff)
+{
+	int			k = s->keys[0].kind == KEY_BITS ? 0 : 1;
+	const VexecVec *small = &s->node.in->cols[s->keys[k].col];
+	const VexecVec *fixed = &s->node.in->cols[s->keys[1 - k].col];
+	const int64 *values = small->values;
+	const float8 *keys = fixed->values;
+	const uint64 *valid = small->validity;
+	float8		base;
+	int			counts[33] = {0};
+	int			reps[33];
+	int			used = 0;
+
+	if (s->keys[k].kind != KEY_BITS || fixed->validity || s->table == NULL)
+		return false;
+	base = keys[s->rows[0]];
+	for (int j = 0; j < nlist; j++)
+	{
+		int			row = s->rows[j];
+		int			slot = 32;
+
+		if (keys[row] != base)
+			return false;
+		if (!valid || vexec_bit(valid, row))
+		{
+			if ((uint64) values[row] >= 32)
+				return false;
+			slot = (int) values[row];
+		}
+		counts[slot]++;
+		reps[slot] = row;
+	}
+	for (int i = 0; i < 33; i++)
+		if (counts[i])
+		{
+			s->run_begin[used] = reps[i];
+			counts[used++] = counts[i];
+		}
+	batch_keys(s, s->run_begin, used);
+	for (int j = 0; j < used; j++)
+	{
+		int			row = s->run_begin[j];
+		uint32		hash = s->rowhash[row];
+		VexecAggEntry *e;
+
+		s->probe = &s->rowkeys[row * s->nkeys];
+		*(uint32 *) s->probe_group = hash;
+		e = vagg_lookup_hash(s->table, s->probe_group, hash);
+		if (!e)
+			return false;
+		s->groups[j] = e->group;
+	}
+	for (int j = 0; j < used; j++)
+		vexec_aggtrans_count_run(s->groups[j] + stateoff, counts[j]);
+	s->histogram_rows += nlist;
+	s->rows_batched += nlist;
+	CHECK_FOR_INTERRUPTS();
+	ResetExprContext(s->tmpcontext);
+	return true;
+}
+
+/*
  * Cached groups of two or three native 64-bit keys, one or more float8.
  * Raw bits and NULL flags identify a cached group. A miss uses the usual
  * SQL key hash and equality, so different representations of equal floats
@@ -4267,6 +4337,8 @@ count_key_cache(VexecAggState *s, int nlist)
 		values[i] = v->values;
 		valid[i] = v->validity;
 	}
+	if (s->nkeys == 2 && nlist >= 512 && count_histogram(s, nlist, stateoff))
+		return true;
 	if (s->count_cache == NULL)
 	{
 		Size		bytes = VEXEC_COUNT_CACHE_SLOTS * sizeof(VexecCountCacheEntry);
@@ -11071,6 +11143,8 @@ agg_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 				ExplainPropertyInteger("Dictionary Group Probes", NULL, s->dict_group_probes, es);
 				ExplainPropertyInteger("Dictionary Group Cache Hits", NULL, s->dict_group_hits, es);
 			}
+			if (s->histogram_rows > 0)
+				ExplainPropertyInteger("Count Histogram Rows", NULL, s->histogram_rows, es);
 			if (s->count_cache_hits > 0)
 				ExplainPropertyInteger("Count Group Cache Hits", NULL, s->count_cache_hits, es);
 			/* F31 */
