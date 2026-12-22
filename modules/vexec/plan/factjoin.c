@@ -847,14 +847,49 @@ key_link(OpExpr *op, Var *replace, Index subquery)
 	return link;
 }
 
+/* A custom plan can see the constant text in a dimension equality or
+ * leaf LIKE. Fold only the parameter, never a user expression. Work on
+ * the private qual list so a declined rewrite leaves the query intact. */
+static List *
+bridge_bindings(List *quals, PlannerGlobal *glob)
+{
+	PlannerInfo root = {.glob = glob};
+	List	   *bindings = NIL;
+	ListCell   *lc;
+
+	if (!glob->boundParams || glob->boundParams->paramFetch ||
+		glob->boundParams->paramCompile)
+		return NIL;
+	foreach(lc, quals)
+	{
+		OpExpr	   *op = lfirst(lc);
+		Node	   *value;
+
+		if (!IsA(op, OpExpr) || list_length(op->args) != 2 ||
+			!IsA(lsecond(op->args), Param) ||
+			lsecond_node(Param, op->args)->paramtype != TEXTOID)
+			continue;
+		value = eval_const_expressions(&root, lsecond(op->args));
+		if (!IsA(value, Const) || ((Const *) value)->constisnull)
+			continue;
+		op = copyObject(op);
+		lsecond(op->args) = value;
+		lfirst(lc) = op;
+		bindings = lappend(bindings, value);
+	}
+	return bindings;
+}
+
 static void
-reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs, VexecPlanState *ps)
+reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs,
+			  VexecPlanState *ps, PlannerGlobal *glob)
 {
 	int leaf;
 	int sub = list_length(q->rtable) + 1;
 	Var *fk = NULL, *key = NULL, *source = NULL;
 	OpExpr *edge = NULL, *join = NULL;
 	List *inner = NIL, *outer = NIL, *rest = NIL;
+	List *bindings;
 	double rows[MAX_JOIN_INPUTS] = {0};
 	bool selective = false;
 	Query *domain, *matches;
@@ -882,6 +917,7 @@ reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs, VexecPlanSt
 		rows[ref->rtindex] = rel->rd_rel->reltuples;
 		table_close(rel, NoLock);
 	}
+	bindings = bridge_bindings(quals, glob);
 	foreach_ptr(Node, n, quals)
 	{
 		Var *a, *b;
@@ -956,7 +992,7 @@ reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs, VexecPlanSt
 			rest = lappend(rest, ref);
 
 	/* Key the sample on the original tree, before either DISTINCT. */
-	if (!vexec_enable_robust_transfer && !vexec_bridge_plan(q, ps, leaf))
+	if (!vexec_enable_robust_transfer && !vexec_bridge_plan(q, bindings, ps, leaf))
 		return;
 	domain = distinct_keys(q, rest, inner, source);
 	matches = distinct_keys(q, list_make2(shape_ref(fk->varno), shape_ref(sub)),
@@ -969,7 +1005,7 @@ reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs, VexecPlanSt
 }
 
 void
-vexec_filter_bridge(Query *q, VexecPlanState *ps)
+vexec_filter_bridge(Query *q, VexecPlanState *ps, PlannerGlobal *glob)
 {
 	List *from = NIL, *quals, *keep = NIL, *outer = NIL;
 	Node *filter = NULL, *link = NULL;
@@ -1006,7 +1042,7 @@ vexec_filter_bridge(Query *q, VexecPlanState *ps)
 	}
 	if (list_length(from) < 4 || (!filter &&
 		(vexec_mode != VEXEC_MODE_AUTO ||
-		 (!vexec_enable_robust_transfer && (!ps || !vexec_enable_bridge_feedback)))))
+		 (!vexec_enable_robust_transfer && !vexec_enable_bridge_feedback))))
 		return;
 	core = vexec_gp_core();
 	if (core && !core->is_single_node())
@@ -1014,7 +1050,7 @@ vexec_filter_bridge(Query *q, VexecPlanState *ps)
 	outputs = pull_varnos(NULL, (Node *) q->targetList);
 	if (!filter)
 	{
-		reduce_bridge(q, quals, from, outputs, ps);
+		reduce_bridge(q, quals, from, outputs, ps, glob);
 		return;
 	}
 	if (bms_is_member(dim, outputs))

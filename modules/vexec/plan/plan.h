@@ -192,7 +192,7 @@ typedef struct VexecPlanState
 	const char *bridge_reason;
 } VexecPlanState;
 
-extern void vexec_filter_bridge(Query *q, VexecPlanState *ps);
+extern void vexec_filter_bridge(Query *q, VexecPlanState *ps, PlannerGlobal *glob);
 extern Path *vexec_set_project_path(PlannerInfo *root, Path *input, VexecPlanState *ps);
 
 /* The most alternatives one statement records. */

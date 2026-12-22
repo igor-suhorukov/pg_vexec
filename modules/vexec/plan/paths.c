@@ -531,7 +531,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			if (glob->parallelModeOK)
 				vexec_batch_membership(parse);
 			vexec_rewrite_membership(parse);
-			vexec_filter_bridge(parse, glob->boundParams ? NULL : ps);
+			vexec_filter_bridge(parse, ps, glob);
 			vexec_transfer_predicates(parse);
 			vexec_hoist_invariants(parse);
 			vexec_share_filter_expressions(parse);

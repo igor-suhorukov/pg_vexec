@@ -132,6 +132,40 @@ BEGIN
   EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||replace(q,'JOIN edges','LEFT JOIN edges') INTO plan;
   IF plan->0->'Vexec'->>'Bridge' IS NOT NULL THEN RAISE EXCEPTION 'outer join'; END IF;
 END $$;
+-- The same prepared statement can visit a completely different key set.
+PREPARE bridge_report(text,text) AS
+SELECT min(u.name),max(u.name) FROM labels d,tagged t,edges e,users u
+WHERE d.id=t.tag AND t.k=e.k AND e.ref=u.id AND d.label=$1 AND u.name LIKE $2;
+DO $$
+DECLARE
+  q text := 'EXECUTE bridge_report(''L1'',''%'')';
+  plan json;
+  ref record;
+  got record;
+BEGIN
+  SET LOCAL plan_cache_mode=force_custom_plan;
+  SET LOCAL vexec.mode=off;
+  EXECUTE q INTO ref;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE q INTO got;
+  IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION 'cold prepared answer'; END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO plan;
+  IF plan::text !~ '"Unique"|"Hashed"' THEN RAISE EXCEPTION 'no prepared reduction'; END IF;
+  EXECUTE q INTO got;
+  IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION 'reduced prepared answer'; END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||replace(q,'L1','L5000') INTO plan;
+  IF plan::text ~ '"Unique"|"Hashed"' THEN RAISE EXCEPTION 'crossed labels'; END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||replace(q,'%','QQQ%') INTO plan;
+  IF plan::text ~ '"Unique"|"Hashed"' THEN RAISE EXCEPTION 'crossed patterns'; END IF;
+  EXECUTE 'EXECUTE bridge_report(NULL,''%'')' INTO got;
+  IF got.min IS NOT NULL OR got.max IS NOT NULL THEN
+    RAISE EXCEPTION 'NULL parameter';
+  END IF;
+  SET LOCAL plan_cache_mode=force_generic_plan;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO plan;
+  IF plan::text ~ '"Unique"|"Hashed"' THEN RAISE EXCEPTION 'generic plan'; END IF;
+END $$;
+DEALLOCATE bridge_report;
 -- The whole bridge has repeated keys, but L1 visits each output key once.
 TRUNCATE edges;
 INSERT INTO edges

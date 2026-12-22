@@ -166,7 +166,7 @@ bridge_invalidate(Datum arg, Oid relid)
 }
 
 bool
-vexec_bridge_plan(Query *q, VexecPlanState *ps, Index leaf)
+vexec_bridge_plan(Query *q, List *bindings, VexecPlanState *ps, Index leaf)
 {
 	static bool registered;
 	BridgeHistory *h;
@@ -178,9 +178,9 @@ vexec_bridge_plan(Query *q, VexecPlanState *ps, Index leaf)
 		CacheRegisterRelcacheCallback(bridge_invalidate, (Datum) 0);
 		registered = true;
 	}
-	/* The shape checks reject parameters. nodeToString retains literals
-	 * but ignores source locations, including an EXPLAIN prefix. */
-	text = nodeToString(q);
+	/* Include constant bindings from custom plans. The shape checks
+	 * reject any parameter that could not be folded to a constant. */
+	text = nodeToString(list_make2(q, bindings));
 	key = hash_bytes_extended((unsigned char *) text, strlen(text), GetUserId());
 	pfree(text);
 	key = hash_combine64(key, bridge_epoch);
@@ -263,7 +263,7 @@ vexec_bridge_begin(QueryDesc *query)
 {
 	PlannedStmt *stmt = query->plannedstmt;
 
-	if (stmt->parallelModeNeeded || query->params)
+	if (stmt->parallelModeNeeded)
 		return NULL;
 	foreach_ptr(DefElem, d, stmt->extension_state)
 	{
