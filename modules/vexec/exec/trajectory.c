@@ -41,6 +41,7 @@ typedef enum MobilityCacheKind
 	MOBILITY_CACHE_NONE,
 	MOBILITY_CACHE_TRAJECTORY,
 	MOBILITY_CACHE_CLIP,
+	MOBILITY_CACHE_OPERAND,
 	MOBILITY_CACHE_TIME_BOUNDS
 } MobilityCacheKind;
 
@@ -81,6 +82,7 @@ typedef struct TrajectoryState
 	uint64		hits;
 	uint64		misses;
 	uint64		clips;
+	uint64		operands;
 	uint64		periods;
 	uint64		outside_period;
 	uint64		filter_reuses;
@@ -141,7 +143,8 @@ vexec_mobility_extension(void)
 }
 
 static bool
-extension_function(Oid fn, const char *name, const char *symbol, Oid ext, const char *library_name)
+extension_function(Oid fn, const char *name, const char *symbol, Oid ext,
+				   const char *library_name, bool strict)
 {
 	HeapTuple	tuple;
 	Form_pg_proc proc;
@@ -156,7 +159,7 @@ extension_function(Oid fn, const char *name, const char *symbol, Oid ext, const 
 	proc = (Form_pg_proc) GETSTRUCT(tuple);
 	(void) SysCacheGetAttr(PROCOID, tuple, Anum_pg_proc_proconfig, &isnull);
 	if (proc->prolang == ClanguageId && proc->prokind == PROKIND_FUNCTION &&
-		proc->provolatile == PROVOLATILE_IMMUTABLE && proc->proisstrict &&
+		proc->provolatile == PROVOLATILE_IMMUTABLE && proc->proisstrict == strict &&
 		!proc->prosecdef && !proc->proretset && isnull &&
 		!strcmp(NameStr(proc->proname), name) &&
 		getExtensionOfObject(ProcedureRelationId, fn) == ext)
@@ -186,7 +189,7 @@ extension_function(Oid fn, const char *name, const char *symbol, Oid ext, const 
 bool
 vexec_mobility_function(Oid fn, const char *name, const char *symbol)
 {
-	return extension_function(fn, name, symbol, vexec_mobility_extension(), NULL);
+	return extension_function(fn, name, symbol, vexec_mobility_extension(), NULL, true);
 }
 
 /* Each argument is fixed for a single evaluation of a join filter. The
@@ -266,6 +269,26 @@ repeated_join_temporal_predicate(Node *node, List **seen)
 
 /* Cache trajectory with its default FALSE argument, or the time bounds of
  * the temporal input to a timestamp lookup in a join filter. */
+/* Only substitute the two temporal operands. Leave the radius, optional
+ * restriction and the exact spatial and temporal tests to MobilityDB. */
+static bool
+temporal_pair(FuncExpr *func)
+{
+	int			nargs = list_length(func->args);
+
+	if (nargs < 2 || nargs > 4 || !IsA(lsecond(func->args), Var) ||
+		exprType(linitial(func->args)) != exprType(lsecond(func->args)))
+		return false;
+	if (nargs == 2)
+		return vexec_mobility_function(func->funcid, "eintersects", "Eintersects_tgeo_tgeo");
+	if (nargs == 3)
+		return vexec_mobility_function(func->funcid, "edwithin", "Edwithin_tgeo_tgeo") ||
+			vexec_mobility_function(func->funcid, "tdwithin", "Tdwithin_tgeo_tgeo");
+	/* The 1.3 C function accepts NULL as its optional fourth argument. */
+	return extension_function(func->funcid, "tdwithin", "Tdwithin_tgeo_tgeo",
+							  vexec_mobility_extension(), NULL, false);
+}
+
 static MobilityCacheKind
 mobility_cache_kind(Node *node, bool cache_temporal_input)
 {
@@ -276,7 +299,11 @@ mobility_cache_kind(Node *node, bool cache_temporal_input)
 		return MOBILITY_CACHE_NONE;
 	func = (FuncExpr *) node;
 	if (func->funcid < FirstNormalObjectId || func->funcretset ||
-		list_length(func->args) != 2 || !IsA(linitial(func->args), Var))
+		func->args == NIL || !IsA(linitial(func->args), Var))
+		return MOBILITY_CACHE_NONE;
+	if (cache_temporal_input && vexec_enable_shared_exprs && temporal_pair(func))
+		return MOBILITY_CACHE_OPERAND;
+	if (list_length(func->args) != 2)
 		return MOBILITY_CACHE_NONE;
 	if (cache_temporal_input && IsA(lsecond(func->args), Var) &&
 		lsecond_node(Var, func->args)->vartype == TIMESTAMPTZOID &&
@@ -367,7 +394,7 @@ route_min(Aggref *ref)
 		mobility_cache_kind(linitial(fn->args), false) == MOBILITY_CACHE_TRAJECTORY &&
 		mobility_cache_kind(lsecond(fn->args), false) == MOBILITY_CACHE_TRAJECTORY &&
 		extension_function(fn->funcid, "st_distance", "ST_Distance",
-						   get_extension_oid("postgis", true), "$libdir/postgis-3");
+						   get_extension_oid("postgis", true), "$libdir/postgis-3", true);
 }
 
 static bool
@@ -532,6 +559,55 @@ cache_mobility_datum(TrajectoryCall *call, MobilityCacheKey *key,
 }
 
 static Datum
+temporal_operand(TrajectoryState *s, Datum datum)
+{
+	struct varlena *input = DatumGetPointer(datum);
+	MobilityCacheKey key = {0};
+	TrajectoryEntry *entry;
+	MemoryContext old;
+	struct varlena *copy;
+
+	if (!VARATT_IS_EXTERNAL_ONDISK(input))
+		return datum;
+	VARATT_EXTERNAL_GET_POINTER(key.toast, input);
+	key.kind = MOBILITY_CACHE_OPERAND;
+	entry = hash_search(s->values, &key, HASH_FIND, NULL);
+	if (entry)
+	{
+		s->operands++;
+		return entry->data.trajectory.value;
+	}
+	if (s->used + 128 + toast_raw_datum_size(datum) > s->budget)
+		return datum;
+	old = MemoryContextSwitchTo(s->storage);
+	copy = PG_DETOAST_DATUM(datum);
+	MemoryContextSwitchTo(old);
+	entry = hash_search(s->values, &key, HASH_ENTER, NULL);
+	s->used += 128 + GetMemoryChunkSpace(copy);
+	entry->data.trajectory.value = PointerGetDatum(copy);
+	return entry->data.trajectory.value;
+}
+
+static Datum
+cached_temporal_pair(PG_FUNCTION_ARGS)
+{
+	TrajectoryCall *call = fcinfo->flinfo->fn_extra;
+	LOCAL_FCINFO(native, 4);
+	Datum		value;
+
+	InitFunctionCallInfoData(*native, call->native, fcinfo->nargs, fcinfo->fncollation,
+							 fcinfo->context, fcinfo->resultinfo);
+	for (int i = 0; i < fcinfo->nargs; i++)
+		native->args[i] = fcinfo->args[i];
+	if (!PG_ARGISNULL(0) && !PG_ARGISNULL(1) && (fcinfo->nargs == 2 || !PG_ARGISNULL(2)))
+		for (int i = 0; i < 2; i++)
+			native->args[i].value = temporal_operand(call->owner, fcinfo->args[i].value);
+	value = FunctionCallInvoke(native);
+	fcinfo->isnull = native->isnull;
+	return value;
+}
+
+static Datum
 cached_mobility_call(PG_FUNCTION_ARGS)
 {
 	TrajectoryCall *call = fcinfo->flinfo->fn_extra;
@@ -601,9 +677,9 @@ patch_mobility_expr(TrajectoryState *s, ExprState *state, bool cache_temporal_in
 		FmgrInfo   *start = NULL;
 		FmgrInfo   *end = NULL;
 
-		if (op != EEOP_FUNCEXPR_STRICT_2 && op != EEOP_FUNCEXPR_STRICT)
+		if (op != EEOP_FUNCEXPR_STRICT_2 && op != EEOP_FUNCEXPR_STRICT && op != EEOP_FUNCEXPR)
 			continue;
-		if (step->d.func.fn_addr == cached_mobility_call)
+		if (step->d.func.fn_addr == cached_mobility_call || step->d.func.fn_addr == cached_temporal_pair)
 			continue;
 		kind = mobility_cache_kind(step->d.func.finfo->fn_expr, cache_temporal_input);
 		if (kind == MOBILITY_CACHE_NONE)
@@ -627,10 +703,10 @@ patch_mobility_expr(TrajectoryState *s, ExprState *state, bool cache_temporal_in
 		info = palloc(sizeof(*info));
 		*info = *call->native;
 		info->fn_extra = call;
-		info->fn_addr = cached_mobility_call;
+		info->fn_addr = kind == MOBILITY_CACHE_OPERAND ? cached_temporal_pair : cached_mobility_call;
 		step->d.func.finfo = info;
 		step->d.func.fcinfo_data->flinfo = info;
-		step->d.func.fn_addr = cached_mobility_call;
+		step->d.func.fn_addr = info->fn_addr;
 	}
 }
 
@@ -943,6 +1019,8 @@ trajectory_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyInteger("Trajectory Cache Misses", NULL, s->misses, es);
 		if (s->clips)
 			ExplainPropertyUInteger("Temporal Clip Reuses", NULL, s->clips, es);
+		if (s->operands)
+			ExplainPropertyUInteger("Temporal Operand Reuses", NULL, s->operands, es);
 		if (s->periods)
 		{
 			ExplainPropertyInteger("Temporal Bounds Cached", NULL, s->periods, es);

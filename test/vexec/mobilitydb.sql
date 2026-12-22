@@ -59,6 +59,30 @@ BEGIN
   END LOOP;
 END
 $$;
+-- Both arguments can be external, inline or NULL. The instant is outside
+-- every sequence. Test the native three-valued predicates in a join filter.
+SET LOCAL vexec.mode = off;
+INSERT INTO routes VALUES (18, tgeompoint 'Point(1 1)@2019-01-01');
+CREATE TEMP VIEW close_pairs AS
+SELECT a.id AS a, b.id AS b FROM routes a, routes b WHERE
+  eDwithin(a.trip,b.trip,2) AND
+  tDwithin(a.trip,b.trip,2) IS NOT NULL AND
+  eIntersects(a.trip,b.trip) IS FALSE;
+CREATE TEMP TABLE expected_pairs AS TABLE close_pairs;
+SET LOCAL vexec.mode = auto;
+DO $$
+DECLARE p jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) TABLE close_pairs' INTO p;
+  IF NOT jsonb_path_exists(p, '$.**."Temporal Operand Reuses" ? (@ > 0)') OR
+     NOT EXISTS (TABLE expected_pairs) OR EXISTS (
+       (TABLE expected_pairs EXCEPT ALL TABLE close_pairs) UNION ALL
+       (TABLE close_pairs EXCEPT ALL TABLE expected_pairs)) THEN
+    RAISE EXCEPTION 'temporal pair cache or result mismatch %',p;
+  END IF;
+END
+$$;
+
 -- Repeated spans with identical endpoints but different inclusivity.
 -- Only the closed upper bound includes the first instant of each route.
 SET LOCAL vexec.mode = off;
