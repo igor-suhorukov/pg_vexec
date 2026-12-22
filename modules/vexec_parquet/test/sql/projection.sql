@@ -1,13 +1,13 @@
 \pset format unaligned
 -- The same keys recur in several row groups. Neither dictionary indices
 -- nor the relative ordering of tied counts are part of the contract.
-CREATE TABLE events_source (label text, sequence_no int) USING vexec_parquet
+CREATE TABLE events_source (label text, sequence_no int, bucket int, nullable bigint) USING vexec_parquet
   WITH (row_group_rows=1024);
 INSERT INTO events_source
-  SELECT CASE WHEN i%7=0 THEN NULL WHEN i%5=0 THEN '' WHEN i%3=0 THEN 'café' ELSE 'news' END, i
+  SELECT CASE WHEN i%7=0 THEN NULL WHEN i%5=0 THEN '' WHEN i%3=0 THEN 'café' ELSE 'news' END, i, i%13, CASE WHEN i<>4096 THEN i END
   FROM generate_series(1,4096) i;
 SELECT min(path) AS source FROM vexec_parquet.files('events_source') \gset
-CREATE TABLE events (label text, sequence_no int) USING vexec_parquet WITH (location=:'source');
+CREATE TABLE events (label text, sequence_no int, bucket int, nullable bigint) USING vexec_parquet WITH (location=:'source');
 SET vexec.mode=auto;
 SELECT vexec_parquet.prepare_codes('events','label');
 CREATE FUNCTION pg_temp.uses_projection(q text) RETURNS bool LANGUAGE plpgsql AS $$
@@ -39,5 +39,17 @@ SELECT pg_temp.uses_projection('SELECT avg(length(label)) FROM events');
 SELECT avg(length(label)) FROM events;
 SELECT sum(length(label)) FROM events;
 SELECT pg_temp.uses_projection('SELECT sum(DISTINCT length(label)) FROM events');
+-- Check the entire column before allowing LIMIT to move below GROUP BY.
+SELECT vexec_parquet.verify_unique('events','sequence_no');
+SELECT pg_temp.uses_projection($q$SELECT sequence_no,count(*),avg(sequence_no)
+  FROM events WHERE label <> '' GROUP BY sequence_no ORDER BY 2 DESC LIMIT 5$q$);
+SELECT pg_temp.uses_projection($q$SELECT sequence_no,count(*) FROM events
+  GROUP BY sequence_no ORDER BY 2 DESC,1 LIMIT 5$q$);
+SELECT pg_temp.uses_projection($q$SELECT sequence_no,count(*) FROM events
+  GROUP BY sequence_no ORDER BY 2 DESC LIMIT 5 OFFSET 2$q$);
+SELECT pg_temp.uses_projection($q$SELECT sequence_no,count(*) FROM events
+  GROUP BY sequence_no ORDER BY 2 DESC FETCH FIRST 5 ROWS WITH TIES$q$);
+SELECT vexec_parquet.verify_unique('events','bucket');
+SELECT vexec_parquet.verify_unique('events','nullable');
 DEALLOCATE ALL;
 DROP TABLE events, events_source;

@@ -16,7 +16,20 @@ with open(l+'.csv','w',buffering=1) as f:
         continue
     name,query=line.strip().split('|',1)
     a=[sorted(csv.reader(io.StringIO(b.command(s,query)))) for s in r]
-    assert a[0]==a[1], (name,a[0][:3],a[1][:3])
+    if name in ('Q32','Q33') and sys.argv[3].endswith('unique.q'):
+        # All counts tie. Validate every selected group in each arm
+        # against an unrestricted PostgreSQL aggregate for its exact keys.
+        for rows in a:
+            assert len(rows)==len({int(row[0]) for row in rows})==10
+            keys=','.join(str(int(row[0])) for row in rows)
+            cond=(' AND ' if name=='Q32' else ' WHERE ')+'WatchID IN ('+keys+')'
+            ref=query.split(' GROUP BY ')[0]+cond+' GROUP BY WatchID,ClientIP'
+            b.command(r[0],'SET vexec.mode=off')
+            expected=sorted(csv.reader(io.StringIO(b.command(r[0],ref))))
+            b.command(r[0],'SET vexec.mode=auto')
+            assert rows==expected,(name,rows[:2],expected[:2])
+    else:
+        assert a[0]==a[1], (name,a[0][:3],a[1][:3])
     digest=hashlib.sha256(json.dumps(a[0]).encode()).hexdigest()
     pairs=[]
     for i in range(-1,n):

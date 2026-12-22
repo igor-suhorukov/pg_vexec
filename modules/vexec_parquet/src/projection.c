@@ -22,6 +22,7 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/planner.h"
+#include "optimizer/pathnode.h"
 #include "parser/parse_relation.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
@@ -64,7 +65,8 @@ typedef enum ProjectionKind
 {
 	PROJ_CODES,
 	PROJ_LIKE,
-	PROJ_LENGTH
+	PROJ_LENGTH,
+	PROJ_UNIQUE
 } ProjectionKind;
 
 typedef struct Projection
@@ -130,6 +132,15 @@ vpq_clear_projection(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+static int
+compare_keys(const void *a, const void *b, void *arg)
+{
+	int64 left = *((const int64 *) a);
+	int64 right = *((const int64 *) b);
+
+	return (left > right) - (left < right);
+}
+
 static Datum
 prepare_projection(FunctionCallInfo fcinfo, ProjectionKind kind)
 {
@@ -144,6 +155,8 @@ prepare_projection(FunctionCallInfo fcinfo, ProjectionKind kind)
 	MemoryContext context;
 	MemoryContext build;
 	code_hash  *dict;
+	int64	   *keys = NULL;
+	Oid			type = get_atttype(oid, att);
 	uint32		row = 0;
 
 	if (*find_rendezvous_variable("Cloudberry/gp_core") != NULL)
@@ -154,9 +167,14 @@ prepare_projection(FunctionCallInfo fcinfo, ProjectionKind kind)
 		rel->rd_rel->relrowsecurity || has_subclass(oid) || !vpq_preloaded)
 		elog(ERROR, "projection requires an unpartitioned vexec_parquet table without row security");
 	t = vpq_table(rel);
-	if (att <= 0 || get_atttype(oid, att) != TEXTOID ||
+	if (kind == PROJ_UNIQUE)
+	{
+		if (att <= 0 || (type != INT8OID && type != INT4OID))
+			elog(ERROR, "unique projection requires an integer or bigint column");
+	}
+	else if (att <= 0 || type != TEXTOID ||
 		!pg_newlocale_from_collation(t->cols[att - 1].collation)->collate_is_c)
-		elog(ERROR, "codes require a text column with C collation");
+		elog(ERROR, "projection requires a text column with C collation");
 
 	/* Keep both contexts under the statement until a successful build. */
 	context = AllocSetContextCreate(CurrentMemoryContext, "Parquet projection", ALLOCSET_DEFAULT_SIZES);
@@ -181,7 +199,14 @@ prepare_projection(FunctionCallInfo fcinfo, ProjectionKind kind)
 		files->rows * sizeof(uint32) > (Size) work_mem * 1024)
 		elog(ERROR, "projection requires one unfiltered file with row codes fitting work_mem");
 	p->rows = files->rows;
-	if (kind == PROJ_LIKE)
+	if (kind == PROJ_UNIQUE)
+	{
+		if (p->rows > MaxAllocSize / sizeof(int64) ||
+			p->rows * sizeof(int64) > (Size) maintenance_work_mem * 1024)
+			elog(ERROR, "unique verification exceeds maintenance_work_mem");
+		keys = palloc_array(int64, p->rows);
+	}
+	else if (kind == PROJ_LIKE)
 	{
 		text *pattern = PG_GETARG_TEXT_PP(2);
 
@@ -210,7 +235,13 @@ prepare_projection(FunctionCallInfo fcinfo, ProjectionKind kind)
 			if (MemoryContextMemAllocated(build, true) > (Size) maintenance_work_mem * 1024)
 				elog(ERROR, "Parquet dictionary exceeds maintenance_work_mem");
 		}
-		if (kind == PROJ_LIKE)
+		if (kind == PROJ_UNIQUE)
+		{
+			if (isnull)
+				elog(ERROR, "unique verification found a NULL key");
+			keys[row] = type == INT4OID ? DatumGetInt32(d) : DatumGetInt64(d);
+		}
+		else if (kind == PROJ_LIKE)
 		{
 			if (!isnull && DatumGetBool(DirectFunctionCall2Coll(textlike, p->collation,
 															   d, PointerGetDatum(p->pattern))))
@@ -243,6 +274,14 @@ prepare_projection(FunctionCallInfo fcinfo, ProjectionKind kind)
 	ExecDropSingleTupleTableSlot(slot);
 	table_endscan(scan);
 	MemoryContextDelete(build);
+	if (keys)
+	{
+		qsort_interruptible(keys, row, sizeof(int64), compare_keys, NULL);
+		for (uint32 i = 1; i < row; i++)
+			if (keys[i] == keys[i - 1])
+				elog(ERROR, "unique verification found a duplicate key");
+		pfree(keys);
+	}
 	table_close(rel, AccessShareLock);
 	if (row != p->rows || !same_file(p))
 		elog(ERROR, "Parquet file changed while building projection");
@@ -274,6 +313,13 @@ Datum
 vpq_prepare_lengths(PG_FUNCTION_ARGS)
 {
 	return prepare_projection(fcinfo, PROJ_LENGTH);
+}
+
+PG_FUNCTION_INFO_V1(vpq_verify_unique);
+Datum
+vpq_verify_unique(PG_FUNCTION_ARGS)
+{
+	return prepare_projection(fcinfo, PROJ_UNIQUE);
 }
 
 typedef struct Winner
@@ -415,9 +461,8 @@ begin_projection(CustomScanState *css, EState *estate, int flags)
 {
 	CustomScan *plan = (CustomScan *) css->ss.ps.plan;
 	ProjectionState *s = (ProjectionState *) css;
-	Plan *child = linitial(plan->custom_plans);
-
-	css->custom_ps = list_make1(ExecInitNode(child, estate, flags));
+	foreach_ptr(Plan, child, plan->custom_plans)
+		css->custom_ps = lappend(css->custom_ps, ExecInitNode(child, estate, flags));
 	s->active = available(intVal(linitial(plan->custom_private)));
 }
 
@@ -429,6 +474,15 @@ next_projection(CustomScanState *css)
 	TupleTableSlot *slot = css->ss.ss_ScanTupleSlot;
 	Winner *w;
 
+	if (list_length(css->custom_ps) == 2)
+	{
+		if (!s->ready)
+		{
+			s->active = available(intVal(linitial(plan->custom_private)));
+			s->ready = true;
+		}
+		return ExecProcNode((PlanState *) list_nth(css->custom_ps, s->active ? 1 : 0));
+	}
 	if (!s->ready && s->active)
 	{
 		s->active = available(intVal(linitial(plan->custom_private)));
@@ -483,7 +537,8 @@ next_projection(CustomScanState *css)
 static void
 end_projection(CustomScanState *css)
 {
-	ExecEndNode(linitial(css->custom_ps));
+	foreach_ptr(PlanState, child, css->custom_ps)
+		ExecEndNode(child);
 }
 
 static void
@@ -492,8 +547,8 @@ rescan_projection(CustomScanState *css)
 	ProjectionState *s = (ProjectionState *) css;
 
 	s->next = 0;
-	if (!s->active)
-		ExecReScan(linitial(css->custom_ps));
+	if (!s->active || list_length(css->custom_ps) == 2)
+		ExecReScan(list_nth(css->custom_ps, s->active ? 1 : 0));
 }
 
 static void
@@ -502,7 +557,9 @@ explain_projection(CustomScanState *css, List *ancestors, ExplainState *es)
 	ProjectionState *s = (ProjectionState *) css;
 
 	ExplainPropertyBool("Projection Active", s->active, es);
-	if (s->ready && intVal(lsecond(((CustomScan *) css->ss.ps.plan)->custom_private)) > 0)
+	if (list_length(css->custom_ps) == 2)
+		ExplainPropertyBool("Verified Unique Input", s->active, es);
+	else if (s->ready && intVal(lsecond(((CustomScan *) css->ss.ps.plan)->custom_private)) > 0)
 		ExplainPropertyInteger("Keys Fetched", NULL, s->n, es);
 }
 
@@ -582,6 +639,61 @@ matches_like(PlannerInfo *root, Projection *p)
 		memcmp(VARDATA_ANY(pattern), VARDATA_ANY(p->pattern), VARSIZE_ANY_EXHDR(pattern)) == 0;
 }
 
+/* With a verified nonnull unique grouping column, every surviving row
+ * contributes one group. All groups tie on count(*). Apply LIMIT before
+ * grouping and leave SUM/AVG, NULLs and output types to PostgreSQL. */
+static bool
+singleton_groups(PlannerInfo *root, Projection *p, SortGroupClause *sort)
+{
+	bool unique = false;
+	bool count_order = false;
+	Node *quals = root->parse->jointree->quals;
+
+	if (quals)
+	{
+		OpExpr *op;
+
+		if (!IsA(quals, List) || list_length((List *) quals) != 1)
+			return false;
+		op = linitial((List *) quals);
+		if (!IsA(op, OpExpr) || get_opcode(op->opno) != F_TEXTNE ||
+			list_length(op->args) != 2 || !IsA(linitial(op->args), Var) ||
+			!IsA(lsecond(op->args), Const))
+			return false;
+	}
+	foreach_ptr(TargetEntry, t, root->processed_tlist)
+	{
+		if (IsA(t->expr, Var))
+		{
+			Var *v = (Var *) t->expr;
+
+			if (v->varno != 1 || v->varattno <= 0 ||
+				(v->vartype != INT8OID && v->vartype != INT4OID) ||
+				!get_sortgroupref_clause_noerr(t->ressortgroupref, root->processed_groupClause))
+				return false;
+			if (v->varattno == p->att)
+				unique = true;
+		}
+		else if (IsA(t->expr, Aggref))
+		{
+			Aggref *a = (Aggref *) t->expr;
+
+			if (a->aggfilter || a->aggdistinct || a->aggorder)
+				return false;
+			if (a->aggfnoid == F_COUNT_ && a->aggstar)
+				count_order |= t->ressortgroupref == sort->tleSortGroupRef;
+			else if ((a->aggfnoid != F_SUM_INT2 && a->aggfnoid != F_SUM_INT4 &&
+					  a->aggfnoid != F_AVG_INT2 && a->aggfnoid != F_AVG_INT4) ||
+					 list_length(a->args) != 1 ||
+					 !IsA(linitial_node(TargetEntry, a->args)->expr, Var))
+				return false;
+		}
+		else
+			return false;
+	}
+	return unique && count_order;
+}
+
 static int
 projection_limit(PlannerInfo *root, Projection *p)
 {
@@ -606,9 +718,9 @@ projection_limit(PlannerInfo *root, Projection *p)
 		r->securityQuals || r->inh || !r->perminfoindex ||
 		OidIsValid(getRTEPermissionInfo(q->rteperminfos, r)->checkAsUser) ||
 		(p->kind == PROJ_LIKE ? !matches_like(root, p) :
-		 (q->jointree->quals || root->simple_rel_array[1]->baserestrictinfo)))
+		 (p->kind != PROJ_UNIQUE && (q->jointree->quals || root->simple_rel_array[1]->baserestrictinfo))))
 		return -1;
-	if (!limit && !q->groupClause && !q->sortClause && list_length(root->processed_tlist) == 1)
+	if (p->kind != PROJ_UNIQUE && !limit && !q->groupClause && !q->sortClause && list_length(root->processed_tlist) == 1)
 	{
 		Aggref *a = (Aggref *) linitial_node(TargetEntry, root->processed_tlist)->expr;
 		Node *arg;
@@ -633,7 +745,7 @@ projection_limit(PlannerInfo *root, Projection *p)
 			get_opcode(linitial_node(SortGroupClause, a->aggdistinct)->eqop) == F_TEXTEQ &&
 			projection_var(arg, p) ? 0 : -1;
 	}
-	if (p->kind != PROJ_CODES || q->limitOption != LIMIT_OPTION_COUNT || !limit || !IsA(limit, Const) ||
+	if ((p->kind != PROJ_CODES && p->kind != PROJ_UNIQUE) || q->limitOption != LIMIT_OPTION_COUNT || !limit || !IsA(limit, Const) ||
 		limit->constisnull || limit->consttype != INT8OID ||
 		DatumGetInt64(limit->constvalue) < 1 || DatumGetInt64(limit->constvalue) > MAX_WINNERS ||
 		list_length(q->sortClause) != 1 || !q->groupClause)
@@ -641,6 +753,8 @@ projection_limit(PlannerInfo *root, Projection *p)
 	sort = linitial_node(SortGroupClause, q->sortClause);
 	if (get_opcode(sort->sortop) != F_INT8GT)
 		return -1;
+	if (p->kind == PROJ_UNIQUE)
+		return singleton_groups(root, p, sort) ? DatumGetInt64(limit->constvalue) : -1;
 	foreach_ptr(TargetEntry, t, root->processed_tlist)
 	{
 		if (IsA(t->expr, Aggref))
@@ -691,6 +805,22 @@ projection_paths(PlannerInfo *root, UpperRelationKind stage, RelOptInfo *input,
 		path->path.pathtype = T_CustomScan;
 		path->path.parallel_safe = false;
 		path->custom_paths = list_make1(child);
+		if (current->kind == PROJ_UNIQUE)
+		{
+			RelOptInfo *base = root->simple_rel_array[1];
+			Path *source = base->cheapest_total_path;
+			LimitPath *bounded;
+			AggPath *groups;
+
+			if (!source || source->param_info || source->parallel_aware)
+				continue;
+			bounded = create_limit_path(root, base, source, NULL, root->parse->limitCount,
+										LIMIT_OPTION_COUNT, 0, limit);
+			groups = create_agg_path(root, output, &bounded->path, child->pathtarget,
+									 AGG_HASHED, AGGSPLIT_SIMPLE, root->processed_groupClause,
+									 NIL, NULL, limit);
+			path->custom_paths = lappend(path->custom_paths, groups);
+		}
 		path->custom_private = list_make2(makeInteger(current->generation), makeInteger(limit));
 		path->methods = &path_methods;
 		lfirst(lc) = path;

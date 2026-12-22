@@ -19,3 +19,9 @@ LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;
 
 REVOKE ALL ON FUNCTION vexec_parquet.prepare_like(regclass, name, text),
     vexec_parquet.prepare_lengths(regclass, name) FROM PUBLIC;
+
+CREATE FUNCTION vexec_parquet.verify_unique(regclass, name)
+RETURNS bigint AS 'MODULE_PATHNAME', 'vpq_verify_unique'
+LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;
+
+REVOKE ALL ON FUNCTION vexec_parquet.verify_unique(regclass, name) FROM PUBLIC;

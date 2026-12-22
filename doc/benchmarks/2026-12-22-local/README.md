@@ -61,3 +61,20 @@ Use `python3 compare.py expr 9 expr.q`. The projection keeps one truth bit for e
 | AVG of URL lengths | 65.111 | 3.660 | 9 |
 
 In one separate run of prepare.sql the LIKE, length and phrase code preparations took 2137, 2499 and 1426 ms respectively. At these rates Q21 pays off after about 35 identical reports, length after about 41 and Q06 after about 37. These are single observations on a warm file. The grouped Q28 and conjunctions in Q23 are outside this path.
+
+## Verified unique grouping keys
+
+`SELECT vexec_parquet.verify_unique('events','sequence_no')` checks an entire integer or bigint column, sorting an int64 array with a maintenance_work_mem bound. A NULL or duplicate raises an error. The session retains the proof for that column and file version. It occupies the same single slot as the text projections. This does not declare a table constraint.
+
+For a GROUP BY including that column, each group has one surviving row. If the only sort key is COUNT(*) DESC, any K matching rows suffice. The extra plan limits the scan, then PostgreSQL computes the original aggregates on those rows. Additional sort keys, OFFSET, WITH TIES, HAVING, aggregate filters and complex predicates keep the ordinary plan. The tests cover COUNT(*), integer SUM and AVG, with and without a text inequality filter.
+
+Use `python3 compare.py unique-test 11 unique.q`. In Q32 and Q33 every row ties, so the test checks ten different keys in each result and compares the complete groups for those keys to PostgreSQL with vexec off. The two ordered controls compare complete sorted answers directly.
+
+| Query | Baseline ms | Verified ms | Faster pairs / 11 |
+|---|---:|---:|---:|
+| Q32 | 48.876 | 1.354 | 11 |
+| Q33 | 123.123 | 0.856 | 11 |
+| Q32 with tie breaker | 50.040 | 49.306 | 7 |
+| Q33 with tie breaker | 132.219 | 140.703 | 3 |
+
+One verification took 1890 ms for 10 million keys. At these savings that takes about 40 Q32 or 16 Q33 repetitions to recover. The ordered controls both kept their full scans. The slower ordered Q33 is included in the follow-up measurements.
