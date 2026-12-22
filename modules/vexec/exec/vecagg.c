@@ -3623,33 +3623,39 @@ run_mark_bytes(const VexecVec *v, const int *rows, int nlist, uint8 *diff)
 }
 
 /* One packed pair per run while bypassing the partial group table.
- * Compute the routing and deduplication hashes from the same text hash. */
+ * Compute the routing and deduplication hashes from the same key hash. */
 static void
 pack_pair_runs(VexecAggState *s, const int *rows, int nlist, const uint32 *dhash)
 {
-	const VexecVec *text = &s->node.in->cols[s->keys[0].col];
+	const VexecVec *key = &s->node.in->cols[s->keys[0].col];
 	const VexecVec *arg = &s->node.in->cols[s->keys[1].col];
 
 	for (int i = 0; i < s->nruns; i++)
 	{
 		int			r = rows[s->run_begin[i]];
-		bool		knull = text->validity && !vexec_bit(text->validity, r);
+		bool		knull = key->validity && !vexec_bit(key->validity, r);
 		bool		vnull = arg->validity && !vexec_bit(arg->validity, r);
 		const char *data = NULL;
 		Size		size = 0;
 		uint32		h = 0;
 		uint32		hash;
+		Datum		bits = 0;
 		Datum		v = vnull ? 0 : vkey_value(arg, r);
 		Size		len = s->groupsize;
 		char	   *g;
 
-		if (!knull)
+		if (!knull && s->keys[0].kind == KEY_BITS)
 		{
-			if (text->encoding == VEXEC_DICT)
-				vexec_vec_value_bytes(text->dictionary, text->codes[r], &data, &size);
+			bits = vkey_value(key, r);
+			h = (uint32) murmurhash64(bits);
+		}
+		else if (!knull)
+		{
+			if (key->encoding == VEXEC_DICT)
+				vexec_vec_value_bytes(key->dictionary, key->codes[r], &data, &size);
 			else
-				vexec_vec_value_bytes(text, r, &data, &size);
-			h = dhash ? dhash[text->codes[r]] : vexec_hash_bytes(data, size);
+				vexec_vec_value_bytes(key, r, &data, &size);
+			h = dhash ? dhash[key->codes[r]] : vexec_hash_bytes(data, size);
 			len += MAXALIGN(VARHDRSZ + size);
 		}
 		hash = murmurhash32(pg_rotate_left32(h, 1) ^ (vnull ? 0 : (uint32) murmurhash64(v)));
@@ -3660,7 +3666,9 @@ pack_pair_runs(VexecAggState *s, const int *rows, int nlist, const uint32 *dhash
 		group_keynulls(s, g)[0] = knull;
 		group_keynulls(s, g)[1] = vnull;
 		group_keys(s, g)[1] = v;
-		if (!knull)
+		if (!knull && s->keys[0].kind == KEY_BITS)
+			group_keys(s, g)[0] = key_datum(s->keys, bits);
+		else if (!knull)
 		{
 			varlena    *vl = (varlena *) (g + s->groupsize);
 
@@ -8001,6 +8009,14 @@ typedef struct PairValue
 
 static void top_consider(VexecAggState *s, char *g);
 
+/* Keep NULL outside the full int4 domain, irrespective of its payload. */
+static inline uint64
+pair_code(VexecAggState *producer, char *record)
+{
+	return group_keynulls(producer, record)[0] ? UINT64_MAX :
+		(uint64) DatumGetUInt32(group_keys(producer, record)[0]);
+}
+
 static inline const varlena *
 pair_text(VexecAggState *producer, char *record)
 {
@@ -8023,6 +8039,7 @@ rank_pairs(VexecAggState *s)
 {
 	VexecAggState *parent = s->pair_count;
 	VexecAggState *p = s->producer;
+	bool		fixed;
 	int64		n = 0;
 	uint32		mask;
 	Size		bytes;
@@ -8034,6 +8051,7 @@ rank_pairs(VexecAggState *s)
 
 	if (!parent || !s->sub_refs)
 		return false;
+	fixed = p->keys[0].kind == KEY_BITS;
 	for (int b = 0; b < VEXEC_AGG_SUBS; b++)
 		n += s->subs[b].rows;
 	/* Cap each allocation at 256 MB, even at a large work_mem. */
@@ -8060,8 +8078,10 @@ rank_pairs(VexecAggState *s)
 				char	   *rec = (char *) refs[i].rec;
 				bool		isnull = group_keynulls(p, rec)[1];
 				Datum		value = group_keys(p, rec)[1];
-				const varlena *key = pair_text(p, rec);
-				uint32		hash = key ? vexec_hash_bytes(VARDATA_ANY(key), VARSIZE_ANY_EXHDR(key)) : 0;
+				const varlena *key = fixed ? NULL : pair_text(p, rec);
+				uint64		code = fixed ? pair_code(p, rec) : 0;
+				uint32		hash = fixed ? (uint32) murmurhash64(code) :
+					key ? vexec_hash_bytes(VARDATA_ANY(key), VARSIZE_ANY_EXHDR(key)) : 0;
 				uint32		j = hash & mask;
 				PairCount  *entry = NULL;
 
@@ -8070,7 +8090,9 @@ rank_pairs(VexecAggState *s)
 				while (slots[j])
 				{
 					entry = &counts[slots[j] - 1];
-					if (entry->hash == hash && pair_key_equal(key, pair_text(p, entry->first)))
+					if (entry->hash == hash &&
+						(fixed ? code == pair_code(p, entry->first) :
+						 pair_key_equal(key, pair_text(p, entry->first))))
 						break;
 					j = (j + 1) & mask;
 				}
@@ -8113,7 +8135,8 @@ rank_pairs(VexecAggState *s)
 			CHECK_FOR_INTERRUPTS();
 		group_keynulls(parent, g)[0] = isnull;
 		if (!isnull)
-			group_keys(parent, g)[0] = packed_ref(first, group_keys(p, first)[0]);
+			group_keys(parent, g)[0] = fixed ? group_keys(p, first)[0] :
+				packed_ref(first, group_keys(p, first)[0]);
 		*(int64 *) (g + parent->topdirect) = counts[i].count;
 		top_consider(parent, g);
 	}
@@ -8979,7 +9002,8 @@ vexec_agg_set_topn(VexecNode *node, int64 bound, List *keycols, List *sortops,
 	 * unprojected key and argument, in that order, with no FILTER or
 	 * HAVING. topdirect also proves that the int64 count is the result.
 	 */
-	if (s->topdirect && s->nkeys == 1 && s->keys[0].col == 0 && s->keys[0].kind == KEY_BYTES &&
+	if (s->topdirect && s->nkeys == 1 && s->keys[0].col == 0 &&
+		(s->keys[0].kind == KEY_BYTES || (s->keys[0].kind == KEY_BITS && s->keys[0].typlen == 4)) &&
 		s->ntrans == 1 && s->nextra == 0 && s->trans[0].kind == VEXEC_AGG_COUNT &&
 		s->trans[0].filter < 0 && node->vec_child && node->vec_child->kind == VEXEC_NODE_AGG)
 	{
@@ -9806,7 +9830,8 @@ vexec_agg_hashes_keys(VexecNode *node, List *keycols, List *eqops, List *collati
 
 	if (node->kind != VEXEC_NODE_AGG || s->strategy != AGG_HASHED)
 		return false;
-	if (n != s->nkeys && !(n == 1 && s->nkeys == 2 && s->keys[0].kind == KEY_BYTES &&
+	if (n != s->nkeys && !(n == 1 && s->nkeys == 2 &&
+						   (s->keys[0].kind == KEY_BYTES || (s->keys[0].kind == KEY_BITS && s->keys[0].typlen == 4)) &&
 						   s->keys[1].kind == KEY_BITS && s->ntrans == 0 && s->nextra == 0))
 		return false;
 	for (int i = 0; i < n; i++)

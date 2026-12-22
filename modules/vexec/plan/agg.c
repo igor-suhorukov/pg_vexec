@@ -1879,7 +1879,7 @@ distribute_by_group(PlannerInfo *root, RelOptInfo *rel, Path *scan, List *keys)
 	if (!vexec_enable_packed_groups || !vexec_is_scan_path(scan) ||
 		rel->reloptkind != RELOPT_BASEREL || rel->rtekind != RTE_RELATION ||
 		!IsA(key, Var) || key->varno != rel->relid || key->varattno <= 0 ||
-		key->vartype != TEXTOID || !IsA(lsecond(keys), Var) ||
+		(key->vartype != TEXTOID && key->vartype != INT4OID) || !IsA(lsecond(keys), Var) ||
 		exprType(lsecond(keys)) != INT8OID)
 		return false;
 
