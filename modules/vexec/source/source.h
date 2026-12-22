@@ -18,6 +18,36 @@
 
 extern const VexecSourceRoutine *vexec_source_for(Relation rel, const char **how);
 
+/* Keep executor parameters out of the ordinary constant pruning quals. */
+static inline void
+vexec_source_param(VexecSourceSpec *spec, Expr *qual, ParamExecData *params)
+{
+	FuncExpr   *fn;
+	Var		   *var;
+	Param	   *param;
+
+	if (!IsA(qual, FuncExpr))
+		return;
+	fn = (FuncExpr *) qual;
+	if (list_length(fn->args) != 2 || fn->funcretset)
+		return;
+	var = linitial(fn->args);
+	param = lsecond(fn->args);
+	if (IsA(var, Param))
+	{
+		var = lsecond(fn->args);
+		param = linitial(fn->args);
+	}
+	if (!IsA(var, Var) || var->varattno <= 0 || var->varlevelsup ||
+		!IsA(param, Param) || param->paramkind != PARAM_EXEC ||
+		param->paramtype != var->vartype)
+		return;
+	spec->param_func = fn->funcid;
+	spec->param_column = var->varattno;
+	if (params)
+		spec->param_value = &params[param->paramid];
+}
+
 /*
  * heap.c: heap's page reader (§3.5.2).  A batch points into the pages it was
  * read from, past the scan's current one, as many as its share of the pins

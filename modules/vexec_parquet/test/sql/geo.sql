@@ -283,6 +283,17 @@ SET vexec.mode=force;
 SELECT value AS distance_groups_pruned FROM vexec_test.otel_report(
   'SELECT sum(id) FROM distance_points WHERE ST_DWithin(g,ST_SetSRID(ST_Point(0,0),4326),1)')
 WHERE key = 'vexec_parquet.units_pruned';
+-- An InitPlan supplies the window after the scan begins. Read its value
+-- lazily, and forget the previous window on correlated rescans.
+SELECT value AS runtime_groups_pruned FROM vexec_test.otel_report(
+  'SELECT sum(id) FROM distance_points WHERE ST_Intersects(g,(SELECT ST_MakeEnvelope(-1,-1,1,1,4326)))')
+WHERE key = 'vexec_parquet.units_pruned';
+SELECT x, (SELECT array_agg(id ORDER BY id) FROM distance_points
+           WHERE ST_Intersects(win,g)) AS hits
+FROM (VALUES (1,ST_MakeEnvelope(-1,-1,1,1,4326)), (2,ST_MakeEnvelope(19,19,22,22,4326)),
+             (3,NULL::geometry), (4,'SRID=4326;POLYGON EMPTY'::geometry)) w(x,win) ORDER BY x;
+SELECT count(*) AS shadow_param_hits FROM distance_points
+WHERE pg_temp.st_intersects(g,(SELECT ST_MakeEnvelope(90,90,91,91,4326)));
 SELECT array_agg(id ORDER BY id) AS point_hits FROM distance_points
 WHERE ST_DWithin(g,ST_SetSRID(ST_Point(0,0),4326),1);
 SELECT array_agg(id ORDER BY id) AS rectangle_hits FROM distance_points
@@ -297,6 +308,8 @@ ALTER TABLE distance_points DISABLE ROW LEVEL SECURITY;
 CREATE TABLE bad_distance(g geometry(Point,4326)) USING vexec_parquet WITH (location=:'f_truncated');
 SELECT pg_temp.direct_error(q,'off') = pg_temp.direct_error(q,'force') AS same_error
 FROM (VALUES
+ ('SELECT sum(id) FROM distance_points WHERE ST_Intersects(g,(SELECT ST_MakeEnvelope(-10,-10,-5,-5,3857)))'),
+ ('SELECT sum(ST_X(g)) FROM bad_distance WHERE ST_Intersects(g,(SELECT ST_MakeEnvelope(-10,-10,-5,-5,4326)))'),
  ('SELECT sum(id) FROM distance_points WHERE ST_DWithin(g,ST_SetSRID(ST_Point(-10,-10),3857),1)'),
  ('SELECT sum(id) FROM distance_points WHERE ST_DWithin(g,ST_SetSRID(ST_Point(-10,-10),4326),-1)'),
  ('SELECT sum(ST_X(g)) FROM bad_distance WHERE ST_DWithin(g,ST_SetSRID(ST_Point(-10,-10),4326),1)')) AS tests(q);

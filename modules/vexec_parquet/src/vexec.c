@@ -92,10 +92,12 @@
 #include "utils/memutils.h"
 #include "utils/pg_locale.h"
 #include "utils/rel.h"
+#include "utils/rls.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 #include "varatt.h"
 
+#include "vexec_geo_bounds.h"
 #include "vexec_sink.h"
 #include "vexec_source.h"
 
@@ -200,6 +202,9 @@ typedef struct SrcState
 	bool		one_unit;		/* the unit's rows alone, then false */
 	SrcOut	   *out;
 	VexecSourceSpatial *spatial;
+	const ParamExecData *param;
+	Oid			param_func;
+	bool		resolved;
 	int64		pruned;
 	int64		bloom_hits;
 	int64		units_read;		/* OT5: units read here, again where a device lost them */
@@ -305,6 +310,24 @@ src_cleanup(void *arg)
 		}
 }
 
+/* Only PostGIS's symmetric, planar geometry overload can use this box. */
+static bool
+runtime_intersects(VpqTable *t, VpqListing *l, const VexecSourceSpec *spec)
+{
+	VpqColumn  *col;
+	Oid			types[2];
+
+	if (spec->size < offsetof(VexecSourceSpec, param_value) + sizeof(spec->param_value) ||
+		!OidIsValid(spec->param_func) || spec->param_column <= 0 || spec->param_column > t->natts ||
+		!t->external || t->opts.iceberg || l->policy)
+		return false;
+	col = &t->cols[spec->param_column - 1];
+	types[0] = types[1] = col->typid;
+	return col->geo == VPQ_GEO_GEOMETRY && check_enable_rls(t->relid, InvalidOid, true) == RLS_NONE &&
+		spec->param_func == vexec_geo_postgis_function("st_intersects", 2, types) &&
+		vexec_geo_typmod_srid(col->typmod) > 0;
+}
+
 static void *
 src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 {
@@ -379,6 +402,13 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 		st->t->cols[spec->spatial->attnum - 1].geo == VPQ_GEO_GEOMETRY &&
 		st->t->external && !st->listing->policy)
 		st->spatial = spec->spatial;
+	else if (runtime_intersects(st->t, st->listing, spec) && spec->param_value)
+	{
+		st->param = spec->param_value;
+		st->param_func = spec->param_func;
+		st->spatial = palloc0(sizeof(VexecSourceSpatial));
+		st->spatial->attnum = spec->param_column;
+	}
 	st->pruner = vpq_pruner_make(st->t, spec->quals, spec->nkeys, spec->keys);
 	st->cut_pruner = vpq_pruner_make(st->t, spec->quals, spec->nkeys, spec->keys);
 	if (st->t->opts.iceberg)
@@ -935,6 +965,20 @@ unit_may_match(SrcState *st, int unit)
 	VpqUnitRef *ref = &st->listing->units[unit];
 	StatArg		a;
 
+	/* Serial scans may have to read the first group before PostgreSQL
+	 * evaluates the InitPlan. A worker can already have the value. */
+	if (st->param && !st->resolved && !st->param->execPlan)
+	{
+		VpqColumn  *col = &st->t->cols[st->spatial->attnum - 1];
+		MemoryContext old = MemoryContextSwitchTo(st->unit_cxt);
+
+		if (!st->param->isnull &&
+			vpq_geo_intersects_literal(st->param_func, col, st->param->value) &&
+			vpq_geo_const_box(st->param->value, col->typid, st->spatial->boxes[0]))
+			st->spatial->nboxes = 1;
+		st->resolved = true;
+		MemoryContextSwitchTo(old);
+	}
 	if (st->spatial && st->spatial->nboxes > 0)
 	{
 		VexecSourceSpatial *filter = st->spatial;
@@ -2140,6 +2184,11 @@ src_rescan(void *arg)
 	clear_spans(st);
 	st->one_unit = false;
 	st->stat_file = -1;
+	if (st->param)
+	{
+		st->resolved = false;
+		st->spatial->nboxes = 0;
+	}
 	vpq_scan_rescan(st->scan, NULL, false, false, false, false);
 	vpq_pruner_set_keys(st->pruner, 2, 0, NULL);
 }
@@ -2182,6 +2231,9 @@ estimate_units(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, dou
 	VpqPruner  *pruner = vpq_pruner_make(t, spec->quals, spec->nkeys, spec->keys);
 	bool		all_exact = spec->quals == NIL && spec->nkeys == 0 && (!l->any_dead || spec->ncolumns == 0);
 	bool		all_covered = vpq_pruner_can_count(pruner);
+	bool		runtime = runtime_intersects(t, l, spec);
+	const VpqStat *first = NULL;
+	bool		distinct_boxes = false;
 
 	*rows = *bytes = *units = 0;
 	if (t->opts.iceberg)
@@ -2218,6 +2270,18 @@ estimate_units(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, dou
 				continue;
 			*rows += f->unit_rows[ref->rg];
 			*units += 1;
+			if (runtime && !distinct_boxes)
+			{
+				const VpqStat *s = vpq_unit_stat(t, f, ref->rg, spec->param_column);
+
+				if (s && s->geo_checked && s->has_box)
+				{
+					if (!first)
+						first = s;
+					else if (!vpq_geo_boxes_overlap(first->box, s->box))
+						distinct_boxes = true;
+				}
+			}
 			if (all_covered && !vpq_pruner_all_match(pruner, f, ref->rg))
 				all_covered = false;
 			for (int i = 0; i < spec->ncolumns; i++)
@@ -2245,6 +2309,21 @@ estimate_units(Relation rel, Snapshot snapshot, const VexecSourceSpec *spec, dou
 		vpq_listing_release(l);
 	}
 	PG_END_TRY();
+	if (runtime)
+	{
+		/* Unknown window. With demonstrably separated validated groups,
+		 * price at most one average group of avoided work, capped at 5%.
+		 * This is a cost estimate only, never an aggregate proof. */
+		if (distinct_boxes)
+		{
+			double		saving = Min(0.05, 1.0 / *units);
+
+			*rows *= 1.0 - saving;
+			*bytes *= 1.0 - saving;
+		}
+		*flags = 0;
+		return;
+	}
 	*flags = all_exact ? VEXEC_EST_AGG_EXACT : all_covered ? VEXEC_EST_COUNT_QUALS : 0;
 }
 

@@ -5,7 +5,7 @@ and written by [Apache Arrow C++](https://arrow.apache.org/docs/cpp/) alone
 (26.0, its Parquet and S3 libraries), on the local filesystem or S3, with
 [vexec](../../README.md)'s batch source and batch sink.  It serves vexec the
 same internal contracts as ch_table_engines' `parquet` access method does
-(`include/vexec_source.h` at minor 24, `include/vexec_sink.h` at minor 0),
+(`include/vexec_source.h` at minor 25, `include/vexec_sink.h` at minor 0),
 without ClickHouse: no engine library, no ClickHouse code, no ClickHouse
 setting.
 
@@ -1033,6 +1033,14 @@ footer for them.  For `geometry`:
   then PostGIS evaluates the exact distance on the remaining rows. The first
   scan of an unvalidated group checks its WKB. Both native and vector scans
   can record that validation.
+- A sole `ST_Intersects` restriction can also take a scalar subquery
+  or a correlated executor parameter on either side. Once PostgreSQL
+  supplies the geometry, a vector scan can skip validated groups outside
+  its XY bounds. The source forgets the box on rescan. This requires a
+  known matching SRID and excludes row security and policy filters.
+  The first group may be needed to evaluate a lazy subquery. When two
+  validated groups are disjoint, the planner discounts at most one
+  average group, capped at 5% of the scan.
 - A direct, unfiltered vector scan on the probe side of a two-argument
   `SpatialBoxJoin` can skip validated groups outside the current block.
   Up to 32 build rows use separate boxes. Larger packed trees use the
