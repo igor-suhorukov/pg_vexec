@@ -188,6 +188,7 @@ typedef struct VexecPlanState
 	uint32		avoid_probes;
 	uint64		bridge_key;
 	Index		bridge_leaf;
+	bool		bridge_trial;
 	const char *bridge_reason;
 } VexecPlanState;
 

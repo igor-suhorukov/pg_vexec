@@ -141,6 +141,8 @@ typedef struct BridgeHistory
 {
 	uint64		key;
 	uint64		searches;
+	uint64		reduced_searches;
+	bool		checked;
 	int			remaining;
 } BridgeHistory;
 
@@ -148,6 +150,7 @@ struct VexecBridgeSample
 {
 	uint64		key;
 	Index		leaf;
+	bool		trial;
 	IndexScanInstrumentation *instrument;
 };
 
@@ -188,9 +191,27 @@ vexec_bridge_plan(Query *q, VexecPlanState *ps, Index leaf)
 	if (key && key == h->key && h->remaining > 0)
 	{
 		h->remaining--;
+		if (h->checked && h->reduced_searches >= h->searches)
+		{
+			ps->bridge_reason = "keep original join because reduction saved no leaf searches";
+			return false;
+		}
+		if (!h->checked)
+		{
+			ps->bridge_key = key;
+			ps->bridge_leaf = leaf;
+			ps->bridge_trial = true;
+		}
 		if (ps->record)
-			ps->bridge_reason = psprintf("reduce keys after " UINT64_FORMAT " leaf index searches",
-										 h->searches);
+		{
+			if (h->checked)
+				ps->bridge_reason = psprintf("reduce keys after " UINT64_FORMAT
+											 " leaf index searches fell to " UINT64_FORMAT,
+											 h->searches, h->reduced_searches);
+			else
+				ps->bridge_reason = psprintf("reduce keys after " UINT64_FORMAT " leaf index searches",
+											 h->searches);
+		}
 		return true;
 	}
 	ps->bridge_key = key;
@@ -206,8 +227,8 @@ vexec_bridge_finish_plan(PlannedStmt *stmt, VexecPlanState *ps)
 
 	if (stmt->parallelModeNeeded)
 		return;
-	info = list_make2(makeString(psprintf(UINT64_FORMAT, ps->bridge_key)),
-					  makeInteger(ps->bridge_leaf));
+	info = list_make3(makeString(psprintf(UINT64_FORMAT, ps->bridge_key)),
+					  makeInteger(ps->bridge_leaf), makeBoolean(ps->bridge_trial));
 	stmt->extension_state = lappend(stmt->extension_state,
 								   makeDefElem("vexec_bridge", (Node *) info, -1));
 }
@@ -257,6 +278,7 @@ vexec_bridge_begin(QueryDesc *query)
 		sample = palloc0_object(VexecBridgeSample);
 		sample->key = strtoull(strVal(linitial(info)), NULL, 10);
 		sample->leaf = intVal(lsecond(info));
+		sample->trial = boolVal(lthird(info));
 		find_leaf_index(query->planstate, sample);
 		MemoryContextSwitchTo(old);
 		return sample->instrument ? sample : NULL;
@@ -270,6 +292,17 @@ vexec_bridge_end(VexecBridgeSample *sample)
 	uint64		n = sample->instrument->nsearches;
 	BridgeHistory *h = &bridges[sample->key % lengthof(bridges)];
 
-	if (n >= BRIDGE_MIN_SEARCHES)
-		*h = (BridgeHistory) {sample->key, n, 8};
+	/* Global ndistinct can hide a locally unique slice. Compare the first
+	 * reduced execution with the original lookup count. A negative decision
+	 * has the same finite lifetime as a positive one. */
+	if (sample->trial)
+	{
+		if (h->key == sample->key && !h->checked)
+		{
+			h->reduced_searches = n;
+			h->checked = true;
+		}
+	}
+	else if (n >= BRIDGE_MIN_SEARCHES)
+		*h = (BridgeHistory) {.key = sample->key, .searches = n, .remaining = 8};
 }

@@ -111,3 +111,28 @@ BEGIN
   EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO plan;
   IF plan::text LIKE '%reduce keys after%' THEN RAISE EXCEPTION 'stale statistics'; END IF;
 END $$;
+-- The whole bridge has repeated keys, but L1 visits each output key once.
+TRUNCATE edges;
+INSERT INTO edges
+SELECT (i-1)%20000+1,
+       CASE WHEN (i-1)%20000<4000 THEN ((i-1)/20000)*4000+(i-1)%20000 ELSE 1 END
+FROM generate_series(1,400000)i;
+ALTER TABLE edges ALTER COLUMN ref SET (n_distinct=80000);
+ANALYZE edges;
+DO $$
+DECLARE
+  q text := 'SELECT min(u.name),max(u.name) FROM labels d,tagged t,edges e,users u
+             WHERE d.id=t.tag AND t.k=e.k AND e.ref=u.id AND d.label=''L1''';
+  plan json;
+  ref record;
+  got record;
+BEGIN
+  EXECUTE q INTO ref;
+  EXECUTE q INTO got;
+  IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION 'wrong unique slice'; END IF;
+  EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO plan;
+  IF (plan->0->'Vexec'->>'Bridge') IS DISTINCT FROM
+     'keep original join because reduction saved no leaf searches' THEN
+    RAISE EXCEPTION 'no backoff %',plan->0->'Vexec'->>'Bridge';
+  END IF;
+END $$;
