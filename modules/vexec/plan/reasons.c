@@ -237,6 +237,8 @@ vexec_reasons_node(VexecPlanState *ps)
 	items = lappend(items, item_string("format",
 									   ps->layout.format == VEXEC_FORMAT_ARROW ? "arrow" : "postgres"));
 	items = lappend(items, item_string("gate", ps->gate_open ? "open" : ps->gate_reason));
+	if (ps->bridge_reason)
+		items = lappend(items, item_string("bridge", ps->bridge_reason));
 	foreach(lc, ps->alts)
 	{
 		VexecAlt   *alt = lfirst(lc);

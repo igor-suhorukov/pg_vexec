@@ -90,6 +90,7 @@ bool		vexec_aggregate_statistics = true;
 bool		vexec_enable_asof_join = false;
 bool		vexec_enable_hashjoin = true;
 bool		vexec_enable_join_filter = true;
+bool		vexec_enable_bridge_feedback = true;
 bool		vexec_enable_adaptive_join = false;
 bool			vexec_enable_batch_lookup = false;
 bool			vexec_enable_robust_transfer = false;
@@ -620,6 +621,11 @@ define_settings(void)
 	DefineCustomBoolVariable("vexec.enable_batch_lookup",
 							 "Reuse repeated keys within adaptive index batches.",
 							 NULL, &vexec_enable_batch_lookup, false, PGC_USERSET, GUC_EXPLAIN,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec.enable_bridge_feedback",
+							 "Reduce repeated keys for local MIN/MAX joins after observing costly index probes.",
+							 "Applies to fresh plans in the same session.",
+							 &vexec_enable_bridge_feedback, true, PGC_USERSET, GUC_EXPLAIN,
 							 NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.enable_robust_transfer",
 							 "Propagate integer key sets in both directions on small local join trees.",

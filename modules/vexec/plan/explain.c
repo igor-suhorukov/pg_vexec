@@ -217,6 +217,11 @@ print_vexec(PlannedStmt *pstmt, ExplainState *es)
 		appendStringInfo(es->str, "Vexec: mode %s, format %s\n",
 						 item_str(items, "mode"), item_str(items, "format"));
 		es->indent++;
+		if (item(items, "bridge"))
+		{
+			ExplainIndentText(es);
+			appendStringInfo(es->str, "Bridge: %s\n", item_str(items, "bridge"));
+		}
 		if (gate && strcmp(gate, "open") != 0)
 		{
 			ExplainIndentText(es);
@@ -237,6 +242,8 @@ print_vexec(PlannedStmt *pstmt, ExplainState *es)
 		ExplainPropertyText("Mode", item_str(items, "mode"), es);
 		ExplainPropertyText("Format", item_str(items, "format"), es);
 		ExplainPropertyText("Statement", gate && strcmp(gate, "open") == 0 ? "vectorizable" : gate, es);
+		if (item(items, "bridge"))
+			ExplainPropertyText("Bridge", item_str(items, "bridge"), es);
 		if (alts != NIL)
 		{
 			ExplainOpenGroup("Alternatives", "Alternatives", false, es);

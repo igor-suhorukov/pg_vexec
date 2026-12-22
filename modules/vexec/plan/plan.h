@@ -56,7 +56,6 @@ extern bool vexec_unsafe_merge_predicate(Node *n, void *context);
 extern void vexec_route_aggregates(Query *q);
 extern void vexec_merge_counts(Query *q, bool use_filter);
 extern bool vexec_repeated_key(Query *q, Var *key, double rows, int repeats);
-extern void vexec_filter_bridge(Query *q);
 extern bool vexec_inner_from(Node *n, JoinExpr *removed, List **from, List **quals);
 extern void vexec_split_fact_join(Query *root);
 extern void vexec_rewrite_correlated(Query *root);
@@ -187,8 +186,12 @@ typedef struct VexecPlanState
 	VexecPlanningMark *marks;
 	uint64		feedback_key;
 	uint32		avoid_probes;
+	uint64		bridge_key;
+	Index		bridge_leaf;
+	const char *bridge_reason;
 } VexecPlanState;
 
+extern void vexec_filter_bridge(Query *q, VexecPlanState *ps);
 extern Path *vexec_set_project_path(PlannerInfo *root, Path *input, VexecPlanState *ps);
 
 /* The most alternatives one statement records. */

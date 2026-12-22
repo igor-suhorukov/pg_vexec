@@ -531,7 +531,7 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			if (glob->parallelModeOK)
 				vexec_batch_membership(parse);
 			vexec_rewrite_membership(parse);
-			vexec_filter_bridge(parse);
+			vexec_filter_bridge(parse, glob->boundParams ? NULL : ps);
 			vexec_transfer_predicates(parse);
 			vexec_hoist_invariants(parse);
 			vexec_share_filter_expressions(parse);
@@ -577,6 +577,8 @@ vexec_planner_shutdown(PlannerGlobal *glob, Query *parse, const char *query_stri
 	if (vexec_debug_check_plans || vexec_debug_require_vector)
 		nodes = vexec_check_plan(pstmt, ps ? ps->mode : VEXEC_MODE_OFF);
 
+	if (ps && ps->bridge_key)
+		vexec_bridge_finish_plan(pstmt, ps);
 	if (ps && ps->feedback_key)
 		pstmt->extension_state = lappend(pstmt->extension_state,
 										 makeDefElem("vexec_feedback",

@@ -14,6 +14,7 @@
 #include "optimizer/optimizer.h"
 #include "parser/parsetree.h"
 #include "utils/memutils.h"
+#include "utils/inval.h"
 
 #include "gp_core_api.h"
 #include "motion/motion.h"
@@ -126,4 +127,149 @@ vexec_feedback_sample(QueryDesc *query, bool start)
 		}
 		return;
 	}
+}
+
+/*
+ * Bridge feedback is independent of the optional join-order feedback above.
+ * Only sample the leaf of an already proven duplicate-insensitive join.
+ * An index on another input, even one doing millions of lookups, says
+ * nothing about the cost of reaching this leaf.
+ */
+#define BRIDGE_MIN_SEARCHES 65536
+
+typedef struct BridgeHistory
+{
+	uint64		key;
+	uint64		searches;
+	int			remaining;
+} BridgeHistory;
+
+struct VexecBridgeSample
+{
+	uint64		key;
+	Index		leaf;
+	IndexScanInstrumentation *instrument;
+};
+
+static BridgeHistory bridges[32];
+static uint64 bridge_epoch;
+
+/* ANALYZE and changes to indexes invalidate decisions. Include the epoch
+ * in the key so that a still-running old plan cannot revive stale advice. */
+static void
+bridge_invalidate(Datum arg, Oid relid)
+{
+	bridge_epoch++;
+}
+
+bool
+vexec_bridge_plan(Query *q, VexecPlanState *ps, Index leaf)
+{
+	static bool registered;
+	BridgeHistory *h;
+	char	   *text;
+	uint64		key;
+
+	if (!registered)
+	{
+		CacheRegisterRelcacheCallback(bridge_invalidate, (Datum) 0);
+		registered = true;
+	}
+	/* The shape checks reject parameters. nodeToString retains literals
+	 * but ignores source locations, including an EXPLAIN prefix. */
+	text = nodeToString(q);
+	key = hash_bytes_extended((unsigned char *) text, strlen(text), GetUserId());
+	pfree(text);
+	key = hash_combine64(key, bridge_epoch);
+	key = hash_combine64(key, work_mem);
+	key = hash_combine64(key, get_hash_memory_limit());
+
+	h = &bridges[key % lengthof(bridges)];
+	if (key && key == h->key && h->remaining > 0)
+	{
+		h->remaining--;
+		if (ps->record)
+			ps->bridge_reason = psprintf("reduce keys after " UINT64_FORMAT " leaf index searches",
+										 h->searches);
+		return true;
+	}
+	ps->bridge_key = key;
+	ps->bridge_leaf = leaf;
+	ps->bridge_reason = "keep original join and observe leaf index searches";
+	return false;
+}
+
+void
+vexec_bridge_finish_plan(PlannedStmt *stmt, VexecPlanState *ps)
+{
+	List	   *info;
+
+	if (stmt->parallelModeNeeded)
+		return;
+	info = list_make2(makeString(psprintf(UINT64_FORMAT, ps->bridge_key)),
+					  makeInteger(ps->bridge_leaf));
+	stmt->extension_state = lappend(stmt->extension_state,
+								   makeDefElem("vexec_bridge", (Node *) info, -1));
+}
+
+static bool
+find_leaf_index(PlanState *node, VexecBridgeSample *sample)
+{
+	if (IsA(node, NestLoopState) && ((NestLoop *) node->plan)->join.jointype == JOIN_INNER)
+	{
+		PlanState  *inner = innerPlanState(node);
+		IndexScanInstrumentation **counter = NULL;
+
+		if (IsA(inner, IndexScanState))
+			counter = &((IndexScanState *) inner)->iss_Instrument;
+		else if (IsA(inner, IndexOnlyScanState))
+			counter = &((IndexOnlyScanState *) inner)->ioss_Instrument;
+		if (counter && ((Scan *) inner->plan)->scanrelid == sample->leaf)
+		{
+			/* The serial scan takes this pointer on first access. Use
+			 * PostgreSQL's existing counter under EXPLAIN ANALYZE. */
+			if (!*counter)
+				*counter = palloc0_object(IndexScanInstrumentation);
+			sample->instrument = *counter;
+			return true;
+		}
+	}
+	return planstate_tree_walker(node, find_leaf_index, sample);
+}
+
+VexecBridgeSample *
+vexec_bridge_begin(QueryDesc *query)
+{
+	PlannedStmt *stmt = query->plannedstmt;
+
+	if (stmt->parallelModeNeeded || query->params)
+		return NULL;
+	foreach_ptr(DefElem, d, stmt->extension_state)
+	{
+		VexecBridgeSample *sample;
+		MemoryContext old;
+		List	   *info;
+
+		if (!IsA(d, DefElem) || strcmp(d->defname, "vexec_bridge") != 0)
+			continue;
+		info = castNode(List, d->arg);
+		old = MemoryContextSwitchTo(query->estate->es_query_cxt);
+		sample = palloc0_object(VexecBridgeSample);
+		sample->key = strtoull(strVal(linitial(info)), NULL, 10);
+		sample->leaf = intVal(lsecond(info));
+		find_leaf_index(query->planstate, sample);
+		MemoryContextSwitchTo(old);
+		return sample->instrument ? sample : NULL;
+	}
+	return NULL;
+}
+
+void
+vexec_bridge_end(VexecBridgeSample *sample)
+{
+	uint64		n = sample->instrument->nsearches;
+	BridgeHistory *h = &bridges[sample->key % lengthof(bridges)];
+
+	if (n >= BRIDGE_MIN_SEARCHES)
+		*h = (BridgeHistory) {sample->key, n, 8};
 }

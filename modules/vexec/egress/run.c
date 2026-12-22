@@ -179,12 +179,20 @@ vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 			(vexec_mode == VEXEC_MODE_AUTO || vexec_mode == VEXEC_MODE_FORCE) &&
 			(dest->mydest == DestRemote || dest->mydest == DestRemoteExecute))
 			queryDesc->dest = vexec_remote_receiver(queryDesc);
-		if (vexec_join_feedback && !saved && vexec_mode == VEXEC_MODE_AUTO &&
+		if ((vexec_join_feedback || vexec_enable_bridge_feedback) && !saved &&
+			vexec_mode == VEXEC_MODE_AUTO && queryDesc->operation == CMD_SELECT &&
 			count == 0 && ScanDirectionIsForward(direction) && !queryDesc->already_executed)
 		{
-			vexec_feedback_sample(queryDesc, true);
+			VexecBridgeSample *bridge = vexec_enable_bridge_feedback ?
+				vexec_bridge_begin(queryDesc) : NULL;
+
+			if (vexec_join_feedback)
+				vexec_feedback_sample(queryDesc, true);
 			run_query(queryDesc, direction, count);
-			vexec_feedback_sample(queryDesc, false);
+			if (bridge)
+				vexec_bridge_end(bridge);
+			if (vexec_join_feedback)
+				vexec_feedback_sample(queryDesc, false);
 		}
 		else
 			run_query(queryDesc, direction, count);

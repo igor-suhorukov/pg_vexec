@@ -146,6 +146,7 @@ extern PGDLLIMPORT bool vexec_enable_hashjoin;
 extern PGDLLIMPORT bool vexec_enable_join_filter;
 extern PGDLLIMPORT bool vexec_enable_adaptive_join;
 extern PGDLLIMPORT bool vexec_enable_batch_lookup;
+extern PGDLLIMPORT bool vexec_enable_bridge_feedback;
 extern PGDLLIMPORT bool vexec_enable_robust_transfer;
 extern PGDLLIMPORT bool vexec_enable_wide_comparison;
 extern PGDLLIMPORT bool vexec_enable_count_pruning;

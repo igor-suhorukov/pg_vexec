@@ -59,3 +59,55 @@ BEGIN
   EXECUTE q INTO got;
   IF got IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'wrong minimum'; END IF;
 END $$;
+
+-- Repeated MIN/MAX lookups through two high-fanout keys. The first ordinary
+-- SELECT must supply the counter even without EXPLAIN instrumentation.
+SET vexec.mode=off;
+SET work_mem='64MB';
+CREATE TEMP TABLE labels AS SELECT i AS id, 'L'||i AS label FROM generate_series(1,10000)i;
+CREATE TEMP TABLE tagged AS SELECT i AS k, CASE WHEN i<=4000 THEN 1 ELSE i END AS tag FROM generate_series(1,20000)i;
+CREATE INDEX ON tagged(tag);
+CREATE TEMP TABLE edges AS SELECT (i-1)%20000+1 AS k, i%10000 AS ref FROM generate_series(1,400000)i;
+CREATE INDEX ON edges(k);
+CREATE TEMP TABLE users AS SELECT i AS id, i::text AS name FROM generate_series(0,150000)i;
+CREATE UNIQUE INDEX ON users(id);
+INSERT INTO edges VALUES (NULL,0),(1,NULL);
+INSERT INTO users VALUES (NULL,'zero');
+UPDATE users SET name=NULL WHERE id=42;
+ANALYZE labels,tagged,edges,users;
+SET vexec.mode=auto;
+DO $$
+DECLARE
+  q text := 'SELECT min(u.name),max(u.name) FROM labels d,tagged t,edges e,users u
+             WHERE d.id=t.tag AND t.k=e.k AND e.ref=u.id AND d.label=''L1''';
+  plan json;
+  ref record;
+  got record;
+BEGIN
+  SET LOCAL vexec.mode=off;
+  EXECUTE q INTO ref;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE q INTO got;
+  IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION 'cold answer'; END IF;
+  EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO plan;
+  IF (plan->0->'Vexec'->>'Bridge') IS DISTINCT FROM 'reduce keys after 80000 leaf index searches' THEN
+    RAISE EXCEPTION 'missing bridge feedback %',plan->0->'Vexec'->>'Bridge';
+  END IF;
+  EXECUTE q INTO got;
+  IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION 'reduced answer'; END IF;
+  EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||replace(q,'L1','L5000') INTO plan;
+  IF plan::text LIKE '%reduce keys after%' THEN RAISE EXCEPTION 'crossed literals'; END IF;
+  SET LOCAL work_mem='1MB';
+  EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO plan;
+  IF plan::text LIKE '%reduce keys after%' THEN RAISE EXCEPTION 'crossed memory budgets'; END IF;
+  SET LOCAL work_mem='64MB';
+  SET LOCAL vexec.enable_bridge_feedback=off;
+  EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO plan;
+  IF plan->0->'Vexec'->>'Bridge' IS NOT NULL THEN RAISE EXCEPTION 'disabled'; END IF;
+  SET LOCAL vexec.enable_bridge_feedback=on;
+  EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||replace(q,'min(u.name)','count(*)') INTO plan;
+  IF plan->0->'Vexec'->>'Bridge' IS NOT NULL THEN RAISE EXCEPTION 'sensitive aggregate'; END IF;
+  ANALYZE edges;
+  EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO plan;
+  IF plan::text LIKE '%reduce keys after%' THEN RAISE EXCEPTION 'stale statistics'; END IF;
+END $$;

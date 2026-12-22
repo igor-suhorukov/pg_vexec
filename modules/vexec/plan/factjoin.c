@@ -28,6 +28,7 @@
 #include "motion/motion.h"
 #include "plan/plan.h"
 #include "plan/shape.h"
+#include "plan/feedback.h"
 
 #define MAX_JOIN_INPUTS 32
 
@@ -847,7 +848,7 @@ key_link(OpExpr *op, Var *replace, Index subquery)
 }
 
 static void
-reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs)
+reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs, VexecPlanState *ps)
 {
 	int leaf;
 	int sub = list_length(q->rtable) + 1;
@@ -885,7 +886,7 @@ reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs)
 		{
 			if (join_keys(n, &a, &b))
 			{
-				if (edge)
+				if (edge || a->varno == b->varno)
 					return;
 				edge = (OpExpr *) n;
 				fk = a->varno == leaf ? b : a;
@@ -913,7 +914,7 @@ reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs)
 			Var *v, *other;
 			OpExpr *op;
 
-			if (!join_keys(n, &a, &b))
+			if (!join_keys(n, &a, &b) || a->varno == b->varno)
 				return;
 			v = a->varno == fk->varno ? a : b;
 			other = v == a ? b : a;
@@ -948,6 +949,9 @@ reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs)
 		if (ref->rtindex != leaf && ref->rtindex != fk->varno)
 			rest = lappend(rest, ref);
 
+	/* Key the sample on the original tree, before either DISTINCT. */
+	if (!vexec_enable_robust_transfer && !vexec_bridge_plan(q, ps, leaf))
+		return;
 	domain = distinct_keys(q, rest, inner, source);
 	matches = distinct_keys(q, list_make2(shape_ref(fk->varno), shape_ref(sub)),
 							list_make1(key_link(join, source, sub)), fk);
@@ -959,7 +963,7 @@ reduce_bridge(Query *q, List *quals, List *from, Bitmapset *outputs)
 }
 
 void
-vexec_filter_bridge(Query *q)
+vexec_filter_bridge(Query *q, VexecPlanState *ps)
 {
 	List *from = NIL, *quals, *keep = NIL, *outer = NIL;
 	Node *filter = NULL, *link = NULL;
@@ -992,8 +996,9 @@ vexec_filter_bridge(Query *q)
 			filter = n;
 		}
 	}
-	if (list_length(from) < 4 || (!filter && (!vexec_enable_robust_transfer ||
-		vexec_mode != VEXEC_MODE_AUTO)))
+	if (list_length(from) < 4 || (!filter &&
+		(vexec_mode != VEXEC_MODE_AUTO ||
+		 (!vexec_enable_robust_transfer && (!ps || !vexec_enable_bridge_feedback)))))
 		return;
 	core = vexec_gp_core();
 	if (core && !core->is_single_node())
@@ -1001,7 +1006,7 @@ vexec_filter_bridge(Query *q)
 	outputs = pull_varnos(NULL, (Node *) q->targetList);
 	if (!filter)
 	{
-		reduce_bridge(q, quals, from, outputs);
+		reduce_bridge(q, quals, from, outputs, ps);
 		return;
 	}
 	if (bms_is_member(dim, outputs))
