@@ -698,6 +698,22 @@ CREATE TABLE aok AS
          g AS x, (g % 1000)::int2 AS y, 'v' || (g / 5000) AS v
   FROM generate_series(1, 100000) g;
 ANALYZE aok;
+-- With a constant grouping expression even an empty input has to retain
+-- GROUP BY semantics. Test dense, sparse and partial final batches.
+DO $$
+DECLARE q text;
+BEGIN
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT 42 AS k, count(*) FROM aok GROUP BY 1',
+    'SELECT 42 AS k, sum(x), count(*) FILTER (WHERE n IS NULL) FROM aok GROUP BY 1',
+    'SELECT 42 AS k, count(*), avg(y) FROM aok WHERE x%3=1 GROUP BY 1',
+    'SELECT 42 AS k, count(*) FROM aok WHERE x<0 GROUP BY 1'
+  ] LOOP
+    IF agg_check(q) <> 'same, VecAgg' THEN
+      RAISE EXCEPTION 'constant grouping mismatch for %',q;
+    END IF;
+  END LOOP;
+END $$;
 SELECT agg_check('SELECT u, count(*), sum(x), avg(y), min(x), max(y), count(n) FROM aok GROUP BY u');
 SELECT agg_check('SELECT s, count(*), sum(x), bool_and(x > 9) FROM aok GROUP BY s');
 SELECT agg_check('SELECT n, count(*), sum(x), count(n) FROM aok GROUP BY n');

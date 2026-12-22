@@ -3440,12 +3440,22 @@ agg_one_key(VexecAggState *s, int nlist, int n)
 	in_batch_table = s->bmask != NULL && vexec_bit(s->bmask, first);
 	if (s->frozen)
 		s->by_rows += nlist - 1;	/* as row_group() counts each row it finds */
-	taken = vexec_bitmap_alloc(node->work, n, false);
-	for (int j = 0; j < nlist; j++)
+	/* For a full batch only rows[0] is needed to find the group. */
+	if (nlist == n)
 	{
-		vexec_bit_set(taken, s->rows[j]);
+		taken = node->candidates;
 		if (in_batch_table)
-			vexec_bit_set(s->bmask, s->rows[j]);
+			vexec_bits_or_into(s->bmask, taken, n);
+	}
+	else
+	{
+		taken = vexec_bitmap_alloc(node->work, n, false);
+		for (int j = 0; j < nlist; j++)
+		{
+			vexec_bit_set(taken, s->rows[j]);
+			if (in_batch_table)
+				vexec_bit_set(s->bmask, s->rows[j]);
+		}
 	}
 	if (in_batch_table)
 		s->aggstate->curaggcontext = bmask_context(s);
@@ -4600,6 +4610,18 @@ agg_batch(VexecAggState *s)
 		goto batched;
 	}
 
+	/* A constant GROUP BY can leave no physical keys. Keep hashed
+	 * semantics for empty input, but skip listing every row of a full
+	 * batch just to reconstruct the same selection in agg_one_key(). */
+	if (s->strategy == AGG_HASHED && !s->nkeys && all_batched && !any_redo &&
+		!s->any_lazy && !s->sorted && !s->bypass && !s->join_filter &&
+		!s->shared_counts && vexec_enable_one_key_batches && n > 1 &&
+		vexec_bits_count(node->candidates, n) == n)
+	{
+		s->rows[0] = 0;
+		if (agg_one_key(s, n, n))
+			return;
+	}
 	taken = vexec_bitmap_alloc(node->work, n, false);
 
 	/* the rows to take, in order: the kernels', PostgreSQL's, the child's */
