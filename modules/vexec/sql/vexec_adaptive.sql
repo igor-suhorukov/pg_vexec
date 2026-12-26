@@ -23,6 +23,12 @@ BEGIN
   SET LOCAL vexec.mode=off;
   EXECUTE q||'1' INTO ref;
   SET LOCAL vexec.mode=auto;
+  -- The parameterized probe must name its outer column even without ANALYZE.
+  EXECUTE 'EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) '||q||'1' INTO plan;
+  IF NOT jsonb_path_exists(plan::jsonb,
+       '$.** ? (@."Custom Plan Provider" == "VecAdaptiveJoin" && @."Index Cond" == "(f.id = b.ref)")') THEN
+    RAISE EXCEPTION 'missing adaptive index condition %', plan;
+  END IF;
   EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) '||q||'1' INTO plan;
   EXECUTE q||'1' INTO got;
   IF got IS DISTINCT FROM ref OR plan::text !~ 'VecAdaptiveJoin' OR plan::text !~ '"Strategy": "Hash"' THEN

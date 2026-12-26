@@ -13,6 +13,7 @@
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_opclass_d.h"
 #include "commands/explain_format.h"
+#include "commands/explain_state.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "nodes/extensible.h"
@@ -25,6 +26,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/ruleutils.h"
 
 #include "gp_core_api.h"
 #include "vexec.h"
@@ -157,6 +159,7 @@ adapt_loop(Plan *p, PlannedStmt *stmt)
 	int			key;
 	int			threshold;
 	CustomScan *c;
+	Var		   *inner_key;
 	Oid			oid;
 	bool		safe;
 
@@ -217,6 +220,17 @@ adapt_loop(Plan *p, PlannedStmt *stmt)
 	c->methods = vexec_adaptive_methods();
 	c->custom_private = list_make4_int(param->paramno, param->paramval->varattno,
 									   key, threshold);
+
+	/*
+	 * Replacing the NestLoop removes the NestLoopParam that ruleutils
+	 * needs to resolve the probe's PARAM_EXEC.  Show the equality at the
+	 * join, where the outer Var still resolves through the outer plan.
+	 */
+	inner_key = makeVar(scan->scan.scanrelid, key, INT4OID, -1, InvalidOid, 0);
+	c->custom_exprs = list_make1(make_opclause(op->opno, BOOLOID, false,
+											   (Expr *) inner_key, (Expr *) param->paramval,
+											   InvalidOid, InvalidOid));
+
 	c->custom_scan_tlist = p->targetlist;
 	c->scan.plan.targetlist = NIL;
 	foreach_node(TargetEntry, t, p->targetlist)
@@ -274,9 +288,19 @@ adaptive_begin(CustomScanState *css, EState *estate, int flags)
 {
 	AdaptiveState *s = (AdaptiveState *) css;
 	CustomScan *c = (CustomScan *) css->ss.ps.plan;
+	IndexScan  *probe = palloc_object(IndexScan);
 
 	outerPlanState(css) = ExecInitNode(outerPlan(c), estate, flags);
-	innerPlanState(css) = ExecInitNode(innerPlan(c), estate, flags & ~EXEC_FLAG_REWIND);
+
+	/*
+	 * Let ExecInitIndexScan compile the original runtime key and recheck
+	 * before hiding the unbound condition from EXPLAIN.  Only change the
+	 * local copy of the plan node, since a generic plan can be reused.
+	 */
+	*probe = *castNode(IndexScan, innerPlan(c));
+	innerPlanState(css) = ExecInitNode(&probe->scan.plan, estate, flags & ~EXEC_FLAG_REWIND);
+	probe->indexqualorig = NIL;
+
 	s->param = linitial_int(c->custom_private);
 	s->outer_att = lsecond_int(c->custom_private);
 	s->inner_att = lthird_int(c->custom_private);
@@ -533,7 +557,11 @@ static void
 adaptive_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 {
 	AdaptiveState *s = (AdaptiveState *) css;
+	CustomScan *c = (CustomScan *) css->ss.ps.plan;
+	List	   *context = set_deparse_context_plan(es->deparse_cxt, &c->scan.plan, ancestors);
 
+	ExplainPropertyText("Index Cond",
+						deparse_expression(linitial(c->custom_exprs), context, true, false), es);
 	ExplainPropertyInteger("Index Probe Threshold", NULL, s->threshold, es);
 	if (es->analyze)
 	{
