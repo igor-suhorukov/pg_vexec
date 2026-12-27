@@ -112,6 +112,36 @@ SET LOCAL work_mem='128kB';
 SELECT pg_temp.compare_scan('SELECT x,k,label FROM file_data ORDER BY x ASC NULLS LAST,k DESC',
                             ARRAY['VecSort','FDW slots','external merge'],true);
 RESET work_mem;
+-- Stream peers, bounded frames and partitions across many short batches.
+SET LOCAL vexec.batch_rows=1024;
+SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER (PARTITION BY k ORDER BY x) AS rn FROM batch_data WHERE x IS NOT NULL',
+                            ARRAY['VecSort','StreamingWindow','"Window Input": "batches"'],true);
+SELECT pg_temp.compare_scan('SELECT x,k,rank() OVER (ORDER BY k) AS rk,dense_rank() OVER (ORDER BY k) AS dr FROM batch_data',
+                            ARRAY['StreamingWindow','"Window Batches": 10']);
+SELECT pg_temp.compare_scan('SELECT k,x,sum(x) OVER w AS s,count(x) OVER w AS n,
+              min(x) OVER w AS lo,max(x) OVER w AS hi FROM file_data
+              WINDOW w AS (PARTITION BY k ORDER BY x ROWS BETWEEN 7 PRECEDING AND CURRENT ROW)',
+                            ARRAY['FDW slots','Window Frame Rows','Window Batches'],true);
+SELECT pg_temp.compare_scan('SELECT k,label,row_number() OVER () AS n FROM batch_data WHERE k<4',
+                            ARRAY['FDW columns','Window Batches','Vector Quals'],true);
+SELECT pg_temp.compare_scan('SELECT x,k,lag(label) OVER (PARTITION BY k ORDER BY x) AS prev FROM batch_data WHERE x IS NOT NULL',
+                            ARRAY['WindowAgg','VecSort','FDW columns'],true);
+SELECT pg_temp.compare_scan('SELECT x, sum(x) OVER () AS n FROM batch_data',ARRAY['WindowAgg','FDW columns']);
+SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER () AS n FROM batch_data LIMIT 5',NULL,true);
+SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER (PARTITION BY k ORDER BY x) AS rn FROM batch_data WHERE x IS NOT NULL LIMIT 15',
+                            ARRAY['StreamingWindow','VecSort','Window Batches'],true);
+SELECT pg_temp.compare_scan('SELECT k,x,count(*) OVER (PARTITION BY k ORDER BY x
+              ROWS UNBOUNDED PRECEDING) AS n FROM batch_data WHERE k>0
+              ORDER BY x DESC NULLS LAST LIMIT 17',
+                            ARRAY['VecSort','FDW columns','Window Batches'],true);
+SET LOCAL vexec.batch_format=arrow;
+SELECT pg_temp.compare_scan('SELECT k,x,label,rank() OVER (ORDER BY k) AS n FROM batch_data',
+                            ARRAY['FDW columns','Window Batches'],false,'auto');
+RESET vexec.batch_format;
+SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER () AS n FROM batch_data WHERE k<0',
+                            ARRAY['Window Batches','FDW columns']);
+
+RESET vexec.batch_rows;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

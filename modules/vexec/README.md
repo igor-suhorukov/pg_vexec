@@ -101,6 +101,7 @@ for the datasets and settings behind the published results.
 | If you want to… | Guide |
 | --- | --- |
 | Reuse a materialized view without changing reporting SQL | [vexec_matview](../vexec_matview/README.md) (experimental, also works on vanilla PostgreSQL 19) |
+| Try a report across PostgreSQL 19 workers | [vexec_dist prototype](../vexec_dist/README.md) and [distributed execution design](../../doc/distributed-execution.md) |
 | Read and write Parquet locally or on S3 | [Parquet tables](../vexec_parquet/README.md) |
 | Query Iceberg snapshots or publish changes through a REST catalog | [Iceberg, Lakekeeper, Polaris and Gravitino](../vexec_parquet/README.md#iceberg-snapshots) |
 | Version Parquet exports on S3 | [lakeFS branches, tags and commits](../vexec_parquet/README.md#lakefs-versions-of-parquet-exports) |
@@ -135,8 +136,9 @@ A top-level SELECT can compute projections such as `x * 2 + 1` or
 column once and shares it across expressions. Local comparisons, NULL
 tests and Boolean combinations can filter the batch before projection.
 Columns used only in a filter are requested from the wrapper too.
-In auto mode the estimate
-compares local kernel savings with batch setup and row conversion.
+In auto mode the estimate compares local kernel savings with batch setup
+and row conversion.
+
 A local `VecSort` accepts foreign batches for a full sort or a bounded
 ORDER BY with LIMIT and OFFSET. Computed sort keys can run in the scan,
 including keys omitted from the final output. PostgreSQL's ordering
@@ -145,12 +147,23 @@ operators and NULL placement still determine the result.
 A plain or hashed `VecAgg` can also read foreign batches. In a local
 `VecHashJoin`, both build and probe can read batches from foreign tables.
 A probe under LIMIT or inside a subquery keeps its original scan. A join
-already pushed to a server stays there. The FDW still chooses its
-path, remote restrictions, user mapping and cursor. A pushed-down aggregate
-can win as usual. The adapter runs after that choice, with the aggregate's
-usual input conversion cost. Parallel-aware, asynchronous, ordered,
-parameterized and remote join scans stay on the existing paths. A streaming LIMIT, row locks, cursors,
-volatile projections and system columns keep their ordinary plans.
+already pushed to a server stays there. The FDW chooses its path, remote
+restrictions, user mapping and cursor. Pushed-down aggregates remain
+eligible too.
+
+For window queries, a local sort orders the foreign batches by partition
+and peer keys. `StreamingWindow` reads the resulting columns directly for
+eligible `row_number`, `rank`, `dense_rank`, counts and bounded integer
+`ROWS` frames with `sum`, `min` and `max`. Frame and peer state persist
+across batches. With `EXPLAIN (ANALYZE, VERBOSE)`, look for `Window Input:
+batches` and `Window Batches`. PostgreSQL's `WindowAgg` can still evaluate
+other functions such as `lag` over a vectorized foreign input.
+
+Parallel-aware, asynchronous and parameterized foreign scans keep their
+existing paths. Streaming LIMIT, row locks, cursors, volatile projections
+and system columns keep ordinary scans. The adapter only changes local
+projections and filters for file_fdw, postgres_fdw and wrappers that
+publish a batch reader.
 
 Use `EXPLAIN (ANALYZE, VERBOSE)` on a query such as
 `SELECT sum(amount) FROM foreign_sales WHERE region_id = 7`. Look for
@@ -171,4 +184,5 @@ Use `EXPLAIN (ANALYZE, VERBOSE)` on a query such as
 The [test wrapper](../vexec_test/fdw_test.c) implements both paths.
 [test/vexec/fdw.sql](../../test/vexec/fdw.sql) compares results with
 vectorization off, including a zero-column count, NULLs, short batches,
-text, local filters, prepared execution and callback fallback.
+text, local filters, joins, full and bounded sorts, window frames, prepared
+execution and callback fallback.

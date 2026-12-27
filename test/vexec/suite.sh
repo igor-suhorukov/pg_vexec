@@ -50,6 +50,11 @@ fi
 if [ "$rc" -eq 0 ]; then
 	PGHOST="$D/sock" PGUSER=postgres PGDATABASE=contrib_regression PG_BINDIR="$BINDIR" python3 "$here/remote.py" || rc=1
 fi
+if [ "$rc" -eq 0 ] && [ -f "$("$BINDIR/pg_config" --sharedir)/extension/file_fdw.control" ]; then
+	PGHOST="$D/sock" PGUSER=postgres "$BINDIR/psql" -X -q -v ON_ERROR_STOP=1 \
+		-d postgres -f "$here/fdw.sql" > /dev/null || rc=1
+	[ "$rc" -ne 0 ] || echo "Foreign scan batch checks passed"
+fi
 if [ "$rc" -eq 0 ] && [ "${VEXEC_WITH_PYTHON:-0}" = 1 ]; then
 	PGHOST="$D/sock" PGUSER=postgres make -s -C "$BUILD/modules/vexec_python" \
 		PG_CONFIG="$BINDIR/pg_config" REGRESS_OPTS=--dbname=vexec_python_regression installcheck || rc=$?

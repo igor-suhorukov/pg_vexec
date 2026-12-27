@@ -171,6 +171,52 @@ project_column(Node *node, ForeignProjection *ctx)
 	return expression_tree_mutator(node, project_column, ctx);
 }
 
+/* Find the input of the innermost local window. A plain Sort below it
+ * must still order by the full partition and peer keys. It consumes all
+ * rows even under a LIMIT. Without a sort, never batch an early exit. */
+static Plan **
+window_input(PlannedStmt *stmt, bool bounded, Plan ***sort_slot, bool *batch_parent)
+{
+	Plan	  **link = &stmt->planTree;
+	Plan	   *window = NULL;
+	bool		stops = bounded;
+
+	while (*link)
+	{
+		Plan	   *p = *link;
+		const CustomScanMethods *methods = IsA(p, CustomScan) ? ((CustomScan *) p)->methods : NULL;
+
+		if (IsA(p, WindowAgg))
+		{
+			stops |= ((WindowAgg *) p)->runCondition != NIL;
+			window = p;
+		}
+		else if (methods == vexec_stream_window_methods() || methods == vexec_udf_window_methods())
+			window = p;
+		else if (IsA(p, Limit))
+			stops = true;
+		else if (IsA(p, Sort) && window && outerPlan(p) && IsA(outerPlan(p), ForeignScan))
+		{
+			if (!vexec_enable_sort || p->qual)
+				return NULL;
+			*sort_slot = link;
+			*batch_parent = true;
+			return &outerPlan(p);
+		}
+		else if (IsA(p, ForeignScan))
+		{
+			if (!window || stops || outerPlan(window) != p)
+				return NULL;
+			*batch_parent = IsA(window, CustomScan);
+			return link;
+		}
+		else if (!IsA(p, Sort) && !IsA(p, Result) && methods != vexec_sort_methods())
+			return NULL;
+		link = &outerPlan(p);
+	}
+	return NULL;
+}
+
 /* Only the completed plan reveals which expressions the FDW has kept
  * local. A top-level streaming scan must have no early-stop consumer.
  * In auto mode charge both crossings and credit only local kernel work. */
@@ -178,7 +224,11 @@ void
 vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 						  VexecPlanState *ps)
 {
-	Plan	   *child = stmt->planTree;
+	Plan	  **link = &stmt->planTree;
+	Plan	  **sort_slot = NULL;
+	Plan	   *child;
+	bool		batch_parent = false;
+	bool		bounded = query->limitCount || query->limitOffset;
 	ForeignScan *scan;
 	RangeTblEntry *rte;
 	ForeignProjection ctx = {0};
@@ -192,9 +242,13 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	bool		native;
 	double		savings;
 
-	if (!child || !IsA(child, ForeignScan) || query->hasRowSecurity ||
-		query->limitCount || query->limitOffset || query->hasTargetSRFs ||
-		child->initPlan || child->extParam)
+	if (!vexec_enable_scan || query->hasRowSecurity || query->hasTargetSRFs)
+		return;
+	if (query->hasWindowFuncs && vexec_enable_window)
+		link = window_input(stmt, bounded, &sort_slot, &batch_parent);
+	else if (bounded)
+		return;
+	if (!link || !(child = *link) || !IsA(child, ForeignScan) || child->initPlan || child->extParam)
 		return;
 	scan = (ForeignScan *) child;
 	ctx.rti = scan->scan.scanrelid;
@@ -245,8 +299,10 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	cost.row_startup = child->startup_cost;
 	cost.row_total = child->total_cost;
 	cost.convert_in = native ? 0 : vexec_convert_cost * list_length(ctx.input) * cost.rows;
-	cost.rowout = vexec_convert_cost * list_length(targets) * cost.rows;
+	cost.rowout = batch_parent ? 0 : vexec_convert_cost * list_length(targets) * cost.rows;
 	savings = (1 - vexec_cpu_operator_factor) * cpu_operator_cost * steps.kernel * cost.rows;
+	if (batch_parent)
+		savings += (1 - vexec_cpu_tuple_factor) * cpu_tuple_cost * cost.rows;
 	cost.startup = child->startup_cost + vexec_batch_setup_cost;
 	cost.total = Max(cost.startup, child->total_cost + vexec_batch_setup_cost +
 					 cost.convert_in + cost.rowout - savings);
@@ -269,6 +325,8 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	batch->custom_scan_tlist = copyObject(ctx.input);
 	batch->methods = vexec_foreign_methods();
 	child->targetlist = ctx.input;
-	stmt->planTree = plan;
+	*link = plan;
+	if (sort_slot)
+		*sort_slot = vexec_build_sort_from_sort(castNode(Sort, *sort_slot));
 	ps->npossible++;
 }

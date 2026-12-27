@@ -42,6 +42,8 @@ typedef struct StreamAggregate
 	ExtremumEntry *deque;
 	int			head;
 	int			length;
+	Datum	   *results;		/* current batch, computed columns only */
+	bool	   *nulls;
 } StreamAggregate;
 
 typedef struct StreamState
@@ -61,6 +63,11 @@ typedef struct StreamState
 	List	   *outputs;
 	int			width;
 	StreamAggregate *aggs;
+	VexecNode  *vector;
+	VexecBatch *batch;
+	int			next;
+	int64		batches;
+	bool		precomputed;
 } StreamState;
 
 static Plan *
@@ -316,6 +323,19 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 	List	   *spec = list_nth(priv, 4);
 
 	outerPlanState(css) = ExecInitNode(outerPlan(css->ss.ps.plan), estate, flags);
+	/* Foreign inputs may arrive ordered by the wrapper or by our local
+	 * VecSort. Borrow their columns through the full partition scan. */
+	if (vexec_is_vector_state(outerPlanState(css)) &&
+		vexec_node_batchable((VexecNode *) outerPlanState(css)))
+	{
+		Plan	   *input = outerPlan(css->ss.ps.plan);
+
+		if (castNode(CustomScan, input)->methods == vexec_sort_methods())
+			input = outerPlan(input);
+		if (input && IsA(input, CustomScan) &&
+			((CustomScan *) input)->methods == vexec_foreign_methods())
+			s->vector = (VexecNode *) outerPlanState(css);
+	}
 	s->nkeys = list_length(keys);
 	s->npartkeys = list_length(spec) > 3 ? intVal(lfourth(spec)) : s->nkeys;
 	s->outputs = lfourth(priv);
@@ -382,15 +402,24 @@ frame_extremum(StreamAggregate *a, int width, int slot, Datum input, bool *isnul
 	return *isnull ? (Datum) 0 : Int32GetDatum(a->deque[a->head].value);
 }
 
+/* A NULL slot denotes a lane of the borrowed batch. */
+static inline Datum
+stream_value(StreamState *s, TupleTableSlot *slot, int row, int att, bool *isnull)
+{
+	if (slot)
+		return slot_getattr(slot, att, isnull);
+	return vexec_vec_datum(s->batch, &s->batch->cols[att - 1], row, isnull);
+}
+
 /* The child is already ordered. Save each by-value key even after the
  * first mismatch, so the next comparison sees the complete preceding row. */
 static inline bool
-same_keys(StreamState *s, TupleTableSlot *slot, int first, int end, bool same)
+same_keys(StreamState *s, TupleTableSlot *slot, int row, int first, int end, bool same)
 {
 	for (int k = first; k < end; k++)
 	{
 		bool		isnull;
-		Datum		v = slot_getattr(slot, s->keys[k], &isnull);
+		Datum		v = stream_value(s, slot, row, s->keys[k], &isnull);
 
 		if (same)
 			same = isnull == s->nulls[k] &&
@@ -401,82 +430,164 @@ same_keys(StreamState *s, TupleTableSlot *slot, int first, int end, bool same)
 	return same;
 }
 
-static TupleTableSlot *
-stream_exec(CustomScanState *css)
+/* Advance a partition once per selected lane. Store computed values in
+ * batch columns, or in the scan slot when consuming a single row. */
+static void
+advance_window(StreamState *s, TupleTableSlot *slot, int row, TupleTableSlot *scan)
 {
-	StreamState *s = (StreamState *) css;
-	TupleTableSlot *slot = ExecProcNode(outerPlanState(css));
-	TupleTableSlot *scan = css->ss.ss_ScanTupleSlot;
-	ExprContext *ec = css->ss.ps.ps_ExprContext;
 	bool		same = s->position != 0;
 	ListCell   *lc;
 
-	if (TupIsNull(slot))
-		return ExecClearTuple(css->ss.ps.ps_ResultTupleSlot);
-	ResetExprContext(ec);
-	same = same_keys(s, slot, 0, s->npartkeys, same);
+	same = same_keys(s, slot, row, 0, s->npartkeys, same);
 	s->position = same ? s->position + 1 : 1;
-	if (s->ranks && !same_keys(s, slot, s->npartkeys, s->nkeys, same))
+	if (s->ranks && !same_keys(s, slot, row, s->npartkeys, s->nkeys, same))
 	{
 		s->rank = s->position;
 		s->dense_rank = same ? s->dense_rank + 1 : 1;
 	}
+	foreach(lc, s->outputs)
+	{
+		int			i = foreach_current_index(lc);
+		StreamAggregate *a = &s->aggs[i];
+		int64		result = s->position;
+		bool	   *null;
+		Datum	   *out;
+
+		if (lfirst_int(lc))
+			continue;
+		null = scan ? &scan->tts_isnull[i] : &a->nulls[row];
+		out = scan ? &scan->tts_values[i] : &a->results[row];
+		*null = false;
+		if (a->argument)
+		{
+			bool		isnull;
+			Datum		v = stream_value(s, slot, row, a->argument, &isnull);
+			int			at = s->width ? (s->position - 1) % s->width : 0;
+			int32		value = !isnull && a->function == F_SUM_INT4 ? DatumGetInt32(v) : 0;
+
+			if (a->deque)
+			{
+				if (!same)
+					a->head = a->length = 0;
+				*out = frame_extremum(a, s->width, at, v, &isnull);
+				*null = isnull;
+				continue;
+			}
+			if (!same)
+				a->sum = a->count = 0;
+			if (s->width && s->position > s->width && a->present[at])
+			{
+				a->count--;
+				if (a->values)
+					a->sum -= a->values[at];
+			}
+			if (s->width)
+			{
+				a->present[at] = !isnull;
+				if (a->values)
+					a->values[at] = value;
+			}
+			a->count += !isnull;
+			/* A bounded frame holds at most INT32_MAX int4 values. */
+			a->sum += value;
+			result = a->function == F_SUM_INT4 ? a->sum : a->count;
+			*null = a->function == F_SUM_INT4 && !a->count;
+		}
+		else if (a->function == F_RANK_)
+			result = s->rank;
+		else if (a->function == F_DENSE_RANK_)
+			result = s->dense_rank;
+		else if (a->function == F_COUNT_ && s->width)
+			result = Min(s->position, s->width);
+		*out = Int64GetDatum(result);
+	}
+}
+
+/* Positions, peer comparisons and bounded frames carry over across
+ * batches. Never advance past a row awaiting PostgreSQL evaluation. */
+static bool
+read_window_batch(StreamState *s)
+{
+	VexecNode  *child = s->vector;
+	VexecBatch *b = vexec_next_batch(outerPlanState(&s->css));
+	ListCell   *lc;
+
+	s->batch = b;
+	if (!b)
+		return false;
+	s->batches++;
+	s->next = 0;
+	s->precomputed = !(child->redo && vexec_bits_any(child->redo, b->nrows)) &&
+		!(child->child_redo && vexec_bits_any(child->child_redo, b->nrows));
+	if (!s->precomputed)
+		return true;
+	foreach(lc, s->outputs)
+	{
+		StreamAggregate *a = &s->aggs[foreach_current_index(lc)];
+
+		if (!lfirst_int(lc))
+		{
+			a->results = vexec_batch_alloc(b, sizeof(Datum) * b->nrows);
+			a->nulls = vexec_batch_alloc(b, sizeof(bool) * b->nrows);
+		}
+	}
+	for (int row = 0; row < b->nrows; ++row)
+		if (!b->selection || vexec_bit(b->selection, row))
+			advance_window(s, NULL, row, NULL);
+	return true;
+}
+
+static TupleTableSlot *
+stream_exec(CustomScanState *css)
+{
+	StreamState *s = (StreamState *) css;
+	TupleTableSlot *slot = NULL;
+	TupleTableSlot *scan = css->ss.ss_ScanTupleSlot;
+	ExprContext *ec = css->ss.ps.ps_ExprContext;
+	int			row = 0;
+	ListCell   *lc;
+
+	if (!s->vector)
+	{
+		slot = ExecProcNode(outerPlanState(css));
+		if (TupIsNull(slot))
+			return ExecClearTuple(css->ss.ps.ps_ResultTupleSlot);
+	}
+	else
+	{
+		for (;;)
+		{
+			if ((!s->batch || s->next == s->batch->nrows) && !read_window_batch(s))
+				return ExecClearTuple(css->ss.ps.ps_ResultTupleSlot);
+			row = s->next++;
+			if (!s->precomputed &&
+				((s->vector->redo && vexec_bit(s->vector->redo, row)) ||
+				 (s->vector->child_redo && vexec_bit(s->vector->child_redo, row))))
+			{
+				slot = vexec_resolve_row(s->vector, row);
+				if (!slot)
+					continue;
+			}
+			else if (s->batch->selection && !vexec_bit(s->batch->selection, row))
+				continue;
+			break;
+		}
+	}
+	ResetExprContext(ec);
 	ExecClearTuple(scan);
+	if (!s->precomputed)
+		advance_window(s, slot, row, scan);
 	foreach(lc, s->outputs)
 	{
 		int			i = foreach_current_index(lc);
 		int			attno = lfirst_int(lc);
 
-		scan->tts_isnull[i] = false;
 		if (attno)
-			scan->tts_values[i] = slot_getattr(slot, attno, &scan->tts_isnull[i]);
-		else
+			scan->tts_values[i] = stream_value(s, slot, row, attno, &scan->tts_isnull[i]);
+		else if (s->precomputed)
 		{
-			StreamAggregate *a = &s->aggs[i];
-			int64 result = s->position;
-
-			if (a->argument)
-			{
-				bool isnull;
-				Datum v = slot_getattr(slot, a->argument, &isnull);
-				int at = s->width ? (s->position - 1) % s->width : 0;
-				int32 value = !isnull && a->function == F_SUM_INT4 ? DatumGetInt32(v) : 0;
-
-				if (a->deque)
-				{
-					if (!same)
-						a->head = a->length = 0;
-					scan->tts_values[i] = frame_extremum(a, s->width, at, v, &isnull);
-					scan->tts_isnull[i] = isnull;
-					continue;
-				}
-				if (!same)
-					a->sum = a->count = 0;
-				if (s->width && s->position > s->width && a->present[at])
-				{
-					a->count--;
-					if (a->values)
-						a->sum -= a->values[at];
-				}
-				if (s->width)
-				{
-					a->present[at] = !isnull;
-					if (a->values)
-						a->values[at] = value;
-				}
-				a->count += !isnull;
-				/* A bounded frame holds at most INT32_MAX int4 values. */
-				a->sum += value;
-				result = a->function == F_SUM_INT4 ? a->sum : a->count;
-				scan->tts_isnull[i] = a->function == F_SUM_INT4 && !a->count;
-			}
-			else if (a->function == F_RANK_)
-				result = s->rank;
-			else if (a->function == F_DENSE_RANK_)
-				result = s->dense_rank;
-			else if (a->function == F_COUNT_ && s->width)
-				result = Min(s->position, s->width);
-			scan->tts_values[i] = Int64GetDatum(result);
+			scan->tts_values[i] = s->aggs[i].results[row];
+			scan->tts_isnull[i] = s->aggs[i].nulls[row];
 		}
 	}
 	ExecStoreVirtualTuple(scan);
@@ -488,7 +599,12 @@ stream_exec(CustomScanState *css)
 static void
 stream_rescan(CustomScanState *css)
 {
-	((StreamState *) css)->position = 0;
+	StreamState *s = (StreamState *) css;
+
+	s->position = 0;
+	s->batch = NULL;
+	s->next = 0;
+	s->precomputed = false;
 	if (!outerPlanState(css)->chgParam)
 		ExecReScan(outerPlanState(css));
 }
@@ -503,6 +619,12 @@ static void
 stream_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 {
 	StreamState *s = (StreamState *) css;
+	if (s->vector)
+	{
+		ExplainPropertyText("Window Input", "batches", es);
+		if (es->analyze)
+			ExplainPropertyInteger("Window Batches", NULL, s->batches, es);
+	}
 	if (s->ranks)
 		ExplainPropertyInteger("Rank Peer Keys", NULL, s->nkeys - s->npartkeys, es);
 	if (s->width)

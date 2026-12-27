@@ -27,6 +27,11 @@ BEGIN
     ASSERT p::text LIKE '%VecForeignScan%' AND p::text LIKE '%FDW slots%',p::text;
     ASSERT p::text LIKE '%Remote SQL%WHERE%',p::text;
     ASSERT p::text LIKE '%"Actual Rows": 4000%',p::text;
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT k,x,
+        row_number() OVER (PARTITION BY k ORDER BY x) FROM sales_fdw WHERE k>0' INTO p;
+    ASSERT p::text LIKE '%"Window Input": "batches"%' AND p::text LIKE '%FDW slots%',p::text;
+    ASSERT p::text LIKE '%Remote SQL%WHERE%ORDER BY%',p::text;
+    ASSERT p::text LIKE '%"Actual Rows": 16000%',p::text;
 END $$;
 \endif
 CREATE MATERIALIZED VIEW fdw_report AS SELECT k,sum(x) FROM sales_fdw GROUP BY k WITH NO DATA;
