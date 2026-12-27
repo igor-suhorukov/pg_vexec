@@ -634,7 +634,21 @@ vpq::commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change)
 		sync_marker(change.list));
 	write_metadata(change.list, entries, change.sync);
 
-	table["metadata-log"].push_back({{"timestamp-ms", table.at("last-updated-ms")}, {"metadata-file", snapshot.metadata}});
+	// Only a complete replacement can retire all earlier generations.
+	// Refuse tables with references that would be left dangling.
+	if (change.expire)
+	{
+		if (v1 || !change.overwrite || change.ndeletes ||
+			(table.contains("refs") && (table["refs"].size() != 1 || !table["refs"].contains("main"))) ||
+			!table.value("statistics", Json::array()).empty() ||
+			!table.value("partition-statistics", Json::array()).empty())
+			throw std::runtime_error("cannot expire shared or referenced Iceberg snapshots");
+		table["metadata-log"] = Json::array();
+		table["snapshots"] = Json::array();
+		table["snapshot-log"] = Json::array();
+	}
+	else
+		table["metadata-log"].push_back({{"timestamp-ms", table.at("last-updated-ms")}, {"metadata-file", snapshot.metadata}});
 	table["last-updated-ms"] = ts;
 	table["current-snapshot-id"] = id;
 	if (!v1)

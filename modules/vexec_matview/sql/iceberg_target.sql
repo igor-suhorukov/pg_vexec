@@ -83,3 +83,30 @@ END $$;
 REFRESH MATERIALIZED VIEW ice_totals;
 REFRESH MATERIALIZED VIEW CONCURRENTLY ice_totals;
 DO $$ BEGIN ASSERT (SELECT sum(total) FROM ice_totals)=50005160; END $$;
+
+-- Compaction preserves pending changes and never consumes unseen source rows.
+INSERT INTO ice_sales VALUES(3,40);
+DO $$ BEGIN
+    ASSERT vexec_matview.compact_iceberg('ice_totals')=10;
+    ASSERT (SELECT sum(total) FROM ice_totals)=50005160;
+    ASSERT vexec_matview.cleanup_iceberg('ice_totals')=0;
+    ASSERT vexec_matview.refresh_incremental('ice_totals')=1;
+    ASSERT (SELECT sum(total) FROM ice_totals)=50005200;
+END $$;
+BEGIN;
+SELECT vexec_matview.compact_iceberg('ice_totals',true);
+DO $$ BEGIN ASSERT vexec_matview.cleanup_iceberg('ice_totals')>0; END $$;
+ROLLBACK;
+DO $$ BEGIN
+    ASSERT vexec_matview.cleanup_iceberg('ice_totals')=0;
+    ASSERT (SELECT sum(total) FROM ice_totals)=50005200;
+END $$;
+SELECT vexec_matview.compact_iceberg('ice_totals',true);
+BEGIN;
+DO $$ BEGIN ASSERT vexec_matview.cleanup_iceberg('ice_totals')>0; END $$;
+ROLLBACK;
+DO $$ BEGIN ASSERT vexec_matview.cleanup_iceberg('ice_totals')>0; END $$;
+DO $$ BEGIN
+    ASSERT vexec_matview.cleanup_iceberg('ice_totals')=0;
+    ASSERT (SELECT sum(total) FROM ice_totals)=50005200;
+END $$;

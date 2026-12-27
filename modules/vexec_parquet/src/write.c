@@ -104,6 +104,9 @@ typedef struct WriteBuffer
 	VpqOptions *lakefs;
 	vpq_iceberg *iceberg;
 	bool		overwrite;
+	bool		expire;
+	bool		inventory;
+	List	   *written;
 	const vpq_grant *grant;
 	char	   *rest;
 	char	   *base;
@@ -344,6 +347,7 @@ iceberg_begin(WriteBuffer *b, VpqTable *t, Relation rel)
 						errmsg("Iceberg table is in use, retry the write")));
 	l = vpq_iceberg_listing(t);
 	b->iceberg = t->iceberg;
+	b->inventory = rel->rd_rel->relkind == RELKIND_MATVIEW;
 	b->grant = l->grant;
 	if (t->opts.iceberg_table)
 		b->rest = pstrdup(t->opts.location);
@@ -785,7 +789,7 @@ after_rows(WriteBuffer *b)
 }
 
 void
-vpq_begin_overwrite(Relation rel)
+vpq_begin_overwrite(Relation rel, bool expire)
 {
 	WriteBuffer *b = buffer_for(rel, GetCurrentCommandId(true));
 
@@ -794,6 +798,24 @@ vpq_begin_overwrite(Relation rel)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("Iceberg overwrite requires a complete, idle destination")));
 	b->overwrite = true;
+	b->expire = expire;
+}
+
+/* Hand off only files allocated by this writer. Never derive a delete
+ * list from an external manifest, a directory scan or an S3 listing. */
+List *
+vpq_take_written_files(Oid relid)
+{
+	WriteBuffer *b = find_buffer(relid);
+	List	   *result = NIL;
+
+	if (b && b->finished)
+	{
+		foreach_ptr(char, path, b->written)
+			result = lappend(result, pstrdup(path));
+		b->written = NIL;
+	}
+	return result;
 }
 
 /* A command may see a target tuple repeatedly through UPDATE ... FROM.
@@ -1028,6 +1050,13 @@ iceberg_path(WriteBuffer *b, const char *dir, const char *suffix)
 	path = psprintf("%s/%016llx%016llx%s", dir, (unsigned long long) nonce[0],
 					(unsigned long long) nonce[1], suffix);
 	vpq_pending_delete(path, false, false);
+	if (b && b->inventory)
+	{
+		MemoryContext old = MemoryContextSwitchTo(b->cxt);
+
+		b->written = lappend(b->written, pstrdup(path));
+		MemoryContextSwitchTo(old);
+	}
 	if (b && b->rest)
 	{
 		((PendingDelete *) llast(pending))->grant = b->grant;
@@ -1231,6 +1260,7 @@ iceberg_finish(WriteBuffer *b)
 			change.delete_files[i] = iceberg_path(b, b->dir, "-pos.parquet");
 	}
 	change.overwrite = b->overwrite;
+	change.expire = b->expire;
 	change.sync = vpq_sync;
 	VPQ_CHECK(vpq_iceberg_commit(b->iceberg, &change), "writing Iceberg snapshot");
 	if (b->rest)

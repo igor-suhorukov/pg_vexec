@@ -16,11 +16,14 @@ typedef struct VexecMatviewDestination
 	const char *name;
 	bool		(*accepts) (Relation rel);
 	char	   *(*version) (Relation rel);
-	void		(*begin) (Relation rel, bool overwrite);
+	void		(*begin) (Relation rel, bool overwrite, bool expire);
 	void		(*finish) (Relation rel);
 	/* Conservative file pruning only. The caller rechecks every row. */
 	int			(*prune) (TableScanDesc scan, Expr *predicate);
 	bool		(*replica) (Relation rel);
+	/* Optional maintenance of private, immutable generations. */
+	List	   *(*take_files) (Oid relid);
+	void		(*retire) (Relation rel, List *paths);
 } VexecMatviewDestination;
 
 static inline const VexecMatviewDestination **

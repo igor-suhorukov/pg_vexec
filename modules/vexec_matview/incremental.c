@@ -312,7 +312,7 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 	/* Iceberg position deletes and their replacements must use one
 	 * command ID so the writer publishes exactly one snapshot. */
 	if (target && !overwrite)
-		target->begin(view, false);
+		target->begin(view, false, false);
 	if (keys)
 		skipped = remove_old_rows(view, output, keys);
 	else if (!overwrite)
@@ -323,7 +323,7 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 		UpdateActiveSnapshotCommandId();
 	}
 	if (overwrite)
-		target->begin(view, true);
+		target->begin(view, true, false);
 	out.dest = *None_Receiver;
 	out.dest.receiveSlot = insert_row;
 	out.dest.mydest = DestTransientRel;

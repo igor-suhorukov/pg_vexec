@@ -186,13 +186,13 @@ target_version(Relation rel)
 }
 
 static void
-target_begin(Relation rel, bool overwrite)
+target_begin(Relation rel, bool overwrite, bool expire)
 {
-	if (!iceberg_target(rel) && !rest_replica(rel))
+	if (!iceberg_target(rel) && (expire || !rest_replica(rel)))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("expected a PostgreSQL-managed Iceberg destination")));
 	if (overwrite)
-		vpq_begin_overwrite(rel);
+		vpq_begin_overwrite(rel, expire);
 }
 
 static int
@@ -210,6 +210,23 @@ target_prune(TableScanDesc scan, Expr *predicate)
 		if (l->files[i].rows && !l->files[i].nunits)
 			skipped++;
 	return skipped;
+}
+
+static void
+target_retire(Relation rel, List *paths)
+{
+	VpqTable   *t = vpq_table(rel);
+	VpqListing *l = vpq_iceberg_listing(t);
+	const char *root = vpq_iceberg_root(t->iceberg);
+
+	foreach_ptr(char, path, paths)
+	{
+		if (!root || !*root || strncmp(path, root, strlen(root)) != 0 ||
+			strstr(path, "/../") || strcmp(path, l->metadata) == 0)
+			elog(ERROR, "invalid retired Iceberg object");
+		vpq_pending_delete(path, false, true);
+	}
+	vpq_listing_release(l);
 }
 
 static void
@@ -356,7 +373,8 @@ vpq_register_matview(void)
 #ifdef VEXEC_MATVIEW_DESTINATION_H
 	static const VexecMatviewDestination dest = {
 		sizeof(dest), "vexec_parquet", "iceberg", iceberg_target,
-		target_version, target_begin, target_finish, target_prune, rest_replica
+		target_version, target_begin, target_finish, target_prune, rest_replica,
+		vpq_take_written_files, target_retire
 	};
 
 	vexec_matview_publish_destination(&dest);

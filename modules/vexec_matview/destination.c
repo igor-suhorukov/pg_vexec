@@ -12,6 +12,8 @@
 #include "storage/lmgr.h"
 #include "utils/snapmgr.h"
 #include "commands/defrem.h"
+#include "commands/tablecmds.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/acl.h"
 #include "miscadmin.h"
@@ -185,6 +187,7 @@ vexec_matview_record_destination(Relation view, const VexecMatviewDestination *d
 	Oid			types[] = {OIDOID, TEXTOID, TEXTOID, INT4OID};
 	Datum		args[4];
 	char	   *version;
+	List	   *files = d->take_files ? d->take_files(RelationGetRelid(view)) : NIL;
 
 	CommandCounterIncrement();
 	UpdateActiveSnapshotCommandId();
@@ -202,6 +205,20 @@ vexec_matview_record_destination(Relation view, const VexecMatviewDestination *d
 			"provider=excluded.provider,version=excluded.version,files_pruned=excluded.files_pruned,refreshed_at=clock_timestamp()",
 			4, types, args, NULL, false, 0) != SPI_OK_INSERT)
 		elog(ERROR, "could not record materialized view publication");
+	if (files)
+	{
+		Datum	   *paths = palloc_array(Datum, list_length(files));
+		int			i = 0;
+
+		foreach_ptr(char, path, files)
+			paths[i++] = CStringGetTextDatum(path);
+		types[1] = TEXTARRAYOID;
+		args[1] = PointerGetDatum(construct_array_builtin(paths, i, TEXTOID));
+		if (SPI_execute_with_args(
+				"INSERT INTO vexec_matview.destination_objects(mv,paths) VALUES ($1,$2)",
+				2, types, args, NULL, false, 0) != SPI_OK_INSERT)
+			elog(ERROR, "could not record destination files");
+	}
 	SPI_finish();
 }
 
@@ -258,7 +275,7 @@ vexec_matview_publish_iceberg(PG_FUNCTION_ARGS)
 			ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH),
 							errmsg("Iceberg publication column %d does not match", i + 1)));
 	}
-	d->begin(table, true);
+	d->begin(table, true, false);
 	scan = table_beginscan(view, GetActiveSnapshot(), 0, NULL, 0);
 	input = table_slot_create(view, NULL);
 	output = table_slot_create(table, NULL);
@@ -279,4 +296,115 @@ vexec_matview_publish_iceberg(PG_FUNCTION_ARGS)
 	table_close(table, NoLock);
 	table_close(view, NoLock);
 	PG_RETURN_INT64(rows);
+}
+
+PG_FUNCTION_INFO_V1(vexec_matview_compact_iceberg);
+PG_FUNCTION_INFO_V1(vexec_matview_cleanup_iceberg);
+
+static Relation
+maintenance_view(Oid id)
+{
+	Relation	view;
+	const VexecMatviewDestination *d;
+
+	if (!superuser() || InSecurityRestrictedOperation())
+		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						errmsg("Iceberg maintenance requires a superuser")));
+	if (IsolationUsesXactSnapshot() || XactReadOnly)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("maintain destinations in a writable READ COMMITTED transaction")));
+	view = table_open(id, AccessExclusiveLock);
+	PushCopiedSnapshot(GetTransactionSnapshot());
+	d = vexec_matview_destination(view);
+	if (!d || !d->retire || !d->take_files || strcmp(d->name, "iceberg") != 0 ||
+		!vexec_matview_destination_current(view, GetActiveSnapshot()))
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("expected a registered Iceberg destination with a matching generation")));
+	CheckTableNotInUse(view, "maintain Iceberg destination");
+	return view;
+}
+
+/* Preserve the materialized rows and any outstanding change records.
+ * Finish the scan before writing, spilling to disk above work_mem. */
+Datum
+vexec_matview_compact_iceberg(PG_FUNCTION_ARGS)
+{
+	Oid			id = PG_GETARG_OID(0);
+	bool		expire = PG_GETARG_BOOL(1);
+	Relation	view = maintenance_view(id);
+	const VexecMatviewDestination *d = vexec_matview_destination(view);
+	Tuplestorestate *rows = tuplestore_begin_heap(false, false, work_mem);
+	TableScanDesc scan = table_beginscan(view, GetActiveSnapshot(), 0, NULL, 0);
+	TupleTableSlot *slot = table_slot_create(view, NULL);
+	TupleTableSlot *input;
+	int64		count = 0;
+
+	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		CHECK_FOR_INTERRUPTS();
+		tuplestore_puttupleslot(rows, slot);
+		ExecClearTuple(slot);
+	}
+	table_endscan(scan);
+	input = MakeSingleTupleTableSlot(RelationGetDescr(view), &TTSOpsMinimalTuple);
+	d->begin(view, true, expire);
+	while (tuplestore_gettupleslot(rows, true, false, input))
+	{
+		CHECK_FOR_INTERRUPTS();
+		ExecCopySlot(slot, input);
+		slot->tts_tableOid = id;
+		simple_table_tuple_insert(view, slot);
+		ExecClearTuple(slot);
+		ExecClearTuple(input);
+		count++;
+	}
+	ExecDropSingleTupleTableSlot(input);
+	ExecDropSingleTupleTableSlot(slot);
+	tuplestore_end(rows);
+	d->finish(view);
+	if (expire)
+	{
+		Oid			type = OIDOID;
+		Datum		arg = ObjectIdGetDatum(id);
+
+		SPI_connect();
+		if (SPI_execute_with_args(
+				"UPDATE vexec_matview.destination_objects SET retired=true WHERE mv=$1 AND NOT retired",
+				1, &type, &arg, NULL, false, 0) != SPI_OK_UPDATE)
+			elog(ERROR, "could not retire expired Iceberg objects");
+		SPI_finish();
+	}
+	vexec_matview_record_destination(view, d, 0);
+	PopActiveSnapshot();
+	table_close(view, NoLock);
+	PG_RETURN_INT64(count);
+}
+
+/* The provider defers all unlinks to commit. A rollback restores both
+ * the inventory and the ability to read every retained generation. */
+Datum
+vexec_matview_cleanup_iceberg(PG_FUNCTION_ARGS)
+{
+	Oid			id = PG_GETARG_OID(0);
+	Relation	view = maintenance_view(id);
+	const VexecMatviewDestination *d = vexec_matview_destination(view);
+	Oid			type = OIDOID;
+	Datum		arg = ObjectIdGetDatum(id);
+	List	   *paths = NIL;
+	int64		count;
+
+	SPI_connect();
+	if (SPI_execute_with_args(
+			"WITH retired AS (DELETE FROM vexec_matview.destination_objects "
+			"WHERE mv=$1 AND retired RETURNING paths) SELECT unnest(paths) FROM retired",
+			1, &type, &arg, NULL, false, 0) != SPI_OK_SELECT)
+		elog(ERROR, "could not retrieve retired Iceberg objects");
+	count = SPI_processed;
+	for (uint64 i = 0; i < SPI_processed; i++)
+		paths = lappend(paths, SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1));
+	d->retire(view, paths);
+	SPI_finish();
+	PopActiveSnapshot();
+	table_close(view, NoLock);
+	PG_RETURN_INT64(count);
 }

@@ -258,6 +258,7 @@ typedef struct vpq_change
 	int			ndeletes;
 	uint64_t   *rowids;
 	bool		overwrite;
+	bool		expire;
 	bool		sync;
 } vpq_change;
 

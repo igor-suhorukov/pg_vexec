@@ -42,3 +42,20 @@ CREATE FUNCTION vexec_matview.refresh_destination(matview regclass, allow_reader
 AS 'MODULE_PATHNAME', 'vexec_matview_refresh_destination'
 LANGUAGE C STRICT VOLATILE SET search_path = pg_catalog, pg_temp;
 REVOKE ALL ON FUNCTION vexec_matview.refresh_destination(regclass,boolean,text) FROM PUBLIC;
+
+CREATE TABLE vexec_matview.destination_objects (
+    mv oid NOT NULL REFERENCES vexec_matview.destination_versions(mv) ON DELETE CASCADE,
+    paths text[] NOT NULL,
+    retired boolean NOT NULL DEFAULT false
+) USING heap;
+CREATE INDEX ON vexec_matview.destination_objects (mv, retired);
+REVOKE ALL ON vexec_matview.destination_objects FROM PUBLIC;
+
+CREATE FUNCTION vexec_matview.compact_iceberg(matview regclass, expire_history boolean DEFAULT false)
+RETURNS bigint AS 'MODULE_PATHNAME', 'vexec_matview_compact_iceberg'
+LANGUAGE C STRICT VOLATILE SET search_path = pg_catalog, pg_temp;
+CREATE FUNCTION vexec_matview.cleanup_iceberg(matview regclass)
+RETURNS bigint AS 'MODULE_PATHNAME', 'vexec_matview_cleanup_iceberg'
+LANGUAGE C STRICT VOLATILE SET search_path = pg_catalog, pg_temp;
+REVOKE ALL ON FUNCTION vexec_matview.compact_iceberg(regclass,boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION vexec_matview.cleanup_iceberg(regclass) FROM PUBLIC;
