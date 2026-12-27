@@ -56,4 +56,52 @@ vexec_fdw_lookup(const FdwRoutine *fdw)
 	return r && r->size >= sizeof(*r) && r->iterate == fdw->IterateForeignScan &&
 		r->next ? r : NULL;
 }
+/* Version 2. The executor supplies the column array and the allowed
+ * layout mask for each attribute. Fill the array in request order.
+ * Return physical rows (selection is optional), 0 for EOF or -1 before
+ * consuming any input to decline. Allocate in CurrentMemoryContext.
+ * All values, including invisible rows, must be valid for their layout. */
+#include "vexec_source.h"
+
+typedef struct VexecFdwRequest
+{
+	AttrNumber	attnum;
+	uint32		layouts;
+} VexecFdwRequest;
+
+typedef struct VexecFdwRoutineV2
+{
+	uint32		size;
+	IterateForeignScan_function iterate;
+	int			(*next) (ForeignScanState *, int room, int ncols,
+						 const VexecFdwRequest *, VexecSourceBatch *);
+} VexecFdwRoutineV2;
+
+static inline const VexecFdwRoutineV2 **
+vexec_fdw_slot_v2(IterateForeignScan_function iterate)
+{
+	char		slot[64];
+
+	snprintf(slot, sizeof(slot), "vexec/fdw_v2/%p", (void *) iterate);
+	return (const VexecFdwRoutineV2 **) find_rendezvous_variable(slot);
+}
+
+static inline void
+vexec_fdw_publish_v2(const VexecFdwRoutineV2 *routine)
+{
+	const VexecFdwRoutineV2 **slot = vexec_fdw_slot_v2(routine->iterate);
+
+	if (*slot && *slot != routine)
+		elog(ERROR, "duplicate native reader for foreign scan");
+	*slot = routine;
+}
+
+static inline const VexecFdwRoutineV2 *
+vexec_fdw_lookup_v2(const FdwRoutine *fdw)
+{
+	const VexecFdwRoutineV2 *r = *vexec_fdw_slot_v2(fdw->IterateForeignScan);
+
+	return r && r->size >= sizeof(*r) && r->iterate == fdw->IterateForeignScan &&
+		r->next ? r : NULL;
+}
 #endif

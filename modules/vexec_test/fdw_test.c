@@ -118,3 +118,80 @@ vexec_test_fdw_handler(PG_FUNCTION_ARGS)
 	vexec_fdw_publish(&batch);
 	PG_RETURN_POINTER(fdw);
 }
+
+PG_FUNCTION_INFO_V1(vexec_test_native_handler);
+
+static TupleTableSlot *
+iterate_native(ForeignScanState *scan)
+{
+	return iterate(scan);
+}
+
+static int
+native_next(ForeignScanState *scan, int room, int ncols,
+			const VexecFdwRequest *req, VexecSourceBatch *out)
+{
+	int		   *pos = scan->fdw_state;
+	int			n = Min(137, Min(room, TEST_ROWS - *pos));
+
+	if (!n)
+		return 0;
+	for (int j = 0; j < ncols; j++)
+	{
+		VexecColumn *c = &out->columns[j];
+		uint64	   *valid = palloc0_array(uint64, (n + 63) / 64);
+
+		c->validity = valid;
+		c->layout = req[j].attnum == 3 ? VEXEC_DATUM : VEXEC_FIXED;
+		if (!(req[j].layouts & (1U << c->layout)))
+			elog(ERROR, "missing native layout");
+		if (c->layout == VEXEC_FIXED)
+			c->width = c->stride = 4;
+		if (req[j].attnum == 1)
+		{
+			VexecColumn *dict = palloc0(sizeof(*dict));
+			int32	   *values = palloc_array(int32, 11);
+			int32	   *codes = palloc_array(int32, n);
+
+			dict->layout = VEXEC_FIXED;
+			dict->width = dict->stride = 4;
+			dict->values = values;
+			for (int i = 0; i < 11; i++)
+				values[i] = i;
+			for (int i = 0; i < n; i++)
+				codes[i] = (*pos + i + 1) % 11;
+			c->validity = NULL;
+			c->encoding = VEXEC_DICT;
+			c->dictionary = dict;
+			c->ndictionary = 11;
+			c->codes = codes;
+			continue;
+		}
+		c->values = palloc0(n * (c->width ? c->width : sizeof(Datum)));
+		for (int i = 0; i < n; i++)
+		{
+			bool		null;
+			Datum		d = test_value(*pos + i + 1, req[j].attnum, &null);
+
+			if (!null)
+				valid[i / 64] |= UINT64CONST(1) << (i % 64);
+			if (c->width)
+				((int32 *) c->values)[i] = DatumGetInt32(d);
+			else
+				((Datum *) c->values)[i] = d;
+		}
+	}
+	*pos += n;
+	return n;
+}
+
+Datum
+vexec_test_native_handler(PG_FUNCTION_ARGS)
+{
+	static const VexecFdwRoutineV2 batch = {sizeof(batch), iterate_native, native_next};
+	FdwRoutine *fdw = (FdwRoutine *) DatumGetPointer(vexec_test_fdw_handler(fcinfo));
+
+	fdw->IterateForeignScan = iterate_native;
+	vexec_fdw_publish_v2(&batch);
+	PG_RETURN_POINTER(fdw);
+}

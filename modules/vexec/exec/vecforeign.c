@@ -17,9 +17,95 @@ typedef struct ForeignBatchState
 	VexecNode	node;
 	PlanState  *child;
 	const VexecFdwRoutine *reader;
+	const VexecFdwRoutineV2 *native;
+	VexecFdwRequest *request;
 	bool		started;
 	bool		done;
 } ForeignBatchState;
+
+static void
+import_column(VexecBatch *in, VexecVec *v, const VexecColumn *c, int n)
+{
+	VexecShape	shapes[VEXEC_NUM_LAYOUTS];
+	int			num = vexec_type_shapes(v->type, shapes, lengthof(shapes));
+	bool		ok = false;
+
+	v->shape.layout = c->layout;
+	v->shape.arrow_values = c->arrow_values;
+	v->shape.scale = c->scale;
+	v->shape.width = c->width;
+	v->shape.stride = c->stride;
+	for (int i = 0; i < num; i++)
+		if (vexec_shape_equal(&shapes[i], &v->shape))
+		{
+			v->shape = shapes[i];
+			ok = true;
+			break;
+		}
+	if (!ok || c->encoding > VEXEC_DICT || c->flags)
+		elog(ERROR, "invalid foreign column layout for type %u", v->type->typid);
+	v->encoding = c->encoding;
+	v->nvalues = c->encoding == VEXEC_CONST ? 1 : n;
+	v->validity = (uint64 *) c->validity;
+	if (c->encoding == VEXEC_DICT)
+	{
+		if (!c->dictionary || c->dictionary->encoding != VEXEC_FLAT ||
+			!c->codes || c->ndictionary <= 0)
+			elog(ERROR, "invalid foreign dictionary");
+		for (int i = 0; i < n; i++)
+			if ((uint32) c->codes[i] >= c->ndictionary)
+				elog(ERROR, "invalid foreign dictionary index");
+		v->codes = (int32 *) c->codes;
+		v->dictionary = vexec_batch_alloc0(in, sizeof(VexecVec));
+		v->dictionary->type = v->type;
+		import_column(in, v->dictionary, c->dictionary, c->ndictionary);
+		return;
+	}
+	if (!c->values || c->nbuffers < 0 ||
+		(c->nbuffers && !c->buffers) ||
+		(c->layout == VEXEC_OFFSETS && c->nbuffers != 1) ||
+		(c->layout == VEXEC_VIEW && c->nbuffers && !c->buffer_sizes))
+		elog(ERROR, "invalid foreign column buffers");
+	v->values = (void *) c->values;
+	v->buffers = (char **) c->buffers;
+	v->buffer_sizes = (int64 *) c->buffer_sizes;
+	v->nbuffers = c->nbuffers;
+	v->datums = (Datum *) c->datums;
+}
+
+static bool
+read_native(ForeignBatchState *s, VexecBatch *in, int room)
+{
+	PlanState  *child = s->child;
+	VexecSourceBatch batch = {0};
+	MemoryContext old;
+	int			count;
+
+	if (child->chgParam)
+		ExecReScan(child);
+	CHECK_FOR_INTERRUPTS();
+	if (child->instrument)
+		InstrStartNode(child->instrument);
+	old = MemoryContextSwitchTo(in->mcxt);
+	batch.columns = palloc0_array(VexecColumn, Max(in->ncols, 1));
+	count = s->native->next((ForeignScanState *) child, room, in->ncols,
+							s->request, &batch);
+	MemoryContextSwitchTo(old);
+	if (child->instrument)
+		InstrStopNode(child->instrument, Max(0, count));
+	if (count == -1 && !s->started)
+	{
+		s->native = NULL;
+		return false;
+	}
+	if (count < 0 || count > room || !batch.columns || batch.owner)
+		elog(ERROR, "invalid native foreign batch");
+	in->nrows = count;
+	in->selection = (uint64 *) batch.visible;
+	for (int i = 0; count && i < in->ncols; i++)
+		import_column(in, &in->cols[i], &batch.columns[i], count);
+	return true;
+}
 
 static bool
 read_columns(ForeignBatchState *s, VexecBatch *in)
@@ -77,8 +163,8 @@ foreign_fetch(VexecNode *node)
 	if (s->done)
 		return false;
 	vexec_batch_reset(in);
-	vexec_batch_begin_rows(in);
-	if (!s->reader || !read_columns(s, in))
+	if ((!s->native || !read_native(s, in, VEXEC_BATCH_ROWS)) &&
+		(vexec_batch_begin_rows(in), !s->reader || !read_columns(s, in)))
 	{
 		while (in->nrows < in->room)
 		{
@@ -116,7 +202,13 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 	s->child = ExecInitNode(outerPlan(plan), estate, eflags);
 	outerPlanState(css) = s->child;
 	if (!s->child->plan->qual)
-		s->reader = vexec_fdw_lookup(castNode(ForeignScanState, s->child)->fdwroutine);
+	{
+		FdwRoutine *fdw = castNode(ForeignScanState, s->child)->fdwroutine;
+
+		s->native = vexec_fdw_lookup_v2(fdw);
+		s->reader = vexec_fdw_lookup(fdw);
+		s->request = palloc0_array(VexecFdwRequest, Max(1, desc->natts));
+	}
 	node->label = "Vec Foreign Scan";
 	node->fetch = foreign_fetch;
 	node->input_varno = INDEX_VAR;
@@ -128,6 +220,16 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 
 		types[i] = vexec_type_make(att->atttypid, att->atttypmod, att->attcollation);
 		node->input_attnos[i] = i + 1;
+		if (s->native)
+		{
+			VexecShape	shapes[VEXEC_NUM_LAYOUTS];
+			int			n = vexec_type_shapes(types[i], shapes, lengthof(shapes));
+			TargetEntry *tle = list_nth_node(TargetEntry, s->child->plan->targetlist, i);
+
+			s->request[i].attnum = castNode(Var, tle->expr)->varattno;
+			for (int j = 0; j < n; j++)
+				s->request[i].layouts |= 1U << shapes[j].layout;
+		}
 	}
 	node->input_slot = css->ss.ss_ScanTupleSlot;
 	node->in = vexec_batch_create(node->mcxt, desc->natts, types);
@@ -166,7 +268,9 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	ForeignBatchState *s = (ForeignBatchState *) css;
 
 	vexec_node_explain(&s->node, ancestors, es);
-	ExplainPropertyText("Foreign Input", s->reader ? "FDW columns" : "FDW slots", es);
+	ExplainPropertyText("Foreign Input", s->native || s->reader ? "FDW columns" : "FDW slots", es);
+	if (s->native || s->reader)
+		ExplainPropertyInteger("Foreign Batch API", NULL, s->native ? 2 : 1, es);
 }
 
 const CustomExecMethods *

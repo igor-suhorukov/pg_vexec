@@ -142,6 +142,14 @@ SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER () AS n FROM batch_dat
                             ARRAY['Window Batches','FDW columns']);
 
 RESET vexec.batch_rows;
+CREATE FUNCTION batch_native_handler() RETURNS fdw_handler
+AS '$libdir/vexec_test','vexec_test_native_handler' LANGUAGE C STRICT;
+CREATE FOREIGN DATA WRAPPER batch_native HANDLER batch_native_handler;
+CREATE SERVER native_server FOREIGN DATA WRAPPER batch_native;
+CREATE FOREIGN TABLE native_data(k int,x int,label text) SERVER native_server;
+SELECT pg_temp.compare_scan('SELECT k,x,label FROM native_data WHERE k<4',
+                            ARRAY['"Foreign Batch API": 2'],true);
+SELECT pg_temp.check_scan('SELECT sum(x),count(label) FROM native_data','FDW columns');
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

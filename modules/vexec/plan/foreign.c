@@ -18,6 +18,14 @@
 #include "exec/exec.h"
 #include "plan/plan.h"
 
+static bool
+has_reader(Oid relid)
+{
+	FdwRoutine *fdw = GetFdwRoutineByRelId(relid);
+
+	return vexec_fdw_lookup_v2(fdw) || vexec_fdw_lookup(fdw);
+}
+
 /* A wrapper must allow the local target list to be reduced to its input
  * attributes. Unknown wrappers keep their original projections and quals. */
 static bool
@@ -27,7 +35,7 @@ can_project(Oid relid)
 	const char *name = GetForeignDataWrapper(server->fdwid)->fdwname;
 
 	return strcmp(name, "file_fdw") == 0 || strcmp(name, "postgres_fdw") == 0 ||
-		vexec_fdw_lookup(GetFdwRoutineByRelId(relid)) != NULL;
+		has_reader(relid);
 }
 
 static bool
@@ -294,7 +302,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 		return;
 	}
 
-	native = vexec_fdw_lookup(GetFdwRoutineByRelId(rte->relid)) != NULL;
+	native = has_reader(rte->relid);
 	cost.rows = child->plan_rows;
 	cost.row_startup = child->startup_cost;
 	cost.row_total = child->total_cost;
