@@ -43,11 +43,12 @@ base_scan(ForeignScan *scan, RangeTblEntry *rte)
 {
 	Plan	   *child = &scan->scan.plan;
 
-	return vexec_enable_scan && !child->parallel_aware && !child->async_capable &&
+	return vexec_enable_scan && !child->async_capable &&
 		!outerPlan(child) && !innerPlan(child) && scan->operation == CMD_SELECT &&
 		!scan->fdw_scan_tlist && !scan->fsSystemCol &&
 		rte->rtekind == RTE_RELATION && rte->relkind == RELKIND_FOREIGN_TABLE &&
-		!rte->securityQuals && !rte->lateral;
+		!rte->securityQuals && !rte->lateral &&
+		(!child->parallel_aware || vexec_fdw_lookup_v2(GetFdwRoutineByRelId(rte->relid)));
 }
 
 /* Collect base attributes before setrefs turns the parent projection
@@ -255,12 +256,15 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 		return;
 	if (query->hasWindowFuncs && vexec_enable_window)
 		link = window_input(stmt, bounded, &sort_slot, &batch_parent);
+	else if (!bounded && IsA(*link, Gather) && !(*link)->qual)
+		link = &outerPlan(*link);
 	else if (bounded && IsA(*link, Limit))
 	{
 		limit = (Limit *) *link;
 		link = &outerPlan(limit);
 	}
-	if (!link || !(child = *link) || !IsA(child, ForeignScan) || child->initPlan || child->extParam)
+	if (!link || !(child = *link) || !IsA(child, ForeignScan) || child->initPlan ||
+		(child->extParam && !IsA(stmt->planTree, Gather)))
 		return;
 	scan = (ForeignScan *) child;
 	ctx.rti = scan->scan.scanrelid;
@@ -323,6 +327,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	plan = &batch->scan.plan;
 	*plan = *child;
 	plan->type = T_CustomScan;
+	plan->parallel_aware = false;	/* DSM belongs to the underlying scan */
 	plan->plan_node_id = glob->lastPlanNodeId++;
 	plan->startup_cost = cost.startup;
 	plan->total_cost = cost.total;

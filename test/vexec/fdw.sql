@@ -206,6 +206,30 @@ CREATE FOREIGN TABLE native_binary(k int,x int,label text) SERVER direct_file
  OPTIONS(filename :'bin',format 'binary');
 SELECT pg_temp.compare_scan('SELECT k,x,label FROM native_csv WHERE k=4',ARRAY['FDW columns'],true);
 SELECT pg_temp.compare_scan('SELECT k,x,label FROM native_binary',ARRAY['FDW slots'],true);
+SELECT :'fn'||'.ranges' ranges \gset
+CREATE TEMP TABLE physical_rows AS
+SELECT i,CASE WHEN i=1111 THEN repeat('x',300000) ELSE repeat(md5(i::text),2) END label
+FROM generate_series(1,25000) i;
+COPY physical_rows TO :'ranges';
+CREATE FOREIGN TABLE parallel_text(i int,label text) SERVER direct_file
+ OPTIONS(filename :'ranges',parallel_workers '2');
+SET LOCAL max_parallel_workers_per_gather=2;
+SET LOCAL parallel_setup_cost=0;
+SET LOCAL parallel_tuple_cost=0;
+DO $$
+DECLARE p json;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) SELECT i,label FROM parallel_text WHERE i>0' INTO p;
+    ASSERT p::text LIKE '%Gather%' AND p::text LIKE '%VecForeignScan%',p::text;
+END $$;
+CREATE TEMP TABLE read_ranges AS SELECT i,label FROM parallel_text WHERE i>0;
+DO $$ BEGIN
+    ASSERT (SELECT count(*) FROM read_ranges)=25000;
+    ASSERT NOT EXISTS (TABLE physical_rows EXCEPT ALL TABLE read_ranges);
+END $$;
+RESET parallel_setup_cost;
+RESET parallel_tuple_cost;
+RESET max_parallel_workers_per_gather;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];
