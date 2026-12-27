@@ -298,3 +298,12 @@ a scan, including on first access from a prepared statement. The token
 covers the table UUID, metadata location, resolved snapshot, schema, field
 mapping, ref and catalog read restrictions. A new version requires a
 verified refresh. Writable or staged Iceberg sources are excluded.
+
+### lakeFS exports
+
+For a read-only Parquet export with a lakeFS ref use
+`SELECT vexec_matview.register_external('daily','commit');`. The provider
+resolves a branch or tag to the same committed path as the table scan.
+The current transaction keeps its pin. A later transaction observes a
+branch move and uses the source until the next verified refresh.
+Writable bindings and exports with staged files are excluded.

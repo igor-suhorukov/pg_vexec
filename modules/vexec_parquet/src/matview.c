@@ -140,6 +140,26 @@ snapshot_version(Relation rel, Oid unused, Snapshot snapshot)
 	return finish_identity(ctx);
 }
 
+static char *
+commit_version(Relation rel, Oid unused, Snapshot snapshot)
+{
+	VpqTable   *t;
+	pg_cryptohash_ctx *ctx;
+
+	if (rel->rd_tableam != vpq_routine())
+		return NULL;
+	t = vpq_table(rel);
+	if (!t->opts.lakefs_ref || t->opts.lakefs_writable || vpq_lakefs_files(&t->opts))
+		return NULL;
+	vpq_engine_ready();
+	ctx = start_identity(rel, t);
+	field(ctx, t->opts.lakefs_ref);
+	/* This resolves and pins a moving ref once per transaction, just as
+	 * the file listing does, even when the MV replaces the only scan. */
+	field(ctx, vpq_lakefs_location(&t->opts));
+	return finish_identity(ctx);
+}
+
 void
 vpq_register_matview(void)
 {
@@ -148,6 +168,9 @@ vpq_register_matview(void)
 
 	static const VexecMatviewSource iceberg = {sizeof(iceberg), "snapshot", snapshot_version};
 
+	static const VexecMatviewSource commit = {sizeof(commit), "commit", commit_version};
+
+	vexec_matview_publish(&commit);
 	vexec_matview_publish(&iceberg);
 	vexec_matview_publish(&files);
 	vexec_matview_publish(&immutable);
