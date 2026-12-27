@@ -161,7 +161,7 @@ prepare_projection(FunctionCallInfo fcinfo, ProjectionKind kind)
 
 	if (*find_rendezvous_variable("Cloudberry/gp_core") != NULL)
 		elog(ERROR, "Parquet projections require a local PostgreSQL backend");
-	if (object_aclcheck(RelationRelationId, oid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+	if (pg_class_aclcheck(oid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
 		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_TABLE, RelationGetRelationName(rel));
 	if (!vpq_is_vpq_rel(rel) || rel->rd_rel->relkind != RELKIND_RELATION ||
 		rel->rd_rel->relrowsecurity || has_subclass(oid) || !vpq_preloaded)
