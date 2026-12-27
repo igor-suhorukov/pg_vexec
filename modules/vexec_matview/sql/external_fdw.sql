@@ -8,6 +8,16 @@ SELECT current_setting('data_directory')||'/mv-fdw-'||pg_backend_pid() AS fn \gs
 COPY (SELECT i%3,i FROM generate_series(1,20000) i) TO :'fn';
 CREATE FOREIGN TABLE f_sales(k int,x int) SERVER mv_test_file OPTIONS (filename :'fn');
 ANALYZE f_sales;
+\if :{?test_batches}
+DO $$
+DECLARE p json;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT sum(x) FROM f_sales WHERE k=1' INTO p;
+    ASSERT p::text LIKE '%VecForeignScan%' AND p::text LIKE '%FDW slots%',p::text;
+    ASSERT p::text LIKE '%"Vector Quals": "1 of 1"%',p::text;
+    ASSERT (SELECT sum(x) FROM f_sales WHERE k=1)=66670000;
+END $$;
+\endif
 CREATE MATERIALIZED VIEW f_groups AS SELECT k,sum(x) FROM f_sales GROUP BY k;
 SELECT vexec_matview.register_external('f_groups','manual');
 ANALYZE f_groups;

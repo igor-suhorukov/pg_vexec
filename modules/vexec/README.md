@@ -127,3 +127,34 @@ for the datasets and settings behind the published results.
 - Try the opt-in [ASOF join for indexed time-series lookups](../../doc/benchmarks/2026-12-14-asof/README.md#using-the-experimental-operator). See measurements for [per-symbol searches](../../doc/benchmarks/2026-12-21-asof/README.md), [batched quote builds](../../doc/benchmarks/2026-12-21-asof-build/README.md) and [time buckets for shuffled trades and sparse symbols](../../doc/benchmarks/2026-12-21-asof-probe/README.md).
 - See how the extension works with PostgreSQL and the Apache Cloudberry port in the [architecture overview](../../doc/vectorized-postgresql-extension.md).
 - Compare query timings across configurations in the [ClickBench and TPC-H measurements](../../doc/vectorized-postgresql-extension.md#measurements).
+
+## Foreign scan batches
+
+When PostgreSQL selects a plain or hashed `VecAgg` over a simple foreign
+table, `VecForeignScan` can feed it batches. The FDW still chooses its
+path, remote restrictions, user mapping and cursor. A pushed-down aggregate
+can win as usual. The adapter runs after that choice, with the aggregate's
+usual input conversion cost. Parallel-aware, asynchronous, ordered,
+parameterized and join scans stay on the existing paths. An ordinary
+streaming SELECT or LIMIT does not read extra rows through this adapter.
+
+Use `EXPLAIN (ANALYZE, VERBOSE)` on a query such as
+`SELECT sum(amount) FROM foreign_sales WHERE region_id = 7`. Look for
+`Vec Foreign Scan`, the filter and the `Foreign Input` property.
+
+* `FDW slots` copies ordinary ForeignScan output into batches. This works
+  with unmodified wrappers. Simple local comparisons on file_fdw and
+  postgres_fdw can run as vector filters. Remote filters stay with the FDW.
+* `FDW columns` uses an optional column callback, bypassing per-row
+  iteration and tuple slots. Implement the installed
+  [vexec_fdw.h](../../include/vexec_fdw.h) interface and publish a static
+  descriptor from the handler. Implement the same remote restrictions and
+  visibility as normal iteration. The existing scan state is shared with
+  PostgreSQL's begin, rescan and end callbacks. The reader can decline
+  before advancing the cursor. It must allow extra projected columns for
+  local filters.
+
+The [test wrapper](../vexec_test/fdw_test.c) implements both paths.
+[test/vexec/fdw.sql](../../test/vexec/fdw.sql) compares results with
+vectorization off, including a zero-column count, NULLs, short batches,
+text, local filters, prepared execution and callback fallback.

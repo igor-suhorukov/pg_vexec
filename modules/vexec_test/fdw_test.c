@@ -1,0 +1,120 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* A deterministic test wrapper. Short batches, NULLs and pass-by-reference
+ * values exercise the optional foreign reader independently of any server. */
+#include "postgres.h"
+
+#include "catalog/pg_type_d.h"
+#include "executor/executor.h"
+#include "optimizer/pathnode.h"
+#include "optimizer/planmain.h"
+#include "optimizer/restrictinfo.h"
+#include "utils/builtins.h"
+
+#include "vexec_fdw.h"
+
+PG_FUNCTION_INFO_V1(vexec_test_fdw_handler);
+
+#define TEST_ROWS 10007
+
+static void
+estimate(PlannerInfo *root, RelOptInfo *rel, Oid id)
+{
+	rel->rows = TEST_ROWS;
+}
+
+static void
+paths(PlannerInfo *root, RelOptInfo *rel, Oid id)
+{
+	add_path(rel, (Path *) create_foreignscan_path(root, rel, NULL, rel->rows,
+												   0, 0, rel->rows, NIL, NULL, NULL, NIL, NIL));
+}
+
+static ForeignScan *
+plan_scan(PlannerInfo *root, RelOptInfo *rel, Oid id, ForeignPath *path,
+		  List *tlist, List *clauses, Plan *outer)
+{
+	return make_foreignscan(tlist, extract_actual_clauses(clauses, false),
+							rel->relid, NIL, NIL, NIL, NIL, outer);
+}
+
+static void
+begin_scan(ForeignScanState *scan, int flags)
+{
+	TupleDesc	desc = scan->ss.ss_ScanTupleSlot->tts_tupleDescriptor;
+
+	if (desc->natts != 3 || TupleDescAttr(desc, 0)->atttypid != INT4OID ||
+		TupleDescAttr(desc, 1)->atttypid != INT4OID || TupleDescAttr(desc, 2)->atttypid != TEXTOID)
+		elog(ERROR, "expected test columns (integer, integer, text)");
+	scan->fdw_state = palloc0(sizeof(int));
+}
+
+static Datum
+test_value(int row, AttrNumber att, bool *isnull)
+{
+	*isnull = att != 1 && row % 7 == 0;
+	if (*isnull)
+		return (Datum) 0;
+	if (att == 3)
+		return CStringGetTextDatum(psprintf("row-%d", row));
+	return Int32GetDatum(att == 1 ? row % 11 : row);
+}
+
+static TupleTableSlot *
+iterate(ForeignScanState *scan)
+{
+	TupleTableSlot *slot = scan->ss.ss_ScanTupleSlot;
+	int		   *pos = scan->fdw_state;
+
+	ExecClearTuple(slot);
+	if (*pos == TEST_ROWS)
+		return slot;
+	++*pos;
+	for (int i = 0; i < 3; ++i)
+		slot->tts_values[i] = test_value(*pos, i + 1, &slot->tts_isnull[i]);
+	return ExecStoreVirtualTuple(slot);
+}
+
+static int
+next_columns(ForeignScanState *scan, int room, int ncols, VexecFdwColumn *cols)
+{
+	int		   *pos = scan->fdw_state;
+	int			n = Min(137, Min(room, TEST_ROWS - *pos));
+
+	/* Exercise the decline protocol on a single text column. */
+	if (ncols == 1 && cols[0].attnum == 3)
+		return -1;
+	for (int i = 0; i < ncols; ++i)
+		for (int j = 0; j < n; ++j)
+			cols[i].values[j] = test_value(*pos + j + 1, cols[i].attnum, &cols[i].nulls[j]);
+	*pos += n;
+	return n;
+}
+
+static void
+rescan(ForeignScanState *scan)
+{
+	*(int *) scan->fdw_state = 0;
+}
+
+static void
+end_scan(ForeignScanState *scan)
+{
+	pfree(scan->fdw_state);
+}
+
+Datum
+vexec_test_fdw_handler(PG_FUNCTION_ARGS)
+{
+	static const VexecFdwRoutine batch = {sizeof(batch), iterate, next_columns};
+	FdwRoutine *fdw = makeNode(FdwRoutine);
+
+	fdw->GetForeignRelSize = estimate;
+	fdw->GetForeignPaths = paths;
+	fdw->GetForeignPlan = plan_scan;
+	fdw->BeginForeignScan = begin_scan;
+	fdw->IterateForeignScan = iterate;
+	fdw->ReScanForeignScan = rescan;
+	fdw->EndForeignScan = end_scan;
+	vexec_fdw_publish(&batch);
+	PG_RETURN_POINTER(fdw);
+}

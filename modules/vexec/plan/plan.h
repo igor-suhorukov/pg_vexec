@@ -309,6 +309,7 @@ extern void vexec_join_finish_plan(PlannedStmt *pstmt);
 extern Plan *vexec_build_hashjoin_from_hashjoin(HashJoin *hj);
 
 /* sort.c */
+extern Plan *vexec_foreign_input(PlannerInfo *root, Plan *child);
 extern bool vexec_expr_may_raise(Node *node);
 extern int64 vexec_query_bound(PlannerInfo *root);
 extern void vexec_consider_sort(PlannerInfo *root, RelOptInfo *input_rel,

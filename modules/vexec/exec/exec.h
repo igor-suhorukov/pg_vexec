@@ -58,6 +58,7 @@
 #define VEXEC_REPART_NAME	"VecRepartition"
 #define VEXEC_WINDOW_NAME	"VecWindowHashAgg"
 #define VEXEC_INSERT_NAME	"VecInsert"
+#define VEXEC_FOREIGN_NAME	"VecForeignScan"
 #define VEXEC_INGEST_NAME	"VecIngest"
 #define VEXEC_MOTION_SEND_NAME	"VecMotionSend"
 #define VEXEC_MOTION_RECV_NAME	"VecMotionRecv"
@@ -579,6 +580,7 @@ extern const CustomScanMethods *vexec_bitmapscan_methods(void);
 extern const CustomScanMethods *vexec_repart_methods(void);
 extern const CustomScanMethods *vexec_window_methods(void);
 extern const CustomScanMethods *vexec_insert_methods(void);
+extern const CustomScanMethods *vexec_foreign_methods(void);
 extern const CustomScanMethods *vexec_ingest_methods(void);
 extern const CustomScanMethods *vexec_motion_send_methods(void);
 extern const CustomScanMethods *vexec_motion_recv_methods(void);
@@ -633,6 +635,7 @@ extern const CustomExecMethods *vexec_sort_exec_methods(void);
 extern const CustomExecMethods *vexec_repart_exec_methods(void);
 extern const CustomExecMethods *vexec_window_exec_methods(void);
 extern const CustomExecMethods *vexec_insert_exec_methods(void);
+extern const CustomExecMethods *vexec_foreign_exec_methods(void);
 extern const CustomExecMethods *vexec_ingest_exec_methods(void);
 extern const CustomExecMethods *vexec_motion_send_exec_methods(void);
 extern const CustomExecMethods *vexec_motion_recv_exec_methods(void);

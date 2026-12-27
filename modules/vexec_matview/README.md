@@ -354,3 +354,13 @@ identity without newlines per file, with inclusive PostgreSQL key bounds
 (date values use PostgreSQL days). Include schema and mapping changes in
 the identity. Return false if any affected row could escape these bounds.
 The callback runs as the view owner during maintenance only.
+
+### Execution of foreign inputs
+
+External registration works with standalone PostgreSQL. With `vexec`
+loaded, eligible aggregates that read a foreign table directly can also
+use [foreign scan batches](../vexec/README.md#foreign-scan-batches).
+This includes execution of a stored view definition during refresh.
+The standalone and vector test clusters exercise file_fdw and a loopback
+postgres_fdw server. The vector cluster additionally exercises a wrapper
+that returns columns directly.

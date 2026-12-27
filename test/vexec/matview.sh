@@ -39,6 +39,14 @@ for config in standalone vector parquet; do
 	make -s -C "$module" PG_CONFIG="$BINDIR/pg_config" installcheck \
 		REGRESS_OPTS="$opts" ISOLATION_OPTS="$opts"
 	"${psql[@]}" -v am="$am" -f "$here/matview_compare.sql"
+	if [ "$config" = vector ]; then
+		"${psql[@]}" -f "$here/fdw.sql"
+		"${psql[@]}" -v test_batches=1 -f "$module/sql/external_fdw.sql"
+		"${psql[@]}" -v test_batches=1 -f "$module/sql/remote_version.sql"
+	elif [ "$config" = standalone ]; then
+		"${psql[@]}" -f "$module/sql/external_fdw.sql"
+		"${psql[@]}" -f "$module/sql/remote_version.sql"
+	fi
 	if [ "$config" = parquet ]; then
 		"${psql[@]}" -v target=vexec_parquet -f "$module/sql/managed_target.sql"
 		bash "$here/matview_external.sh"

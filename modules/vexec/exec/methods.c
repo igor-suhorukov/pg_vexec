@@ -101,6 +101,7 @@ vexec_exec_install(void)
 	RegisterCustomScanMethods(&window_methods);
 	RegisterCustomScanMethods(&insert_methods);
 	RegisterCustomScanMethods(&ingest_methods);
+	RegisterCustomScanMethods(vexec_foreign_methods());
 	RegisterCustomScanMethods(&motion_send_methods);
 	RegisterCustomScanMethods(&motion_recv_methods);
 	RegisterCustomScanMethods(&aggjoin_methods);
@@ -211,6 +212,7 @@ vexec_is_vector_node(Plan *plan)
 		cscan->methods == &agg_methods || cscan->methods == &hashjoin_methods ||
 		cscan->methods == &sort_methods || cscan->methods == &bitmapscan_methods ||
 		cscan->methods == &repart_methods || cscan->methods == &window_methods ||
+		cscan->methods == vexec_foreign_methods() ||
 		cscan->methods == &insert_methods || cscan->methods == &ingest_methods ||
 		cscan->methods == &motion_send_methods || cscan->methods == &motion_recv_methods ||
 		cscan->methods == vexec_set_project_methods() || cscan->methods == vexec_series_methods() ||

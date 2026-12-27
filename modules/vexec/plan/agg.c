@@ -4846,6 +4846,11 @@ plan_vecagg(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 
 	cscan->scan.plan.targetlist = tlist;
 	cscan->scan.plan.qual = having;
+	/* Keep FDW path selection and pushdown intact. Only batch a scan
+	 * below a blocking aggregate that already consumes its input in full. */
+	if (plan.split == AGGSPLIT_SIMPLE && !plan.sorted_input &&
+		(plan.strategy == AGG_PLAIN || plan.strategy == AGG_HASHED))
+		child = vexec_foreign_input(root, child);
 	cscan->scan.plan.lefttree = child;
 	cscan->scan.scanrelid = 0;
 	cscan->flags = best_path->flags;

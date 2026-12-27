@@ -15,6 +15,16 @@ OPTIONS (schema_name 'public',table_name 'mv_remote_data');
 CREATE FOREIGN TABLE generation_fdw(generation bigint) SERVER mv_loopback
 OPTIONS (schema_name 'public',table_name 'mv_remote_version');
 ANALYZE sales_fdw;
+\if :{?test_batches}
+DO $$
+DECLARE p json;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT sum(x) FROM sales_fdw WHERE k=1' INTO p;
+    ASSERT p::text LIKE '%VecForeignScan%' AND p::text LIKE '%FDW slots%',p::text;
+    ASSERT p::text LIKE '%Remote SQL%WHERE%',p::text;
+    ASSERT (SELECT sum(x) FROM sales_fdw WHERE k=1)=39994000;
+END $$;
+\endif
 CREATE MATERIALIZED VIEW fdw_report AS SELECT k,sum(x) FROM sales_fdw GROUP BY k WITH NO DATA;
 SELECT vexec_matview.register_external('fdw_report','remote_version',version_relation=>'generation_fdw');
 ANALYZE fdw_report;
