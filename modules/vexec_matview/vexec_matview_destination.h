@@ -1,0 +1,41 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#ifndef VEXEC_MATVIEW_DESTINATION_H
+#define VEXEC_MATVIEW_DESTINATION_H
+
+#include "fmgr.h"
+#include "utils/rel.h"
+
+/* One optional provider per access method. The consumer owns the relation
+ * lock and snapshot. begin/finish bracket table-AM writes. Providers must
+ * discard staged files on abort, including rollback to a savepoint. */
+typedef struct VexecMatviewDestination
+{
+	uint32		size;
+	const char *am;
+	const char *name;
+	bool		(*accepts) (Relation rel);
+	char	   *(*version) (Relation rel);
+	void		(*begin) (Relation rel, bool overwrite);
+	void		(*finish) (Relation rel);
+} VexecMatviewDestination;
+
+static inline const VexecMatviewDestination **
+vexec_matview_destination_slot(const char *am)
+{
+	char		slot[NAMEDATALEN + 40];
+
+	snprintf(slot, sizeof(slot), "vexec_matview/destination_v1/%s", am);
+	return (const VexecMatviewDestination **) find_rendezvous_variable(slot);
+}
+
+static inline void
+vexec_matview_publish_destination(const VexecMatviewDestination *d)
+{
+	const VexecMatviewDestination **slot = vexec_matview_destination_slot(d->am);
+
+	if ((*slot && *slot != d) || d->size < sizeof(*d) || !d->name ||
+		!d->accepts || !d->version || !d->begin || !d->finish)
+		elog(ERROR, "invalid or duplicate materialized view destination for %s", d->am);
+	*slot = d;
+}
+#endif

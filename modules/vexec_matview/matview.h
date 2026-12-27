@@ -6,6 +6,9 @@
 #include "utils/rel.h"
 #include "nodes/plannodes.h"
 #include "utils/tuplestore.h"
+#include "vexec_matview_destination.h"
+
+extern const VexecMatviewDestination *vexec_matview_destination(Relation rel);
 
 typedef struct ChangedKeys
 {
