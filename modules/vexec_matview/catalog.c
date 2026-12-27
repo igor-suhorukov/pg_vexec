@@ -74,7 +74,8 @@ vexec_matview_supported_source(Relation rel)
 		IsCatalogRelationOid(id) || has_superclass(id) ||
 		RelationGetNamespace(rel) == get_namespace_oid("vexec_matview", true))
 		return false;
-	if (form->relam == HEAP_TABLE_AM_OID)
+	if (form->relam == HEAP_TABLE_AM_OID ||
+		(OidIsValid(form->relam) && form->relam == get_table_am_oid("vexec_duckdb", true)))
 		return true;
 	if (form->relam != get_table_am_oid("vexec_parquet", true))
 		return false;
@@ -321,7 +322,7 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 
 		if (!vexec_matview_supported_source(base))
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							errmsg("registration requires permanent, non-inherited heap or managed Parquet sources without row security")));
+							errmsg("registration requires permanent, non-inherited heap, managed Parquet or managed DuckDB sources without row security")));
 		watches = lappend_oid(watches, add_watch(source, mv, InvalidOid, InvalidAttrNumber));
 		if (PG_NARGS() == 2)
 		{

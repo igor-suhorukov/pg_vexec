@@ -159,8 +159,10 @@ tracking. Normal `REFRESH MATERIALIZED VIEW` and `unregister` remain available.
 
 * Definitions can read one table or explicit inner joins with ON clauses.
   Join order, source identities and analyzed ON expressions must match.
-  All sources must be permanent, non-inherited heap or PostgreSQL-managed
-  Parquet tables. External `location`, Iceberg and foreign tables are excluded.
+  Local sources must be permanent, non-inherited heap or PostgreSQL-managed
+  Parquet or DuckDB tables. Managed DuckDB uses the statement and optional
+  row triggers, with no DuckDB linkage in vexec_matview. This covers
+  `USING vexec_duckdb` tables. Arbitrary database files are excluded. External `location`, Iceberg and foreign tables are excluded.
   Use sources whose writes fire statement triggers. Logical replication
   subscribers and changes made outside PostgreSQL are unsupported.
 * Raw projections can supply columns and matching expressions. Every filter
