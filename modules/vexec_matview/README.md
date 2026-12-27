@@ -153,7 +153,12 @@ SELECT vexec_matview.unregister('sales_daily');
   added together. Aggregate FILTER predicates must match the stored measure
   or be evaluable from the available rows or finer grouping keys. Definitions
   with a top-level DISTINCT are excluded.
-* Outer joins, subqueries, CTEs, grouping sets, volatile or
+* Independent SELECT blocks inside FROM subqueries, scalar subqueries and
+  nonrecursive CTEs can use registered views. Both materialized and inlined
+  CTEs retain their normal PostgreSQL semantics. The planner compares whole
+  plans with one substitution at a time. Correlated and lateral inputs,
+  recursive or modifying CTEs and security barriers are excluded.
+* Outer joins, grouping sets, volatile or
   user-defined functions and unsupported expressions
   keep the original plan. Each eligible candidate adds planning work.
   Registration is explicit. Refresh scheduling, incremental maintenance

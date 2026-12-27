@@ -198,6 +198,24 @@ SELECT count(*) FROM pg_trigger WHERE tgrelid='regions'::regclass AND tgname LIK
 DROP MATERIALIZED VIEW by_region;
 DROP TABLE regions;
 
+-- Cost complete queries while substituting one independent block.
+SELECT matches('SELECT r,s+1 FROM (SELECT r,sum(x) AS s FROM sales GROUP BY r) a
+                WHERE s>100 ORDER BY r','daily');
+SELECT matches('SELECT (SELECT sum(x) FROM sales WHERE d>5) AS subtotal','daily');
+SELECT matches('WITH a AS MATERIALIZED (SELECT r,sum(x) AS s FROM sales GROUP BY r)
+                SELECT a.r,a.s,b.s FROM a JOIN a b ON a.r=b.r ORDER BY a.r','daily');
+SELECT matches('WITH a AS NOT MATERIALIZED (SELECT d,count(*) n FROM sales GROUP BY d)
+                SELECT n FROM (SELECT * FROM a ORDER BY d LIMIT 4) b ORDER BY d','daily');
+SELECT reads('SELECT (SELECT sum(x) FROM sales WHERE d=o.i)
+              FROM generate_series(1,3) o(i)','sales') AS correlated;
+PREPARE nested AS WITH a AS (SELECT sum(x) FROM sales) TABLE a;
+SELECT reads('EXECUTE nested','daily') AS nested_fresh;
+BEGIN;
+INSERT INTO sales VALUES (1,2,3);
+SELECT reads('EXECUTE nested','sales') AS nested_stale;
+ROLLBACK;
+DEALLOCATE nested;
+
 -- The cached plan must check its execution snapshot, even when no DDL
 -- occurred, and preserve the original column permissions.
 SET plan_cache_mode=force_generic_plan;

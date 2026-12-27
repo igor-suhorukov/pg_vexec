@@ -7,6 +7,7 @@
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
 #include "optimizer/planner.h"
 #include "storage/lmgr.h"
 #include "utils/guc.h"
@@ -28,13 +29,61 @@ plan_next(Query *q, const char *sql, int options, ParamListInfo params, ExplainS
 	return standard_planner(q, sql, options, params, es);
 }
 
+/* Visit independent SELECT blocks, leaving view expansion, lateral
+ * references and security barriers to the normal planner. */
+static bool
+collect_blocks(Node *node, List **blocks)
+{
+	Query	   *q;
+
+	if (!node)
+		return false;
+	if (!IsA(node, Query))
+		return expression_tree_walker(node, collect_blocks, blocks);
+
+	q = (Query *) node;
+	check_stack_depth();
+	if (q->commandType != CMD_SELECT || q->rowMarks || q->hasRowSecurity ||
+		q->hasModifyingCTE || q->hasRecursive)
+		return false;
+	*blocks = lappend(*blocks, q);
+	foreach_ptr(RangeTblEntry, rte, q->rtable)
+	{
+		if (rte->rtekind == RTE_SUBQUERY && !rte->lateral &&
+			!rte->security_barrier && !OidIsValid(rte->relid))
+			collect_blocks((Node *) rte->subquery, blocks);
+	}
+	if (q->hasSubLinks || q->cteList)
+		query_tree_walker(q, collect_blocks, blocks,
+						  QTW_IGNORE_RT_SUBQUERIES | QTW_IGNORE_JOINALIASES);
+	return false;
+}
+
+typedef struct Replacement
+{
+	Query	   *block;
+	Query	   *rewrite;
+} Replacement;
+
+static Node *
+replace_block(Node *node, Replacement *change)
+{
+	if (!node)
+		return NULL;
+	if (node == (Node *) change->block)
+		return (Node *) change->rewrite;
+	if (IsA(node, Query))
+		return (Node *) query_tree_mutator((Query *) node, replace_block, change, 0);
+	return expression_tree_mutator(node, replace_block, change);
+}
+
 static PlannedStmt *
 plan_matview(Query *q, const char *sql, int options, ParamListInfo params, ExplainState *es)
 {
-	List	   *sources;
-	List	   *candidates;
-	PlannedStmt *original;
-	PlannedStmt *best;
+	List	   *blocks = NIL;
+	List	   *sources = NIL;
+	PlannedStmt *original = NULL;
+	PlannedStmt *best = NULL;
 	Oid			chosen = InvalidOid;
 
 	/*
@@ -43,40 +92,51 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 	 */
 	if (!enabled || creating_extension || InSecurityRestrictedOperation() ||
 		IsParallelWorker() || (options & CURSOR_OPT_FAST_PLAN) ||
-		!ActiveSnapshotSet() || !IsMVCCSnapshot(GetActiveSnapshot()) ||
-		!(sources = vexec_matview_sources(q)) ||
-		!(candidates = vexec_matview_candidates(sources, InvalidOid, GetActiveSnapshot())))
+		!ActiveSnapshotSet() || !IsMVCCSnapshot(GetActiveSnapshot()))
 		return plan_next(q, sql, options, params, es);
 
 	/*
-	 * Every alternative goes through the same planner chain. This also gives
-	 * an independently installed vexec a chance to cost each plan.
+	 * Compare complete plans through the same hook chain. Consider one
+	 * replacement per alternative to bound growth for nested queries.
 	 */
-	original = plan_next(copyObject(q), sql, options, params, es);
-	best = original;
-	foreach_oid(mv, candidates)
+	collect_blocks((Node *) q, &blocks);
+	foreach_ptr(Query, block, blocks)
 	{
-		Relation	view = table_open(mv, NoLock);
-		Query	   *rw = vexec_matview_rewrite(q, view);
+		List	   *inputs = vexec_matview_sources(block);
+		List	   *candidates;
 
-		table_close(view, NoLock);
-		if (rw)
+		if (!inputs)
+			continue;
+		candidates = vexec_matview_candidates(inputs, InvalidOid, GetActiveSnapshot());
+		foreach_oid(mv, candidates)
 		{
-			PlannedStmt *alt = plan_next(rw, sql, options, params, es);
+			Relation	view = table_open(mv, NoLock);
+			Replacement change = {block, vexec_matview_rewrite(block, view)};
 
-			if (alt->planTree->total_cost < best->planTree->total_cost)
+			table_close(view, NoLock);
+			if (change.rewrite)
 			{
-				best = alt;
-				chosen = mv;
+				Query	   *rw = (Query *) replace_block((Node *) q, &change);
+				PlannedStmt *alt;
+
+				if (!original)
+					best = original = plan_next(copyObject(q), sql, options, params, es);
+				alt = plan_next(rw, sql, options, params, es);
+				if (alt->planTree->total_cost < best->planTree->total_cost)
+				{
+					if (OidIsValid(chosen))
+						UnlockRelationOid(chosen, AccessShareLock);
+					best = alt;
+					chosen = mv;
+					sources = inputs;
+					continue;
+				}
 			}
+			UnlockRelationOid(mv, AccessShareLock);
 		}
 	}
-	foreach_oid(mv, candidates)
-	{
-		if (mv != chosen)
-			UnlockRelationOid(mv, AccessShareLock);
-	}
-
+	if (!original)
+		return plan_next(q, sql, options, params, es);
 	if (best != original)
 	{
 		DefElem    *guard;
