@@ -43,14 +43,14 @@ BEGIN
     ELSE
         UPDATE vexec_matview.external_sources b SET valid=false
         FROM pg_event_trigger_ddl_commands() d
-        WHERE d.classid='pg_class'::regclass AND d.objid=b.mv;
+        WHERE d.classid='pg_class'::regclass AND d.objid IN (b.mv,b.source,b.version_relation);
     END IF;
 END
 $$;
 CREATE EVENT TRIGGER vexec_matview_external_drop ON sql_drop
 EXECUTE FUNCTION vexec_matview.external_ddl();
 CREATE EVENT TRIGGER vexec_matview_external_refresh ON ddl_command_end
-WHEN TAG IN ('REFRESH MATERIALIZED VIEW','ALTER MATERIALIZED VIEW')
+WHEN TAG IN ('REFRESH MATERIALIZED VIEW','ALTER MATERIALIZED VIEW','ALTER FOREIGN TABLE')
 EXECUTE FUNCTION vexec_matview.external_ddl();
 
 REVOKE ALL ON FUNCTION vexec_matview.register_external(regclass,name,interval,regclass),

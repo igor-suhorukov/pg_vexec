@@ -239,3 +239,23 @@ Native REFRESH invalidates external reuse until a verified refresh.
 `mark_stale('report')` disables reuse and `unregister('report')` removes it.
 Every execution checks the current provider identity, including cached plans.
 A missing provider or changed version selects the original query.
+
+### Foreign tables with explicit staleness
+
+For a foreign table, choose `'manual'` or `'ttl'` only if reports may see
+old rows. Both policies use the materialized view owner's data visibility.
+Remote writes, including writes through an FDW, do not automatically expire
+these bindings. TTL limits the time since refresh started, measured on the
+database server. Use one of the following registrations per view.
+
+```sql
+SELECT vexec_matview.register_external('hourly', 'ttl', interval '5 minutes');
+SELECT vexec_matview.register_external('archive', 'manual');
+SELECT vexec_matview.mark_stale('archive');
+SELECT vexec_matview.refresh_external('archive');
+```
+
+Run `sql/external_fdw.sql` in a disposable test cluster with the extension
+loaded and file_fdw available. It checks invalidation and TTL at execution
+of a prepared report. A plan compiled while stale may need DISCARD PLANS
+to reconsider a subsequently registered view.

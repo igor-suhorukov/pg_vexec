@@ -8,6 +8,9 @@
 #include "access/xact.h"
 #include "catalog/pg_inherits.h"
 #include "commands/matview.h"
+#include "common/int.h"
+#include "foreign/foreign.h"
+#include "utils/syscache.h"
 #include "executor/spi.h"
 #include "miscadmin.h"
 #include "storage/lmgr.h"
@@ -60,6 +63,56 @@ decode_binding(Binding *b, HeapTuple row, TupleDesc desc)
 	b->valid = DatumGetBool(v[9]);
 }
 
+/* Track catalog identity without storing connection strings or credentials.
+ * Manual and TTL policies deliberately permit remote data changes. */
+static void
+append_revision(StringInfo out, HeapTuple tuple)
+{
+	if (tuple)
+	{
+		appendStringInfo(out, "/%u.%u.%u", HeapTupleHeaderGetRawXmin(tuple->t_data),
+						 ItemPointerGetBlockNumber(&tuple->t_self),
+						 ItemPointerGetOffsetNumber(&tuple->t_self));
+		ReleaseSysCache(tuple);
+	}
+	else
+		appendStringInfoString(out, "/-");
+}
+
+static char *
+foreign_identity(Relation rel, Oid version_relation, Snapshot snapshot)
+{
+	Oid			id = RelationGetRelid(rel);
+	ForeignTable *table;
+	HeapTuple	mapping;
+	StringInfoData buf;
+
+	if (rel->rd_rel->relkind != RELKIND_FOREIGN_TABLE)
+		return NULL;
+	table = GetForeignTable(id);
+	initStringInfo(&buf);
+	appendStringInfo(&buf, "%u/%u", id, table->serverid);
+	append_revision(&buf, SearchSysCache1(FOREIGNTABLEREL, ObjectIdGetDatum(id)));
+	append_revision(&buf, SearchSysCache1(FOREIGNSERVEROID, ObjectIdGetDatum(table->serverid)));
+	mapping = SearchSysCache2(USERMAPPINGUSERSERVER, ObjectIdGetDatum(GetUserId()),
+							  ObjectIdGetDatum(table->serverid));
+	if (!mapping)
+		mapping = SearchSysCache2(USERMAPPINGUSERSERVER, ObjectIdGetDatum(InvalidOid),
+								  ObjectIdGetDatum(table->serverid));
+	append_revision(&buf, mapping);
+	return buf.data;
+}
+
+void
+vexec_matview_init_providers(void)
+{
+	static const VexecMatviewSource manual = {sizeof(manual), "manual", foreign_identity};
+	static const VexecMatviewSource ttl = {sizeof(ttl), "ttl", foreign_identity};
+
+	vexec_matview_publish(&manual);
+	vexec_matview_publish(&ttl);
+}
+
 static char *
 read_version(Relation base, Binding *b, Snapshot snapshot)
 {
@@ -95,7 +148,8 @@ eligible(Relation rel)
 {
 	Form_pg_class c = rel->rd_rel;
 
-	return c->relkind == RELKIND_RELATION && c->relpersistence == RELPERSISTENCE_PERMANENT &&
+	return (c->relkind == RELKIND_RELATION || c->relkind == RELKIND_FOREIGN_TABLE) &&
+		c->relpersistence == RELPERSISTENCE_PERMANENT &&
 		!c->relrowsecurity && !c->relispartition && !c->relhassubclass &&
 		!has_superclass(RelationGetRelid(rel)) && !vexec_matview_supported_source(rel);
 }
@@ -257,7 +311,19 @@ vexec_matview_register_external(PG_FUNCTION_ARGS)
 		elog(ERROR, "materialized view and freshness provider are required");
 	b.mv = PG_GETARG_OID(0);
 	b.provider = *PG_GETARG_NAME(1);
-	if (!PG_ARGISNULL(2) || !PG_ARGISNULL(3))
+	if (strcmp(NameStr(b.provider), "ttl") == 0)
+	{
+		Interval   *age;
+		int64		days;
+
+		if (PG_ARGISNULL(2) || !PG_ARGISNULL(3))
+			elog(ERROR, "ttl requires max_age only");
+		age = PG_GETARG_INTERVAL_P(2);
+		if (age->month != 0 || pg_mul_s64_overflow(age->day, USECS_PER_DAY, &days) ||
+			pg_add_s64_overflow(days, age->time, &b.age) || b.age <= 0)
+			elog(ERROR, "max_age must be positive and contain no months");
+	}
+	else if (!PG_ARGISNULL(2) || !PG_ARGISNULL(3))
 		elog(ERROR, "unexpected freshness options");
 	refresh_binding(&b, true);
 	PG_RETURN_VOID();

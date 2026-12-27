@@ -1,0 +1,39 @@
+-- SPDX-License-Identifier: Apache-2.0
+\set ON_ERROR_STOP on
+-- Optional integration test, isolated database with file_fdw available.
+BEGIN;
+CREATE EXTENSION IF NOT EXISTS file_fdw;
+CREATE SERVER mv_test_file FOREIGN DATA WRAPPER file_fdw;
+SELECT current_setting('data_directory')||'/mv-fdw-'||pg_backend_pid() AS fn \gset
+COPY (SELECT i%3,i FROM generate_series(1,20000) i) TO :'fn';
+CREATE FOREIGN TABLE f_sales(k int,x int) SERVER mv_test_file OPTIONS (filename :'fn');
+ANALYZE f_sales;
+CREATE MATERIALIZED VIEW f_groups AS SELECT k,sum(x) FROM f_sales GROUP BY k;
+SELECT vexec_matview.register_external('f_groups','manual');
+ANALYZE f_groups;
+SET LOCAL vexec_matview.enabled=on;
+PREPARE report AS SELECT sum(x) FROM f_sales;
+CREATE FUNCTION pg_temp.uses_view() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p json;
+BEGIN
+    EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE report' INTO p;
+    RETURN p::text LIKE '%"Relation Name": "f_groups"%';
+END $$;
+DO $$ BEGIN ASSERT pg_temp.uses_view(); END $$;
+SELECT vexec_matview.mark_stale('f_groups');
+DO $$ BEGIN ASSERT NOT pg_temp.uses_view(); END $$;
+SELECT vexec_matview.refresh_external('f_groups');
+DO $$ BEGIN ASSERT pg_temp.uses_view(); END $$;
+REFRESH MATERIALIZED VIEW f_groups;
+DO $$ BEGIN ASSERT NOT pg_temp.uses_view(); END $$;
+SELECT vexec_matview.unregister('f_groups');
+SELECT vexec_matview.register_external('f_groups','ttl',interval '2 seconds');
+ANALYZE f_groups;
+DISCARD PLANS;
+DO $$ BEGIN ASSERT pg_temp.uses_view(); END $$;
+SELECT pg_sleep(2.1);
+DO $$ BEGIN ASSERT NOT pg_temp.uses_view(); END $$;
+DROP MATERIALIZED VIEW f_groups;
+DO $$ BEGIN ASSERT NOT EXISTS (TABLE vexec_matview.external_sources); END $$;
+DEALLOCATE report;
+ROLLBACK;

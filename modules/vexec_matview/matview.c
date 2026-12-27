@@ -211,6 +211,7 @@ _PG_init(void)
 	DefineCustomBoolVariable("vexec_matview.enabled",
 							 "Consider fresh registered materialized views when planning SELECT.",
 							 NULL, &enabled, false, PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
+	vexec_matview_init_providers();
 	MarkGUCPrefixReserved("vexec_matview");
 	previous_planner = planner_hook;
 	planner_hook = plan_matview;

@@ -118,7 +118,8 @@ vexec_matview_sources(Query *q)
 		if (rte->rtekind == RTE_GROUP && q->hasGroupRTE &&
 			rte == llast(q->rtable) && !unsafe_expr((Node *) rte->groupexprs, NULL))
 			continue;
-		if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION ||
+		if (rte->rtekind != RTE_RELATION ||
+			(rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_FOREIGN_TABLE) ||
 			rte->tablesample || rte->securityQuals || !rte->perminfoindex ||
 			rte->rellockmode != AccessShareLock)
 			return NIL;
