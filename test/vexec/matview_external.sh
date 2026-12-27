@@ -34,3 +34,25 @@ psql -X -q -v ON_ERROR_STOP=1 -d postgres -v root="$MV_FILES" -f "$tests/manifes
 psql -X -q -v ON_ERROR_STOP=1 -d postgres -v root="$MV_FILES" -f "$tests/iceberg.sql"
 psql -X -q -v ON_ERROR_STOP=1 -d postgres -v root="$MV_FILES" -f "$tests/external_incremental.sql"
 psql -X -q -v ON_ERROR_STOP=1 -d postgres -v catalog="$(cat "$MV_FILES/rest.url")" -f "$tests/lakefs.sql"
+
+psql -X -q -v ON_ERROR_STOP=1 -d postgres -v root="$MV_FILES" -f "$tests/iceberg_external.sql"
+export PGDATABASE=postgres
+export PGOPTIONS="${PGOPTIONS:-} -c vexec_parquet.s3_endpoint=http://127.0.0.1:9000 \
+-c vexec_parquet.s3_access_key_id=test -c vexec_parquet.s3_secret_access_key=test \
+-c vexec_parquet.s3_region=us-east-1"
+psql -Xq -v target_root=s3://vpq-test/ice_totals -f "$tests/iceberg_target.sql"
+# Verify physical retention independently of the PostgreSQL reader.
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test "$python" -I - <<'PY'
+import boto3, json
+s3 = boto3.client("s3", endpoint_url="http://127.0.0.1:9000", region_name="us-east-1")
+files = [x["Key"] for x in s3.list_objects_v2(Bucket="vpq-test", Prefix="ice_totals/")["Contents"]]
+assert len([p for p in files if p.endswith(".parquet")]) == 10, files
+versions = [json.loads(s3.get_object(Bucket="vpq-test", Key=p)["Body"].read())
+            for p in files if p.endswith(".metadata.json")]
+# The initialization file predates registration and stays outside the inventory.
+assert sorted(len(t.get("snapshots", [])) for t in versions) == [0, 1], files
+current = next(t for t in versions if t.get("snapshots"))
+assert len(current["snapshot-log"]) == 1 and current["metadata-log"] == []
+PY
+"$python" -I "$root/test/vexec/iceberg_concurrent.py"
+psql -Xq -v root="$MV_FILES" -v catalog="$(cat "$MV_FILES/rest.url")" -f "$tests/iceberg_publish.sql"

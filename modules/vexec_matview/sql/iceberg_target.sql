@@ -52,9 +52,12 @@ DECLARE p json;
 BEGIN
     EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE ice_report' INTO p;
     ASSERT p::text LIKE '%"Relation Name": "ice_totals"%',p::text;
+    ASSERT (SELECT fresh FROM vexec_matview.status WHERE matview='ice_totals'::regclass);
     UPDATE vexec_matview.destination_versions SET version='stale' WHERE mv='ice_totals'::regclass;
+    ASSERT NOT (SELECT fresh FROM vexec_matview.status WHERE matview='ice_totals'::regclass);
     EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE ice_report' INTO p;
     ASSERT p::text NOT LIKE '%"Relation Name": "ice_totals"%',p::text;
+    ASSERT p::text NOT LIKE '%"Materialized View Storage"%',p::text;
     ASSERT vexec_matview.refresh_incremental('ice_totals')=-1;
     ASSERT (SELECT version<>'stale' FROM vexec_matview.destination_versions WHERE mv='ice_totals'::regclass);
 END $$;
@@ -110,3 +113,29 @@ DO $$ BEGIN
     ASSERT vexec_matview.cleanup_iceberg('ice_totals')=0;
     ASSERT (SELECT sum(total) FROM ice_totals)=50005200;
 END $$;
+
+SET vexec_matview.enabled=on;
+SELECT left(:'target_root',5)='s3://' AS remote \gset
+DO $$
+DECLARE p jsonb;
+BEGIN
+    EXECUTE 'EXPLAIN (FORMAT JSON) SELECT sum(x) FROM ice_sales' INTO p;
+    ASSERT p->0->'Plan'->>'Materialized View Storage'='iceberg',p::text;
+    ASSERT (p->0->'Plan'->>'Destination Data Files')::int=10,p::text;
+    ASSERT (p->0->'Plan'->>'Destination Data Bytes')::bigint>0,p::text;
+    ASSERT (p->0->'Plan'->>'Planned Snapshot ID')::bigint>=0,p::text;
+    EXECUTE 'EXPLAIN (FORMAT JSON, COSTS OFF) SELECT sum(x) FROM ice_sales' INTO p;
+    ASSERT NOT (p->0->'Plan' ? 'Remote File Open Cost'),p::text;
+END $$;
+\if :remote
+SET vexec_matview.iceberg_file_cost=100000;
+DO $$
+DECLARE p jsonb;
+BEGIN
+    EXECUTE 'EXPLAIN (FORMAT JSON) SELECT sum(x) FROM ice_sales' INTO p;
+    ASSERT p::text LIKE '%"Relation Name": "ice_sales"%',p::text;
+    ASSERT NOT (p->0->'Plan' ? 'Materialized View Storage'),p::text;
+END $$;
+RESET vexec_matview.iceberg_file_cost;
+\endif
+RESET vexec_matview.enabled;

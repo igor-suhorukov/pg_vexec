@@ -58,6 +58,23 @@ vexec_matview_destination_name(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(name));
 }
 
+PG_FUNCTION_INFO_V1(vexec_matview_destination_matches);
+
+Datum
+vexec_matview_destination_matches(PG_FUNCTION_ARGS)
+{
+	Oid			id = PG_GETARG_OID(0);
+	Relation	view = try_table_open(id, AccessShareLock);
+	bool		matches = view && view->rd_rel->relkind == RELKIND_MATVIEW &&
+		pg_class_aclcheck(id, GetUserId(), ACL_SELECT) == ACLCHECK_OK &&
+		vexec_matview_managed_storage(view) &&
+		vexec_matview_destination_current(view, GetActiveSnapshot());
+
+	if (view)
+		table_close(view, AccessShareLock);
+	PG_RETURN_BOOL(matches);
+}
+
 PG_FUNCTION_INFO_V1(vexec_matview_refresh_destination);
 
 /* Keep publication, the statement barrier and trigger identities together.

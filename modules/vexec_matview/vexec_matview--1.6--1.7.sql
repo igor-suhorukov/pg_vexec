@@ -59,3 +59,22 @@ RETURNS bigint AS 'MODULE_PATHNAME', 'vexec_matview_cleanup_iceberg'
 LANGUAGE C STRICT VOLATILE SET search_path = pg_catalog, pg_temp;
 REVOKE ALL ON FUNCTION vexec_matview.compact_iceberg(regclass,boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION vexec_matview.cleanup_iceberg(regclass) FROM PUBLIC;
+
+CREATE FUNCTION vexec_matview.destination_matches(regclass) RETURNS boolean
+AS 'MODULE_PATHNAME', 'vexec_matview_destination_matches'
+LANGUAGE C STABLE STRICT SET search_path = pg_catalog, pg_temp;
+
+CREATE OR REPLACE VIEW vexec_matview.status AS
+SELECT r.mv::regclass AS matview, r.source::regclass AS source,
+       bool_and(m.relispopulated AND NOT s.relrowsecurity AND NOT s.relhassubclass
+       AND s.relpersistence = 'p' AND t.tgenabled = 'A'
+       AND t.xmin = r.watch_xmin AND t.ctid = r.watch_tid
+       AND r.source_file = pg_relation_filenode(r.source)
+       AND r.mv_file = pg_relation_filenode(r.mv)
+       AND vexec_matview.destination_matches(r.mv)
+       AND NOT EXISTS (SELECT FROM vexec_matview.changes c WHERE c.watch = r.watch)
+       ) OVER (PARTITION BY r.mv) AS fresh
+FROM vexec_matview.registry r
+JOIN pg_catalog.pg_class m ON m.oid = r.mv
+JOIN pg_catalog.pg_class s ON s.oid = r.source
+JOIN pg_catalog.pg_trigger t ON t.oid = r.watch;

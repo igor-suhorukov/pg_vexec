@@ -213,6 +213,19 @@ target_prune(TableScanDesc scan, Expr *predicate)
 }
 
 static void
+target_estimate(Relation rel, VexecMatviewEstimate *estimate)
+{
+	VpqTable   *t = vpq_table(rel);
+	VpqListing *l = vpq_iceberg_listing(t);
+
+	estimate->files = l->nfiles;
+	estimate->bytes = l->bytes;
+	estimate->snapshot = vpq_snapshot_id(t->iceberg);
+	estimate->remote = strncmp(l->metadata, "s3://", 5) == 0;
+	vpq_listing_release(l);
+}
+
+static void
 target_retire(Relation rel, List *paths)
 {
 	VpqTable   *t = vpq_table(rel);
@@ -374,7 +387,7 @@ vpq_register_matview(void)
 	static const VexecMatviewDestination dest = {
 		sizeof(dest), "vexec_parquet", "iceberg", iceberg_target,
 		target_version, target_begin, target_finish, target_prune, rest_replica,
-		vpq_take_written_files, target_retire
+		vpq_take_written_files, target_retire, target_estimate
 	};
 
 	vexec_matview_publish_destination(&dest);

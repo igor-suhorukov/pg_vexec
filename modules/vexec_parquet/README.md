@@ -572,6 +572,11 @@ Counts with deletes include the work of resolving the affected rows.
 
 **Publishing a snapshot through PostgreSQL**
 
+With vexec_matview 1.7, the writer also supports
+[Iceberg materialized views](../vexec_matview/Iceberg.md) on local storage
+and S3. Registration and refresh publish immutable generations. The same
+module can publish a copy to an existing writable REST catalog table.
+
 To create a v2 table, reserve a fresh local directory or S3 prefix for
 one PostgreSQL table. Omit `iceberg_partition_by` for an unpartitioned
 table. For partitioned tables, list column names or transforms in the

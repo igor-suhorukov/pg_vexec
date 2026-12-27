@@ -6,6 +6,14 @@
 #include "access/tableam.h"
 #include "utils/rel.h"
 
+typedef struct VexecMatviewEstimate
+{
+	int			files;
+	int64		bytes;
+	int64		snapshot;
+	bool		remote;
+} VexecMatviewEstimate;
+
 /* One optional provider per access method. The consumer owns the relation
  * lock and snapshot. begin/finish bracket table-AM writes. Providers must
  * discard staged files on abort, including rollback to a savepoint. */
@@ -24,6 +32,7 @@ typedef struct VexecMatviewDestination
 	/* Optional maintenance of private, immutable generations. */
 	List	   *(*take_files) (Oid relid);
 	void		(*retire) (Relation rel, List *paths);
+	void		(*estimate) (Relation rel, VexecMatviewEstimate *estimate);
 } VexecMatviewDestination;
 
 static inline const VexecMatviewDestination **

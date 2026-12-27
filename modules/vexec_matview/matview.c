@@ -4,6 +4,10 @@
 #include "access/parallel.h"
 #include "access/table.h"
 #include "commands/extension.h"
+#include "commands/explain.h"
+#include "commands/explain_format.h"
+#include "commands/explain_state.h"
+#include "utils/builtins.h"
 #include "catalog/namespace.h"
 #include "tcop/utility.h"
 #include "utils/lsyscache.h"
@@ -21,6 +25,8 @@
 PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.7");
 
 static bool enabled;
+static double iceberg_file_cost;
+static explain_per_node_hook_type previous_explain;
 static planner_hook_type previous_planner;
 static ExecutorStart_hook_type previous_start;
 static ProcessUtility_hook_type previous_utility;
@@ -81,6 +87,62 @@ replace_block(Node *node, Replacement *change)
 	return expression_tree_mutator(node, replace_block, change);
 }
 
+/* The AM costs pages and rows. Add the cost of opening the remote
+ * objects once for this substitution. Use the unfiltered manifest as
+ * an upper bound, with no per-object requests in the planner. */
+static void
+cost_destination(PlannedStmt *alt, Oid mv)
+{
+	Relation	view = table_open(mv, NoLock);
+	const VexecMatviewDestination *d = vexec_matview_destination(view);
+
+	if (d && d->estimate)
+	{
+		VexecMatviewEstimate stats = {0};
+		double		cost;
+		List	   *data;
+
+		d->estimate(view, &stats);
+		cost = stats.remote ? stats.files * iceberg_file_cost : 0;
+		alt->planTree->total_cost += cost;
+		data = list_make5(makeString(pstrdup(d->name)), makeInteger(stats.files),
+						  makeString(psprintf(INT64_FORMAT, stats.bytes)),
+						  makeString(psprintf(INT64_FORMAT, stats.snapshot)),
+						  makeFloat(psprintf("%.17g", cost)));
+		alt->extension_state = lappend(alt->extension_state,
+									  makeDefElem("vexec_matview_cost", (Node *) data, -1));
+	}
+	table_close(view, NoLock);
+}
+
+/* Read the executing root's guard. A cached plan can have switched to
+ * its fallback at ExecutorStart, including during EXPLAIN EXECUTE. */
+static void
+explain_destination(PlanState *ps, List *ancestors, const char *relationship,
+					const char *plan_name, ExplainState *es)
+{
+	PlannedStmt *stmt = ps->state->es_plannedstmt;
+
+	if (previous_explain)
+		previous_explain(ps, ancestors, relationship, plan_name, es);
+	if (!stmt || ps->plan != stmt->planTree)
+		return;
+	foreach_ptr(DefElem, item, stmt->extension_state)
+	{
+		List	   *data;
+
+		if (strcmp(item->defname, "vexec_matview_cost") != 0)
+			continue;
+		data = (List *) item->arg;
+		ExplainPropertyText("Materialized View Storage", strVal(linitial(data)), es);
+		ExplainPropertyInteger("Planned Snapshot ID", NULL, pg_strtoint64(strVal(lfourth(data))), es);
+		ExplainPropertyInteger("Destination Data Files", NULL, intVal(lsecond(data)), es);
+		ExplainPropertyInteger("Destination Data Bytes", NULL, pg_strtoint64(strVal(lthird(data))), es);
+		if (es->costs)
+			ExplainPropertyFloat("Remote File Open Cost", NULL, floatVal(llast(data)), 2, es);
+	}
+}
+
 static PlannedStmt *
 plan_matview(Query *q, const char *sql, int options, ParamListInfo params, ExplainState *es)
 {
@@ -126,6 +188,7 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 				if (!original)
 					best = original = plan_next(copyObject(q), sql, options, params, es);
 				alt = plan_next(rw, sql, options, params, es);
+				cost_destination(alt, mv);
 				if (alt->planTree->total_cost < best->planTree->total_cost)
 				{
 					if (OidIsValid(chosen))
@@ -232,11 +295,15 @@ destination_utility(PlannedStmt *pstmt, const char *sql, bool read_only,
 			if (target)
 			{
 				int64		rows;
+				int			level;
 
 				if (stmt->skipData)
 					ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 									errmsg("WITH NO DATA is unavailable for a published destination")));
+				level = NewGUCNestLevel();
+				RestrictSearchPath();
 				rows = vexec_matview_refresh_target(id, stmt->concurrent);
+				AtEOXact_GUC(false, level);
 				if (qc)
 					SetQueryCompletion(qc, CMDTAG_REFRESH_MATERIALIZED_VIEW, rows);
 				return;
@@ -255,7 +322,13 @@ _PG_init(void)
 	DefineCustomBoolVariable("vexec_matview.enabled",
 							 "Consider fresh registered materialized views when planning SELECT.",
 							 NULL, &enabled, false, PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
+	DefineCustomRealVariable("vexec_matview.iceberg_file_cost",
+							 "Extra planner cost per remote data file in a materialized destination.",
+							 NULL, &iceberg_file_cost, 1.0, 0.0, 1e9, PGC_USERSET, GUC_EXPLAIN,
+							 NULL, NULL, NULL);
 	vexec_matview_init_providers();
+	previous_explain = explain_per_node_hook;
+	explain_per_node_hook = explain_destination;
 	MarkGUCPrefixReserved("vexec_matview");
 	previous_utility = ProcessUtility_hook;
 	ProcessUtility_hook = destination_utility;

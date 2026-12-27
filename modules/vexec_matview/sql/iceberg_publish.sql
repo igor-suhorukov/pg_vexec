@@ -15,3 +15,28 @@ DO $$ BEGIN
     ASSERT NOT EXISTS ((TABLE publish_view EXCEPT ALL TABLE publish_output)
                    UNION ALL (TABLE publish_output EXCEPT ALL TABLE publish_view));
 END $$;
+
+CREATE TABLE publish_conflict(k bigint,d date,label text) USING vexec_parquet
+  WITH (iceberg_table='org.sales.conflict',iceberg_writable=true);
+BEGIN;
+SELECT vexec_matview.publish_iceberg('publish_view','publish_conflict');
+-- The mock catalog rejects the optimistic commit with HTTP 409.
+\set ON_ERROR_STOP off
+COMMIT;
+\set conflict :SQLSTATE
+\set ON_ERROR_STOP on
+SELECT :'conflict'='40001' AS retryable \gset
+\if :retryable
+\else
+    DO $$ BEGIN RAISE EXCEPTION 'expected a retryable catalog conflict'; END $$;
+\endif
+DO $$ BEGIN
+    ASSERT NOT EXISTS ((TABLE publish_view EXCEPT ALL TABLE publish_output)
+                   UNION ALL (TABLE publish_output EXCEPT ALL TABLE publish_view));
+END $$;
+INSERT INTO publish_input VALUES(4,NULL,'pending');
+DO $$ BEGIN
+    PERFORM vexec_matview.publish_iceberg('publish_view','publish_output');
+    RAISE EXCEPTION 'stale materialization was published';
+EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL;
+END $$;
