@@ -22,7 +22,7 @@ END $$;
 DO $$ BEGIN ASSERT vexec_matview.refresh_external_incremental('file_days')=0; END $$;
 DO $$ BEGIN ASSERT (SELECT sum(total) FROM file_days)=8386560; END $$;
 SELECT vexec_matview.mark_stale('file_days');
-DO $$ BEGIN ASSERT vexec_matview.refresh_external_incremental('file_days')=-1; END $$;
+DO $$ BEGIN ASSERT vexec_matview.refresh_external_incremental('file_days')=0; END $$;
 DO $$ BEGIN ASSERT vexec_matview.refresh_external_incremental('file_days')=0; END $$;
 
 CREATE TABLE delta_ice(k bigint,d date) USING vexec_parquet
@@ -38,11 +38,16 @@ END $$;
 ALTER TABLE delta_ice SET (iceberg_snapshot_id='100');
 DO $$ BEGIN ASSERT vexec_matview.refresh_external_incremental('ice_days')=0; END $$;
 DO $$ BEGIN ASSERT (SELECT count(*) FROM ice_days)=1; END $$;
--- An incoming range wider than 10,000 values must use full refresh.
+-- Wide ranges keep their bounds and do not require a table swap.
 CREATE MATERIALIZED VIEW ice_keys AS SELECT k,count(*) FROM delta_ice GROUP BY k;
 SELECT vexec_matview.register_external_incremental('ice_keys','snapshot','k');
 ALTER TABLE delta_ice RESET (iceberg_snapshot_id);
-DO $$ BEGIN ASSERT vexec_matview.refresh_external_incremental('ice_keys')=-1; END $$;
+DO $$
+DECLARE oldfile oid := pg_relation_filenode('ice_keys');
+BEGIN
+    ASSERT vexec_matview.refresh_external_incremental('ice_keys')=28672;
+    ASSERT pg_relation_filenode('ice_keys')=oldfile;
+END $$;
 DO $$ BEGIN ASSERT (SELECT count(*) FROM ice_keys)=32768; END $$;
 SELECT vexec_matview.unregister('ice_keys');
 DO $$ BEGIN ASSERT NOT EXISTS (SELECT FROM vexec_matview.external_keys WHERE mv='ice_keys'::regclass); END $$;

@@ -326,28 +326,45 @@ Writable bindings and exports with staged files are excluded.
 
 ### Incremental external refresh
 
-Version 1.5 adds keyed refresh for `manifest`, `immutable_manifest` and
-`snapshot`. Choose one projected integer or date column that partitions
-the output. For an aggregate it must be a grouping column.
+Version 1.6 supports incremental output maintenance without a projected key.
+Run `ALTER EXTENSION vexec_matview UPDATE` to install the two-argument
+registration function. Existing external registrations can also call
+`refresh_external_incremental`, including those created with freshness
+options through `register_external`.
 
 ```sql
 CREATE MATERIALIZED VIEW daily AS
 SELECT event_date, sum(amount) FROM events GROUP BY event_date WITH NO DATA;
 SELECT vexec_matview.register_external_incremental('daily', 'snapshot', 'event_date');
 SELECT vexec_matview.refresh_external_incremental('daily');
+
+CREATE MATERIALIZED VIEW by_account AS
+SELECT account_uuid, lower(region) AS region, sum(amount)
+FROM events GROUP BY account_uuid, lower(region);
+SELECT vexec_matview.register_external_incremental('by_account', 'snapshot');
+SELECT vexec_matview.refresh_external_incremental('by_account');
 ```
 
-Registration performs a full refresh. Each incremental refresh compares
-the previous and current sets of file fingerprints and inclusive key
-ranges. It recomputes the union of old and new ranges for changed files,
-including NULL keys, from the entire current source. This covers removals
-and keys shared by multiple files. Unchanged groups outside those ranges
-keep their rows. The range state commits or rolls back with the view.
-The return value counts inserted rows, including zero for a no-op or
-a deletion without replacement. A return value of -1 means a full rebuild.
-Missing statistics, Iceberg delete files or read restrictions, invalidated
-registrations and changes spanning over 10,000 non-null keys use this
-fallback. A verified full refresh also resets the baseline.
+Registration populates the view. For a direct, projected integer or date
+column that partitions the output, specifying its source name enables
+range pruning when the provider supplies statistics. A grouped view
+needs that column in its grouping keys for pruning. The executor merges
+the old and new ranges of changed files, includes NULL keys and reads
+the current source for matching rows. Range width has no limit.
+
+Other columns, composite groups, immutable expressions and missing range
+metadata use an exact comparison of the old and new output multisets.
+The same path handles invalidated baselines and highly fragmented ranges.
+It reads the complete query result, sorts under `work_mem` with temporary
+file spill and applies only unmatched deletions and insertions. Equal rows
+keep their physical identities, including duplicates. The refresh runs
+the definition as the view owner and rechecks the provider version before
+publishing changes. Manual freshness still requires the caller to
+coordinate external writes.
+
+The return value counts inserted rows. Zero covers a no-op or deletion
+without replacement. An unpopulated view requires a rebuild and returns
+-1. An unverifiable or changing source raises an error.
 
 Providers may implement the optional `ranges` callback. Emit one stable
 identity without newlines per file, with inclusive PostgreSQL key bounds

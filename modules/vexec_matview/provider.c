@@ -207,12 +207,10 @@ read_version(Relation base, Binding *b, Snapshot snapshot, AttrNumber key, char 
 		SetUserIdAndSecContext(b->reader, context | SECURITY_RESTRICTED_OPERATION);
 		PushActiveSnapshot(snapshot);
 		version = provider->version(base, b->version_rel, snapshot);
-		if (version && ranges)
+		if (version && ranges && provider->size >= sizeof(VexecMatviewSource) && provider->ranges)
 		{
 			StringInfoData buf;
 
-			if (provider->size < sizeof(VexecMatviewSource) || !provider->ranges)
-				elog(ERROR, "provider \"%s\" does not support incremental refresh", name);
 			initStringInfo(&buf);
 			if (provider->ranges(base, snapshot, key, emit_range, &buf))
 				*ranges = buf.data;
@@ -333,8 +331,8 @@ write_binding(Binding *b, bool create)
 }
 
 /* The symmetric difference covers deletes, new files and replacements
- * whose old and new keys need not overlap. Merge in order and stop before
- * expanding a wide range, including one ending at INT64_MAX. */
+ * whose old and new keys need not overlap. Merge inclusive intervals
+ * without enumerating the integers or dates they contain. */
 static bool
 changed_keys(char *before, char *after, ChangedKeys *keys)
 {
@@ -350,7 +348,8 @@ changed_keys(char *before, char *after, ChangedKeys *keys)
 	if (SPI_execute_with_args(sql, 2, types, args, NULL, true, 0) != SPI_OK_SELECT)
 		elog(ERROR, "could not compare file ranges");
 	keys->has_null = SPI_processed != 0;
-	keys->values = palloc_array(int64, 10000);
+	keys->values = palloc_array(int64, Max(1, SPI_processed));
+	keys->ends = palloc_array(int64, Max(1, SPI_processed));
 	for (uint64 i = 0; i < SPI_processed; ++i)
 	{
 		HeapTuple	row = SPI_tuptable->vals[i];
@@ -361,21 +360,20 @@ changed_keys(char *before, char *after, ChangedKeys *keys)
 
 		if (keys->count)
 		{
-			int64		last = keys->values[keys->count - 1];
+			int64	   *last = &keys->ends[keys->count - 1];
 
-			if (last >= hi)
+			if (lo <= *last || (*last != PG_INT64_MAX && lo == *last + 1))
+			{
+				*last = Max(*last, hi);
 				continue;
-			lo = Max(lo, last + 1);
+			}
 		}
-		for (;;)
-		{
-			if (keys->count == 10000)
-				return false;
-			keys->values[keys->count++] = lo;
-			if (lo == hi)
-				break;
-			lo++;
-		}
+		/* Avoid generating an enormous disjunction for fragmented data.
+		 * Use the exact row delta instead. Width never limits a range. */
+		if (keys->count == 1024)
+			return false;
+		keys->values[keys->count] = lo;
+		keys->ends[keys->count++] = hi;
 	}
 	return true;
 }
@@ -453,9 +451,12 @@ refresh_binding(Binding *b, bool create, const char *keyname, bool incremental)
 		}
 	}
 	if (keyname)
-		key = vexec_matview_key_column(q, RelationGetRelid(base), keyname, &output);
-	else if (incremental)
-		elog(ERROR, "expected an incremental external registration");
+	{
+		if (!get_attnum(RelationGetRelid(base), keyname) && !get_attnum(b->mv, keyname))
+			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN),
+							errmsg("unknown external refresh column \"%s\"", keyname)));
+		key = vexec_matview_range_key(q, RelationGetRelid(base), keyname, &output);
+	}
 	if (view->rd_rel->relowner != b->reader || view->rd_rel->relfilenode != b->file)
 		b->valid = false;
 	b->source = RelationGetRelid(base);
@@ -470,6 +471,11 @@ refresh_binding(Binding *b, bool create, const char *keyname, bool incremental)
 		CheckTableNotInUse(view, "refresh incrementally");
 		inserted = keys.count || keys.has_null ?
 			vexec_matview_replace_rows(q, base, view, key, output, &keys) : 0;
+	}
+	else if (incremental && RelationIsPopulated(view))
+	{
+		CheckTableNotInUse(view, "refresh incrementally");
+		inserted = vexec_matview_replace_rows(q, base, view, 0, 0, NULL);
 	}
 	table_close(view, NoLock);
 	if (inserted < 0)
@@ -538,7 +544,9 @@ vexec_matview_register_external_incremental(PG_FUNCTION_ARGS)
 
 	b.mv = PG_GETARG_OID(0);
 	b.provider = *PG_GETARG_NAME(1);
-	refresh_binding(&b, true, NameStr(*PG_GETARG_NAME(2)), false);
+	if (!strcmp(NameStr(b.provider), "ttl") || !strcmp(NameStr(b.provider), "remote_version"))
+		elog(ERROR, "use register_external to supply the freshness options");
+	refresh_binding(&b, true, PG_NARGS() == 3 ? NameStr(*PG_GETARG_NAME(2)) : NULL, false);
 	PG_RETURN_VOID();
 }
 

@@ -58,7 +58,7 @@ vexec_matview_key(Datum value, Oid type)
 /* A key must partition the result. For a grouped definition this is
  * guaranteed by requiring a directly projected grouping column. */
 AttrNumber
-vexec_matview_key_column(Query *query, Oid source, const char *key, AttrNumber *output)
+vexec_matview_range_key(Query *query, Oid source, const char *key, AttrNumber *output)
 {
 	AttrNumber	att = get_attnum(source, key);
 	List	   *columns = query->targetList;
@@ -83,6 +83,16 @@ vexec_matview_key_column(Query *query, Oid source, const char *key, AttrNumber *
 		*output = tle->resno;
 		return att;
 	}
+	return InvalidAttrNumber;
+}
+
+AttrNumber
+vexec_matview_key_column(Query *query, Oid source, const char *key, AttrNumber *output)
+{
+	AttrNumber	att = vexec_matview_range_key(query, source, key, output);
+
+	if (att)
+		return att;
 	ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					errmsg("incremental key must be a projected integer or date column"),
 					errhint("For grouped views, choose a grouping key.")));
@@ -129,6 +139,28 @@ compare_key(const void *left, const void *right)
 	return (a > b) - (a < b);
 }
 
+static bool
+key_changed(ChangedKeys *keys, int64 key)
+{
+	int			lo = 0;
+	int			hi = keys->count;
+
+	if (!keys->ends)
+		return bsearch(&key, keys->values, keys->count, sizeof(int64), compare_key) != NULL;
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		if (key < keys->values[mid])
+			hi = mid;
+		else if (key > keys->ends[mid])
+			lo = mid + 1;
+		else
+			return true;
+	}
+	return false;
+}
+
 static void
 remove_old_rows(Relation view, AttrNumber output, ChangedKeys *keys)
 {
@@ -144,13 +176,29 @@ remove_old_rows(Relation view, AttrNumber output, ChangedKeys *keys)
 		int64		key = isnull ? 0 : vexec_matview_key(value, type);
 
 		CHECK_FOR_INTERRUPTS();
-		if (isnull ? keys->has_null :
-			bsearch(&key, keys->values, keys->count, sizeof(int64), compare_key) != NULL)
+		if (isnull ? keys->has_null : key_changed(keys, key))
 			simple_table_tuple_delete(view, &slot->tts_tid, snapshot);
 		ExecClearTuple(slot);
 	}
 	ExecDropSingleTupleTableSlot(slot);
 	table_endscan(scan);
+}
+
+static Datum
+key_datum(Oid type, int64 v)
+{
+	return type == INT8OID ? Int64GetDatum(v) :
+		type == INT2OID ? Int16GetDatum(v) : Int32GetDatum(v);
+}
+
+static Expr *
+bound_test(Var *key, Form_pg_attribute attr, int64 value, const char *op)
+{
+	Const	   *limit = makeConst(attr->atttypid, -1, InvalidOid, attr->attlen,
+								  key_datum(attr->atttypid, value), false, attr->attbyval);
+
+	return make_op(NULL, list_make2(makeString("pg_catalog"), makeString(pstrdup(op))),
+				   (Node *) copyObject(key), (Node *) limit, NULL, -1);
 }
 
 /* Keep the key's native type so PostgreSQL can use a source index. */
@@ -162,19 +210,27 @@ key_predicate(Relation base, AttrNumber att, ChangedKeys *keys)
 	Var		   *key = makeVar(1, att, type, attr->atttypmod, InvalidOid, 0);
 	Expr	   *test = NULL;
 
-	if (keys->count)
+	if (keys->ends && keys->count)
+	{
+		List	   *ranges = NIL;
+
+		for (int i = 0; i < keys->count; i++)
+		{
+			Expr	   *lower = bound_test(key, attr, keys->values[i], ">=");
+			Expr	   *upper = bound_test(key, attr, keys->ends[i], "<=");
+
+			ranges = lappend(ranges, makeBoolExpr(AND_EXPR, list_make2(lower, upper), -1));
+		}
+		test = makeBoolExpr(OR_EXPR, ranges, -1);
+	}
+	else if (keys->count)
 	{
 		Datum	   *values = palloc_array(Datum, keys->count);
 		ArrayType  *array;
 		Const	   *constant;
 
 		for (int i = 0; i < keys->count; ++i)
-		{
-			int64		v = keys->values[i];
-
-			values[i] = type == INT8OID ? Int64GetDatum(v) :
-				type == INT2OID ? Int16GetDatum(v) : Int32GetDatum(v);
-		}
+			values[i] = key_datum(type, keys->values[i]);
 		array = construct_array(values, keys->count, type, attr->attlen,
 								attr->attbyval, attr->attalign);
 		constant = makeConst(get_array_type(type), -1, InvalidOid, -1,
@@ -224,6 +280,7 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 	List	   *rewritten;
 	PlannedStmt *plan;
 	QueryDesc  *qd;
+	Tuplestorestate *pending = NULL;
 	InsertReceiver out = {0};
 	const char *sql = "vexec_matview.refresh_incremental";
 
@@ -233,7 +290,8 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 	SetUserIdAndSecContext(view->rd_rel->relowner, context | SECURITY_RESTRICTED_OPERATION);
 	level = NewGUCNestLevel();
 	RestrictSearchPath();
-	query->jointree->quals = make_and_qual(query->jointree->quals,
+	if (keys)
+		query->jointree->quals = make_and_qual(query->jointree->quals,
 										  (Node *) key_predicate(base, att, keys));
 	AcquireRewriteLocks(query, true, false);
 	rewritten = QueryRewrite(query);
@@ -241,7 +299,10 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 		elog(ERROR, "unexpected rewrite during incremental refresh");
 	plan = pg_plan_query(linitial_node(Query, rewritten), sql, 0, NULL, NULL);
 
-	remove_old_rows(view, output, keys);
+	if (keys)
+		remove_old_rows(view, output, keys);
+	else
+		pending = vexec_matview_delta(view, plan, sql);
 	CommandCounterIncrement();
 	UpdateActiveSnapshotCommandId();
 	out.dest = *None_Receiver;
@@ -251,15 +312,30 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 	out.slot = table_slot_create(view, NULL);
 	InitResultRelInfo(&out.result, view, 1, NULL, 0);
 	ExecOpenIndices(&out.result, false);
-	qd = CreateQueryDesc(plan, sql, GetActiveSnapshot(), InvalidSnapshot,
-						 &out.dest, NULL, NULL, 0);
-	ExecutorStart(qd, 0);
-	ExecutorRun(qd, ForwardScanDirection, 0);
-	/* Complete buffered inserts before validating or publishing the new rows. */
-	table_finish_bulk_insert(view, 0);
-	ExecutorFinish(qd);
-	ExecutorEnd(qd);
-	FreeQueryDesc(qd);
+	if (pending)
+	{
+		TupleTableSlot *slot = MakeSingleTupleTableSlot(RelationGetDescr(view), &TTSOpsMinimalTuple);
+
+		while (tuplestore_gettupleslot(pending, true, false, slot))
+		{
+			CHECK_FOR_INTERRUPTS();
+			insert_row(slot, &out.dest);
+		}
+		ExecDropSingleTupleTableSlot(slot);
+		tuplestore_end(pending);
+		table_finish_bulk_insert(view, 0);
+	}
+	else
+	{
+		qd = CreateQueryDesc(plan, sql, GetActiveSnapshot(), InvalidSnapshot,
+							 &out.dest, NULL, NULL, 0);
+		ExecutorStart(qd, 0);
+		ExecutorRun(qd, ForwardScanDirection, 0);
+		table_finish_bulk_insert(view, 0);
+		ExecutorFinish(qd);
+		ExecutorEnd(qd);
+		FreeQueryDesc(qd);
+	}
 	ExecCloseIndices(&out.result);
 	ExecDropSingleTupleTableSlot(out.slot);
 	FreeExecutorState(out.estate);

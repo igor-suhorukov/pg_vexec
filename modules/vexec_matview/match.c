@@ -34,6 +34,7 @@ typedef struct Mapping
 	MatchKind	kind;
 	Index		group_index;
 	List	   *columns;
+	List	   *group_keys;
 	TupleDesc	desc;
 	bool		failed;
 } Mapping;
@@ -172,7 +173,7 @@ vexec_matview_definition(Relation mv)
 		{
 			Oid			coll = exprCollation(key);
 
-			if (!IsA(key, Var) || (OidIsValid(coll) && !get_collation_isdeterministic(coll)))
+			if (OidIsValid(coll) && !get_collation_isdeterministic(coll))
 				return NULL;
 		}
 	}
@@ -452,7 +453,8 @@ map_expr(Node *n, Mapping *map)
 	 * query. A scalar expression around a measure must be evaluated after
 	 * combining groups, never taken from an arbitrary input group.
 	 */
-	column = (IsA(n, Var) || (IsA(n, Aggref) && map->kind == SAME_GROUPS) ||
+	column = (IsA(n, Var) || (map->group_keys && list_member(map->group_keys, n)) ||
+			  (IsA(n, Aggref) && map->kind == SAME_GROUPS) ||
 			  (map->kind == ROWS && (IsA(n, OpExpr) || IsA(n, FuncExpr)) &&
 			   contain_var_clause(n))) ? column_for(n, map) : NULL;
 	if (IsA(n, Aggref) && map->kind == ROLLUP)
@@ -528,7 +530,7 @@ vexec_matview_rewrite(Query *q, Relation mv)
 	map.desc = RelationGetDescr(mv);
 	map.columns = view->hasGroupRTE ?
 		(List *) flatten_group_exprs(NULL, view, (Node *) view->targetList) : view->targetList;
-	groups = group_keys(view);
+	map.group_keys = groups = group_keys(view);
 	if (!view->hasAggs && !groups)
 		map.kind = ROWS;
 	else if (groups && q->distinctClause && !q->hasDistinctOn &&
