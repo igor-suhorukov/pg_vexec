@@ -355,6 +355,8 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 	FreeExecutorState(out.estate);
 	AtEOXact_GUC(false, level);
 	SetUserIdAndSecContext(userid, context);
+	if (target)
+		vexec_matview_record_destination(view, target);
 	return out.inserted;
 }
 
@@ -432,7 +434,8 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 	key = DatumGetInt16(SPI_getbinval(row, desc, 2, &isnull));
 	output = DatumGetInt16(SPI_getbinval(row, desc, 3, &isnull));
 	safe = DatumGetBool(SPI_getbinval(row, desc, 4, &isnull));
-	if (safe && RelationIsPopulated(view) && read_keys(watch, &keys))
+	if (safe && RelationIsPopulated(view) && vexec_matview_destination_current(view, GetActiveSnapshot()) &&
+		read_keys(watch, &keys))
 	{
 		/* Clear the log transactionally before evaluating the definition.
 		 * A failure anywhere below rolls back the deletion too. */

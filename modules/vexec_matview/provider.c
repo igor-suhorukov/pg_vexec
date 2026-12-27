@@ -282,7 +282,7 @@ vexec_matview_external_candidates(Relation base, Oid only_mv, Snapshot snapshot)
 			vexec_matview_managed_storage(mv) &&
 			mv->rd_rel->relowner == b.reader && mv->rd_rel->relfilenode == b.file &&
 			pg_class_aclcheck(b.mv, b.reader, ACL_SELECT) == ACLCHECK_OK &&
-			current_binding(base, &b, snapshot))
+			vexec_matview_destination_current(mv, snapshot) && current_binding(base, &b, snapshot))
 			result = lappend_oid(result, b.mv);
 		else
 			UnlockRelationOid(b.mv, AccessShareLock);
@@ -465,6 +465,8 @@ refresh_binding(Binding *b, bool create, const char *keyname, bool incremental)
 	b->version = read_version(base, b, GetActiveSnapshot(), key, key ? &ranges : NULL);
 	if (!b->version)
 		elog(ERROR, "cannot verify source with provider \"%s\"", NameStr(b->provider));
+	if (!vexec_matview_destination_current(view, GetActiveSnapshot()))
+		incremental = false;
 	if (incremental && b->valid && RelationIsPopulated(view) && before_ranges && ranges &&
 		changed_keys(before_ranges, ranges, &keys))
 	{

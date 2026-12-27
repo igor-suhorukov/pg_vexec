@@ -216,7 +216,8 @@ source_candidates(Oid source, Oid only_mv, Snapshot snapshot)
 		if (view && view->rd_rel->relkind == RELKIND_MATVIEW &&
 			RelationIsPopulated(view) && vexec_matview_managed_storage(view) &&
 			view->rd_rel->relfilenode == DatumGetObjectId(values[4]) &&
-			pg_class_aclcheck(mv, GetUserId(), ACL_SELECT) == ACLCHECK_OK)
+			pg_class_aclcheck(mv, GetUserId(), ACL_SELECT) == ACLCHECK_OK &&
+			vexec_matview_destination_current(view, snapshot))
 			result = lappend_oid(result, mv);
 		else
 			UnlockRelationOid(mv, AccessShareLock);

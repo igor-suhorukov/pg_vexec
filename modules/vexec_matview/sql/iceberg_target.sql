@@ -42,3 +42,21 @@ DO $$ BEGIN
     ASSERT vexec_matview.refresh_incremental('ice_totals')=0;
     ASSERT NOT EXISTS (SELECT FROM ice_totals WHERE k IS NULL);
 END $$;
+
+ANALYZE ice_sales;
+ANALYZE ice_totals;
+SET vexec_matview.enabled=on;
+PREPARE ice_report AS SELECT sum(x) FROM ice_sales;
+DO $$
+DECLARE p json;
+BEGIN
+    EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE ice_report' INTO p;
+    ASSERT p::text LIKE '%"Relation Name": "ice_totals"%',p::text;
+    UPDATE vexec_matview.destination_versions SET version='stale' WHERE mv='ice_totals'::regclass;
+    EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE ice_report' INTO p;
+    ASSERT p::text NOT LIKE '%"Relation Name": "ice_totals"%',p::text;
+    ASSERT vexec_matview.refresh_incremental('ice_totals')=-1;
+    ASSERT (SELECT version<>'stale' FROM vexec_matview.destination_versions WHERE mv='ice_totals'::regclass);
+END $$;
+DEALLOCATE ice_report;
+RESET vexec_matview.enabled;

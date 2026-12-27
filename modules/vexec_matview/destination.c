@@ -2,6 +2,9 @@
 #include "postgres.h"
 
 #include "access/table.h"
+#include "access/genam.h"
+#include "access/htup_details.h"
+#include "utils/fmgroids.h"
 #include "access/xact.h"
 #include "executor/spi.h"
 #include "utils/snapmgr.h"
@@ -108,4 +111,66 @@ Datum
 vexec_matview_refresh_destination(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_INT64(vexec_matview_refresh_target(PG_GETARG_OID(0), false));
+}
+
+/* Planner and ExecutorStart use the same caller-visible generation. A
+ * catalog pointer can advance independently of an older MVCC snapshot. */
+bool
+vexec_matview_destination_current(Relation view, Snapshot snapshot)
+{
+	const VexecMatviewDestination *d = vexec_matview_destination(view);
+	Oid			id;
+	Relation	cat;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	row;
+	bool		match = false;
+
+	if (!d)
+		return true;
+	id = vexec_matview_catalog("destination_versions");
+	if (!OidIsValid(id))
+		return false;
+	cat = table_open(id, AccessShareLock);
+	ScanKeyInit(&key, 1, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(RelationGetRelid(view)));
+	scan = systable_beginscan(cat, InvalidOid, false, snapshot, 1, &key);
+	row = systable_getnext(scan);
+	if (HeapTupleIsValid(row))
+	{
+		bool		isnull;
+		Datum		name = heap_getattr(row, 2, RelationGetDescr(cat), &isnull);
+		Datum		recorded = heap_getattr(row, 3, RelationGetDescr(cat), &isnull);
+		char	   *actual = d->version(view);
+
+		match = actual && strcmp(NameStr(*DatumGetName(name)), d->name) == 0 &&
+			strcmp(TextDatumGetCString(recorded), actual) == 0;
+	}
+	systable_endscan(scan);
+	table_close(cat, AccessShareLock);
+	return match;
+}
+
+void
+vexec_matview_record_destination(Relation view, const VexecMatviewDestination *d)
+{
+	Oid			types[] = {OIDOID, TEXTOID, TEXTOID};
+	Datum		args[3];
+	char	   *version;
+
+	CommandCounterIncrement();
+	UpdateActiveSnapshotCommandId();
+	version = d->version(view);
+	if (!version)
+		elog(ERROR, "could not verify materialized view publication");
+	args[0] = ObjectIdGetDatum(RelationGetRelid(view));
+	args[1] = CStringGetTextDatum(d->name);
+	args[2] = CStringGetTextDatum(version);
+	SPI_connect();
+	if (SPI_execute_with_args(
+			"INSERT INTO vexec_matview.destination_versions AS d(mv,provider,version) "
+			"VALUES ($1,$2::name,$3) ON CONFLICT (mv) DO UPDATE SET "
+			"provider=excluded.provider,version=excluded.version,refreshed_at=clock_timestamp()",
+			3, types, args, NULL, false, 0) != SPI_OK_INSERT)
+		elog(ERROR, "could not record materialized view publication");
+	SPI_finish();
 }

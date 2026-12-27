@@ -9,3 +9,24 @@ CREATE FUNCTION vexec_matview.refresh_destination(regclass) RETURNS bigint
 AS 'MODULE_PATHNAME', 'vexec_matview_refresh_destination'
 LANGUAGE C STRICT VOLATILE SET search_path = pg_catalog, pg_temp;
 REVOKE ALL ON FUNCTION vexec_matview.refresh_destination(regclass) FROM PUBLIC;
+
+CREATE TABLE vexec_matview.destination_versions (
+    mv oid PRIMARY KEY,
+    provider name NOT NULL,
+    version text NOT NULL,
+    refreshed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+) USING heap;
+REVOKE ALL ON vexec_matview.destination_versions FROM PUBLIC;
+
+CREATE FUNCTION vexec_matview.remove_destination() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    DELETE FROM vexec_matview.destination_versions WHERE mv=OLD.mv;
+    RETURN NULL;
+END
+$$;
+REVOKE ALL ON FUNCTION vexec_matview.remove_destination() FROM PUBLIC;
+CREATE TRIGGER remove_destination AFTER DELETE ON vexec_matview.registry
+FOR EACH ROW EXECUTE FUNCTION vexec_matview.remove_destination();
+CREATE TRIGGER remove_external_destination AFTER DELETE ON vexec_matview.external_sources
+FOR EACH ROW EXECUTE FUNCTION vexec_matview.remove_destination();
