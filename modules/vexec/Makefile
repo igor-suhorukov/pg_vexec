@@ -59,6 +59,7 @@ OBJS = \
 	exec/vecscan.o \
 	exec/vecsort.o \
 	exec/streamwindow.o \
+	exec/foreignwindow.o \
 	exec/spatial.o \
 	exec/paircount.o \
 	exec/setproject.o \

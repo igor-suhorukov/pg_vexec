@@ -357,5 +357,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	*link = plan;
 	if (sort_slot)
 		*sort_slot = vexec_build_sort_from_sort(castNode(Sort, *sort_slot));
+	if (query->hasWindowFuncs)
+		vexec_foreign_windows(&stmt->planTree, sort_slot ? *sort_slot : plan);
 	ps->npossible++;
 }

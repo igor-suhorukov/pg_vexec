@@ -119,6 +119,7 @@ vexec_exec_install(void)
 	RegisterCustomScanMethods(vexec_adaptive_methods());
 	RegisterCustomScanMethods(vexec_trajectory_methods());
 	RegisterCustomScanMethods(vexec_stream_window_methods());
+	RegisterCustomScanMethods(vexec_foreign_window_methods());
 }
 
 const CustomScanMethods *

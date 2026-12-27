@@ -125,7 +125,7 @@ SELECT pg_temp.compare_scan('SELECT k,x,sum(x) OVER w AS s,count(x) OVER w AS n,
 SELECT pg_temp.compare_scan('SELECT k,label,row_number() OVER () AS n FROM batch_data WHERE k<4',
                             ARRAY['FDW columns','Window Batches','Vector Quals'],true);
 SELECT pg_temp.compare_scan('SELECT x,k,lag(label) OVER (PARTITION BY k ORDER BY x) AS prev FROM batch_data WHERE x IS NOT NULL',
-                            ARRAY['WindowAgg','VecSort','FDW columns'],true);
+                            ARRAY['VecForeignWindow','VecSort','FDW columns'],true);
 SELECT pg_temp.compare_scan('SELECT x, sum(x) OVER () AS n FROM batch_data',ARRAY['WindowAgg','FDW columns']);
 SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER () AS n FROM batch_data LIMIT 5',NULL,true);
 SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER (PARTITION BY k ORDER BY x) AS rn FROM batch_data WHERE x IS NOT NULL LIMIT 15',
@@ -230,6 +230,12 @@ END $$;
 RESET parallel_setup_cost;
 RESET parallel_tuple_cost;
 RESET max_parallel_workers_per_gather;
+SELECT pg_temp.compare_scan('SELECT k,x,lag(label,3,''none'') OVER w AS prev,
+       lead(label,7) OVER w AS nxt, first_value(label) OVER w AS initial,
+       last_value(x) OVER w AS final,nth_value(x,4) OVER w AS fourth
+       FROM native_data WHERE x IS NOT NULL
+       WINDOW w AS (PARTITION BY k ORDER BY x ROWS UNBOUNDED PRECEDING)',
+       ARRAY['VecForeignWindow','"Navigation Buffer Rows": 11','"Window Partitions": 11'],true);
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];
