@@ -127,6 +127,39 @@ iterate_native(ForeignScanState *scan)
 	return iterate(scan);
 }
 
+typedef struct TestLoan
+{
+	bool		held;
+	int32		values[137];
+} TestLoan;
+
+static void
+release_test_loan(void *arg)
+{
+	TestLoan   *loan = arg;
+
+	Assert(loan->held);
+	loan->held = false;
+	memset(loan->values, 0, sizeof(loan->values));
+}
+
+static void
+begin_native(ForeignScanState *scan, int flags)
+{
+	begin_scan(scan, flags);
+	scan->fdw_state = palloc0(MAXALIGN(sizeof(int)) + sizeof(TestLoan));
+}
+
+static void
+end_native(ForeignScanState *scan)
+{
+	TestLoan   *loan = (TestLoan *) ((char *) scan->fdw_state + MAXALIGN(sizeof(int)));
+
+	if (loan->held)
+		elog(ERROR, "batch still held at end of scan");
+	end_scan(scan);
+}
+
 static int
 native_next(ForeignScanState *scan, int room, int ncols,
 			const VexecFdwRequest *req, VexecSourceBatch *out)
@@ -134,8 +167,14 @@ native_next(ForeignScanState *scan, int room, int ncols,
 	int		   *pos = scan->fdw_state;
 	int			n = Min(137, Min(room, TEST_ROWS - *pos));
 
+	TestLoan   *loan = (TestLoan *) ((char *) pos + MAXALIGN(sizeof(int)));
+
+	if (loan->held)
+		elog(ERROR, "previous batch still held");
 	if (!n)
 		return 0;
+	loan->held = true;
+	vexec_fdw_borrow(out, loan, release_test_loan);
 	for (int j = 0; j < ncols; j++)
 	{
 		VexecColumn *c = &out->columns[j];
@@ -167,7 +206,7 @@ native_next(ForeignScanState *scan, int room, int ncols,
 			c->codes = codes;
 			continue;
 		}
-		c->values = palloc0(n * (c->width ? c->width : sizeof(Datum)));
+		c->values = c->width ? (void *) loan->values : palloc0_array(Datum, n);
 		for (int i = 0; i < n; i++)
 		{
 			bool		null;
@@ -191,6 +230,8 @@ vexec_test_native_handler(PG_FUNCTION_ARGS)
 	static const VexecFdwRoutineV2 batch = {sizeof(batch), iterate_native, native_next};
 	FdwRoutine *fdw = (FdwRoutine *) DatumGetPointer(vexec_test_fdw_handler(fcinfo));
 
+	fdw->BeginForeignScan = begin_native;
+	fdw->EndForeignScan = end_native;
 	fdw->IterateForeignScan = iterate_native;
 	vexec_fdw_publish_v2(&batch);
 	PG_RETURN_POINTER(fdw);

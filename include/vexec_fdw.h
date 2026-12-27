@@ -69,6 +69,25 @@ typedef struct VexecFdwRequest
 	uint32		layouts;
 } VexecFdwRequest;
 
+/* Call in next() before returning externally owned buffers. One loan
+ * covers the entire batch. release(owner) runs exactly once, including on
+ * ERROR, and must not throw or depend on the lifetime of ForeignScanState.
+ * Keep all buffers immutable until release. A batch-local owner token may
+ * refer to an external reference count or an Arrow array release handle. */
+static inline void
+vexec_fdw_borrow(VexecSourceBatch *out, void *owner, void (*release) (void *))
+{
+	MemoryContextCallback *callback;
+
+	if (out->owner || !owner || !release)
+		elog(ERROR, "invalid foreign batch loan");
+	callback = palloc(sizeof(*callback));
+	callback->func = release;
+	callback->arg = owner;
+	MemoryContextRegisterResetCallback(CurrentMemoryContext, callback);
+	out->owner = owner;
+}
+
 typedef struct VexecFdwRoutineV2
 {
 	uint32		size;

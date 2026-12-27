@@ -19,6 +19,7 @@ typedef struct ForeignBatchState
 	const VexecFdwRoutine *reader;
 	const VexecFdwRoutineV2 *native;
 	VexecFdwRequest *request;
+	uint64		borrowed;
 	bool		started;
 	bool		done;
 } ForeignBatchState;
@@ -98,8 +99,10 @@ read_native(ForeignBatchState *s, VexecBatch *in, int room)
 		s->native = NULL;
 		return false;
 	}
-	if (count < 0 || count > room || !batch.columns || batch.owner)
+	if (count < 0 || count > room || !batch.columns)
 		elog(ERROR, "invalid native foreign batch");
+	if (batch.owner)
+		s->borrowed++;
 	in->nrows = count;
 	in->selection = (uint64 *) batch.visible;
 	for (int i = 0; count && i < in->ncols; i++)
@@ -247,6 +250,7 @@ foreign_rescan(CustomScanState *css)
 {
 	ForeignBatchState *s = (ForeignBatchState *) css;
 
+	vexec_batch_reset(s->node.in);
 	if (!s->child->chgParam)
 		ExecReScan(s->child);
 	s->done = s->started = false;
@@ -258,6 +262,7 @@ foreign_end(CustomScanState *css)
 {
 	ForeignBatchState *s = (ForeignBatchState *) css;
 
+	vexec_batch_reset(s->node.in);
 	ExecEndNode(s->child);
 	vexec_node_end(&s->node);
 }
@@ -269,6 +274,8 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 
 	vexec_node_explain(&s->node, ancestors, es);
 	ExplainPropertyText("Foreign Input", s->native || s->reader ? "FDW columns" : "FDW slots", es);
+	if (es->analyze && s->borrowed)
+		ExplainPropertyUInteger("Borrowed Batches", NULL, s->borrowed, es);
 	if (s->native || s->reader)
 		ExplainPropertyInteger("Foreign Batch API", NULL, s->native ? 2 : 1, es);
 }

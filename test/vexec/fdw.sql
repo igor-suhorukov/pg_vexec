@@ -148,7 +148,7 @@ CREATE FOREIGN DATA WRAPPER batch_native HANDLER batch_native_handler;
 CREATE SERVER native_server FOREIGN DATA WRAPPER batch_native;
 CREATE FOREIGN TABLE native_data(k int,x int,label text) SERVER native_server;
 SELECT pg_temp.compare_scan('SELECT k,x,label FROM native_data WHERE k<4',
-                            ARRAY['"Foreign Batch API": 2'],true);
+                            ARRAY['"Foreign Batch API": 2','"Borrowed Batches": 74'],true);
 SELECT pg_temp.check_scan('SELECT sum(x),count(label) FROM native_data','FDW columns');
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
