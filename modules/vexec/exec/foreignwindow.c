@@ -69,7 +69,8 @@ typedef struct WindowReader
 	Tuplestorestate *store;
 	WindowCursor output;
 	WindowCursor peer;
-	WindowCursor *values;
+	WindowCursor **values;
+	int			value_cursors;
 	bool		frame_values;
 	int64		peer_start;
 	int64		peer_end;
@@ -363,7 +364,7 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 		s->peers = execTuplesMatchPrepare(desc, w->ordNumCols, w->ordColIdx,
 										 w->ordOperators, w->ordCollations, &css->ss.ps);
 		s->totals = palloc0_array(FrameTotal, list_length(w->plan.targetlist));
-		s->values = palloc0_array(WindowCursor, list_length(w->plan.targetlist));
+		s->values = palloc0_array(WindowCursor *, list_length(w->plan.targetlist));
 		init_cursor(s, &s->output, estate, desc);
 		init_cursor(s, &s->peer, estate, desc);
 		if (!whole_frame(w))
@@ -402,8 +403,30 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 			if (s->store && (navigation(f->winfnoid) || f->winfnoid == F_FIRST_VALUE || f->winfnoid == F_LAST_VALUE ||
 							 f->winfnoid == F_NTH_VALUE))
 			{
+				WindowCursor **cursor = &s->values[tle->resno - 1];
+
+				/* A single read pointer and tuple serve every column
+				 * at the same position, including on-disk tuples. */
 				s->frame_values = true;
-				init_cursor(s, &s->values[tle->resno - 1], estate, desc);
+				foreach_ptr(TargetEntry, prev, w->plan.targetlist)
+				{
+					WindowFunc *other = (WindowFunc *) prev->expr;
+
+					if (prev == tle)
+						break;
+					if (s->values[prev->resno - 1] && f->winfnoid == other->winfnoid &&
+						distance(f) == distance(other))
+					{
+						*cursor = s->values[prev->resno - 1];
+						break;
+					}
+				}
+				if (!*cursor)
+				{
+					*cursor = palloc0(sizeof(WindowCursor));
+					init_cursor(s, *cursor, estate, desc);
+					s->value_cursors++;
+				}
 			}
 			else if (f->winfnoid == F_FIRST_VALUE || f->winfnoid == F_NTH_VALUE)
 				s->saved[tle->resno - 1] = ExecInitExtraTupleSlot(estate, desc, &TTSOpsMinimalTuple);
@@ -596,9 +619,11 @@ load_partition(WindowReader *s)
 	if (s->frame_values)
 		for (int i = 0; i < list_length(s->spec->plan.targetlist); i++)
 		{
-			if (s->values[i].slot)
-				ExecClearTuple(s->values[i].slot);
-			s->values[i].next = 0;
+			if (s->values[i])
+			{
+				ExecClearTuple(s->values[i]->slot);
+				s->values[i]->next = 0;
+			}
 		}
 	ExecClearTuple(s->output.slot);
 	ExecClearTuple(s->peer.slot);
@@ -809,8 +834,7 @@ next_buffered(WindowReader *s)
 	return true;
 }
 
-/* Each output has its own cursor so a pass-by-reference result remains
- * valid while the other window calls inspect different rows. */
+/* Different positions have independent cursors to protect pass-by-reference results. */
 static Datum
 framed_value(WindowReader *s, WindowFunc *f, int col, bool *null)
 {
@@ -825,7 +849,7 @@ framed_value(WindowReader *s, WindowFunc *f, int col, bool *null)
 	{
 		at = s->position + distance(f);
 		if (at >= 0 && at < s->loaded)
-			return slot_getattr(at_row(s, &s->values[col], at),
+			return slot_getattr(at_row(s, s->values[col], at),
 								linitial_node(Var, f->args)->varattno, null);
 		if (list_length(f->args) == 3)
 		{
@@ -862,7 +886,7 @@ framed_value(WindowReader *s, WindowFunc *f, int col, bool *null)
 		*null = true;
 		return 0;
 	}
-	return slot_getattr(at_row(s, &s->values[col], at), linitial_node(Var, f->args)->varattno, null);
+	return slot_getattr(at_row(s, s->values[col], at), linitial_node(Var, f->args)->varattno, null);
 }
 
 static Datum
@@ -927,7 +951,7 @@ reader_exec(CustomScanState *css)
 		if (IsA(tle->expr, Var))
 			scan->tts_values[i] = slot_getattr(s->store ? s->output.slot : s->ring[s->position % s->capacity],
 											   ((Var *) tle->expr)->varattno, null);
-		else if (s->store && s->values[i].slot)
+		else if (s->store && s->values[i])
 			scan->tts_values[i] = framed_value(s, (WindowFunc *) tle->expr, i, null);
 		else if (s->store)
 		{
@@ -979,6 +1003,7 @@ reader_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		int			flags = s->spec->frameOptions;
 
 		ExplainPropertyText("Window Storage", "partition", es);
+		ExplainPropertyInteger("Window Value Cursors", NULL, s->value_cursors, es);
 		ExplainPropertyText("Window Frame", flags & FRAMEOPTION_ROWS ? "ROWS" :
 							flags & FRAMEOPTION_RANGE ? "RANGE" : "GROUPS", es);
 		if (es->analyze)

@@ -320,6 +320,12 @@ SELECT pg_temp.compare_scan('SELECT k,x,lag(label,3,''none'') OVER w AS prev,
        FROM native_data WHERE x IS NOT NULL WINDOW w AS
        (PARTITION BY k ORDER BY x ROWS BETWEEN 5 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)',
        ARRAY['VecForeignWindow','Window Storage','"Window Partitions": 11'],true);
+SET LOCAL work_mem='64kB';
+SELECT pg_temp.compare_scan('SELECT x,lag(x,3) OVER w AS a,lag(label,3) OVER w AS b,
+       lead(label) OVER w AS c, sum(x) OVER w AS n FROM native_data WHERE x IS NOT NULL
+       WINDOW w AS (ORDER BY x ROWS BETWEEN 5 PRECEDING AND 1 FOLLOWING)',
+       ARRAY['"Window Value Cursors": 2','"Spilled Partitions": 1'],true);
+RESET work_mem;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];
