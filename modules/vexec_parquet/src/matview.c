@@ -6,11 +6,18 @@
 #include "common/sha2.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
+#include "utils/snapmgr.h"
 #include "vexec_parquet.h"
 #if __has_include("../../vexec_matview/vexec_matview_source.h")
 #include "../../vexec_matview/vexec_matview_source.h"
 #elif __has_include("extension/vexec_matview/vexec_matview_source.h")
 #include "extension/vexec_matview/vexec_matview_source.h"
+#endif
+
+#if __has_include("../../vexec_matview/vexec_matview_destination.h")
+#include "../../vexec_matview/vexec_matview_destination.h"
+#elif __has_include("extension/vexec_matview/vexec_matview_destination.h")
+#include "extension/vexec_matview/vexec_matview_destination.h"
 #endif
 
 #ifdef VEXEC_MATVIEW_SOURCE_H
@@ -112,7 +119,7 @@ immutable_version(Relation rel, Oid unused, Snapshot snapshot)
 /* Resolve even when no scan has yet opened the table in this transaction.
  * The listing shares the planner and scanner's catalog pin and policy. */
 static char *
-snapshot_version(Relation rel, Oid unused, Snapshot snapshot)
+iceberg_version(Relation rel, Snapshot snapshot, bool writable)
 {
 	VpqTable   *t;
 	VpqListing *l;
@@ -123,7 +130,7 @@ snapshot_version(Relation rel, Oid unused, Snapshot snapshot)
 	if (rel->rd_tableam != vpq_routine())
 		return NULL;
 	t = vpq_table(rel);
-	if (!t->opts.iceberg || t->opts.iceberg_writable || t->staged)
+	if (!t->opts.iceberg || t->opts.iceberg_writable != writable || t->staged)
 		return NULL;
 	l = vpq_listing(rel, t, snapshot);
 	ctx = start_identity(rel, t);
@@ -139,6 +146,46 @@ snapshot_version(Relation rel, Oid unused, Snapshot snapshot)
 	vpq_listing_release(l);
 	return finish_identity(ctx);
 }
+
+static char *
+snapshot_version(Relation rel, Oid unused, Snapshot snapshot)
+{
+	return iceberg_version(rel, snapshot, false);
+}
+
+#ifdef VEXEC_MATVIEW_DESTINATION_H
+static bool
+iceberg_target(Relation rel)
+{
+	VpqOptions	opts;
+
+	if (rel->rd_tableam != vpq_routine() || rel->rd_rel->relkind != RELKIND_MATVIEW)
+		return false;
+	vpq_relation_options(rel, &opts);
+	return opts.iceberg && opts.iceberg_writable && !opts.iceberg_table &&
+		!opts.iceberg_location && !opts.iceberg_ref && opts.iceberg_snapshot_id < 0;
+}
+
+static char *
+target_version(Relation rel)
+{
+	return iceberg_version(rel, GetActiveSnapshot(), true);
+}
+
+static void
+target_begin(Relation rel, bool overwrite)
+{
+	if (!iceberg_target(rel) || (overwrite && RelationIsPopulated(rel)))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("expected an empty PostgreSQL-managed Iceberg destination")));
+}
+
+static void
+target_finish(Relation rel)
+{
+	vpq_buffer_flush_rel(RelationGetRelid(rel));
+}
+#endif
 
 static char *
 commit_version(Relation rel, Oid unused, Snapshot snapshot)
@@ -274,6 +321,14 @@ vpq_register_matview(void)
 
 	static const VexecMatviewSource commit = {sizeof(commit), "commit", commit_version};
 
+#ifdef VEXEC_MATVIEW_DESTINATION_H
+	static const VexecMatviewDestination dest = {
+		sizeof(dest), "vexec_parquet", "iceberg", iceberg_target,
+		target_version, target_begin, target_finish
+	};
+
+	vexec_matview_publish_destination(&dest);
+#endif
 	vexec_matview_publish(&commit);
 	vexec_matview_publish(&iceberg);
 	vexec_matview_publish(&files);
