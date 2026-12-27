@@ -9,6 +9,30 @@ BEGIN
     RETURN position('"Relation Name": "' || $2 || '"' IN p::text) > 0;
 END $$;
 
+-- Compare ordered results in separate plans and require a real substitution.
+CREATE FUNCTION matches(text, text) RETURNS boolean LANGUAGE plpgsql
+SET vexec_matview.enabled = off AS $$
+DECLARE
+    rec record;
+    baseline text[] := '{}';
+    actual text[] := '{}';
+BEGIN
+    FOR rec IN EXECUTE $1 LOOP
+        baseline := array_append(baseline, row_to_json(rec)::text);
+    END LOOP;
+    PERFORM set_config('vexec_matview.enabled','on',true);
+    IF NOT reads($1,$2) THEN
+        RAISE EXCEPTION 'expected a scan of % for %', $2, $1;
+    END IF;
+    FOR rec IN EXECUTE $1 LOOP
+        actual := array_append(actual, row_to_json(rec)::text);
+    END LOOP;
+    IF baseline IS DISTINCT FROM actual THEN
+        RAISE EXCEPTION 'result mismatch for % (% versus %)', $1, baseline, actual;
+    END IF;
+    RETURN true;
+END $$;
+
 -- The matrix installs optional extensions with pg_regress --load-extension.
 DO $$
 BEGIN
@@ -76,6 +100,21 @@ SELECT reads('SELECT x FROM sales WHERE d=1 AND r=2 ORDER BY x LIMIT 4', 'small'
        reads('SELECT r, count(*) FROM sales WHERE d=1 AND x>10 GROUP BY r', 'small') AS grouped_raw,
        reads('SELECT count(*) FROM sales WHERE d=1', 'daily') AS cheaper;
 SELECT r, count(*) FROM sales WHERE d=1 AND x>10 GROUP BY r ORDER BY r;
+-- Window functions run over rows, exact groups and rolled-up groups.
+SELECT matches('SELECT r,x,rank() OVER (PARTITION BY r ORDER BY x)
+                FROM sales WHERE d=1 AND x>10 ORDER BY r,x LIMIT 5','small');
+SELECT matches('SELECT r,d,lag(sum(x)) OVER w,
+                  sum(count(*)) OVER (PARTITION BY r ORDER BY d ROWS 2 PRECEDING)
+                FROM sales GROUP BY d,r HAVING sum(x)>0
+                WINDOW w AS (PARTITION BY r ORDER BY d) ORDER BY r,d','daily');
+SELECT matches('SELECT r,row_number() OVER (ORDER BY count(*) DESC,r),
+                  sum(sum(x)) OVER (ORDER BY r)
+                FROM sales GROUP BY r ORDER BY r','daily');
+SELECT reads('SELECT lag(x) OVER (ORDER BY d) FROM sales','sales') AS missing_window_input;
+CREATE MATERIALIZED VIEW ranked AS SELECT r,rank() OVER (ORDER BY d) FROM sales WITH NO DATA;
+SELECT vexec_matview.register('ranked');
+DROP MATERIALIZED VIEW ranked;
+
 -- Candidates must see the same original filters. The smaller r=1
 -- candidate still needs the d=1 predicate after small matched it.
 CREATE MATERIALIZED VIEW tiny AS SELECT d,r,x FROM sales WHERE r=1 AND x=12;
@@ -201,4 +240,5 @@ DROP EXTENSION vexec_matview;
 SELECT count(*) FROM pg_trigger WHERE tgrelid='sales'::regclass AND tgname LIKE 'vexec_matview_%';
 DROP MATERIALIZED VIEW total;
 DROP TABLE sales;
+DROP FUNCTION matches(text, text);
 DROP FUNCTION reads(text, text);

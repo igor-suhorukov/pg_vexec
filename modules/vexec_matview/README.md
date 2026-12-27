@@ -134,7 +134,11 @@ SELECT vexec_matview.unregister('sales_daily');
   integer, numeric and date MIN/MAX. Empty totals retain PostgreSQL's NULL
   and zero semantics. Some matching queries also support HAVING, ORDER BY
   and LIMIT.
-* Joins, subqueries, CTEs, windows, DISTINCT, grouping sets, volatile or
+* PostgreSQL evaluates window functions over the substituted rows, after any
+  filtering, grouping and HAVING. This includes ranking, offsets and window
+  aggregates with frames. Specify a unique window order for deterministic
+  row offsets. Stored window results are excluded from registration.
+* Joins, subqueries, CTEs, DISTINCT, grouping sets, volatile or
   user-defined functions, aggregate FILTER clauses and unsupported expressions
   keep the original plan. Each eligible candidate adds planning work.
   Registration is explicit. Refresh scheduling, incremental maintenance

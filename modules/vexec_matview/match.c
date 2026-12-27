@@ -64,6 +64,7 @@ unsafe_expr(Node *n, void *context)
 			return true;
 	}
 	else if (!IsA(n, List) && !IsA(n, TargetEntry) && !IsA(n, Const) &&
+			 !IsA(n, WindowFunc) &&
 			 !IsA(n, Param) && !IsA(n, OpExpr) && !IsA(n, FuncExpr) &&
 			 !IsA(n, BoolExpr) && !IsA(n, NullTest) && !IsA(n, BooleanTest) &&
 			 !IsA(n, RelabelType) && !IsA(n, CoalesceExpr))
@@ -80,7 +81,7 @@ vexec_matview_source(Query *q)
 	List	   *from;
 
 	if (q->commandType != CMD_SELECT || q->rowMarks || q->hasRowSecurity ||
-		q->hasWindowFuncs || q->hasTargetSRFs || q->hasSubLinks ||
+		q->hasTargetSRFs || q->hasSubLinks ||
 		q->hasModifyingCTE || q->cteList || q->setOperations || q->groupingSets ||
 		q->distinctClause || q->constraintDeps || !q->jointree ||
 		list_length(q->rtable) != (q->hasGroupRTE ? 2 : 1) ||
@@ -101,6 +102,13 @@ vexec_matview_source(Query *q)
 
 		if (group->rtekind != RTE_GROUP ||
 			unsafe_expr((Node *) group->groupexprs, NULL))
+			return InvalidOid;
+	}
+	/* Window keys live in the target list, including resjunk entries.
+	 * Frame offsets cannot reference input columns at this query level. */
+	foreach_ptr(WindowClause, win, q->windowClause)
+	{
+		if (unsafe_expr(win->startOffset, NULL) || unsafe_expr(win->endOffset, NULL))
 			return InvalidOid;
 	}
 	if (unsafe_expr((Node *) q->targetList, NULL) ||
@@ -129,7 +137,7 @@ vexec_matview_definition(Relation mv)
 	 * relcache storage to it, even indirectly.
 	 */
 	query = copyObject(linitial_node(Query, rule->actions));
-	if (query->havingQual || query->limitCount || query->limitOffset)
+	if (query->hasWindowFuncs || query->havingQual || query->limitCount || query->limitOffset)
 		return NULL;
 	if (query->hasGroupRTE)
 	{
