@@ -287,6 +287,30 @@ adaptive_comparison(VexecExpr *e)
 	return true;
 }
 
+/* A volatile foreign expression stays a single PostgreSQL expression.
+ * In particular, never extract an eager subexpression from a conditional
+ * arm or use a registered batch implementation for a volatile function.
+ * Lazy evaluation and redo are mutually exclusive for a given lane. */
+static void
+compile_node_expression(VexecNode *node, VexecCompileContext *cc, Expr *expr,
+						bool qual, VexecTop *top)
+{
+	if (node->css.methods == vexec_foreign_exec_methods() &&
+		contain_volatile_functions((Node *) expr))
+	{
+		MemoryContext old = MemoryContextSwitchTo(cc->mcxt);
+
+		top->expr = expr;
+		top->type = vexec_type_make(exprType((Node *) expr), exprTypmod((Node *) expr),
+									exprCollation((Node *) expr));
+		top->state = qual ? ExecInitQual(list_make1(expr), cc->parent) : ExecInitExpr(expr, cc->parent);
+		top->why_lazy = "volatile expression in row order";
+		MemoryContextSwitchTo(old);
+	}
+	else
+		vexec_compile_top(cc, expr, qual, top);
+}
+
 /*
  * Compile the node's quals and target list against its input: a Var of
  * input_varno reads the input column whose attno it is.
@@ -321,7 +345,7 @@ vexec_node_compile(VexecNode *node, List *quals, List *tlist)
 	i = 0;
 	foreach(lc, quals)
 	{
-		vexec_compile_top(&cc, lfirst(lc), true, &node->quals[i]);
+		compile_node_expression(node, &cc, lfirst(lc), true, &node->quals[i]);
 		if (node->quals[i].eager == NULL && node->first_lazy == node->nquals)
 			node->first_lazy = i;
 		i++;
@@ -345,7 +369,7 @@ vexec_node_compile(VexecNode *node, List *quals, List *tlist)
 	{
 		TargetEntry *tle = lfirst_node(TargetEntry, lc);
 
-		vexec_compile_top(&cc, tle->expr, false, &node->targets[i]);
+		compile_node_expression(node, &cc, tle->expr, false, &node->targets[i]);
 		if (node->targets[i].eager == NULL)
 			node->any_lazy_target = true;
 		i++;

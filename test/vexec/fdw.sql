@@ -379,6 +379,27 @@ SELECT pg_temp.compare_scan('SELECT x,lag(x) OVER w AS prev,
        sum(x*2) OVER w AS total,array_agg(label) OVER w AS labels FROM native_data
        WHERE x<300 WINDOW w AS (PARTITION BY k ORDER BY x ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)',
        ARRAY['WindowAgg','VecForeignWindow','VecResult'],true);
+-- Consumption order includes rows discarded by OFFSET. Short-circuited
+-- branches and unread lanes must never advance a sequence.
+DO $$
+DECLARE r record; p json;
+BEGIN
+    PERFORM setval('batch_seq',1,false);
+    EXECUTE 'SELECT nextval(''batch_seq'') AS a,
+        CASE WHEN x=3 THEN nextval(''batch_seq'') ELSE 0 END AS b,
+        nextval(''batch_seq'') AS c FROM native_data OFFSET 2 LIMIT 1' INTO r;
+    ASSERT (r.a,r.b,r.c) = (5,6,7) AND currval('batch_seq')=7;
+    PERFORM setval('batch_seq',1,false);
+    EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) SELECT x FROM native_data
+             WHERE x=1 OR nextval(''batch_seq'')>0 LIMIT 5' INTO p;
+    ASSERT p::text LIKE '%volatile expression in row order%' AND currval('batch_seq')=4,p::text;
+    PERFORM setval('batch_seq',1,false);
+    BEGIN
+        EXECUTE 'SELECT nextval(''batch_seq''),1/(x-3),nextval(''batch_seq'') FROM native_data';
+        RAISE EXCEPTION 'missing projection error';
+    EXCEPTION WHEN division_by_zero THEN ASSERT currval('batch_seq')=5;
+    END;
+END $$;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];
