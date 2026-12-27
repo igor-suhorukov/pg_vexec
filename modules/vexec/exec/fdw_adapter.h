@@ -10,6 +10,6 @@ static inline bool
 vexec_fdw_single_read(uint32 caps, bool may_raise, bool effects, bool errors)
 {
 	return (effects && !(caps & VEXEC_FDW_SAFE_READAHEAD)) ||
-		(may_raise && (effects || errors));
+		(may_raise && !(caps & VEXEC_FDW_ORDERED_ERRORS) && (effects || errors));
 }
 #endif

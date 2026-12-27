@@ -17,6 +17,7 @@
 #include "storage/fd.h"
 #include "utils/wait_event.h"
 #include "vexec_fdw_writer.h"
+#include "vexec_fdw_copy.h"
 
 PG_MODULE_MAGIC;
 PG_FUNCTION_INFO_V1(vexec_file_handler);
@@ -27,6 +28,7 @@ typedef struct FileReader
 	char	   *filename;
 	List	   *options;
 	bool		binary;
+	bool		ordered;
 	CopyFromState copy;
 	int			workers;
 	File		file;
@@ -354,6 +356,14 @@ iterate_file(ForeignScanState *scan)
 	return slot;
 }
 
+static void
+file_demand(ForeignScanState *scan, const VexecFdwDemand *demand)
+{
+	FileReader *s = scan->fdw_state;
+
+	s->ordered = demand->ordered;
+}
+
 /* Feed COPY's decoder into column buffers directly. No heap
  * tuple or per-row virtual slot is constructed on the batch path. */
 static int
@@ -361,6 +371,7 @@ file_columns(ForeignScanState *scan, int room, int ncols,
 			 const VexecFdwRequest *req, VexecSourceBatch *out)
 {
 	TupleDesc	desc = RelationGetDescr(scan->ss.ss_currentRelation);
+	FileReader *s = scan->fdw_state;
 	Datum	   *values;
 	bool	   *nulls;
 	int			row;
@@ -372,7 +383,13 @@ file_columns(ForeignScanState *scan, int room, int ncols,
 						   room, req[j].layouts);
 	for (row = 0; row < room; row++)
 	{
-		if (!file_row(scan, values, nulls))
+		CHECK_FOR_INTERRUPTS();
+		if (s->ordered && row > 0)
+		{
+			if (!vexec_copy_try_row(s->copy, values, nulls))
+				break;
+		}
+		else if (!file_row(scan, values, nulls))
 			break;
 		for (int j = 0; j < ncols; j++)
 		{
@@ -409,6 +426,10 @@ Datum
 vexec_file_handler(PG_FUNCTION_ARGS)
 {
 	static const VexecFdwRoutineV2 batch = {sizeof(batch), iterate_file, file_columns, true};
+	static const VexecFdwCapabilities caps = {
+		sizeof(caps), iterate_file, &batch,
+		VEXEC_FDW_SAFE_READAHEAD | VEXEC_FDW_ORDERED_ERRORS, file_demand
+	};
 	FdwRoutine *fdw = makeNode(FdwRoutine);
 
 	fdw->IsForeignScanParallelSafe = parallel_file;
@@ -424,5 +445,6 @@ vexec_file_handler(PG_FUNCTION_ARGS)
 	fdw->ReScanForeignScan = restart_file;
 	fdw->EndForeignScan = end_file;
 	vexec_fdw_publish_v2(&batch);
+	vexec_fdw_publish_capabilities(&caps);
 	PG_RETURN_POINTER(fdw);
 }

@@ -167,12 +167,22 @@ vexec_fdw_publish_adapter(const VexecFdwAdapter *adapter)
  * never to the row path after a decline. */
 #define VEXEC_FDW_SAFE_READAHEAD (1U << 0) /* no observable read side effects */
 
+#define VEXEC_FDW_ORDERED_ERRORS (1U << 2) /* return a successful prefix before errors */
+
+typedef struct VexecFdwDemand
+{
+	int			room;
+	bool		ordered;
+} VexecFdwDemand;
+
 typedef struct VexecFdwCapabilities
 {
 	uint32		size;
 	IterateForeignScan_function iterate;
 	const void *reader;
 	uint32		flags;
+	/* The demand is valid only during the callback. */
+	void		(*set_demand) (ForeignScanState *scan, const VexecFdwDemand *demand);
 } VexecFdwCapabilities;
 
 static inline const VexecFdwCapabilities **
@@ -194,12 +204,20 @@ vexec_fdw_publish_capabilities(const VexecFdwCapabilities *caps)
 	*slot = caps;
 }
 
-static inline uint32
-vexec_fdw_capabilities(const FdwRoutine *fdw, const void *reader)
+static inline const VexecFdwCapabilities *
+vexec_fdw_lookup_capabilities(const FdwRoutine *fdw, const void *reader)
 {
 	const VexecFdwCapabilities *caps = *vexec_fdw_capability_slot(fdw->IterateForeignScan);
 
 	return caps && caps->size >= sizeof(*caps) && caps->iterate == fdw->IterateForeignScan &&
-		caps->reader == reader ? caps->flags : 0;
+		caps->reader == reader ? caps : NULL;
+}
+
+static inline uint32
+vexec_fdw_capabilities(const FdwRoutine *fdw, const void *reader)
+{
+	const VexecFdwCapabilities *caps = vexec_fdw_lookup_capabilities(fdw, reader);
+
+	return caps ? caps->flags : 0;
 }
 #endif

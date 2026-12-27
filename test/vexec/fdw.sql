@@ -400,6 +400,20 @@ BEGIN
     EXCEPTION WHEN division_by_zero THEN ASSERT currval('batch_seq')=5;
     END;
 END $$;
+SELECT pg_temp.compare_scan('SELECT 100/(x+1) AS v FROM native_text LIMIT 64',
+       ARRAY['Ordered Source Errors','"Maximum Fetch Rows": 64','"Foreign Batches": 1,'],true);
+DO $$
+DECLARE message text; detail text;
+BEGIN
+    PERFORM setval('batch_seq',1,false);
+    BEGIN
+        EXECUTE 'SELECT nextval(''batch_seq''),x+1 FROM native_bad';
+        RAISE EXCEPTION 'missing COPY failure';
+    EXCEPTION WHEN invalid_text_representation THEN
+        GET STACKED DIAGNOSTICS message=MESSAGE_TEXT,detail=PG_EXCEPTION_CONTEXT;
+        ASSERT currval('batch_seq')=1 AND message LIKE '%broken%' AND detail LIKE '%line 2%',detail;
+    END;
+END $$;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

@@ -32,7 +32,7 @@ typedef struct ForeignBatchState
 	uint64		selections;
 	int64		remaining;
 	int			max_request;
-	uint32		caps;
+	const VexecFdwCapabilities *caps;
 	bool		ordered;
 	bool		single;
 	bool		started;
@@ -130,6 +130,12 @@ read_native(ForeignBatchState *s, VexecBatch *in, int room)
 		InstrStartNode(child->instrument);
 	old = MemoryContextSwitchTo(in->mcxt);
 	batch.columns = palloc0_array(VexecColumn, Max(in->ncols, 1));
+	if (s->caps && s->caps->set_demand)
+	{
+		VexecFdwDemand demand = {room, s->ordered};
+
+		s->caps->set_demand((ForeignScanState *) child, &demand);
+	}
 	if (s->adapter)
 	{
 		if (!s->adapter_state)
@@ -152,6 +158,7 @@ read_native(ForeignBatchState *s, VexecBatch *in, int room)
 		end_adapter(s);
 		s->adapter = NULL;
 		s->native = NULL;
+		s->caps = NULL;
 		return false;
 	}
 	if (count < 0 || count > room || !batch.columns)
@@ -357,7 +364,7 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 		s->reader = vexec_fdw_lookup(fdw);
 		if (!s->native && !s->reader)
 			s->adapter = vexec_fdw_adapter(fdw);
-		s->caps = vexec_fdw_capabilities(fdw, s->native ? (const void *) s->native :
+		s->caps = vexec_fdw_lookup_capabilities(fdw, s->native ? (const void *) s->native :
 										 s->adapter ? (const void *) s->adapter : (const void *) s->reader);
 		if (s->adapter)
 			s->adapter_context = AllocSetContextCreate(node->mcxt, "foreign batch adapter",
@@ -397,7 +404,7 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 		bool		may_raise = s->native ? s->native->may_raise : s->adapter ? s->adapter->may_raise : !s->reader;
 
 		s->ordered = effects || errors;
-		s->single = vexec_fdw_single_read(s->caps, may_raise, effects, errors);
+		s->single = vexec_fdw_single_read(s->caps ? s->caps->flags : 0, may_raise, effects, errors);
 	}
 	if (s->ordered)
 		node->adaptive = false;
@@ -447,6 +454,8 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	ExplainPropertyText("Foreign Input", s->native || s->adapter || s->reader ? "FDW columns" : "FDW slots", es);
 	if (s->ordered)
 		ExplainPropertyBool("Ordered Foreign Evaluation", true, es);
+	if (s->caps && (s->caps->flags & VEXEC_FDW_ORDERED_ERRORS))
+		ExplainPropertyBool("Ordered Source Errors", true, es);
 	if (s->single)
 		ExplainPropertyBool("Ordered Foreign Reads", true, es);
 	if (es->analyze)
