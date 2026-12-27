@@ -62,12 +62,12 @@ unsafe_expr(Node *n, void *context)
 	{
 		Aggref	   *a = (Aggref *) n;
 
-		if (a->aggorder || a->aggdistinct || a->aggfilter || a->aggdirectargs ||
+		if (a->aggorder || a->aggdirectargs ||
 			a->agglevelsup || a->aggvariadic)
 			return true;
 	}
 	else if (!IsA(n, List) && !IsA(n, TargetEntry) && !IsA(n, Const) &&
-			 !IsA(n, WindowFunc) &&
+			 !IsA(n, WindowFunc) && !IsA(n, SortGroupClause) &&
 			 !IsA(n, Param) && !IsA(n, OpExpr) && !IsA(n, FuncExpr) &&
 			 !IsA(n, BoolExpr) && !IsA(n, NullTest) && !IsA(n, BooleanTest) &&
 			 !IsA(n, RelabelType) && !IsA(n, CoalesceExpr))
@@ -86,7 +86,7 @@ vexec_matview_source(Query *q)
 	if (q->commandType != CMD_SELECT || q->rowMarks || q->hasRowSecurity ||
 		q->hasTargetSRFs || q->hasSubLinks ||
 		q->hasModifyingCTE || q->cteList || q->setOperations || q->groupingSets ||
-		q->distinctClause || q->constraintDeps || !q->jointree ||
+		q->constraintDeps || !q->jointree ||
 		list_length(q->rtable) != (q->hasGroupRTE ? 2 : 1) ||
 		list_length(q->rteperminfos) != 1)
 		return InvalidOid;
@@ -140,7 +140,8 @@ vexec_matview_definition(Relation mv)
 	 * relcache storage to it, even indirectly.
 	 */
 	query = copyObject(linitial_node(Query, rule->actions));
-	if (query->hasWindowFuncs || query->havingQual || query->limitCount || query->limitOffset)
+	if (query->hasWindowFuncs || query->distinctClause ||
+		query->havingQual || query->limitCount || query->limitOffset)
 		return NULL;
 	if (query->hasGroupRTE)
 	{
@@ -181,7 +182,7 @@ column_for(Node *expr, Mapping *map)
  * numeric, so restore the original result type after combining groups.
  */
 static Expr *
-combine(Aggref *a, Var *column, bool count)
+combine(Aggref *a, Var *column, bool count, Expr *filter)
 {
 	Aggref	   *agg = copyObject(a);
 	Expr	   *result = (Expr *) agg;
@@ -189,6 +190,7 @@ combine(Aggref *a, Var *column, bool count)
 	agg->args = list_make1(makeTargetEntry((Expr *) column, 1, NULL, false));
 	agg->aggargtypes = list_make1_oid(column->vartype);
 	agg->aggstar = false;
+	agg->aggfilter = copyObject(filter);
 	agg->aggtranstype = InvalidOid;
 	agg->inputcollid = column->varcollid;
 	switch (a->aggfnoid)
@@ -281,7 +283,7 @@ square_sum(Aggref *a, Mapping *map)
  * expression, not COUNT(*). A NULL sum keeps an empty average NULL.
  */
 static Expr *
-rollup_moments(Aggref *a, Mapping *map)
+rollup_moments(Aggref *a, Mapping *map, Expr *filter)
 {
 	Aggref	   *sum = copyObject(a);
 	Aggref	   *count = copyObject(a);
@@ -363,8 +365,8 @@ rollup_moments(Aggref *a, Mapping *map)
 		return NULL;
 	/* Keep both intermediate totals numeric. */
 	sum->aggtype = count->aggtype = NUMERICOID;
-	numerator = combine(sum, s, false);
-	denominator = combine(count, n, false);
+	numerator = combine(sum, s, false, filter);
+	denominator = combine(count, n, false, filter);
 	if (!average)
 	{
 		Oid			types[] = {NUMERICOID, NUMERICOID, NUMERICOID, BOOLOID, BOOLOID};
@@ -377,7 +379,7 @@ rollup_moments(Aggref *a, Mapping *map)
 			getExtensionOfObject(ProcedureRelationId, fn) != get_extension_oid("vexec_matview", false) ||
 			object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
 			return NULL;
-		ss = combine(sum, squares, false);
+		ss = combine(sum, squares, false, filter);
 		return (Expr *) makeFuncExpr(fn, NUMERICOID,
 									 list_make5(denominator, numerator, ss, makeBoolConst(sample, false),
 												makeBoolConst(stddev, false)),
@@ -386,6 +388,18 @@ rollup_moments(Aggref *a, Mapping *map)
 	return (Expr *) makeFuncExpr(F_NUMERIC_DIV, NUMERICOID,
 								 list_make2(numerator, denominator),
 								 InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+}
+
+static Expr *
+rollup_measure(Aggref *a, Mapping *map, Expr *filter)
+{
+	Var		   *column = column_for((Node *) a, map);
+	Expr	   *e = NULL;
+
+	if (column)
+		e = combine(a, column, a->aggfnoid == F_COUNT_ ||
+					a->aggfnoid == F_COUNT_ANY, filter);
+	return e ? e : rollup_moments(a, map, filter);
 }
 
 static Node *
@@ -404,17 +418,30 @@ map_expr(Node *n, Mapping *map)
 	 * query. A scalar expression around a measure must be evaluated after
 	 * combining groups, never taken from an arbitrary input group.
 	 */
-	column = (IsA(n, Var) || IsA(n, Aggref) ||
+	column = (IsA(n, Var) || (IsA(n, Aggref) && map->kind == SAME_GROUPS) ||
 			  (map->kind == ROWS && (IsA(n, OpExpr) || IsA(n, FuncExpr)) &&
 			   contain_var_clause(n))) ? column_for(n, map) : NULL;
 	if (IsA(n, Aggref) && map->kind == ROLLUP)
 	{
 		Aggref	   *a = (Aggref *) n;
-		Expr	   *e = column ? combine(a, column, a->aggfnoid == F_COUNT_ ||
-										 a->aggfnoid == F_COUNT_ANY) : NULL;
+		Expr	   *e;
 
-		if (!e)
-			e = rollup_moments(a, map);
+		/* Distinct values can be recovered from exposed keys. Partial
+		 * distinct counts cannot be added across overlapping groups. */
+		if (a->aggdistinct)
+			return expression_tree_mutator(n, map_expr, map);
+
+		/* An exact filtered measure already incorporates the predicate.
+		 * Otherwise apply it to each input group of an unfiltered measure. */
+		e = rollup_measure(a, map, NULL);
+		if (!e && a->aggfilter)
+		{
+			Aggref	   *plain = copyObject(a);
+			Expr	   *filter = (Expr *) map_expr((Node *) a->aggfilter, map);
+
+			plain->aggfilter = NULL;
+			e = rollup_measure(plain, map, filter);
+		}
 		if (e)
 			return (Node *) e;
 	}
@@ -469,6 +496,10 @@ vexec_matview_rewrite(Query *q, Relation mv)
 	groups = group_keys(view);
 	if (!view->hasAggs && !groups)
 		map.kind = ROWS;
+	else if (groups && q->distinctClause && !q->hasDistinctOn &&
+			 !q->hasAggs && !q->groupClause && !q->havingQual && !q->hasWindowFuncs)
+		/* Multiplicity is irrelevant when deduplicating projected keys. */
+		map.kind = SAME_GROUPS;
 	else
 	{
 		if ((!q->hasAggs && !q->groupClause) ||

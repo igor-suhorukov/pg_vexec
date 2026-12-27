@@ -100,6 +100,9 @@ SELECT reads('SELECT x FROM sales WHERE d=1 AND r=2 ORDER BY x LIMIT 4', 'small'
        reads('SELECT r, count(*) FROM sales WHERE d=1 AND x>10 GROUP BY r', 'small') AS grouped_raw,
        reads('SELECT count(*) FROM sales WHERE d=1', 'daily') AS cheaper;
 SELECT r, count(*) FROM sales WHERE d=1 AND x>10 GROUP BY r ORDER BY r;
+SELECT matches('SELECT r,count(DISTINCT x),sum(x) FILTER (WHERE x>7)
+                FROM sales WHERE d=1 GROUP BY r ORDER BY r','small');
+SELECT matches('SELECT DISTINCT ON (r) r,x FROM sales WHERE d=1 ORDER BY r,x','small');
 -- Window functions run over rows, exact groups and rolled-up groups.
 SELECT matches('SELECT r,x,rank() OVER (PARTITION BY r ORDER BY x)
                 FROM sales WHERE d=1 AND x>10 ORDER BY r,x LIMIT 5','small');
@@ -126,6 +129,23 @@ DROP MATERIALIZED VIEW tiny;
 SELECT vexec_matview.unregister('small');
 SELECT reads('SELECT x FROM sales WHERE d=1', 'sales') AS removed;
 DROP MATERIALIZED VIEW small;
+
+SELECT matches('SELECT DISTINCT r FROM sales ORDER BY r','daily');
+SELECT matches('SELECT r,count(DISTINCT d),sum(DISTINCT d) FILTER (WHERE d>0),
+                  avg(x) FILTER (WHERE d<3), count(*) FILTER (WHERE d<0)
+                FROM sales GROUP BY r ORDER BY r','daily');
+CREATE MATERIALIZED VIEW filtered AS
+SELECT r,d,sum(x) FILTER (WHERE x>7) AS s, count(x) FILTER (WHERE x>7) AS n,
+       count(DISTINCT x) AS uniques FROM sales GROUP BY r,d;
+SELECT vexec_matview.register('filtered');
+ANALYZE filtered;
+SELECT matches('SELECT d,r,count(DISTINCT x),sum(x) FILTER (WHERE x>7)
+                FROM sales GROUP BY d,r ORDER BY d,r','filtered');
+SELECT matches('SELECT r,avg(x) FILTER (WHERE x>7),sum(x) FILTER (WHERE x>7)
+                FROM sales GROUP BY r ORDER BY r','filtered');
+SELECT reads('SELECT r,count(DISTINCT x) FROM sales GROUP BY r','sales') AS overlapping,
+       reads('SELECT sum(x) FILTER (WHERE x>8) FROM sales','sales') AS wrong_filter;
+DROP MATERIALIZED VIEW filtered;
 
 -- Variance needs all three exact moments. Include uneven groups and NULLs.
 SELECT reads('SELECT var_pop(x) FROM sales','sales') AS no_squares;

@@ -144,8 +144,14 @@ SELECT vexec_matview.unregister('sales_daily');
   filtering, grouping and HAVING. This includes ranking, offsets and window
   aggregates with frames. Specify a unique window order for deterministic
   row offsets. Stored window results are excluded from registration.
-* Joins, subqueries, CTEs, DISTINCT, grouping sets, volatile or
-  user-defined functions, aggregate FILTER clauses and unsupported expressions
+* DISTINCT, DISTINCT ON and aggregate DISTINCT can execute over raw inputs.
+  Exact groups can reuse identical distinct measures. Rollups can compute
+  distinct values from projected keys. Partial distinct counts are never
+  added together. Aggregate FILTER predicates must match the stored measure
+  or be evaluable from the available rows or finer grouping keys. Definitions
+  with a top-level DISTINCT are excluded.
+* Joins, subqueries, CTEs, grouping sets, volatile or
+  user-defined functions and unsupported expressions
   keep the original plan. Each eligible candidate adds planning work.
   Registration is explicit. Refresh scheduling, incremental maintenance
   and automatic recommendations are outside this version.
