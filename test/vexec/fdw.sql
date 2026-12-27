@@ -331,6 +331,14 @@ SELECT pg_temp.compare_scan('SELECT x,sum(x*2) FILTER (WHERE k>1) OVER w AS tota
        sum(100/k) FILTER (WHERE k<>0) OVER w AS guarded FROM native_data WHERE x<300
        WINDOW w AS (ORDER BY x ROWS BETWEEN 7 PRECEDING AND 2 FOLLOWING)',
        ARRAY['VecForeignWindow','VecResult','Window Batches'],true);
+SELECT pg_temp.compare_scan('SELECT x,avg(x::bigint) OVER w AS a,sum(x::bigint) OVER w AS b,
+       sum(x::numeric/7) OVER w AS c,avg(x::numeric) OVER w AS d,
+       sum(x::real) OVER w AS e,avg(x::float8) OVER w AS f,
+       var_pop(x) OVER w AS v,stddev_samp(x::float8) OVER w AS dev,
+       bool_and(k>3) OVER w AS all_ok,bool_or(k=0) OVER w AS any_ok
+       FROM native_data WHERE x<220 WINDOW w AS
+       (PARTITION BY k ORDER BY x ROWS BETWEEN 4 PRECEDING AND CURRENT ROW)',
+       ARRAY['VecForeignWindow','VecResult'],true);
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

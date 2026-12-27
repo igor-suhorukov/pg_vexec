@@ -11,6 +11,8 @@
 #include "miscadmin.h"
 #include "common/int.h"
 #include "utils/numeric.h"
+#include "utils/array.h"
+#include "utils/syscache.h"
 #include "utils/tuplestore.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -31,7 +33,15 @@ typedef struct FrameTotal
 	int64		count;
 	int64		sum;
 	int32		extreme;
+	Datum		state;
 } FrameTotal;
+
+typedef struct FrameKernel
+{
+	FmgrInfo	transition;
+	FmgrInfo	final;
+	bool		float_array;
+} FrameKernel;
 
 typedef struct WindowCursor
 {
@@ -82,7 +92,10 @@ typedef struct WindowReader
 	FrameTotal *totals;
 	FrameTotal *running;
 	bool		moving;
-	bool		extrema;
+	bool		rebuild;
+	FrameKernel *kernels;
+	WindowAggState *agg;
+	MemoryContext scratch;
 	FrameEdge	edges[2];
 	WindowCursor add;
 	WindowCursor remove;
@@ -187,6 +200,66 @@ valid_offset(Node *expr, Oid in_range)
 	return n >= 0 && n <= PG_INT32_MAX;
 }
 
+/* Only fixed, single-input builtins whose transition states are scalars,
+ * private internal states, or the three-element float accumulator. */
+static bool
+extended_kernel(Oid id)
+{
+	switch (id)
+	{
+		case F_AVG_INT8:
+		case F_SUM_INT8:
+		case F_AVG_NUMERIC:
+		case F_SUM_NUMERIC:
+		case F_AVG_FLOAT4:
+		case F_SUM_FLOAT4:
+		case F_AVG_FLOAT8:
+		case F_SUM_FLOAT8:
+		case F_BOOL_AND:
+		case F_BOOL_OR:
+		case F_EVERY:
+		case F_VAR_POP_INT2:
+		case F_VAR_POP_INT4:
+		case F_VAR_POP_INT8:
+		case F_VAR_POP_NUMERIC:
+		case F_VAR_POP_FLOAT4:
+		case F_VAR_POP_FLOAT8:
+		case F_VAR_SAMP_INT2:
+		case F_VAR_SAMP_INT4:
+		case F_VAR_SAMP_INT8:
+		case F_VAR_SAMP_NUMERIC:
+		case F_VAR_SAMP_FLOAT4:
+		case F_VAR_SAMP_FLOAT8:
+		case F_VARIANCE_INT2:
+		case F_VARIANCE_INT4:
+		case F_VARIANCE_INT8:
+		case F_VARIANCE_NUMERIC:
+		case F_VARIANCE_FLOAT4:
+		case F_VARIANCE_FLOAT8:
+		case F_STDDEV_INT2:
+		case F_STDDEV_INT4:
+		case F_STDDEV_INT8:
+		case F_STDDEV_NUMERIC:
+		case F_STDDEV_FLOAT4:
+		case F_STDDEV_FLOAT8:
+		case F_STDDEV_POP_INT2:
+		case F_STDDEV_POP_INT4:
+		case F_STDDEV_POP_INT8:
+		case F_STDDEV_POP_NUMERIC:
+		case F_STDDEV_POP_FLOAT4:
+		case F_STDDEV_POP_FLOAT8:
+		case F_STDDEV_SAMP_INT2:
+		case F_STDDEV_SAMP_INT4:
+		case F_STDDEV_SAMP_INT8:
+		case F_STDDEV_SAMP_NUMERIC:
+		case F_STDDEV_SAMP_FLOAT4:
+		case F_STDDEV_SAMP_FLOAT8:
+			return true;
+		default:
+			return false;
+	}
+}
+
 static bool
 buffered_plan(WindowAgg *w)
 {
@@ -252,7 +325,9 @@ buffered_plan(WindowAgg *w)
 					return false;
 				break;
 			default:
-				return false;
+				if (!extended_kernel(f->winfnoid) || list_length(f->args) != 1 ||
+					!IsA(linitial(f->args), Var) || linitial_node(Var, f->args)->varno != OUTER_VAR)
+					return false;
 		}
 		found = true;
 	}
@@ -426,6 +501,33 @@ init_cursor(WindowReader *s, WindowCursor *cursor, EState *estate, TupleDesc des
 }
 
 static void
+init_kernel(WindowReader *s, WindowFunc *f, int col)
+{
+	HeapTuple	tuple = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(f->winfnoid));
+	Form_pg_aggregate def;
+	FrameKernel *kernel;
+
+	if (!HeapTupleIsValid(tuple))
+		elog(ERROR, "missing aggregate %u", f->winfnoid);
+	def = (Form_pg_aggregate) GETSTRUCT(tuple);
+	if (!s->kernels)
+	{
+		s->kernels = palloc0_array(FrameKernel, list_length(s->spec->plan.targetlist));
+		s->agg = makeNode(WindowAggState);
+		s->agg->curaggcontext = AllocSetContextCreate(CurrentMemoryContext, "Window transitions",
+													 ALLOCSET_SMALL_SIZES);
+		s->scratch = AllocSetContextCreate(CurrentMemoryContext, "Window arguments", ALLOCSET_SMALL_SIZES);
+	}
+	kernel = &s->kernels[col];
+	fmgr_info(def->aggtransfn, &kernel->transition);
+	if (OidIsValid(def->aggfinalfn))
+		fmgr_info(def->aggfinalfn, &kernel->final);
+	kernel->float_array = def->aggtranstype == FLOAT8ARRAYOID;
+	ReleaseSysCache(tuple);
+	s->rebuild = true;
+}
+
+static void
 reader_begin(CustomScanState *css, EState *estate, int flags)
 {
 	WindowReader *s = (WindowReader *) css;
@@ -483,7 +585,9 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 
 			vexec_check_execute(f->winfnoid, GetUserId());
 			s->moving |= s->running && f->winagg;
-			s->extrema |= f->winfnoid == F_MIN_INT4 || f->winfnoid == F_MAX_INT4;
+			if (extended_kernel(f->winfnoid))
+				init_kernel(s, f, tle->resno - 1);
+			s->rebuild |= f->winfnoid == F_MIN_INT4 || f->winfnoid == F_MAX_INT4;
 			if (s->store && (navigation(f->winfnoid) || f->winfnoid == F_FIRST_VALUE || f->winfnoid == F_LAST_VALUE ||
 							 f->winfnoid == F_NTH_VALUE))
 			{
@@ -659,6 +763,38 @@ at_row(WindowReader *s, WindowCursor *cursor, int64 row)
 	return cursor->slot;
 }
 
+/* Use exactly the server's compensated floating-point and arbitrary
+ * precision transitions. Finalization can return NULL for a singleton. */
+static Datum
+kernel_call(WindowReader *s, FrameKernel *k, FrameTotal *t, Datum d, bool final, bool *null)
+{
+	LOCAL_FCINFO(fc, 2);
+	FmgrInfo   *fn = final ? &k->final : &k->transition;
+	Datum		result;
+
+	if (final && !OidIsValid(fn->fn_oid))
+		return t->state;
+	if (!t->count && k->float_array)
+	{
+		Datum		zero[3] = {Float8GetDatum(0), Float8GetDatum(0), Float8GetDatum(0)};
+		MemoryContext old = MemoryContextSwitchTo(s->agg->curaggcontext);
+
+		t->state = PointerGetDatum(construct_array(zero, 3, FLOAT8OID, sizeof(float8),
+												  FLOAT8PASSBYVAL, TYPALIGN_DOUBLE));
+		MemoryContextSwitchTo(old);
+	}
+	else if (!t->count && fn->fn_strict)
+		return d;
+	InitFunctionCallInfoData(*fc, fn, final ? 1 : 2, InvalidOid, (Node *) s->agg, NULL);
+	fc->args[0].value = t->state;
+	fc->args[0].isnull = !t->count && !k->float_array;
+	fc->args[1].value = d;
+	fc->args[1].isnull = false;
+	result = FunctionCallInvoke(fc);
+	*null = fc->isnull;
+	return result;
+}
+
 static void
 accumulate(WindowReader *s, FrameTotal *totals, TupleTableSlot *row, int delta)
 {
@@ -678,7 +814,17 @@ accumulate(WindowReader *s, FrameTotal *totals, TupleTableSlot *row, int delta)
 			d = slot_getattr(row, linitial_node(Var, f->args)->varattno, &null);
 		if (null)
 			continue;
-		if (f->winfnoid != F_COUNT_ANY && f->winfnoid != F_COUNT_)
+		if (s->kernels && OidIsValid(s->kernels[tle->resno - 1].transition.fn_oid))
+		{
+			MemoryContext old = MemoryContextSwitchTo(s->scratch);
+
+			Assert(delta == 1);
+			t->state = kernel_call(s, &s->kernels[tle->resno - 1], t, d, false, &null);
+			Assert(!null);
+			MemoryContextSwitchTo(old);
+			MemoryContextReset(s->scratch);
+		}
+		else if (f->winfnoid != F_COUNT_ANY && f->winfnoid != F_COUNT_)
 		{
 			value = f->winfnoid == F_SUM_INT2 || f->winfnoid == F_AVG_INT2 ?
 				DatumGetInt16(d) : DatumGetInt32(d);
@@ -700,6 +846,8 @@ load_partition(WindowReader *s)
 {
 	TupleTableSlot *first = s->ring[0];
 
+	if (s->agg)
+		MemoryContextReset(s->agg->curaggcontext);
 	if (s->frame_values)
 		for (int i = 0; i < list_length(s->spec->plan.targetlist); i++)
 		{
@@ -866,10 +1014,12 @@ move_frame(WindowReader *s)
 	}
 	skip_lo = Max(lo, skip_lo);
 	skip_hi = Min(hi, skip_hi);
-	/* Extrema have no inverse transition. Rebuild when the lower edge
+	/* Rebuild states without an inverse transition. Rebuild when the lower edge
 	 * moves or rows are excluded. A growing prefix still advances once. */
-	if (s->extrema && (lo != s->lower || (flags & FRAMEOPTION_EXCLUSION)))
+	if (s->rebuild && (lo != s->lower || (flags & FRAMEOPTION_EXCLUSION)))
 	{
+		if (s->agg)
+			MemoryContextReset(s->agg->curaggcontext);
 		memset(s->running, 0, size);
 		s->upper = lo;
 	}
@@ -879,7 +1029,7 @@ move_frame(WindowReader *s)
 	for (int64 i = Max(s->upper, lo); i < hi; i++)
 	{
 		CHECK_FOR_INTERRUPTS();
-		if (s->extrema && i >= skip_lo && i < skip_hi &&
+		if (s->rebuild && i >= skip_lo && i < skip_hi &&
 			(!(flags & FRAMEOPTION_EXCLUDE_TIES) || i != s->position))
 			continue;
 		accumulate(s, s->running, at_row(s, &s->add, i), 1);
@@ -887,7 +1037,7 @@ move_frame(WindowReader *s)
 	s->lower = lo;
 	s->upper = hi;
 	memcpy(s->totals, s->running, size);
-	if (!s->extrema)
+	if (!s->rebuild)
 		for (int64 i = skip_lo; i < skip_hi; i++)
 			if (!(flags & FRAMEOPTION_EXCLUDE_TIES) || i != s->position)
 				accumulate(s, s->totals, at_row(s, &s->exclude, i), -1);
@@ -1008,6 +1158,8 @@ buffered_value(WindowReader *s, WindowFunc *f, int col, bool *null)
 	*null = !t->count;
 	if (*null)
 		return 0;
+	if (s->kernels && OidIsValid(s->kernels[col].transition.fn_oid))
+		return kernel_call(s, &s->kernels[col], t, 0, true, null);
 	if (f->winfnoid == F_AVG_INT4 || f->winfnoid == F_AVG_INT2)
 		return NumericGetDatum(numeric_div_safe(int64_to_numeric(t->sum),
 											   int64_to_numeric(t->count), NULL));
@@ -1074,6 +1226,11 @@ reader_end(CustomScanState *css)
 
 	if (s->store)
 		tuplestore_end(s->store);
+	if (s->agg)
+	{
+		MemoryContextDelete(s->agg->curaggcontext);
+		MemoryContextDelete(s->scratch);
+	}
 	ExecEndNode(outerPlanState(css));
 }
 
