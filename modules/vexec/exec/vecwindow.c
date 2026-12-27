@@ -2,9 +2,12 @@
 /*-------------------------------------------------------------------------
  *
  * vecwindow.c
- *	  VecWindowHashAgg: ORCA's hashed window, its partitions hashed rather
- *	  than sorted, under PostgreSQL's WindowAgg (pg_vector_executor.md
- *	  §3.3.4, §3.8, V5).
+ *	  VecWindowHashAgg: hash partitions under PostgreSQL's WindowAgg
+ *	  (pg_vector_executor.md §3.3.4, §3.8, V5).
+ *
+ * PostgreSQL's planner can choose this node as an unordered alternative
+ * to a full window sort (plan/window.c). It keeps WindowAgg for the window
+ * functions and frames.
  *
  * ORCA's hashed window (CPhysicalHashSequenceProject, offered under
  * create_vectorization_plan) asks its input for no order: it brings each
@@ -143,9 +146,7 @@ typedef struct WinFile
 	int			depth;
 } WinFile;
 
-#define WIN_FILE_BITS	5
-#define WIN_FILES		(1 << WIN_FILE_BITS)
-#define WIN_MAX_DEPTH	3
+#define WIN_FILES		(1 << VEXEC_WINDOW_FILE_BITS)
 
 typedef struct VexecWindowState VexecWindowState;
 
@@ -508,10 +509,9 @@ part_create(VexecWindowState *s, uint32 hash)
 		else
 			part->keys[i] = datumCopy(p->value, k->typbyval, k->typlen);
 	}
-	part->maxrows = 8;
+	part->maxrows = VEXEC_WINDOW_INITIAL_ROWS;
 	part->rows = palloc(sizeof(MinimalTuple) * part->maxrows);
 	MemoryContextSwitchTo(old);
-	s->partitions++;
 	return part;
 }
 
@@ -550,7 +550,7 @@ table_reset(VexecWindowState *s)
 static void
 spill_tuple(VexecWindowState *s, uint32 hash, MinimalTuple tup)
 {
-	int			shift = 32 - WIN_FILE_BITS * (s->depth + 1);
+	int			shift = 32 - VEXEC_WINDOW_FILE_BITS * (s->depth + 1);
 	WinFile    *f = &s->files[(hash >> shift) & (WIN_FILES - 1)];
 
 	if (f->file == NULL)
@@ -674,7 +674,9 @@ add_row(VexecWindowState *s, TupleTableSlot *slot)
 	uint32		hash;
 	bool		found;
 
-	s->rows_in++;
+	/* A spill file replays rows already counted at the child boundary. */
+	if (s->reading == NULL)
+		s->rows_in++;
 	if (s->lastsort != NULL)
 	{
 		tuplesort_puttupleslot(s->lastsort, slot);
@@ -722,7 +724,7 @@ add_row(VexecWindowState *s, TupleTableSlot *slot)
 	s->memlimit = vexec_spill_limit(s->memlimit);
 	if (table_memory(s) > s->memlimit)
 	{
-		if (s->depth < WIN_MAX_DEPTH)
+		if (s->depth < VEXEC_WINDOW_MAX_DEPTH)
 			spill_begin(s);
 		else
 			lastsort_begin(s);
@@ -839,6 +841,8 @@ fill(VexecWindowState *s)
 		while ((e = vwin_iterate(s->table, &it)) != NULL)
 			s->parts[n++] = e->part;
 		s->nparts = n;
+		/* Count only completed tables. A spilled table gets rebuilt. */
+		s->partitions += n;
 	}
 	table_memory(s);
 }
@@ -1062,10 +1066,20 @@ window_begin(CustomScanState *css, EState *estate, int eflags)
 	}
 
 	s->memlimit = vexec_spill_limit(get_hash_memory_limit());
+
+	/*
+	 * The row pointer arrays double with repalloc. A small AllocSet puts
+	 * larger arrays in separate blocks so growing them releases the old
+	 * storage. Also limit unused space in the tuple arena to one sixteenth
+	 * of the budget per block, subject to the default block size bounds.
+	 * Otherwise the next block alone can trigger a spill while the rows fit.
+	 */
 	s->tablecxt = AllocSetContextCreate(node->mcxt, "VecWindowHashAgg partitions",
-										ALLOCSET_DEFAULT_SIZES);
+										ALLOCSET_SMALL_SIZES);
 	s->rowcxt = BumpContextCreate(node->mcxt, "VecWindowHashAgg rows",
-								  ALLOCSET_DEFAULT_SIZES);
+								  ALLOCSET_DEFAULT_MINSIZE, ALLOCSET_DEFAULT_INITSIZE,
+								  Max(ALLOCSET_DEFAULT_INITSIZE,
+									  Min(ALLOCSET_DEFAULT_MAXSIZE, MAXALIGN(s->memlimit / 16))));
 	s->tmpcxt = AllocSetContextCreate(node->mcxt, "VecWindowHashAgg keys",
 									  ALLOCSET_DEFAULT_SIZES);
 	s->readcxt = AllocSetContextCreate(node->mcxt, "VecWindowHashAgg rows read back",
@@ -1234,7 +1248,9 @@ window_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	/* where it ran: on a cluster, not on the coordinator for a segment's */
 	if (es->analyze && s->node.ran)
 	{
-		ExplainPropertyInteger("Partitions", NULL, s->partitions, es);
+		/* Tuplesort doesn't report how many partitions its file holds. */
+		ExplainPropertyInteger(s->lastsort_rows ? "Partitions Kept in Hash Tables" : "Partitions",
+							   NULL, s->partitions, es);
 		ExplainPropertyInteger("Peak Memory Usage", "kB",
 							   (int64) ((s->peak_memory + 1023) / 1024), es);
 		if (s->ever_spilled || es->format != EXPLAIN_FORMAT_TEXT)

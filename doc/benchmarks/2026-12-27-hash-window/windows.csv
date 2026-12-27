@@ -1,0 +1,25 @@
+work_mem,sql,base_ms,patched_ms,patched_partitioning
+64MB,select sum(n) over(partition by t) from hw,40.743,34.03,hash
+64MB,select sum(n) over(partition by t order by i) from hw,76.113,77.934,sort
+64MB,"select sum(n) over(partition by t order by n desc,i) from hw",83.448,80.874,sort
+64MB,select sum(n) over(partition by k) from hw,34.957,34.996,hash
+64MB,select sum(n) over(partition by k order by i) from hw,70.263,43.353,hash
+64MB,"select sum(n) over(partition by k order by n desc,i) from hw",69.793,57.256,hash
+64MB,select sum(n) over(partition by h) from hw,37.141,37.698,sort
+64MB,select sum(n) over(partition by h order by i) from hw,50.872,50.101,sort
+64MB,"select sum(n) over(partition by h order by n desc,i) from hw",51.961,49.924,sort
+64MB,select sum(n) over(partition by i) from hw,39.848,39.545,sort
+64MB,select sum(n) over(partition by i order by i) from hw,43.238,43.066,sort
+64MB,"select sum(n) over(partition by i order by n desc,i) from hw",44.923,44.511,sort
+4MB,select sum(n) over(partition by t) from hw,37.572,27.624,hash
+4MB,select sum(n) over(partition by t order by i) from hw,76.595,76.063,sort
+4MB,"select sum(n) over(partition by t order by n desc,i) from hw",83.41,84.279,sort
+4MB,select sum(n) over(partition by k) from hw,37.684,28.688,hash
+4MB,select sum(n) over(partition by k order by i) from hw,68.842,53.961,spill
+4MB,"select sum(n) over(partition by k order by n desc,i) from hw",70.771,67.351,spill
+4MB,select sum(n) over(partition by h) from hw,42.783,42.428,sort
+4MB,select sum(n) over(partition by h order by i) from hw,55.344,54.891,sort
+4MB,"select sum(n) over(partition by h order by n desc,i) from hw",54.726,52.856,sort
+4MB,select sum(n) over(partition by i) from hw,42.065,42.544,sort
+4MB,select sum(n) over(partition by i order by i) from hw,47.168,47.411,sort
+4MB,"select sum(n) over(partition by i order by n desc,i) from hw",46.478,46.971,sort

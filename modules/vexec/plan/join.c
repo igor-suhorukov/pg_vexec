@@ -1509,10 +1509,11 @@ finish_walker(Plan *plan)
 				else if (cscan->methods == vexec_stream_window_methods())
 					vexec_stream_window_finish(cscan);
 				else if ((cscan->methods == vexec_repart_methods() ||
+						  cscan->methods == vexec_window_methods() ||
 						  cscan->methods == vexec_extent_methods() ||
 						  cscan->methods == vexec_spatial_count_methods()) && plan->lefttree != NULL)
 				{
-					/* VecRepartition's: its child's row (agg.c, H5) */
+					/* The scan tuple is the child's row. */
 					List	   *scan_tlist = side_entries(NIL, plan->lefttree->targetlist, OUTER_VAR);
 
 					if (list_length(scan_tlist) == list_length(cscan->custom_scan_tlist))

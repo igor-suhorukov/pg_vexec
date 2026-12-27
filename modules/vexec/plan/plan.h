@@ -152,7 +152,7 @@ typedef struct VexecPlanState
 								 * added as paths: what
 								 * vexec.debug_require_vector asks of a plan */
 	bool		joins_built;	/* a VecHashJoin's plan was made */
-	bool		sorts_built;	/* a VecSort's path was added */
+	bool		sorts_built;	/* a sort or window path needs scan tuple fixup */
 	List	   *kept_scans;		/* base relations' VecScan paths, kept aside
 								 * for an ORDER BY's late columns
 								 * (plan/sort.c, vexec_sort_keep_scan()) */
@@ -228,6 +228,7 @@ extern void vexec_cost_plan_agg(Plan *agg, int ngroupcols, int naggs, int naggs_
 								bool input_vector, VexecCost *cost);
 extern void vexec_cost_sort(PlannerInfo *root, Path *rowpath, Path *input, bool input_vector,
 							VexecCost *cost);
+extern void vexec_cost_hash_window(SortPath *sort, WindowClause *wc, double groups, VexecCost *cost);
 extern Cost vexec_cost_rowout(Path *path);
 extern void vexec_cost_plan_sort(Plan *sort, bool input_vector, VexecCost *cost);
 extern void vexec_cost_topn(PlannerInfo *root, VexecCost *cost, Path *input,
@@ -282,7 +283,7 @@ extern bool vexec_is_vector_path(Path *path);
 extern void vexec_consider_udf_window(PlannerInfo *, RelOptInfo *, VexecPlanState *);
 extern void vexec_udf_window_finish(CustomScan *);
 extern void vexec_stream_window_finish(CustomScan *scan);
-extern void vexec_consider_stream_window(PlannerInfo *root, RelOptInfo *rel, VexecPlanState *ps);
+extern Path *vexec_stream_window_path(PlannerInfo *root, WindowAggPath *wp, bool packed_only);
 extern Path *vexec_packed_sort_path(PlannerInfo *root, Path *path);
 extern void vexec_consider_spatial_count(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output,
 										 GroupPathExtraData *extra);
@@ -347,6 +348,7 @@ extern Plan *vexec_build_ingest_from_functionscan(FunctionScan *fs, List *rtable
 												  const char **refusal);
 
 /* window.c */
+extern void vexec_consider_windows(PlannerInfo *root, RelOptInfo *rel, VexecPlanState *ps);
 extern Plan *vexec_build_window(VexecPlanState *ps, WindowAgg *window, List *rtable);
 
 /* build.c */

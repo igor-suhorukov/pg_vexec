@@ -2,8 +2,14 @@
 /*-------------------------------------------------------------------------
  *
  * window.c
- *	  ORCA's hashed window, as VecWindowHashAgg under its WindowAgg
+ *	  VecWindowHashAgg under WindowAgg in PostgreSQL and ORCA
  *	  (pg_vector_executor.md §3.3.4, §3.8, V5).
+ *
+ * PostgreSQL's planner: offer an alternative to a full Sort at
+ * UPPERREL_WINDOW.  A WindowAgg needs contiguous partitions and ordered
+ * rows inside each partition.  It can pass those rows up in hash order,
+ * provided we clear the pathkeys before DISTINCT, ORDER BY or an outer
+ * query can rely on the Sort's global order.
  *
  * ORCA offers its hashed window under create_vectorization_plan, which
  * vexec asks gp_orca for (orca.c, set_options) where it builds windows.
@@ -40,12 +46,245 @@
 
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/cost.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/pathnode.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
+#include "utils/selfuncs.h"
 
 #include "vexec.h"
 #include "exec/exec.h"
+#include "expr/kernel.h"
 #include "plan/plan.h"
+
+/* A last-level spill sorts on all keys. In memory only ORDER BY is needed. */
+static void
+window_sort_key(VexecWindowPlan *plan, int col, Oid op, Oid coll, bool nullsfirst,
+				bool within)
+{
+	plan->sortcols = lappend_int(plan->sortcols, col);
+	plan->sortops = lappend_oid(plan->sortops, op);
+	plan->sortcollations = lappend_oid(plan->sortcollations, coll);
+	plan->sortnullsfirst = lappend_int(plan->sortnullsfirst, nullsfirst);
+	if (within)
+	{
+		plan->ordcols = lappend_int(plan->ordcols, col);
+		plan->ordops = lappend_oid(plan->ordops, op);
+		plan->ordcollations = lappend_oid(plan->ordcollations, coll);
+		plan->ordnullsfirst = lappend_int(plan->ordnullsfirst, nullsfirst);
+	}
+}
+
+/*
+ * The child is planned with CP_EXACT_TLIST. Resolve sortgrouprefs against
+ * our identical, labelled target, just as create_windowagg_plan() will.
+ * The clause retains ordering operators, collations (on the expressions)
+ * and NULL placement even for keys elided from PostgreSQL's pathkeys.
+ */
+static Plan *
+plan_hash_window(PlannerInfo *root, RelOptInfo *rel, CustomPath *path,
+				 List *tlist, List *clauses, List *children)
+{
+	CustomScan *scan = makeNode(CustomScan);
+	Plan	   *child = linitial(children);
+	WindowClause *wc = linitial_node(WindowClause, path->custom_private);
+	VexecWindowPlan plan = {0};
+
+	foreach_node(SortGroupClause, key, wc->partitionClause)
+	{
+		TargetEntry *tle = get_sortgroupclause_tle(key, tlist);
+		Oid			coll = exprCollation((Node *) tle->expr);
+
+		plan.partcols = lappend_int(plan.partcols, tle->resno);
+		plan.parteqops = lappend_oid(plan.parteqops, key->eqop);
+		plan.partcollations = lappend_oid(plan.partcollations, coll);
+		window_sort_key(&plan, tle->resno, key->sortop, coll, key->nulls_first, false);
+	}
+	foreach_node(SortGroupClause, key, wc->orderClause)
+	{
+		TargetEntry *tle = get_sortgroupclause_tle(key, tlist);
+
+		window_sort_key(&plan, tle->resno, key->sortop, exprCollation((Node *) tle->expr),
+						key->nulls_first, true);
+	}
+	scan->scan.plan.targetlist = tlist;
+	scan->scan.plan.lefttree = child;
+	scan->custom_scan_tlist = copyObject(tlist);
+	scan->custom_private = vexec_window_plan_encode(&plan);
+	scan->methods = vexec_window_methods();
+	return &scan->scan.plan;
+}
+
+static const CustomPathMethods hash_window_methods = {
+	.CustomName = VEXEC_WINDOW_NAME,
+	.PlanCustomPath = plan_hash_window
+};
+
+/*
+ * Several frames can share a sort. Core has already proved their orders
+ * compatible, but grouping by (a,b) in hash order needn't group by a.
+ * Require identical partition clauses through the entire unsorted stack.
+ */
+static WindowAggPath *
+hash_window_path(PlannerInfo *root, WindowAggPath *top, VexecPlanState *ps, VexecAlt *alt)
+{
+	WindowAggPath *bottom = top;
+	List	   *stack = list_make1(top);
+	WindowClause *wc;
+	SortPath   *sort;
+	Path	   *input;
+	List	   *exprs = NIL;
+	double		groups;
+	VexecCost	cost;
+	CustomPath *hash;
+	Path	   *path;
+
+	if (!vexec_enable_window || !enable_hashagg)
+	{
+		vexec_alt_refuse(ps, alt, !vexec_enable_window ? "vexec.enable_window is off" : "enable_hashagg is off");
+		return NULL;
+	}
+	while (IsA(bottom->subpath, WindowAggPath))
+	{
+		bottom = (WindowAggPath *) bottom->subpath;
+		if (!equal(top->winclause->partitionClause, bottom->winclause->partitionClause))
+		{
+			vexec_alt_refuse(ps, alt, "a shared sort with different window partitions");
+			return NULL;
+		}
+		stack = lcons(bottom, stack);
+	}
+	wc = bottom->winclause;
+	if (!wc->partitionClause || !IsA(bottom->subpath, SortPath))
+	{
+		vexec_alt_refuse(ps, alt, !wc->partitionClause ? "no window partition keys" : "no full window sort");
+		return NULL;
+	}
+	sort = (SortPath *) bottom->subpath;
+	input = sort->subpath;
+	/* Preserve ordered access and the dedicated foreign window plans. */
+	if (input->pathkeys || input->parent->fdwroutine || PATH_REQ_OUTER(input))
+	{
+		vexec_alt_refuse(ps, alt, "ordered, foreign or parameterized window input");
+		return NULL;
+	}
+	if (ps->mode != VEXEC_MODE_FORCE && input->rows < vexec_min_rows)
+	{
+		vexec_alt_refuse(ps, alt, "fewer input rows than vexec.min_rows");
+		return NULL;
+	}
+	foreach_node(SortGroupClause, key, wc->partitionClause)
+	{
+		Node	   *expr = get_sortgroupclause_expr(key, root->processed_tlist);
+		Oid			hashfn;
+
+		if (!key->hashable || !get_op_hash_functions_ext(key->eqop, exprType(expr), &hashfn, NULL) ||
+			!vexec_kernel_permitted(hashfn) || !vexec_kernel_permitted(get_opcode(key->eqop)))
+		{
+			vexec_alt_refuse(ps, alt, "a partition key without usable hash and equality functions");
+			return NULL;
+		}
+		exprs = lappend(exprs, expr);
+	}
+	groups = estimate_num_groups(root, exprs, input->rows, NULL, NULL);
+	groups = Max(1.0, Min(groups, input->rows));
+	/*
+	 * With very few rows per key, allocating a WinPart, copying its keys
+	 * and setting up its row array dominate the work saved by hashing.
+	 * In auto mode require enough rows to fill that first array on average.
+	 */
+	if (ps->mode != VEXEC_MODE_FORCE && groups * VEXEC_WINDOW_INITIAL_ROWS > input->rows)
+	{
+		vexec_alt_refuse(ps, alt, "too few estimated rows per window partition");
+		return NULL;
+	}
+	vexec_cost_hash_window(sort, wc, groups, &cost);
+	if (alt)
+		vexec_alt_costed(ps, alt, &cost,
+						 psprintf("estimated partitions %.0f, partition keys %d, order keys %d",
+								  groups, list_length(exprs), list_length(wc->orderClause)));
+	if (ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE)
+		return NULL;
+
+	hash = makeNode(CustomPath);
+	hash->path.pathtype = T_CustomScan;
+	hash->path.parent = sort->path.parent;
+	hash->path.pathtarget = input->pathtarget;
+	hash->path.parallel_safe = sort->path.parallel_safe;
+	hash->path.parallel_workers = input->parallel_workers;
+	hash->path.rows = input->rows;
+	hash->path.disabled_nodes = input->disabled_nodes;
+	hash->path.startup_cost = cost.startup;
+	hash->path.total_cost = cost.total;
+	hash->path.pathkeys = NIL;
+	hash->custom_paths = list_make1(input);
+	hash->custom_private = list_make1(wc);
+	hash->methods = &hash_window_methods;
+
+	/* The extraction cost is unchanged. Preserve core's window costs,
+	 * run conditions, quals and frame semantics on independent paths. */
+	path = &hash->path;
+	foreach_node(WindowAggPath, old, stack)
+	{
+		WindowAggPath *copy = makeNode(WindowAggPath);
+
+		*copy = *old;
+		copy->subpath = path;
+		copy->path.pathkeys = NIL;
+		copy->path.disabled_nodes = path->disabled_nodes;
+		copy->path.startup_cost += cost.startup - cost.row_startup;
+		copy->path.total_cost += cost.total - cost.row_total;
+		path = &copy->path;
+	}
+	return castNode(WindowAggPath, path);
+}
+
+void
+vexec_consider_windows(PlannerInfo *root, RelOptInfo *rel, VexecPlanState *ps)
+{
+	List	   *paths = NIL;
+	ListCell   *lc;
+
+	/*
+	 * StreamingWindow can consume either input. Build both alternatives
+	 * before add_path() can discard a WindowAggPath, retaining the packed
+	 * sort where it wins even in force mode.
+	 */
+	foreach(lc, rel->pathlist)
+	{
+		WindowAggPath *wp = lfirst(lc);
+		WindowAggPath *hashed;
+		VexecAlt   *alt = NULL;
+		Path	   *stream = NULL;
+
+		if (!IsA(wp, WindowAggPath))
+			continue;
+		if (ps->record)
+			alt = vexec_alt_record(ps, VEXEC_WINDOW_NAME, "window input", root, NULL);
+		hashed = hash_window_path(root, wp, ps, alt);
+		/* In force mode don't reintroduce the replaced Sort via a stream. */
+		if (vexec_enable_window && (ps->mode == VEXEC_MODE_AUTO || ps->mode == VEXEC_MODE_FORCE))
+			stream = vexec_stream_window_path(root, wp, hashed && ps->mode == VEXEC_MODE_FORCE);
+		if (stream)
+			paths = lappend(paths, stream);
+		if (!hashed)
+			continue;
+		paths = lappend(paths, hashed);
+		stream = vexec_stream_window_path(root, hashed, false);
+		if (stream)
+			paths = lappend(paths, stream);
+		ps->npossible++;
+		if (ps->mode == VEXEC_MODE_FORCE)
+			rel->pathlist = foreach_delete_current(rel->pathlist, lc);
+	}
+	if (paths)
+		ps->sorts_built = true;
+	foreach_ptr(Path, path, paths)
+		add_path(rel, path);
+}
+
+/* ORCA's translator offers an already lowered WindowAgg/Sort pair. */
 
 /* An expression over the Sort's child, as OUTER_VAR, over the scan tuple. */
 static Node *
@@ -124,18 +363,8 @@ window_refusal(WindowAgg *window, Sort *sort, VexecWindowPlan *plan)
 
 	/* the window's order within a partition: the Sort's other keys */
 	for (i = 0; i < sort->numCols; i++)
-	{
-		plan->sortcols = lappend_int(plan->sortcols, sort->sortColIdx[i]);
-		plan->sortops = lappend_oid(plan->sortops, sort->sortOperators[i]);
-		plan->sortcollations = lappend_oid(plan->sortcollations, sort->collations[i]);
-		plan->sortnullsfirst = lappend_int(plan->sortnullsfirst, sort->nullsFirst[i] ? 1 : 0);
-		if (i < npart)
-			continue;
-		plan->ordcols = lappend_int(plan->ordcols, sort->sortColIdx[i]);
-		plan->ordops = lappend_oid(plan->ordops, sort->sortOperators[i]);
-		plan->ordcollations = lappend_oid(plan->ordcollations, sort->collations[i]);
-		plan->ordnullsfirst = lappend_int(plan->ordnullsfirst, sort->nullsFirst[i] ? 1 : 0);
-	}
+		window_sort_key(plan, sort->sortColIdx[i], sort->sortOperators[i], sort->collations[i],
+						sort->nullsFirst[i], i >= npart);
 	return NULL;
 }
 

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Streaming windows over input already ordered by PostgreSQL. */
+/* Streaming windows over contiguous, internally ordered partitions. */
 #include "postgres.h"
 
 #include "catalog/pg_aggregate.h"
@@ -13,7 +13,6 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
-#include "optimizer/pathnode.h"
 #include "optimizer/tlist.h"
 #include "parser/parsetree.h"
 #include "utils/fmgroids.h"
@@ -272,46 +271,35 @@ streamable(WindowAggPath *wp, int *width, List **peer_keys)
 	return found;
 }
 
-void
-vexec_consider_stream_window(PlannerInfo *root, RelOptInfo *rel, VexecPlanState *ps)
+Path *
+vexec_stream_window_path(PlannerInfo *root, WindowAggPath *wp, bool packed_only)
 {
-	List	   *paths = NIL;
-	ListCell   *lc;
+	CustomPath *p;
+	Path	   *input;
+	int			width;
+	List	   *peer_keys;
 
-	if (ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE)
-		return;
-	foreach(lc, rel->pathlist)
-	{
-		WindowAggPath *wp = lfirst(lc);
-		CustomPath *p;
-		Path *input;
-		int width;
-		List *peer_keys;
-
-		if (!IsA(wp, WindowAggPath) || !streamable(wp, &width, &peer_keys))
-			continue;
-		input = vexec_packed_sort_path(root, wp->subpath);
-		if (!input)
-			input = wp->subpath;
-		p = makeNode(CustomPath);
-		p->path.pathtype = T_CustomScan;
-		p->path.parent = rel;
-		p->path.pathtarget = wp->path.pathtarget;
-		p->path.rows = wp->path.rows;
-		p->path.pathkeys = wp->path.pathkeys;
-		p->path.disabled_nodes = input->disabled_nodes;
-		p->path.startup_cost = input->startup_cost;
-		p->path.total_cost = input->total_cost + cpu_operator_cost *
-			(1 + list_length(wp->winclause->partitionClause) + list_length(peer_keys)) * wp->path.rows;
-		p->custom_paths = list_make1(input);
-		p->custom_private = list_make3(wp->winclause->partitionClause, makeInteger(width), peer_keys);
-		p->methods = &stream_path;
-		paths = lappend(paths, p);
-	}
-	if (paths)
-		ps->sorts_built = true;
-	foreach(lc, paths)
-		add_path(rel, (Path *) lfirst(lc));
+	if (!streamable(wp, &width, &peer_keys))
+		return NULL;
+	input = vexec_packed_sort_path(root, wp->subpath);
+	if (!input && packed_only)
+		return NULL;
+	if (!input)
+		input = wp->subpath;
+	p = makeNode(CustomPath);
+	p->path.pathtype = T_CustomScan;
+	p->path.parent = wp->path.parent;
+	p->path.pathtarget = wp->path.pathtarget;
+	p->path.rows = wp->path.rows;
+	p->path.pathkeys = input->pathkeys;
+	p->path.disabled_nodes = input->disabled_nodes;
+	p->path.startup_cost = input->startup_cost;
+	p->path.total_cost = input->total_cost + cpu_operator_cost *
+		(1 + list_length(wp->winclause->partitionClause) + list_length(peer_keys)) * wp->path.rows;
+	p->custom_paths = list_make1(input);
+	p->custom_private = list_make3(wp->winclause->partitionClause, makeInteger(width), peer_keys);
+	p->methods = &stream_path;
+	return &p->path;
 }
 
 static void

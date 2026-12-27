@@ -59,6 +59,46 @@ SELECT sum(amount_cents) FROM demo_orders;
 RESET vexec.mode;
 ```
 
+## Hashed window partitions on PostgreSQL 19
+
+The standard PostgreSQL planner can use `Vec Window Hash Agg` without
+installing `gp_orca` or building Cloudberry with `-Dorca_single_node`.
+Try a running total on the `demo_orders` table above.
+
+```sql
+BEGIN;
+SET LOCAL vexec.mode = auto;
+EXPLAIN (ANALYZE, VERBOSE, VEXEC, COSTS OFF, TIMING OFF)
+SELECT order_id, sum(order_id) OVER (
+  PARTITION BY amount_cents ORDER BY order_id
+) AS running_total
+FROM demo_orders;
+ROLLBACK;
+```
+
+Look for `Vec Window Hash Agg` below `WindowAgg`. It reads the input once,
+hashes rows by `amount_cents`, then sorts each partition by `order_id`.
+Without a window `ORDER BY`, in-memory partitions need no sort.
+PostgreSQL evaluates the functions and frames. Supported functions such
+as `row_number()` can also use `StreamingWindow` above the hashed input.
+Only a query-level `ORDER BY` guarantees the order of returned rows.
+
+At `UPPERREL_WINDOW`, vexec compares a full sort with hashing on an
+unordered local input. The estimate uses the partition count, average
+partition size and expected spill I/O. If a later step needs the same
+global order, PostgreSQL can keep the full sort and reuse it. Existing
+ordered inputs, incremental sorts, unhashable partition keys and windows
+sharing a sort across different partition keys keep their original paths.
+
+Both `vexec.enable_window` and `enable_hashagg` must be on. In `auto` mode
+the input must also reach `vexec.min_rows` and average at least eight
+estimated rows per partition to amortize the hash table allocations.
+Use `vexec.mode = explain` to inspect the estimate without changing the
+plan. With `EXPLAIN ANALYZE`,
+check `Spill Files` and `Spill Depth` when the hash table exceeds its
+memory budget. Partitions still too large after three passes use
+PostgreSQL's disk-backed sort on the partition and order keys.
+
 ## Repeated MIN and MAX reports on local tables
 
 If many paths through a join reach the same row, a minimum or maximum only

@@ -269,8 +269,10 @@ SELECT pg_temp.compare_scan('SELECT k,x,ntile(7) OVER w AS bucket,
 SELECT pg_temp.compare_scan('SELECT k,cume_dist() OVER (ORDER BY k) AS cd FROM batch_data',
                             ARRAY['VecForeignWindow','Window Batches'],true);
 SET LOCAL work_mem='64kB';
+-- Keep enough rows to spill on release builds too. With x<1500 the
+-- partition can fit in 57 kB when memory context checks are disabled.
 SELECT pg_temp.compare_scan('SELECT k,x,sum(x) OVER w AS total,count(*) OVER w AS n
-       FROM native_data WHERE x<1500 WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP)',
+       FROM native_data WHERE x<2000 WINDOW w AS (ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP)',
        ARRAY['VecForeignWindow','GROUPS','"Spilled Partitions": 1']);
 SELECT pg_temp.compare_scan('SELECT k,x,avg(x) OVER w AS mean,count(*) OVER w AS n
        FROM native_data WHERE x<1800 OR x IS NULL WINDOW w AS (ORDER BY x DESC NULLS FIRST RANGE BETWEEN 8 PRECEDING AND 3 FOLLOWING EXCLUDE CURRENT ROW)',

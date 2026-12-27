@@ -21,6 +21,7 @@
 
 #include "vexec.h"
 #include "vexec_window.h"
+#include "exec/exec.h"
 #include "exec/vector_udf.h"
 #include "expr/expr.h"
 
@@ -351,17 +352,20 @@ frame_cache_init(FunctionCallInfo fcinfo, FrameCache *cache)
 	PlanState  *root = vexec_running_plan();
 	FindWindow	find = {(WindowFunc *) fcinfo->flinfo->fn_expr, NULL};
 	WindowAgg  *plan;
+	Plan	   *input;
 	ListCell   *lc;
 
 	if (!root || !PG_NARGS() || !find_window(root, &find))
 		return false;
 	plan = (WindowAgg *) find.owner->ss.ps.plan;
+	input = outerPlan(plan);
 
 	/*
-	 * Lookahead may only read already-computed tuple values. A blocking Sort
-	 * has consumed its input before WindowAgg requests its first row.
+	 * Lookahead may only read already-computed tuple values. Both Sort
+	 * and VecWindowHashAgg consume their input before returning a row.
 	 */
-	if (!outerPlan(plan) || !IsA(outerPlan(plan), Sort) ||
+	if (!input || !(IsA(input, Sort) ||
+					(IsA(input, CustomScan) && ((CustomScan *) input)->methods == vexec_window_methods())) ||
 		plan->runCondition || find.fn->ignore_nulls != NO_NULLTREATMENT)
 		return false;
 	foreach(lc, find.fn->args)

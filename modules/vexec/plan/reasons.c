@@ -154,6 +154,8 @@ vexec_alt_costed(VexecPlanState *ps, VexecAlt *alt, const VexecCost *cost, const
 			alt->reason = "forced: the join's paths, partial ones too";
 		else if (strcmp(alt->node, "VecSort") == 0)
 			alt->reason = "forced: the ordered relation's paths";
+		else if (strcmp(alt->node, "VecWindowHashAgg") == 0)
+			alt->reason = "forced: replace eligible window sorts";
 		else
 			alt->reason = "forced: the aggregation's paths";
 	}

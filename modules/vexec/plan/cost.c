@@ -402,6 +402,54 @@ vexec_cost_sort(PlannerInfo *root, Path *rowpath, Path *input, bool input_vector
 }
 
 /*
+ * Like cost_sort(), price the blocking work at startup and extraction at
+ * cpu_operator_cost per row. Hash and store every row, then sort partitions
+ * of the estimated average size. A row child already supplies slots.
+ */
+void
+vexec_cost_hash_window(SortPath *sort, WindowClause *wc, double groups, VexecCost *cost)
+{
+	Path	   *input = sort->subpath;
+	double		rows = Max(input->rows, 1.0);
+	int			nkeys = list_length(wc->partitionClause);
+	int			norder = list_length(wc->orderClause);
+	double		bytes = rows * (MAXALIGN(input->pathtarget->width) + MAXALIGN(SizeofMinimalTupleHeader));
+	/* Row arrays double as partitions grow. Allow for unused capacity. */
+	double		slots = Max(1.5 * rows, groups * VEXEC_WINDOW_INITIAL_ROWS);
+	double		memory = bytes + slots * sizeof(MinimalTuple) +
+		groups * (128 + nkeys * sizeof(Datum));
+	double		limit = get_hash_memory_limit();
+	Cost		hash = rows * (cpu_tuple_cost + nkeys * cpu_operator_cost);
+	Cost		order = 0;
+	Cost		local = hash + groups * cpu_tuple_cost;
+
+	memset(cost, 0, sizeof(*cost));
+	/* sort_part() also deforms each stored tuple and extracts its keys. */
+	if (norder > 0)
+		order = cpu_operator_cost * rows * (1 + norder + 2 * log2(rows / groups));
+	if (memory > limit)
+	{
+		/* Each pass writes and re-reads the rows, hashing them again.
+		 * A partition too large on its own reaches the final tuplesort. */
+		double		passes = ceil(log2(memory / limit) / VEXEC_WINDOW_FILE_BITS);
+
+		if (memory / groups > limit || passes > VEXEC_WINDOW_MAX_DEPTH)
+		{
+			passes = VEXEC_WINDOW_MAX_DEPTH;
+			order = sort->path.startup_cost - input->total_cost;
+		}
+		local += passes * (hash + 2 * seq_page_cost * ceil(bytes / BLCKSZ));
+	}
+	cost->rows = input->rows;
+	cost->row_startup = sort->path.startup_cost;
+	cost->row_total = sort->path.total_cost;
+	if (vexec_is_vector_path(input) && !vexec_scan_path_row_output(input))
+		cost->convert_in = -Min(vexec_cost_rowout(input), input->total_cost - input->startup_cost);
+	cost->startup = input->total_cost + cost->convert_in + vexec_batch_setup_cost + local + order;
+	cost->total = cost->startup + (sort->path.total_cost - sort->path.startup_cost);
+}
+
+/*
  * C3 (§3.19): a bounded VecSort over a VecAgg that finalizes, which keeps
  * the bound's best groups inside (vexec_agg_set_topn()): every qualifying
  * group is ranked, and only the winners are fully projected and handed up.

@@ -316,6 +316,11 @@ typedef struct VexecRepartPlan
 	List	   *collations;
 } VexecRepartPlan;
 
+/* VecWindowHashAgg allocation and spill parameters, also used for costing. */
+#define VEXEC_WINDOW_INITIAL_ROWS 8
+#define VEXEC_WINDOW_FILE_BITS	5
+#define VEXEC_WINDOW_MAX_DEPTH	3
+
 /*
  * VecWindowHashAgg's plan (vecwindow.c encodes and decodes custom_private):
  * a hashed window's partition keys, columns of its child's rows from 1, with

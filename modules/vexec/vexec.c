@@ -836,7 +836,7 @@ define_settings(void)
 							 &vexec_condcache_planning, true,
 							 PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.enable_window",
-							 "Enables batched native window functions and ORCA vector hashed window aggregation.",
+							 "Enables batched native window functions and hashed window aggregation.",
 							 NULL, &vexec_enable_window, true,
 							 PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.enable_append",
