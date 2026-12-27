@@ -85,6 +85,11 @@ typedef struct WindowReader
 	WindowCursor peer;
 	WindowCursor **values;
 	int			value_cursors;
+	ExprState **offsets;
+	ExprState **defaults;
+	ExprState  *bounds[2];
+	Datum		bound[2];
+	bool		bounds_ready;
 	bool		frame_values;
 	int64		peer_start;
 	int64		peer_end;
@@ -115,13 +120,25 @@ navigation(Oid id)
 }
 
 static int64
+direction(WindowFunc *f, int64 n)
+{
+	return f->winfnoid == F_LAG_ANYELEMENT || f->winfnoid == F_LAG_ANYELEMENT_INT4 ||
+		f->winfnoid == F_LAG_ANYCOMPATIBLE_INT4_ANYCOMPATIBLE ? -n : n;
+}
+
+static bool
+skip_nulls(WindowFunc *f)
+{
+	return f->ignore_nulls == IGNORE_NULLS || f->ignore_nulls == PARSER_IGNORE_NULLS;
+}
+
+static int64
 distance(WindowFunc *f)
 {
 	int64		n = list_length(f->args) > 1 ?
 		DatumGetInt32(lsecond_node(Const, f->args)->constvalue) : 1;
 
-	return f->winfnoid == F_LAG_ANYELEMENT || f->winfnoid == F_LAG_ANYELEMENT_INT4 ||
-		f->winfnoid == F_LAG_ANYCOMPATIBLE_INT4_ANYCOMPATIBLE ? -n : n;
+	return direction(f, n);
 }
 
 static bool
@@ -190,8 +207,12 @@ valid_offset(Node *expr, Oid in_range)
 
 	if (!expr)
 		return true;
-	if (!IsA(expr, Const) || (OidIsValid(in_range) &&
-		(in_range >= FirstNormalObjectId || !vexec_kernel_permitted(in_range))))
+	if (OidIsValid(in_range) && (in_range >= FirstNormalObjectId || !vexec_kernel_permitted(in_range)))
+		return false;
+	if (IsA(expr, Param))
+		return ((Param *) expr)->paramkind == PARAM_EXTERN &&
+			(exprType(expr) == INT4OID || exprType(expr) == INT8OID);
+	if (!IsA(expr, Const))
 		return false;
 	c = (Const *) expr;
 	if (c->constisnull || (c->consttype != INT8OID && c->consttype != INT4OID))
@@ -277,15 +298,13 @@ buffered_plan(WindowAgg *w)
 		if (!IsA(tle->expr, WindowFunc))
 			return false;
 		f = (WindowFunc *) tle->expr;
-		if (f->winref != w->winref || f->aggfilter || f->ignore_nulls != NO_NULLTREATMENT ||
+		if (f->winref != w->winref || f->aggfilter ||
 			!vexec_kernel_permitted(f->winfnoid))
 			return false;
 		if (navigation(f->winfnoid))
 		{
 			if (!IsA(linitial(f->args), Var) || linitial_node(Var, f->args)->varno != OUTER_VAR ||
-				(list_length(f->args) > 1 && (!IsA(lsecond(f->args), Const) ||
-											 lsecond_node(Const, f->args)->constisnull)) ||
-				(list_length(f->args) > 2 && !IsA(lthird(f->args), Const)))
+				contain_subplans((Node *) f->args) || contain_volatile_functions((Node *) f->args))
 				return false;
 			found = true;
 			continue;
@@ -302,9 +321,7 @@ buffered_plan(WindowAgg *w)
 			case F_LAST_VALUE:
 			case F_NTH_VALUE:
 				if (!IsA(linitial(f->args), Var) || linitial_node(Var, f->args)->varno != OUTER_VAR ||
-					(f->winfnoid == F_NTH_VALUE &&
-					 (!IsA(lsecond(f->args), Const) || lsecond_node(Const, f->args)->constisnull ||
-					  distance(f) < 1)))
+					contain_subplans((Node *) f->args) || contain_volatile_functions((Node *) f->args))
 					return false;
 				break;
 			case F_NTILE:
@@ -496,7 +513,7 @@ vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded)
 static void
 init_cursor(WindowReader *s, WindowCursor *cursor, EState *estate, TupleDesc desc)
 {
-	cursor->id = tuplestore_alloc_read_pointer(s->store, EXEC_FLAG_REWIND);
+	cursor->id = tuplestore_alloc_read_pointer(s->store, EXEC_FLAG_REWIND | EXEC_FLAG_BACKWARD);
 	cursor->slot = ExecInitExtraTupleSlot(estate, desc, &TTSOpsMinimalTuple);
 }
 
@@ -551,6 +568,14 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 										 w->ordOperators, w->ordCollations, &css->ss.ps);
 		s->totals = palloc0_array(FrameTotal, list_length(w->plan.targetlist));
 		s->values = palloc0_array(WindowCursor *, list_length(w->plan.targetlist));
+		/* Dynamic arguments read the partition copy, whose slot ops can
+		 * differ from those advertised by the vector child. */
+		css->ss.ps.outerops = &TTSOpsMinimalTuple;
+		css->ss.ps.outeropsset = css->ss.ps.outeropsfixed = true;
+		s->offsets = palloc0_array(ExprState *, list_length(w->plan.targetlist));
+		s->defaults = palloc0_array(ExprState *, list_length(w->plan.targetlist));
+		s->bounds[0] = ExecInitExpr((Expr *) w->startOffset, &css->ss.ps);
+		s->bounds[1] = ExecInitExpr((Expr *) w->endOffset, &css->ss.ps);
 		init_cursor(s, &s->output, estate, desc);
 		init_cursor(s, &s->peer, estate, desc);
 		if (!whole_frame(w))
@@ -596,6 +621,10 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 				/* A single read pointer and tuple serve every column
 				 * at the same position, including on-disk tuples. */
 				s->frame_values = true;
+				if (list_length(f->args) > 1)
+					s->offsets[tle->resno - 1] = ExecInitExpr(lsecond(f->args), &css->ss.ps);
+				if (list_length(f->args) > 2)
+					s->defaults[tle->resno - 1] = ExecInitExpr(lthird(f->args), &css->ss.ps);
 				foreach_ptr(TargetEntry, prev, w->plan.targetlist)
 				{
 					WindowFunc *other = (WindowFunc *) prev->expr;
@@ -603,7 +632,8 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 					if (prev == tle)
 						break;
 					if (s->values[prev->resno - 1] && f->winfnoid == other->winfnoid &&
-						distance(f) == distance(other))
+						!skip_nulls(f) && !skip_nulls(other) &&
+						(list_length(f->args) < 2 || equal(lsecond(f->args), lsecond(other->args))))
 					{
 						*cursor = s->values[prev->resno - 1];
 						break;
@@ -752,8 +782,11 @@ at_row(WindowReader *s, WindowCursor *cursor, int64 row)
 	tuplestore_select_read_pointer(s->store, cursor->id);
 	if (row < cursor->next)
 	{
-		tuplestore_rescan(s->store);
-		cursor->next = 0;
+		tuplestore_skiptuples(s->store, cursor->next - row - 2, false);
+		if (!tuplestore_gettupleslot(s->store, false, false, cursor->slot))
+			elog(ERROR, "foreign window lost a preceding row");
+		cursor->next = row + 1;
+		return cursor->slot;
 	}
 	if (row > cursor->next)
 		tuplestore_skiptuples(s->store, row - cursor->next, true);
@@ -928,13 +961,13 @@ frame_edge(WindowReader *s, bool end)
 	FrameEdge  *edge = &s->edges[end];
 	bool		before = (flags & (end ? FRAMEOPTION_END_OFFSET_PRECEDING :
 								   FRAMEOPTION_START_OFFSET_PRECEDING)) != 0;
-	Const	   *offset = (Const *) (end ? w->endOffset : w->startOffset);
+	ExprState  *offset = s->bounds[end];
 
 	if (flags & (end ? FRAMEOPTION_END_UNBOUNDED_FOLLOWING : FRAMEOPTION_START_UNBOUNDED_PRECEDING))
 		return end ? s->loaded : 0;
 	if (flags & FRAMEOPTION_ROWS)
 	{
-		int64		n = offset ? DatumGetInt64(offset->constvalue) : 0;
+		int64		n = offset ? Min(s->loaded, DatumGetInt64(s->bound[end])) : 0;
 		int64		at = s->position + (before ? -n : n) + end;
 
 		return Min(s->loaded, Max(0, at));
@@ -943,7 +976,7 @@ frame_edge(WindowReader *s, bool end)
 		return end ? s->peer_end : s->peer_start;
 	if (flags & FRAMEOPTION_GROUPS)
 	{
-		int64		n = DatumGetInt64(offset->constvalue);
+		int64		n = Min(s->loaded, DatumGetInt64(s->bound[end]));
 		int64		target = s->dense - 1 + (before ? -n : n) + end;
 
 		while (edge->index < s->loaded && edge->group < target)
@@ -972,7 +1005,7 @@ frame_edge(WindowReader *s, bool end)
 		else
 		{
 			bool		match = DatumGetBool(FunctionCall5Coll(&edge->in_range, w->inRangeColl,
-															   a, b, offset->constvalue,
+															   a, b, s->bound[end],
 															   BoolGetDatum(before == w->inRangeAsc),
 															   BoolGetDatum(end == w->inRangeAsc)));
 
@@ -1048,6 +1081,26 @@ next_buffered(WindowReader *s)
 {
 	TupleTableSlot *current;
 
+	if (!s->bounds_ready)
+	{
+		for (int i = 0; i < 2; i++)
+		{
+			bool		null;
+
+			if (!s->bounds[i])
+				continue;
+			s->bound[i] = ExecEvalExprSwitchContext(s->bounds[i], s->css.ss.ps.ps_ExprContext, &null);
+			if (null)
+				ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+								errmsg("%s", i ? "frame ending offset must not be null" :
+									   "frame starting offset must not be null")));
+			if (!(s->spec->frameOptions & FRAMEOPTION_RANGE) && DatumGetInt64(s->bound[i]) < 0)
+				ereport(ERROR, (errcode(ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE),
+								errmsg("%s", i ? "frame ending offset must not be negative" :
+									   "frame starting offset must not be negative")));
+		}
+		s->bounds_ready = true;
+	}
 	if (s->position == s->loaded && !load_partition(s))
 		return false;
 	current = at_row(s, &s->output, s->position);
@@ -1074,53 +1127,88 @@ framed_value(WindowReader *s, WindowFunc *f, int col, bool *null)
 {
 	int			opts = s->spec->frameOptions;
 	bool		last = f->winfnoid == F_LAST_VALUE;
-	int64		at = last ? s->upper - 1 : s->lower + distance(f) - 1;
+	ExprContext *ec = s->css.ss.ps.ps_ExprContext;
+	AttrNumber	arg = linitial_node(Var, f->args)->varattno;
+	WindowCursor *cursor = s->values[col];
+	int64		n = 1;
+	int64		at;
 	int64		from = s->peer_start;
 	int64		to = s->peer_end;
+	bool		keep = (opts & FRAMEOPTION_EXCLUDE_TIES) != 0;
 
+	ec->ecxt_outertuple = s->output.slot;
+	if (s->offsets[col])
+	{
+		Datum		value = ExecEvalExprSwitchContext(s->offsets[col], ec, null);
+
+		if (*null)
+			return 0;
+		n = direction(f, DatumGetInt32(value));
+	}
 	/* Navigation addresses the partition, independent of frame exclusion. */
 	if (navigation(f->winfnoid))
 	{
-		at = s->position + distance(f);
-		if (at >= 0 && at < s->loaded)
-			return slot_getattr(at_row(s, s->values[col], at),
-								linitial_node(Var, f->args)->varattno, null);
-		if (list_length(f->args) == 3)
+		at = s->position + n;
+		if (skip_nulls(f) && n)
 		{
-			Const	   *d = lthird_node(Const, f->args);
+			int			step = n > 0 ? 1 : -1;
 
-			*null = d->constisnull;
-			return d->constvalue;
+			at = s->position;
+			while (n != 0)
+			{
+				CHECK_FOR_INTERRUPTS();
+				at += step;
+				if (at < 0 || at >= s->loaded)
+					break;
+				if (!slot_attisnull(at_row(s, cursor, at), arg))
+					n -= step;
+			}
 		}
+		if (at >= 0 && at < s->loaded)
+			return slot_getattr(at_row(s, cursor, at), arg, null);
+		if (s->defaults[col])
+			return ExecEvalExprSwitchContext(s->defaults[col], ec, null);
 		*null = true;
 		return 0;
 	}
-	if (opts & FRAMEOPTION_EXCLUSION)
+	if (n <= 0)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE),
+						errmsg("argument of nth_value must be greater than zero")));
+	if (opts & FRAMEOPTION_EXCLUDE_CURRENT_ROW)
 	{
-		bool		keep = (opts & FRAMEOPTION_EXCLUDE_TIES) &&
-			s->position >= s->lower && s->position < s->upper;
-
-		if (opts & FRAMEOPTION_EXCLUDE_CURRENT_ROW)
+		from = s->position;
+		to = from + 1;
+	}
+	from = Max(from, s->lower);
+	to = Min(to, s->upper);
+	keep &= s->position >= s->lower && s->position < s->upper;
+	at = last ? s->upper - 1 : s->lower + n - 1;
+	if (skip_nulls(f))
+	{
+		at = last ? s->upper - 1 : s->lower;
+		while (at >= s->lower && at < s->upper)
 		{
-			from = s->position;
-			to = from + 1;
+			CHECK_FOR_INTERRUPTS();
+			if ((!(opts & FRAMEOPTION_EXCLUSION) || at < from || at >= to ||
+				 (keep && at == s->position)) &&
+				!slot_attisnull(at_row(s, cursor, at), arg) && --n == 0)
+				break;
+			at += last ? -1 : 1;
 		}
-		from = Max(from, s->lower);
-		to = Min(to, s->upper);
-		if (to > from)
-		{
-			if (last && at < to)
-				at = keep ? s->position : from - 1;
-			else if (!last && at >= from)
-				at = keep && at == from ? s->position : at + to - from - keep;
-		}
+	}
+	else if ((opts & FRAMEOPTION_EXCLUSION) && to > from)
+	{
+		if (last && at < to)
+			at = keep ? s->position : from - 1;
+		else if (!last && at >= from)
+			at = keep && at == from ? s->position : at + to - from - keep;
 	}
 	if (at < s->lower || at >= s->upper)
 	{
 		*null = true;
 		return 0;
 	}
-	return slot_getattr(at_row(s, s->values[col], at), linitial_node(Var, f->args)->varattno, null);
+	return slot_getattr(at_row(s, cursor, at), arg, null);
 }
 
 static Datum
@@ -1211,7 +1299,7 @@ reader_rescan(CustomScanState *css)
 {
 	WindowReader *s = (WindowReader *) css;
 
-	s->eof = false;
+	s->eof = s->bounds_ready = false;
 	s->batch = NULL;
 	s->position = s->loaded = 0;
 	ExecClearTuple(s->pending);

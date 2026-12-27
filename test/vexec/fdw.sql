@@ -339,6 +339,33 @@ SELECT pg_temp.compare_scan('SELECT x,avg(x::bigint) OVER w AS a,sum(x::bigint) 
        FROM native_data WHERE x<220 WINDOW w AS
        (PARTITION BY k ORDER BY x ROWS BETWEEN 4 PRECEDING AND CURRENT ROW)',
        ARRAY['VecForeignWindow','VecResult'],true);
+SET LOCAL work_mem='64kB';
+SELECT pg_temp.compare_scan('SELECT k,x,lag(x,k%4,-k) IGNORE NULLS OVER w AS prev,
+       lead(x,k%3,k) RESPECT NULLS OVER w AS nxt,
+       nth_value(x,k%3+1) IGNORE NULLS OVER w AS nth,first_value(x) IGNORE NULLS OVER w AS first,
+       last_value(x) IGNORE NULLS OVER w AS last FROM native_data WHERE x<2500 OR x IS NULL
+       WINDOW w AS (ORDER BY k,x ROWS BETWEEN 5 PRECEDING AND 3 FOLLOWING)',
+       ARRAY['VecForeignWindow','Spilled Partitions'],true);
+RESET work_mem;
+SET LOCAL plan_cache_mode=force_generic_plan;
+PREPARE frame_page(bigint,int) AS SELECT x,sum(x) OVER w AS total,lag(x,$2) OVER w AS prev
+    FROM native_data WHERE x<80 WINDOW w AS (ORDER BY x ROWS BETWEEN $1 PRECEDING AND CURRENT ROW);
+DO $$
+DECLARE p json; r record;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) EXECUTE frame_page(2,3)' INTO p;
+    ASSERT p::text LIKE '%VecForeignWindow%',p::text;
+    FOR r IN EXECUTE 'EXECUTE frame_page(1,2)' LOOP
+        IF r.x=4 THEN ASSERT r.total=7 AND r.prev=2; END IF;
+    END LOOP;
+    BEGIN
+        EXECUTE 'EXECUTE frame_page(-1,2)';
+        RAISE EXCEPTION 'negative frame offset accepted';
+    EXCEPTION WHEN SQLSTATE '22013' THEN NULL;
+    END;
+END $$;
+DEALLOCATE frame_page;
+RESET plan_cache_mode;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];
