@@ -50,6 +50,7 @@ OBJS = \
 	exec/vecagg.o \
 	exec/vecaggjoin.o \
 	exec/vecforeign.o \
+	exec/fdw_adapter.o \
 	exec/vecingest.o \
 	exec/vecinsert.o \
 	exec/vechashjoin.o \
@@ -182,6 +183,11 @@ PG_CPPFLAGS = -I$(srcdir) -I$(srcdir)/pgxs/include -I$(srcdir)/../../include
 OBJS += expr/k_fused.o
 
 PG_CONFIG ?= pg_config
+# A server-only installation can omit the libpq development headers.
+ifneq ($(wildcard $(shell $(PG_CONFIG) --includedir)/libpq-fe.h),)
+PG_CPPFLAGS += -I$(shell $(PG_CONFIG) --includedir) -DVEXEC_HAVE_LIBPQ
+SHLIB_LINK += -L$(shell $(PG_CONFIG) --libdir) -lpq
+endif
 # Experimental resident spatial index. Rebuild from clean objects when switching.
 ifeq ($(VEXEC_SPATIAL_GRID),1)
 OBJS += exec/spatial_grid.o

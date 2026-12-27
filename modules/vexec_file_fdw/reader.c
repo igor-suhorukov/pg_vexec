@@ -354,20 +354,17 @@ iterate_file(ForeignScanState *scan)
 	return slot;
 }
 
-/* Feed COPY's delimited decoder into column buffers directly. No heap
+/* Feed COPY's decoder into column buffers directly. No heap
  * tuple or per-row virtual slot is constructed on the batch path. */
 static int
 file_columns(ForeignScanState *scan, int room, int ncols,
 			 const VexecFdwRequest *req, VexecSourceBatch *out)
 {
-	FileReader *s = scan->fdw_state;
 	TupleDesc	desc = RelationGetDescr(scan->ss.ss_currentRelation);
 	Datum	   *values;
 	bool	   *nulls;
 	int			row;
 
-	if (s->binary)
-		return -1;
 	values = palloc_array(Datum, desc->natts);
 	nulls = palloc_array(bool, desc->natts);
 	for (int j = 0; j < ncols; j++)

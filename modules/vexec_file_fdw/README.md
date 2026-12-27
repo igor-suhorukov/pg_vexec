@@ -12,8 +12,8 @@ CREATE FOREIGN TABLE events(id bigint, payload text) SERVER local_files
 
 Only a superuser or a member of pg_read_server_files can set file options.
 Grant table SELECT to authorize other readers. Programs are unsupported.
-COPY handles text, CSV (including quoted newlines) and binary data. Binary
-uses row iteration. Standard file options include format, header, null,
+COPY decodes text, CSV (including quoted newlines) and binary data into
+column batches. Standard file options include format, header, null,
 delimiter, quote, escape and encoding.
 
 For stable, headerless text files in database encoding, parallel_workers

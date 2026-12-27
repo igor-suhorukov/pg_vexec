@@ -61,6 +61,7 @@ bool		vexec_enable_operator_parallelism = false;
 
 /* per node kind */
 bool		vexec_enable_scan = true;
+bool		vexec_enable_fdw_adapters = true;
 bool		vexec_heap_page_reader = true;
 bool		vexec_enable_prefilter = true;
 bool		vexec_enable_source_layouts = true;
@@ -408,6 +409,10 @@ define_settings(void)
 	DefineCustomBoolVariable("vexec.enable_scan",
 							 "Enables vector scans.",
 							 NULL, &vexec_enable_scan, true,
+							 PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec.enable_fdw_adapters",
+							 "Use independent batch adapters for unmodified foreign data wrappers.",
+							 NULL, &vexec_enable_fdw_adapters, true,
 							 PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.heap_page_reader",
 							 "Reads heap tables a page at a time into a vector scan's batches.",

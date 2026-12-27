@@ -13,7 +13,7 @@ DO $$
 DECLARE p json;
 BEGIN
     EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT sum(x) FROM f_sales WHERE k=1' INTO p;
-    ASSERT p::text LIKE '%VecForeignScan%' AND p::text LIKE '%FDW slots%',p::text;
+    ASSERT p::text LIKE '%VecForeignScan%' AND p::text LIKE '%"Foreign Adapter": "file_fdw"%',p::text;
     ASSERT p::text LIKE '%"Vector Quals": "1 of 1"%',p::text;
     ASSERT (SELECT sum(x) FROM f_sales WHERE k=1)=66670000;
 END $$;

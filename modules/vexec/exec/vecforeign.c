@@ -10,7 +10,7 @@
 #include "plan/plan.h"
 
 #include "vexec.h"
-#include "vexec_fdw.h"
+#include "exec/fdw_adapter.h"
 #include "batch/batch.h"
 #include "exec/exec.h"
 
@@ -20,6 +20,9 @@ typedef struct ForeignBatchState
 	PlanState  *child;
 	const VexecFdwRoutine *reader;
 	const VexecFdwRoutineV2 *native;
+	const VexecFdwAdapter *adapter;
+	MemoryContext adapter_context;
+	void	   *adapter_state;
 	VexecFdwRequest *request;
 	uint64		borrowed;
 	uint64		batches;
@@ -100,6 +103,16 @@ import_column(VexecBatch *in, VexecVec *v, const VexecColumn *c, int n)
 	v->datums = (Datum *) c->datums;
 }
 
+static void
+end_adapter(ForeignBatchState *s)
+{
+	if (s->adapter_state && s->adapter->end)
+		s->adapter->end(s->adapter_state);
+	s->adapter_state = NULL;
+	if (s->adapter_context)
+		MemoryContextReset(s->adapter_context);
+}
+
 static bool
 read_native(ForeignBatchState *s, VexecBatch *in, int room)
 {
@@ -115,14 +128,27 @@ read_native(ForeignBatchState *s, VexecBatch *in, int room)
 		InstrStartNode(child->instrument);
 	old = MemoryContextSwitchTo(in->mcxt);
 	batch.columns = palloc0_array(VexecColumn, Max(in->ncols, 1));
-	count = s->native->next((ForeignScanState *) child, room, in->ncols,
-							s->request, &batch);
+	if (s->adapter)
+	{
+		if (!s->adapter_state)
+		{
+			MemoryContextSwitchTo(s->adapter_context);
+			s->adapter_state = s->adapter->begin((ForeignScanState *) child, in->ncols, s->request);
+			MemoryContextSwitchTo(in->mcxt);
+		}
+		count = s->adapter_state ? s->adapter->next(s->adapter_state, room, &batch) : -1;
+	}
+	else
+		count = s->native->next((ForeignScanState *) child, room, in->ncols,
+								s->request, &batch);
 	MemoryContextSwitchTo(old);
 	if (child->instrument)
 		InstrStopNode(child->instrument, Max(0, count));
 	if (count == -1 && !s->started)
 	{
 		s->declines++;
+		end_adapter(s);
+		s->adapter = NULL;
 		s->native = NULL;
 		return false;
 	}
@@ -261,7 +287,7 @@ foreign_fetch(VexecNode *node)
 		room = 1;
 	s->max_request = Max(room, s->max_request);
 	vexec_batch_reset(in);
-	if (s->native && read_native(s, in, room))
+	if ((s->native || s->adapter) && read_native(s, in, room))
 		goto ready;
 	vexec_batch_begin_rows_limit(in, room);
 	if (!s->reader || !read_columns(s, in))
@@ -288,7 +314,7 @@ ready:
 	}
 	s->rows += in->nrows;
 	s->batches++;
-	if (s->native)
+	if (s->native || s->adapter)
 		node->in_kept = vexec_batch_apply_config_keep_bytes(in, &node->layout);
 	else
 		vexec_batch_apply_config(in, &node->layout);
@@ -313,6 +339,11 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 
 		s->native = vexec_fdw_lookup_v2(fdw);
 		s->reader = vexec_fdw_lookup(fdw);
+		if (!s->native && !s->reader)
+			s->adapter = vexec_fdw_adapter(fdw);
+		if (s->adapter)
+			s->adapter_context = AllocSetContextCreate(node->mcxt, "foreign batch adapter",
+													 ALLOCSET_SMALL_SIZES);
 		s->request = palloc0_array(VexecFdwRequest, Max(1, desc->natts));
 	}
 	node->label = "Vec Foreign Scan";
@@ -326,7 +357,7 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 
 		types[i] = vexec_type_make(att->atttypid, att->atttypmod, att->attcollation);
 		node->input_attnos[i] = i + 1;
-		if (s->native)
+		if (s->native || s->adapter)
 		{
 			VexecShape	shapes[VEXEC_NUM_LAYOUTS];
 			int			n = vexec_type_shapes(types[i], shapes, lengthof(shapes));
@@ -347,7 +378,7 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 	 * ExecProject in request order. */
 	s->ordered = contain_volatile_functions((Node *) plan->qual) ||
 		contain_volatile_functions((Node *) plan->targetlist) ||
-		((s->native ? s->native->may_raise : !s->reader) &&
+		((s->native ? s->native->may_raise : s->adapter ? s->adapter->may_raise : !s->reader) &&
 		 (vexec_expr_may_raise((Node *) plan->qual) ||
 		  vexec_expr_may_raise((Node *) plan->targetlist)));
 	if (s->ordered)
@@ -371,6 +402,7 @@ foreign_rescan(CustomScanState *css)
 	ForeignBatchState *s = (ForeignBatchState *) css;
 
 	vexec_batch_reset(s->node.in);
+	end_adapter(s);
 	if (!s->child->chgParam)
 		ExecReScan(s->child);
 	s->done = s->started = false;
@@ -383,6 +415,7 @@ foreign_end(CustomScanState *css)
 	ForeignBatchState *s = (ForeignBatchState *) css;
 
 	vexec_batch_reset(s->node.in);
+	end_adapter(s);
 	ExecEndNode(s->child);
 	vexec_node_end(&s->node);
 }
@@ -393,7 +426,7 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	ForeignBatchState *s = (ForeignBatchState *) css;
 
 	vexec_node_explain(&s->node, ancestors, es);
-	ExplainPropertyText("Foreign Input", s->native || s->reader ? "FDW columns" : "FDW slots", es);
+	ExplainPropertyText("Foreign Input", s->native || s->adapter || s->reader ? "FDW columns" : "FDW slots", es);
 	if (s->ordered)
 		ExplainPropertyBool("Ordered Foreign Reads", true, es);
 	if (es->analyze)
@@ -410,8 +443,10 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	}
 	if (es->analyze && s->borrowed)
 		ExplainPropertyUInteger("Borrowed Batches", NULL, s->borrowed, es);
-	if (s->native || s->reader)
-		ExplainPropertyInteger("Foreign Batch API", NULL, s->native ? 2 : 1, es);
+	if (s->adapter)
+		ExplainPropertyText("Foreign Adapter", s->adapter->name, es);
+	if (s->native || s->adapter || s->reader)
+		ExplainPropertyInteger("Foreign Batch API", NULL, s->reader && !s->native ? 1 : 2, es);
 }
 
 const CustomExecMethods *

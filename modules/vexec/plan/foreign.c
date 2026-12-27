@@ -14,7 +14,7 @@
 #include "utils/lsyscache.h"
 
 #include "vexec.h"
-#include "vexec_fdw.h"
+#include "exec/fdw_adapter.h"
 #include "exec/exec.h"
 #include "plan/plan.h"
 
@@ -23,7 +23,7 @@ has_reader(Oid relid)
 {
 	FdwRoutine *fdw = GetFdwRoutineByRelId(relid);
 
-	return vexec_fdw_lookup_v2(fdw) || vexec_fdw_lookup(fdw);
+	return vexec_fdw_lookup_v2(fdw) || vexec_fdw_lookup(fdw) || vexec_fdw_adapter(fdw);
 }
 
 /* A wrapper must allow the local target list to be reduced to its input
@@ -250,6 +250,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	List	   *targets;
 	List	   *quals;
 	const VexecFdwRoutineV2 *native;
+	const VexecFdwAdapter *adapter;
 	bool		columns;
 	bool		ordered;
 	double		demand;
@@ -320,10 +321,11 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	}
 
 	native = vexec_fdw_lookup_v2(GetFdwRoutineByRelId(rte->relid));
+	adapter = native ? NULL : vexec_fdw_adapter(GetFdwRoutineByRelId(rte->relid));
 	columns = has_reader(rte->relid);
 	ordered = contain_volatile_functions((Node *) targets) ||
 		contain_volatile_functions((Node *) quals) ||
-		((native ? native->may_raise : !columns) &&
+		((native ? native->may_raise : adapter ? adapter->may_raise : !columns) &&
 		 (vexec_expr_may_raise((Node *) targets) || vexec_expr_may_raise((Node *) quals)));
 	cost.rows = demand;
 	fraction = child->plan_rows > 0 ? demand / child->plan_rows : 1;
@@ -331,7 +333,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	cost.row_total = cost.row_startup + fraction * (child->total_cost - cost.row_startup);
 	/* V1 still transposes Datum arrays into executor vectors. Slots also
 	 * require row extraction. Native buffers enter the kernel directly. */
-	cost.convert_in = native ? 0 : vexec_convert_cost * list_length(ctx.input) *
+	cost.convert_in = native || adapter ? 0 : vexec_convert_cost * list_length(ctx.input) *
 		cost.rows * (columns ? 0.5 : 1.0);
 	cost.rowout = batch_parent && !steps.lazy ? 0 : vexec_convert_cost * list_length(targets) * cost.rows;
 	savings = (1 - vexec_cpu_operator_factor) * cpu_operator_cost * steps.kernel * cost.rows;
@@ -343,7 +345,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	cost.total = Max(cost.startup, cost.row_total + vexec_batch_setup_cost +
 					 cost.convert_in + cost.rowout - savings);
 	vexec_alt_costed(ps, alt, &cost, ordered ? "ordered foreign reads" :
-					 native ? "native FDW buffers" : columns ? "FDW Datum arrays" : "foreign scan slots");
+					 native ? "native FDW buffers" : adapter ? adapter->name : columns ? "FDW Datum arrays" : "foreign scan slots");
 	if (ps->mode == VEXEC_MODE_EXPLAIN ||
 		(ps->mode != VEXEC_MODE_FORCE && cost.total >= cost.row_total))
 		return;

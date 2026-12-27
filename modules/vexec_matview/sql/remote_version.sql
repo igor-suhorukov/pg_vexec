@@ -20,18 +20,27 @@ DO $$
 DECLARE p json;
 BEGIN
     EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT sum(x) FROM sales_fdw WHERE k=1' INTO p;
-    ASSERT p::text LIKE '%VecForeignScan%' AND p::text LIKE '%FDW slots%',p::text;
+    ASSERT p::text LIKE '%VecForeignScan%' AND p::text LIKE '%"Foreign Adapter": "postgres_fdw"%',p::text;
     ASSERT p::text LIKE '%Remote SQL%WHERE%',p::text;
     ASSERT (SELECT sum(x) FROM sales_fdw WHERE k=1)=39994000;
     EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT x*2 FROM sales_fdw WHERE k=1' INTO p;
-    ASSERT p::text LIKE '%VecForeignScan%' AND p::text LIKE '%FDW slots%',p::text;
+    ASSERT p::text LIKE '%VecForeignScan%' AND p::text LIKE '%"Foreign Adapter": "postgres_fdw"%',p::text;
     ASSERT p::text LIKE '%Remote SQL%WHERE%',p::text;
     ASSERT p::text LIKE '%"Actual Rows": 4000%',p::text;
+    ASSERT p::text LIKE '%"Foreign Batches": 40,%',p::text;
     EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT k,x,
         row_number() OVER (PARTITION BY k ORDER BY x) FROM sales_fdw WHERE k>0' INTO p;
-    ASSERT p::text LIKE '%"Window Input": "batches"%' AND p::text LIKE '%FDW slots%',p::text;
+    ASSERT p::text LIKE '%"Window Input": "batches"%' AND p::text LIKE '%"Foreign Adapter": "postgres_fdw"%',p::text;
     ASSERT p::text LIKE '%Remote SQL%WHERE%ORDER BY%',p::text;
     ASSERT p::text LIKE '%"Actual Rows": 16000%',p::text;
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON)
+        SELECT i,(SELECT sum(x) FILTER (WHERE k=i) FROM sales_fdw) FROM generate_series(1,3) i' INTO p;
+    ASSERT p::text LIKE '%"Actual Loops": 3%' AND p::text LIKE '%"Foreign Adapter": "postgres_fdw"%',p::text;
+    ASSERT (SELECT array_agg((SELECT sum(x) FILTER (WHERE k=i) FROM sales_fdw) ORDER BY i)
+            FROM generate_series(1,3) i) = ARRAY[39994000,39998000,40002000]::bigint[];
+    PERFORM set_config('vexec.enable_fdw_adapters','off',true);
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT x FROM sales_fdw WHERE k=1' INTO p;
+    ASSERT p::text LIKE '%FDW slots%',p::text;
 END $$;
 \endif
 CREATE MATERIALIZED VIEW fdw_report AS SELECT k,sum(x) FROM sales_fdw GROUP BY k WITH NO DATA;
@@ -53,7 +62,12 @@ INSERT INTO mv_remote_data VALUES(4,42);
 UPDATE mv_remote_version SET generation=generation+1;
 COMMIT;
 SELECT pg_temp.check_report(false,200010042);
-SELECT vexec_matview.refresh_external('fdw_report');
+DO $$
+DECLARE oldfile oid := pg_relation_filenode('fdw_report');
+BEGIN
+    ASSERT vexec_matview.refresh_external_incremental('fdw_report')=1;
+    ASSERT pg_relation_filenode('fdw_report')=oldfile;
+END $$;
 SELECT pg_temp.check_report(true,200010042);
 INSERT INTO mv_remote_version VALUES (3);
 SELECT pg_temp.check_report(false,200010042);

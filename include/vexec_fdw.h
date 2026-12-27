@@ -126,4 +126,40 @@ vexec_fdw_lookup_v2(const FdwRoutine *fdw)
 	return r && r->size >= sizeof(*r) && r->iterate == fdw->IterateForeignScan &&
 		r->next ? r : NULL;
 }
+/* An independent extension can attach a column reader to an unmodified
+ * wrapper. Register against its actual IterateForeignScan address. The
+ * wrapper still opens, rescans and closes its own scan. begin() runs after
+ * BeginForeignScan and returns private state or NULL to keep row iteration.
+ * It must leave the cursor untouched on decline. next() follows the v2
+ * column contract. end() runs before rescan and normal shutdown. Allocate
+ * persistent state in begin's context and use PG resource owners on error. */
+typedef struct VexecFdwAdapter
+{
+	uint32		size;
+	const char *name;
+	IterateForeignScan_function iterate;
+	void	   *(*begin) (ForeignScanState *, int ncols, const VexecFdwRequest *);
+	int			(*next) (void *, int room, VexecSourceBatch *);
+	void		(*end) (void *);
+	bool		may_raise;
+} VexecFdwAdapter;
+
+static inline const VexecFdwAdapter **
+vexec_fdw_adapter_slot(IterateForeignScan_function iterate)
+{
+	char		slot[64];
+
+	snprintf(slot, sizeof(slot), "vexec/fdw_adapter_v1/%p", (void *) iterate);
+	return (const VexecFdwAdapter **) find_rendezvous_variable(slot);
+}
+
+static inline void
+vexec_fdw_publish_adapter(const VexecFdwAdapter *adapter)
+{
+	const VexecFdwAdapter **slot = vexec_fdw_adapter_slot(adapter->iterate);
+
+	if (*slot && *slot != adapter)
+		elog(ERROR, "duplicate adapter for foreign scan");
+	*slot = adapter;
+}
 #endif

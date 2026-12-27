@@ -187,7 +187,7 @@ still use vector scans and sorts.
 
 Row locks, cursors, system columns and asynchronous scans retain their
 original paths. The adapter changes local projections and filters only
-for file_fdw, postgres_fdw and wrappers that publish a batch reader.
+for file_fdw, postgres_fdw and wrappers with a batch reader or adapter.
 Parallel-aware scans require a native v2 reader. The ForeignScan owns the
 shared state, including when it runs below a Gather.
 
@@ -195,17 +195,44 @@ Use `EXPLAIN (ANALYZE, VERBOSE)` on a query such as
 `SELECT sum(amount) FROM foreign_sales WHERE region_id = 7`. Look for
 `Vec Foreign Scan`, the filter and the `Foreign Input` property.
 
-* `FDW slots` copies ordinary ForeignScan output into batches. This works
-  with unmodified wrappers. Simple local comparisons on file_fdw and
-  postgres_fdw can run as vector filters. Remote filters stay with the FDW.
-* `FDW columns` uses an optional column callback, bypassing per-row
-  iteration and tuple slots. Implement the installed
-  [vexec_fdw.h](../../include/vexec_fdw.h) interface and publish a static
-  descriptor from the handler. Implement the same remote restrictions and
-  visibility as normal iteration. The existing scan state is shared with
-  PostgreSQL's begin, rescan and end callbacks. The reader can decline
-  before advancing the cursor. It must allow extra projected columns for
-  local filters.
+* `FDW slots` copies ordinary ForeignScan output into batches where there
+  is no applicable column reader or a reader declines before the first row.
+* `FDW columns` obtains columns from the wrapper or an independent adapter.
+  Both bypass per-row iteration and preserve remote filters.
+
+### Adapters for unmodified wrappers
+
+On PostgreSQL 19.0 the standard vexec build recognizes the stock
+`file_fdw` and `postgres_fdw` modules. They keep their installed libraries,
+servers, user mappings and foreign tables. Check `Foreign Adapter` in
+`EXPLAIN (ANALYZE, VERBOSE)` to see which reader ran.
+
+* The file adapter uses the wrapper's open COPY decoder for text, CSV
+  and binary. Programs, soft error handling and default expressions
+  retain the wrapper's row path.
+* The remote adapter runs the FDW's generated SQL in a dedicated cursor
+  on the connection already acquired for the scan. It respects the
+  wrapper's fetch size and uses PostgreSQL text input functions. The
+  adapter closes its cursor on rescan or early shutdown. Parameterized
+  remote SQL and pending asynchronous requests retain row execution.
+  Building this adapter requires the libpq headers and library.
+
+These two adapters read private PostgreSQL 19.0 scan-state fields. They
+check the compiled version, loaded module version and callback identity.
+Other versions require a layout review before enabling these adapters.
+Set `vexec.enable_fdw_adapters = off` on installations with customized
+contrib layouts or to compare with the ordinary slot path. Wrapper-provided
+readers take precedence and remain available with adapters disabled.
+
+A separate C module can register a static `VexecFdwAdapter` using
+`vexec_fdw_publish_adapter` from [vexec_fdw.h](../../include/vexec_fdw.h).
+Bind it to the actual IterateForeignScan function. Its begin callback
+receives the initialized scan and projected attributes. It can decline
+before advancing the source. Its next callback supplies native columns,
+and its end callback runs before the wrapper rescans or closes. The
+adapter needs access to the source's buffers or decoder and must preserve
+the wrapper's visibility, restrictions, permissions and snapshot. PostgreSQL
+has no general column interface for a row-only wrapper.
 
 ### Native readers
 
@@ -223,8 +250,8 @@ Fetch Rows`, `Borrowed Batches` and `Batch Reader Declines` with
 selection. A wrapper may perform its own remote prefetch.
 
 * [vexec_file_fdw](../vexec_file_fdw/README.md) is an independent PGXS
-  extension. Text and CSV feed COPY's decoder into native columns.
-  Binary files use slots. Headerless text can use parallel byte ranges.
+  extension. Text, CSV and binary feed COPY's decoder into native columns.
+  Headerless text can use parallel byte ranges.
 * [The optional postgres_fdw build](../vexec_postgres_fdw/README.md)
   adds cursor-to-column decoding and type-checked binary fetches to a
   matching PostgreSQL 19 contrib source tree staged in a build directory.

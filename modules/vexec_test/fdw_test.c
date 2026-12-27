@@ -10,7 +10,7 @@
 #include "optimizer/restrictinfo.h"
 #include "utils/builtins.h"
 
-#include "vexec_fdw.h"
+#include "vexec_fdw_writer.h"
 
 PG_FUNCTION_INFO_V1(vexec_test_fdw_handler);
 
@@ -266,4 +266,81 @@ vexec_test_native_handler(PG_FUNCTION_ARGS)
 	fdw->IterateForeignScan = iterate_native;
 	vexec_fdw_publish_v2(&batch);
 	PG_RETURN_POINTER(fdw);
+}
+
+/* A row-only handler and an independently installed adapter. The scan
+ * state contains only the original row cursor. */
+PG_FUNCTION_INFO_V1(vexec_test_row_handler);
+PG_FUNCTION_INFO_V1(vexec_test_attach_reader);
+
+static TupleTableSlot *
+iterate_plain(ForeignScanState *scan)
+{
+	return iterate(scan);
+}
+
+Datum
+vexec_test_row_handler(PG_FUNCTION_ARGS)
+{
+	FdwRoutine *fdw = (FdwRoutine *) DatumGetPointer(vexec_test_fdw_handler(fcinfo));
+
+	fdw->IterateForeignScan = iterate_plain;
+	PG_RETURN_POINTER(fdw);
+}
+
+typedef struct AttachedReader
+{
+	int		   *pos;
+	int			count;
+	const VexecFdwRequest *request;
+	TupleDesc	desc;
+} AttachedReader;
+
+static void *
+open_attached(ForeignScanState *scan, int count, const VexecFdwRequest *req)
+{
+	AttachedReader *s = palloc(sizeof(*s));
+
+	s->pos = scan->fdw_state;
+	s->count = count;
+	s->request = req;
+	s->desc = scan->ss.ss_ScanTupleSlot->tts_tupleDescriptor;
+	return s;
+}
+
+static int
+read_attached(void *state, int room, VexecSourceBatch *out)
+{
+	AttachedReader *s = state;
+	int			rows = Min(room, TEST_ROWS - *s->pos);
+
+	for (int j = 0; j < s->count; j++)
+	{
+		const VexecFdwRequest *req = &s->request[j];
+		Form_pg_attribute att = TupleDescAttr(s->desc, req->attnum - 1);
+		VexecColumn *col = &out->columns[j];
+
+		vexec_fdw_allocate(col, att, room, req->layouts);
+		for (int i = 0; i < rows; i++)
+		{
+			bool		null;
+			Datum		d = test_value(*s->pos + i + 1, req->attnum, &null);
+
+			if (!null)
+				vexec_fdw_write(col, att, i, d, false);
+		}
+	}
+	*s->pos += rows;
+	return rows;
+}
+
+Datum
+vexec_test_attach_reader(PG_FUNCTION_ARGS)
+{
+	static const VexecFdwAdapter adapter = {
+		sizeof(adapter), "test external reader", iterate_plain, open_attached, read_attached, NULL, false
+	};
+
+	vexec_fdw_publish_adapter(&adapter);
+	PG_RETURN_VOID();
 }

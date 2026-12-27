@@ -53,6 +53,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.enable_count_under_quals        | on                        |      | user       | bool    |         |              |                             | f
  vexec.enable_deferred_count_keys      | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_exchange_area            | on                        |      | user       | bool    |         |              |                             | t
+ vexec.enable_fdw_adapters             | on                        |      | user       | bool    |         |              |                             | t
  vexec.enable_final_record_groups      | on                        |      | user       | bool    |         |              |                             | f
  vexec.enable_final_references         | on                        |      | user       | bool    |         |              |                             | f
  vexec.enable_final_subpartitions      | on                        |      | user       | bool    |         |              |                             | f
@@ -125,7 +126,7 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.scan_row_bytes                  | 32                        |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.scan_rows_per_worker            | 163840                    |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.trust_source_text               | on                        |      | user       | bool    |         |              |                             | f
-(112 rows)
+(113 rows)
 
 -- the modes
 SET vexec.mode = explain;

@@ -86,7 +86,12 @@ COPY (SELECT * FROM batch_data) TO :'fn';
 CREATE FOREIGN TABLE file_data(k int,x int,label text) SERVER batch_file OPTIONS(filename :'fn');
 SET LOCAL vexec.mode=force;
 SELECT pg_temp.compare_scan('SELECT length(label) AS n,x FROM file_data WHERE k=8',
-                            ARRAY['FDW slots','"Vector Quals": "1 of 1"']);
+                            ARRAY['FDW columns','"Foreign Adapter": "file_fdw"','"Vector Quals": "1 of 1"']);
+SET LOCAL vexec.enable_fdw_adapters=off;
+SELECT pg_temp.compare_scan('SELECT k,label FROM file_data WHERE k=3',ARRAY['FDW slots'],true);
+SET LOCAL vexec.enable_fdw_adapters=on;
+SELECT pg_temp.compare_scan('SELECT k,label FROM file_data WHERE k=3',
+                            ARRAY['"Foreign Adapter": "file_fdw"','"Foreign Rows Read": 10007'],true);
 -- Both sides can use native batches, or mix FDW slots with a local scan.
 CREATE FOREIGN TABLE batch_more(k int,x int,label text) SERVER batch_server;
 CREATE TEMP TABLE dim AS SELECT i k, 'name-'||i label FROM generate_series(1,8) i;
@@ -96,10 +101,10 @@ SELECT pg_temp.compare_scan('SELECT a.x,a.label,b.k FROM batch_data a JOIN batch
 SELECT pg_temp.compare_scan('SELECT a.x,a.k,b.label FROM batch_data a LEFT JOIN dim b USING(k)',ARRAY['VecHashJoin','FDW columns']);
 SELECT pg_temp.compare_scan('SELECT a.x,a.label FROM batch_data a WHERE NOT EXISTS (SELECT FROM batch_more b WHERE b.x=a.x AND b.k<2)',ARRAY['VecHashJoin','FDW columns']);
 SELECT pg_temp.compare_scan('SELECT f.x,d.label FROM file_data f JOIN dim d USING(k) WHERE f.k<3',
-                            ARRAY['VecHashJoin','FDW slots']);
+                            ARRAY['VecHashJoin','"Foreign Adapter": "file_fdw"']);
 SET LOCAL work_mem='128kB';
 SELECT pg_temp.compare_scan('SELECT a.x,b.label FROM batch_data a JOIN file_data b ON a.x=b.x',
-                            ARRAY['VecHashJoin','FDW columns','FDW slots']);
+                            ARRAY['VecHashJoin','FDW columns','"Foreign Adapter": "file_fdw"']);
 RESET work_mem;
 -- ORDER BY must preserve key direction, null ordering and top-N offsets.
 SELECT pg_temp.compare_scan('SELECT k,x,label FROM batch_data WHERE k<8 ORDER BY k DESC,x NULLS FIRST',
@@ -110,7 +115,7 @@ SELECT pg_temp.compare_scan('SELECT x,k FROM batch_data WHERE k>2 ORDER BY x*2 D
                             ARRAY['VecSort','"Input": "batches"','"Kernel Steps": 2'],true);
 SET LOCAL work_mem='128kB';
 SELECT pg_temp.compare_scan('SELECT x,k,label FROM file_data ORDER BY x ASC NULLS LAST,k DESC',
-                            ARRAY['VecSort','FDW slots','external merge'],true);
+                            ARRAY['VecSort','"Foreign Adapter": "file_fdw"','external merge'],true);
 RESET work_mem;
 -- Stream peers, bounded frames and partitions across many short batches.
 SET LOCAL vexec.batch_rows=1024;
@@ -121,7 +126,7 @@ SELECT pg_temp.compare_scan('SELECT x,k,rank() OVER (ORDER BY k) AS rk,dense_ran
 SELECT pg_temp.compare_scan('SELECT k,x,sum(x) OVER w AS s,count(x) OVER w AS n,
               min(x) OVER w AS lo,max(x) OVER w AS hi FROM file_data
               WINDOW w AS (PARTITION BY k ORDER BY x ROWS BETWEEN 7 PRECEDING AND CURRENT ROW)',
-                            ARRAY['FDW slots','Window Frame Rows','Window Batches'],true);
+                            ARRAY['"Foreign Adapter": "file_fdw"','Window Frame Rows','Window Batches'],true);
 SELECT pg_temp.compare_scan('SELECT k,label,row_number() OVER () AS n FROM batch_data WHERE k<4',
                             ARRAY['FDW columns','Window Batches','Vector Quals'],true);
 SELECT pg_temp.compare_scan('SELECT x,k,lag(label) OVER (PARTITION BY k ORDER BY x) AS prev FROM batch_data WHERE x IS NOT NULL',
@@ -153,7 +158,7 @@ SELECT pg_temp.check_scan('SELECT sum(x),count(label) FROM native_data','FDW col
 SELECT pg_temp.compare_scan('SELECT x FROM native_data WHERE k<3 OFFSET 19 LIMIT 142',
                             ARRAY['"Maximum Fetch Rows": 161'],true);
 SELECT pg_temp.compare_scan('SELECT x FROM file_data LIMIT 8 OFFSET 25',
-                            ARRAY['FDW slots','"Maximum Fetch Rows": 33'],true);
+                            ARRAY['"Foreign Adapter": "file_fdw"','"Maximum Fetch Rows": 33'],true);
 SET LOCAL plan_cache_mode=force_generic_plan;
 PREPARE page(bigint,bigint) AS SELECT x FROM batch_data WHERE k=1 LIMIT $1 OFFSET $2;
 DO $$
@@ -171,7 +176,7 @@ RESET plan_cache_mode;
 SELECT pg_temp.compare_scan('SELECT x*2 AS y,ARRAY[x,k] AS pair FROM native_data WHERE k<5',
                             ARRAY['Row-by-Row Targets','Kernel Steps'],true);
 SELECT pg_temp.compare_scan('SELECT x+10 AS y,ARRAY[label] AS labels FROM file_data WHERE k=3 LIMIT 5',
-                            ARRAY['Row-by-Row Targets','FDW slots'],true);
+                            ARRAY['Row-by-Row Targets','"Foreign Adapter": "file_fdw"'],true);
 SELECT pg_temp.compare_scan('SELECT 42/(x-3) AS v FROM native_data WHERE x<>3 AND 99/(x-3)>0',
                             ARRAY['FDW columns'],true);
 CREATE TEMP SEQUENCE batch_seq;
@@ -205,7 +210,17 @@ CREATE FOREIGN TABLE native_csv(k int,x int,label text) SERVER direct_file
 CREATE FOREIGN TABLE native_binary(k int,x int,label text) SERVER direct_file
  OPTIONS(filename :'bin',format 'binary');
 SELECT pg_temp.compare_scan('SELECT k,x,label FROM native_csv WHERE k=4',ARRAY['FDW columns'],true);
-SELECT pg_temp.compare_scan('SELECT k,x,label FROM native_binary',ARRAY['FDW slots'],true);
+SELECT pg_temp.compare_scan('SELECT k,x,label FROM native_binary',ARRAY['FDW columns'],true);
+CREATE FOREIGN TABLE stock_binary(k int,x int,label text) SERVER batch_file
+ OPTIONS(filename :'bin',format 'binary');
+CREATE FOREIGN TABLE stock_csv(k int,x int,label text) SERVER batch_file
+ OPTIONS(filename :'csv',format 'csv',header 'true');
+SELECT pg_temp.compare_scan('SELECT k,x,label FROM stock_binary',ARRAY['"Foreign Adapter": "file_fdw"'],true);
+SELECT pg_temp.compare_scan('SELECT label,x FROM stock_csv WHERE k=1',ARRAY['"Foreign Adapter": "file_fdw"'],true);
+CREATE FOREIGN TABLE stock_soft(k int,x int,label text) SERVER batch_file
+ OPTIONS(filename :'fn',on_error 'ignore');
+SELECT pg_temp.compare_scan('SELECT label FROM stock_soft',
+                            ARRAY['FDW slots','"Batch Reader Declines": 1'],true);
 SELECT :'fn'||'.ranges' ranges \gset
 CREATE TEMP TABLE physical_rows AS
 SELECT i,CASE WHEN i=1111 THEN repeat('x',300000) ELSE repeat(md5(i::text),2) END label
@@ -288,6 +303,18 @@ DO $$ BEGIN
     END;
     EXECUTE 'SELECT x FROM native_bad LIMIT 1';
 END $$;
+-- An adapter can be added by another module after the wrapper is in use.
+CREATE FUNCTION row_handler() RETURNS fdw_handler
+AS '$libdir/vexec_test','vexec_test_row_handler' LANGUAGE C STRICT;
+CREATE FOREIGN DATA WRAPPER plain_test HANDLER row_handler;
+CREATE SERVER plain_server FOREIGN DATA WRAPPER plain_test;
+CREATE FOREIGN TABLE plain_data(k int,x int,label text) SERVER plain_server;
+SELECT pg_temp.compare_scan('SELECT x,label FROM plain_data WHERE k=1',NULL,true);
+CREATE FUNCTION attach_reader() RETURNS void
+AS '$libdir/vexec_test','vexec_test_attach_reader' LANGUAGE C STRICT;
+SELECT attach_reader();
+SELECT pg_temp.compare_scan('SELECT x,label FROM plain_data WHERE k=1',
+                            ARRAY['"Foreign Adapter": "test external reader"','FDW columns'],true);
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];
