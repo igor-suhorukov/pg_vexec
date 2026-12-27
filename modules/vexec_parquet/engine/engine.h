@@ -257,6 +257,7 @@ typedef struct vpq_change
 	const char *delete_manifest;
 	int			ndeletes;
 	uint64_t   *rowids;
+	bool		overwrite;
 	bool		sync;
 } vpq_change;
 

@@ -10,6 +10,7 @@
 #include "access/xact.h"
 #include "catalog/pg_type_d.h"
 #include "commands/tablecmds.h"
+#include "commands/matview.h"
 #include "executor/executor.h"
 #include "executor/spi.h"
 #include "miscadmin.h"
@@ -282,7 +283,9 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 	QueryDesc  *qd;
 	Tuplestorestate *pending = NULL;
 	InsertReceiver out = {0};
-	const char *sql = "vexec_matview.refresh_incremental";
+	const VexecMatviewDestination *target = vexec_matview_destination(view);
+	bool		overwrite = target && !base;
+	const char *sql = overwrite ? "vexec_matview.refresh_destination" : "vexec_matview.refresh_incremental";
 
 	/* Run the stored definition and index expressions as the owner. This
 	 * also prevents substituting a view during its own maintenance. */
@@ -299,12 +302,16 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 		elog(ERROR, "unexpected rewrite during incremental refresh");
 	plan = pg_plan_query(linitial_node(Query, rewritten), sql, 0, NULL, NULL);
 
+	if (target && !overwrite)
+		elog(ERROR, "incremental publication is unavailable for this destination");
 	if (keys)
 		remove_old_rows(view, output, keys);
-	else
+	else if (!overwrite)
 		pending = vexec_matview_delta(view, plan, sql);
 	CommandCounterIncrement();
 	UpdateActiveSnapshotCommandId();
+	if (target)
+		target->begin(view, overwrite);
 	out.dest = *None_Receiver;
 	out.dest.receiveSlot = insert_row;
 	out.dest.mydest = DestTransientRel;
@@ -336,12 +343,28 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 		ExecutorEnd(qd);
 		FreeQueryDesc(qd);
 	}
+	if (target)
+		target->finish(view);
 	ExecCloseIndices(&out.result);
 	ExecDropSingleTupleTableSlot(out.slot);
 	FreeExecutorState(out.estate);
 	AtEOXact_GUC(false, level);
 	SetUserIdAndSecContext(userid, context);
 	return out.inserted;
+}
+
+int64
+vexec_matview_rebuild(Relation view, Query *query)
+{
+	int64		rows;
+
+	CheckTableNotInUse(view, "refresh destination");
+	rows = vexec_matview_replace_rows(query, NULL, view, 0, 0, NULL);
+	CommandCounterIncrement();
+	if (!RelationIsPopulated(view))
+		SetMatViewPopulatedState(view, true);
+	UpdateActiveSnapshotCommandId();
+	return rows;
 }
 
 Datum

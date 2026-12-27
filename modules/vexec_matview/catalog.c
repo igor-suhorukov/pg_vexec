@@ -73,6 +73,8 @@ vexec_matview_managed_storage(Relation rel)
 	if (form->relam == HEAP_TABLE_AM_OID ||
 		form->relam == get_table_am_oid("vexec_duckdb", true))
 		return true;
+	if (form->relkind == RELKIND_MATVIEW && vexec_matview_destination(rel))
+		return true;
 	if (form->relam != get_table_am_oid("vexec_parquet", true))
 		return false;
 
@@ -341,8 +343,18 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 		table_close(base, NoLock);
 	}
 	CommandCounterIncrement();
-	PushActiveSnapshot(GetTransactionSnapshot());
-	RefreshMatViewByOid(mv, false, false, false, "vexec_matview.register", NULL);
+	PushCopiedSnapshot(GetTransactionSnapshot());
+	view = table_open(mv, NoLock);
+	if (vexec_matview_destination(view))
+	{
+		vexec_matview_rebuild(view, definition);
+		table_close(view, NoLock);
+	}
+	else
+	{
+		table_close(view, NoLock);
+		RefreshMatViewByOid(mv, false, false, false, "vexec_matview.register", NULL);
+	}
 	PopActiveSnapshot();
 	CommandCounterIncrement();
 

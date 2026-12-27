@@ -477,9 +477,17 @@ refresh_binding(Binding *b, bool create, const char *keyname, bool incremental)
 		CheckTableNotInUse(view, "refresh incrementally");
 		inserted = vexec_matview_replace_rows(q, base, view, 0, 0, NULL);
 	}
-	table_close(view, NoLock);
-	if (inserted < 0)
-		RefreshMatViewByOid(b->mv, false, false, false, "vexec_matview.refresh_external", NULL);
+	if (inserted < 0 && vexec_matview_destination(view))
+	{
+		vexec_matview_rebuild(view, q);
+		table_close(view, NoLock);
+	}
+	else
+	{
+		table_close(view, NoLock);
+		if (inserted < 0)
+			RefreshMatViewByOid(b->mv, false, false, false, "vexec_matview.refresh_external", NULL);
+	}
 	CommandCounterIncrement();
 	after = read_version(base, b, GetActiveSnapshot(), 0, NULL);
 	if (!after || strcmp(b->version, after) != 0)

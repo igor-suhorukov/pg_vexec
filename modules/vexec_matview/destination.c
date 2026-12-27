@@ -2,6 +2,9 @@
 #include "postgres.h"
 
 #include "access/table.h"
+#include "access/xact.h"
+#include "executor/spi.h"
+#include "utils/snapmgr.h"
 #include "commands/defrem.h"
 #include "utils/builtins.h"
 #include "utils/acl.h"
@@ -45,4 +48,64 @@ vexec_matview_destination_name(PG_FUNCTION_ARGS)
 	if (!name)
 		PG_RETURN_NULL();
 	PG_RETURN_TEXT_P(cstring_to_text(name));
+}
+
+PG_FUNCTION_INFO_V1(vexec_matview_refresh_destination);
+
+/* Keep publication, the statement barrier and trigger identities together.
+ * Acquire all source locks before choosing the data snapshot. */
+int64
+vexec_matview_refresh_target(Oid id, bool concurrent)
+{
+	Relation	view;
+	Query	   *q;
+	List	   *sources;
+	Oid			type = OIDOID;
+	Datum		arg = ObjectIdGetDatum(id);
+	int64		rows;
+
+	if (!superuser() || InSecurityRestrictedOperation())
+		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						errmsg("refreshing a materialized destination requires a superuser")));
+	if (IsolationUsesXactSnapshot() || XactReadOnly)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("refresh destinations in a writable READ COMMITTED transaction")));
+	view = table_open(id, concurrent ? ExclusiveLock : AccessExclusiveLock);
+	q = vexec_matview_definition(view);
+	sources = q ? list_union_oid(NIL, vexec_matview_sources(q)) : NIL;
+	if (!sources || !vexec_matview_destination(view))
+		elog(ERROR, "expected a supported materialized destination");
+	foreach_oid(source, sources)
+	{
+		Relation	base = table_open(source, ShareRowExclusiveLock);
+
+		if (!vexec_matview_supported_source(base))
+			elog(ERROR, "use verified external refresh for an external source");
+		table_close(base, NoLock);
+	}
+	SPI_connect();
+	PushCopiedSnapshot(GetTransactionSnapshot());
+	if (SPI_execute_with_args("SELECT source FROM vexec_matview.registry WHERE mv=$1 AND pg_trigger_depth()=0",
+							  1, &type, &arg, NULL, true, 0) != SPI_OK_SELECT ||
+		SPI_processed != list_length(sources))
+		elog(ERROR, "expected a registered destination outside a trigger");
+	rows = vexec_matview_rebuild(view, q);
+	if (SPI_execute_with_args(
+			"WITH updated AS (UPDATE vexec_matview.registry r SET "
+			"source_file=pg_relation_filenode(r.source),mv_file=pg_relation_filenode(r.mv),"
+			"watch_xmin=t.xmin,watch_tid=t.ctid FROM pg_trigger t "
+			"WHERE r.mv=$1 AND t.oid=r.watch RETURNING r.watch) "
+			"DELETE FROM vexec_matview.changes c USING updated u WHERE c.watch=u.watch",
+			1, &type, &arg, NULL, false, 0) != SPI_OK_DELETE)
+		elog(ERROR, "could not reset destination tracking");
+	PopActiveSnapshot();
+	SPI_finish();
+	table_close(view, NoLock);
+	return rows;
+}
+
+Datum
+vexec_matview_refresh_destination(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_INT64(vexec_matview_refresh_target(PG_GETARG_OID(0), false));
 }

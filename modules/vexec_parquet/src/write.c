@@ -103,6 +103,7 @@ typedef struct WriteBuffer
 	bool		dir_made;
 	VpqOptions *lakefs;
 	vpq_iceberg *iceberg;
+	bool		overwrite;
 	const vpq_grant *grant;
 	char	   *rest;
 	char	   *base;
@@ -779,6 +780,18 @@ after_rows(WriteBuffer *b)
 		buffer_flush(b);
 }
 
+void
+vpq_begin_overwrite(Relation rel)
+{
+	WriteBuffer *b = buffer_for(rel, GetCurrentCommandId(true));
+
+	if (!b->iceberg || b->files || b->nrows || b->deleted || b->overwrite ||
+		vpq_iceberg_projected(b->iceberg))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("Iceberg overwrite requires a complete, idle destination")));
+	b->overwrite = true;
+}
+
 /* A command may see a target tuple repeatedly through UPDATE ... FROM.
  * Suppress duplicates before buffering its replacement. */
 TM_Result
@@ -1178,7 +1191,7 @@ iceberg_finish(WriteBuffer *b)
 	int			n = 0;
 	char	   *dir;
 
-	if (!b->iceberg || b->finished || (!b->files && !b->deleted))
+	if (!b->iceberg || b->finished || (!b->files && !b->deleted && !b->overwrite))
 		return;
 	dir = psprintf("%smetadata", vpq_iceberg_root(b->iceberg));
 	if (!pg_strong_random(&change.id, sizeof(change.id)))
@@ -1213,6 +1226,7 @@ iceberg_finish(WriteBuffer *b)
 		for (int i = 0; i < count; i++)
 			change.delete_files[i] = iceberg_path(b, b->dir, "-pos.parquet");
 	}
+	change.overwrite = b->overwrite;
 	change.sync = vpq_sync;
 	VPQ_CHECK(vpq_iceberg_commit(b->iceberg, &change), "writing Iceberg snapshot");
 	if (b->rest)

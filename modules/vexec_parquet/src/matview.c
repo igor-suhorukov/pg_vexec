@@ -175,9 +175,11 @@ target_version(Relation rel)
 static void
 target_begin(Relation rel, bool overwrite)
 {
-	if (!iceberg_target(rel) || (overwrite && RelationIsPopulated(rel)))
+	if (!iceberg_target(rel))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("expected an empty PostgreSQL-managed Iceberg destination")));
+						errmsg("expected a PostgreSQL-managed Iceberg destination")));
+	if (overwrite)
+		vpq_begin_overwrite(rel);
 }
 
 static void

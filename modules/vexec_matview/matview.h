@@ -21,6 +21,8 @@ typedef struct ChangedKeys
 extern Tuplestorestate *vexec_matview_delta(Relation view, PlannedStmt *plan, const char *sql);
 extern AttrNumber vexec_matview_range_key(Query *query, Oid source, const char *key,
 										 AttrNumber *output);
+extern int64 vexec_matview_refresh_target(Oid id, bool concurrent);
+extern int64 vexec_matview_rebuild(Relation view, Query *query);
 extern int64 vexec_matview_replace_rows(Query *query, Relation base, Relation view,
 										AttrNumber key, AttrNumber output, ChangedKeys *keys);
 extern List *vexec_matview_sources(Query *q);

@@ -71,9 +71,12 @@ struct Avro
 		}
 		out.number(0);
 		out.data.append(sync);
-		out.number(count);
-		out.bytes(data);
-		out.data.append(sync);
+		if (count)
+		{
+			out.number(count);
+			out.bytes(data);
+			out.data.append(sync);
+		}
 		return std::move(out.data);
 	}
 };
@@ -544,8 +547,11 @@ vpq::commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change)
 			list.number(attrs[i]);
 		}
 	};
-	for (auto &m : snapshot.manifests)
-		list_entry(m.uri, m.attributes);
+	// An overwrite retains the previous snapshot for time travel but
+	// starts the new manifest list without old data or position deletes.
+	if (!change.overwrite)
+		for (auto &m : snapshot.manifests)
+			list_entry(m.uri, m.attributes);
 
 	Json partition = Json::array(), spec_fields = Json::array();
 	for (auto &p : snapshot.transforms)
@@ -615,6 +621,8 @@ vpq::commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change)
 		summary["added-position-deletes"] = std::to_string(change.ndeletes);
 		summary["added-delete-files"] = std::to_string(snapshot.positions.size());
 	}
+	if (change.overwrite)
+		next["summary"]["operation"] = "overwrite";
 	if (parent >= 0)
 		next["parent-snapshot-id"] = parent;
 	if (v1)
@@ -622,7 +630,7 @@ vpq::commit_iceberg(const vpq_iceberg &snapshot, const vpq_change &change)
 	auto entries = list.container(list_schema(v1),
 		{{"snapshot-id", std::to_string(id)}, {"parent-snapshot-id", parent < 0 ? "null" : std::to_string(parent)},
 		 {"sequence-number", std::to_string(seq)}, {"format-version", v1 ? "1" : "2"}},
-		snapshot.manifests.size() + (change.nfiles > 0) + (change.ndeletes > 0),
+		(change.overwrite ? 0 : snapshot.manifests.size()) + (change.nfiles > 0) + (change.ndeletes > 0),
 		sync_marker(change.list));
 	write_metadata(change.list, entries, change.sync);
 

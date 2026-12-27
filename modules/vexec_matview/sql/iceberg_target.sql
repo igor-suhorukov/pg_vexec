@@ -10,3 +10,14 @@ DO $$ BEGIN
     ASSERT vexec_matview.destination('ice_totals')='iceberg';
     ASSERT NOT (SELECT relispopulated FROM pg_class WHERE oid='ice_totals'::regclass);
 END $$;
+
+SELECT vexec_matview.register_incremental('ice_totals','k');
+DO $$ BEGIN ASSERT (SELECT sum(total) FROM ice_totals)=50005000; END $$;
+BEGIN;
+DELETE FROM ice_sales;
+SELECT vexec_matview.refresh_destination('ice_totals');
+DO $$ BEGIN ASSERT NOT EXISTS (SELECT FROM ice_totals); END $$;
+ROLLBACK;
+INSERT INTO ice_sales VALUES(1,10);
+SELECT vexec_matview.refresh_destination('ice_totals');
+DO $$ BEGIN ASSERT (SELECT sum(total) FROM ice_totals)=50005010; END $$;
