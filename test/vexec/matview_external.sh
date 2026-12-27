@@ -32,4 +32,5 @@ s3.upload_file(os.environ["MV_FILES"]+"/first.parquet","vpq-test","data/first.pa
 PY
 psql -X -q -v ON_ERROR_STOP=1 -d postgres -v root="$MV_FILES" -f "$tests/manifest.sql"
 psql -X -q -v ON_ERROR_STOP=1 -d postgres -v root="$MV_FILES" -f "$tests/iceberg.sql"
+psql -X -q -v ON_ERROR_STOP=1 -d postgres -v root="$MV_FILES" -f "$tests/external_incremental.sql"
 psql -X -q -v ON_ERROR_STOP=1 -d postgres -v catalog="$(cat "$MV_FILES/rest.url")" -f "$tests/lakefs.sql"

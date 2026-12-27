@@ -323,3 +323,34 @@ resolves a branch or tag to the same committed path as the table scan.
 The current transaction keeps its pin. A later transaction observes a
 branch move and uses the source until the next verified refresh.
 Writable bindings and exports with staged files are excluded.
+
+### Incremental external refresh
+
+Version 1.5 adds keyed refresh for `manifest`, `immutable_manifest` and
+`snapshot`. Choose one projected integer or date column that partitions
+the output. For an aggregate it must be a grouping column.
+
+```sql
+CREATE MATERIALIZED VIEW daily AS
+SELECT event_date, sum(amount) FROM events GROUP BY event_date WITH NO DATA;
+SELECT vexec_matview.register_external_incremental('daily', 'snapshot', 'event_date');
+SELECT vexec_matview.refresh_external_incremental('daily');
+```
+
+Registration performs a full refresh. Each incremental refresh compares
+the previous and current sets of file fingerprints and inclusive key
+ranges. It recomputes the union of old and new ranges for changed files,
+including NULL keys, from the entire current source. This covers removals
+and keys shared by multiple files. Unchanged groups outside those ranges
+keep their rows. The range state commits or rolls back with the view.
+The return value counts inserted rows, including zero for a no-op or
+a deletion without replacement. A return value of -1 means a full rebuild.
+Missing statistics, Iceberg delete files or read restrictions, invalidated
+registrations and changes spanning over 10,000 non-null keys use this
+fallback. A verified full refresh also resets the baseline.
+
+Providers may implement the optional `ranges` callback. Emit one stable
+identity without newlines per file, with inclusive PostgreSQL key bounds
+(date values use PostgreSQL days). Include schema and mapping changes in
+the identity. Return false if any affected row could escape these bounds.
+The callback runs as the view owner during maintenance only.

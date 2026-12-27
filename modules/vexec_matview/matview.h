@@ -5,6 +5,15 @@
 #include "nodes/parsenodes.h"
 #include "utils/rel.h"
 
+typedef struct ChangedKeys
+{
+	int64	   *values;
+	int			count;
+	bool		has_null;
+} ChangedKeys;
+
+extern int64 vexec_matview_replace_rows(Query *query, Relation base, Relation view,
+										AttrNumber key, AttrNumber output, ChangedKeys *keys);
 extern List *vexec_matview_sources(Query *q);
 extern Query *vexec_matview_definition(Relation mv);
 extern Query *vexec_matview_rewrite(Query *q, Relation mv);

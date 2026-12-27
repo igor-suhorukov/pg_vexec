@@ -12,11 +12,18 @@
  * or NULL if the binding cannot be verified. Register static descriptors
  * in _PG_init. No link against the consumer is required.
  */
+/* Optional incremental providers emit a complete multiset of stable
+ * file identities and conservative inclusive key bounds. False requests
+ * a full rebuild. NULL keys are always reconsidered on any difference. */
+typedef void (*VexecMatviewEmit) (void *state, const char *identity, int64 lo, int64 hi);
+
 typedef struct VexecMatviewSource
 {
 	uint32		size;
 	const char *name;
 	char	   *(*version) (Relation source, Oid version_relation, Snapshot snapshot);
+	bool		(*ranges) (Relation source, Snapshot snapshot, AttrNumber key,
+						   VexecMatviewEmit emit, void *state);
 } VexecMatviewSource;
 
 static inline const VexecMatviewSource **

@@ -28,13 +28,6 @@
 
 PG_FUNCTION_INFO_V1(vexec_matview_refresh_incremental);
 
-typedef struct ChangedKeys
-{
-	int64	   *values;
-	int			count;
-	bool		has_null;
-} ChangedKeys;
-
 typedef struct InsertReceiver
 {
 	DestReceiver dest;
@@ -221,8 +214,8 @@ insert_row(TupleTableSlot *input, DestReceiver *dest)
 	return true;
 }
 
-static int64
-replace_rows(Query *query, Relation base, Relation view, AttrNumber att,
+int64
+vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumber att,
 			 AttrNumber output, ChangedKeys *keys)
 {
 	Oid			userid;
@@ -344,7 +337,7 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 								  1, &oidtype, &arg, NULL, false, 0) != SPI_OK_DELETE)
 			elog(ERROR, "could not remove incremental changes");
 		if (keys.count || keys.has_null)
-			inserted = replace_rows(query, base, view, key, output, &keys);
+			inserted = vexec_matview_replace_rows(query, base, view, key, output, &keys);
 		table_close(base, NoLock);
 		table_close(view, NoLock);
 	}

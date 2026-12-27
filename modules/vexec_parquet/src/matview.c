@@ -160,13 +160,117 @@ commit_version(Relation rel, Oid unused, Snapshot snapshot)
 	return finish_identity(ctx);
 }
 
+static int64
+range_value(Datum value, Oid type)
+{
+	switch (type)
+	{
+		case INT2OID:
+			return DatumGetInt16(value);
+		case INT4OID:
+		case DATEOID:
+			return DatumGetInt32(value);
+		case INT8OID:
+			return DatumGetInt64(value);
+		default:
+			elog(ERROR, "unsupported Parquet refresh key");
+	}
+}
+
+/* Changing snapshots can retain immutable files. Include the schema and
+ * field mapping in their identities, but leave out the snapshot number.
+ * A delete file or row policy can change rows in otherwise identical files. */
+static bool
+file_ranges(Relation rel, Snapshot snapshot, AttrNumber key,
+			VexecMatviewEmit emit, void *state, bool immutable)
+{
+	VpqTable   *t = vpq_table(rel);
+	VpqListing *l = vpq_listing(rel, t, snapshot);
+	Oid			type = TupleDescAttr(RelationGetDescr(rel), key - 1)->atttypid;
+	bool		ok = !l->any_dead && (!l->policy || !*l->policy);
+	pg_cryptohash_ctx *ctx = start_identity(rel, t);
+	char	   *schema;
+
+	if (t->opts.iceberg)
+	{
+		int64_t		id;
+
+		field(ctx, vpq_iceberg_identity(t->iceberg, &id));
+		field(ctx, psprintf(INT64_FORMAT, (int64) id));
+		for (int i = 0; i < l->nids; i++)
+			field(ctx, psprintf("%d", l->ids[i]));
+	}
+	schema = finish_identity(ctx);
+	for (int i = 0; ok && i < l->nfiles; ++i)
+	{
+		VpqFileEntry *f = &l->files[i];
+		int64		lo = PG_INT64_MAX;
+		int64		hi = PG_INT64_MIN;
+
+		CHECK_FOR_INTERRUPTS();
+		if (!f->rows)
+			continue;
+		if (t->opts.iceberg && !f->nunits)
+			vpq_iceberg_fetch_groups(l, f);
+		for (int g = 0; g < f->nunits; g++)
+		{
+			const VpqStat *s = vpq_unit_stat(t, f, g, key);
+			int64		minimum;
+			int64		maximum;
+
+			if (s && s->nulls == f->unit_rows[g])
+				continue;
+			if (!s || !s->has_minmax || s->integer_conversion)
+			{
+				ok = false;
+				break;
+			}
+			minimum = range_value(s->min, type);
+			maximum = range_value(s->max, type);
+			lo = Min(lo, minimum);
+			hi = Max(hi, maximum);
+		}
+		if (!ok || !f->nunits)
+		{
+			ok = false;
+			break;
+		}
+		if (hi < lo)
+			lo = hi = 0;	/* All NULL. The consumer also revisits NULL keys. */
+		ctx = pg_cryptohash_create(PG_SHA256);
+		if (!ctx || pg_cryptohash_init(ctx) < 0)
+			elog(ERROR, "could not initialize file fingerprint");
+		field(ctx, schema);
+		field(ctx, f->path);
+		field(ctx, psprintf(INT64_FORMAT "/" INT64_FORMAT, f->size, f->mtime));
+		if (!immutable)
+			VPQ_CHECK(vpq_stream_bytes(f->path, f->size, ctx, consume),
+					  "fingerprinting Parquet file");
+		emit(state, finish_identity(ctx), lo, hi);
+	}
+	vpq_listing_release(l);
+	return ok;
+}
+
+static bool
+manifest_ranges(Relation rel, Snapshot snapshot, AttrNumber key, VexecMatviewEmit emit, void *state)
+{
+	return file_ranges(rel, snapshot, key, emit, state, false);
+}
+
+static bool
+immutable_ranges(Relation rel, Snapshot snapshot, AttrNumber key, VexecMatviewEmit emit, void *state)
+{
+	return file_ranges(rel, snapshot, key, emit, state, true);
+}
+
 void
 vpq_register_matview(void)
 {
-	static const VexecMatviewSource files = {sizeof(files), "manifest", manifest_version};
-	static const VexecMatviewSource immutable = {sizeof(immutable), "immutable_manifest", immutable_version};
+	static const VexecMatviewSource files = {sizeof(files), "manifest", manifest_version, manifest_ranges};
+	static const VexecMatviewSource immutable = {sizeof(immutable), "immutable_manifest", immutable_version, immutable_ranges};
 
-	static const VexecMatviewSource iceberg = {sizeof(iceberg), "snapshot", snapshot_version};
+	static const VexecMatviewSource iceberg = {sizeof(iceberg), "snapshot", snapshot_version, immutable_ranges};
 
 	static const VexecMatviewSource commit = {sizeof(commit), "commit", commit_version};
 

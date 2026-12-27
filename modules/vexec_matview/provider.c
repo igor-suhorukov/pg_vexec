@@ -8,6 +8,7 @@
 #include "access/xact.h"
 #include "catalog/pg_inherits.h"
 #include "commands/matview.h"
+#include "commands/tablecmds.h"
 #include "common/int.h"
 #include "foreign/foreign.h"
 #include "utils/syscache.h"
@@ -26,6 +27,9 @@
 
 PG_FUNCTION_INFO_V1(vexec_matview_register_external);
 PG_FUNCTION_INFO_V1(vexec_matview_refresh_external);
+
+PG_FUNCTION_INFO_V1(vexec_matview_register_external_incremental);
+PG_FUNCTION_INFO_V1(vexec_matview_refresh_external_incremental);
 
 bool		vexec_matview_checking;
 
@@ -171,8 +175,21 @@ vexec_matview_init_providers(void)
 	vexec_matview_publish(&ttl);
 }
 
+/* Encode the multiset without relying on provider order or exposing paths. */
+static void
+emit_range(void *state, const char *identity, int64 lo, int64 hi)
+{
+	StringInfo	buf = state;
+
+	if (lo > hi || !identity || !*identity || strchr(identity, '\n'))
+		elog(ERROR, "invalid external file range");
+	if (buf->len)
+		appendStringInfoChar(buf, '\n');
+	appendStringInfo(buf, INT64_FORMAT ":" INT64_FORMAT ":%s", lo, hi, identity);
+}
+
 static char *
-read_version(Relation base, Binding *b, Snapshot snapshot)
+read_version(Relation base, Binding *b, Snapshot snapshot, AttrNumber key, char **ranges)
 {
 	const char *name = NameStr(b->provider);
 	const VexecMatviewSource *provider = *vexec_matview_slot(name);
@@ -180,7 +197,7 @@ read_version(Relation base, Binding *b, Snapshot snapshot)
 	Oid			user;
 	int			context;
 
-	if (!provider || provider->size < sizeof(VexecMatviewSource) ||
+	if (!provider || provider->size < offsetof(VexecMatviewSource, ranges) ||
 		strcmp(provider->name, name) != 0 || !provider->version)
 		return NULL;
 	GetUserIdAndSecContext(&user, &context);
@@ -190,6 +207,16 @@ read_version(Relation base, Binding *b, Snapshot snapshot)
 		SetUserIdAndSecContext(b->reader, context | SECURITY_RESTRICTED_OPERATION);
 		PushActiveSnapshot(snapshot);
 		version = provider->version(base, b->version_rel, snapshot);
+		if (version && ranges)
+		{
+			StringInfoData buf;
+
+			if (provider->size < sizeof(VexecMatviewSource) || !provider->ranges)
+				elog(ERROR, "provider \"%s\" does not support incremental refresh", name);
+			initStringInfo(&buf);
+			if (provider->ranges(base, snapshot, key, emit_range, &buf))
+				*ranges = buf.data;
+		}
 		PopActiveSnapshot();
 	}
 	PG_FINALLY();
@@ -224,7 +251,7 @@ current_binding(Relation base, Binding *b, Snapshot snapshot)
 		if (now < b->refreshed || now - b->refreshed >= b->age)
 			return false;
 	}
-	version = read_version(base, b, snapshot);
+	version = read_version(base, b, snapshot, 0, NULL);
 	return version && strcmp(version, b->version) == 0;
 }
 
@@ -305,14 +332,81 @@ write_binding(Binding *b, bool create)
 		elog(ERROR, "could not save external registration");
 }
 
+/* The symmetric difference covers deletes, new files and replacements
+ * whose old and new keys need not overlap. Merge in order and stop before
+ * expanding a wide range, including one ending at INT64_MAX. */
+static bool
+changed_keys(char *before, char *after, ChangedKeys *keys)
+{
+	Oid			types[] = {TEXTOID, TEXTOID};
+	Datum		args[] = {CStringGetTextDatum(before), CStringGetTextDatum(after)};
+	const char *sql =
+		"WITH a AS (SELECT string_to_table($1,chr(10)) AS part),"
+		" b AS (SELECT string_to_table($2,chr(10)) AS part),"
+		" diff AS ((TABLE a EXCEPT ALL TABLE b) UNION ALL (TABLE b EXCEPT ALL TABLE a))"
+		" SELECT split_part(part,':',1)::bigint, split_part(part,':',2)::bigint"
+		" FROM diff ORDER BY 1,2";
+
+	if (SPI_execute_with_args(sql, 2, types, args, NULL, true, 0) != SPI_OK_SELECT)
+		elog(ERROR, "could not compare file ranges");
+	keys->has_null = SPI_processed != 0;
+	keys->values = palloc_array(int64, 10000);
+	for (uint64 i = 0; i < SPI_processed; ++i)
+	{
+		HeapTuple	row = SPI_tuptable->vals[i];
+		TupleDesc	desc = SPI_tuptable->tupdesc;
+		bool		isnull;
+		int64		lo = DatumGetInt64(SPI_getbinval(row, desc, 1, &isnull));
+		int64		hi = DatumGetInt64(SPI_getbinval(row, desc, 2, &isnull));
+
+		if (keys->count)
+		{
+			int64		last = keys->values[keys->count - 1];
+
+			if (last >= hi)
+				continue;
+			lo = Max(lo, last + 1);
+		}
+		for (;;)
+		{
+			if (keys->count == 10000)
+				return false;
+			keys->values[keys->count++] = lo;
+			if (lo == hi)
+				break;
+			lo++;
+		}
+	}
+	return true;
+}
+
 static void
-refresh_binding(Binding *b, bool create)
+save_ranges(Oid mv, AttrNumber key, char *ranges)
+{
+	Oid			types[] = {OIDOID, INT2OID, TEXTOID};
+	Datum		args[] = {ObjectIdGetDatum(mv), Int16GetDatum(key),
+		ranges ? CStringGetTextDatum(ranges) : (Datum) 0};
+
+	if (SPI_execute_with_args("INSERT INTO vexec_matview.external_keys VALUES ($1,$2,$3)"
+							  " ON CONFLICT (mv) DO UPDATE SET ranges=excluded.ranges",
+							  3, types, args, ranges ? NULL : "  n", false, 0) != SPI_OK_INSERT)
+		elog(ERROR, "could not save external key ranges");
+}
+
+static int64
+refresh_binding(Binding *b, bool create, const char *keyname, bool incremental)
 {
 	Relation	view;
 	Relation	base;
 	Query	   *q;
 	List	   *sources;
 	char	   *after;
+	char	   *before_ranges = NULL;
+	char	   *ranges = NULL;
+	AttrNumber	key = 0;
+	AttrNumber	output = 0;
+	ChangedKeys keys = {0};
+	int64		inserted = -1;
 
 	if (!superuser() || InSecurityRestrictedOperation())
 		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
@@ -341,24 +435,57 @@ refresh_binding(Binding *b, bool create)
 		decode_binding(b, SPI_tuptable->vals[0], SPI_tuptable->tupdesc);
 		if (b->source != RelationGetRelid(base))
 			elog(ERROR, "external source changed");
+		if (OidIsValid(vexec_matview_catalog("external_keys")))
+		{
+			if (SPI_execute_with_args("SELECT key_attnum,ranges FROM vexec_matview.external_keys WHERE mv=$1",
+									  1, &type, &arg, NULL, true, 1) != SPI_OK_SELECT)
+				elog(ERROR, "could not read external key ranges");
+			if (SPI_processed)
+			{
+				HeapTuple	row = SPI_tuptable->vals[0];
+				TupleDesc	desc = SPI_tuptable->tupdesc;
+				bool		isnull;
+
+				key = DatumGetInt16(SPI_getbinval(row, desc, 1, &isnull));
+				keyname = get_attname(b->source, key, false);
+				before_ranges = SPI_getvalue(row, desc, 2);
+			}
+		}
 	}
+	if (keyname)
+		key = vexec_matview_key_column(q, RelationGetRelid(base), keyname, &output);
+	else if (incremental)
+		elog(ERROR, "expected an incremental external registration");
+	if (view->rd_rel->relowner != b->reader || view->rd_rel->relfilenode != b->file)
+		b->valid = false;
 	b->source = RelationGetRelid(base);
 	b->reader = view->rd_rel->relowner;
-	table_close(view, NoLock);
 	b->refreshed = GetCurrentTimestamp();
-	b->version = read_version(base, b, GetActiveSnapshot());
+	b->version = read_version(base, b, GetActiveSnapshot(), key, key ? &ranges : NULL);
 	if (!b->version)
 		elog(ERROR, "cannot verify source with provider \"%s\"", NameStr(b->provider));
-	RefreshMatViewByOid(b->mv, false, false, false, "vexec_matview.refresh_external", NULL);
+	if (incremental && b->valid && RelationIsPopulated(view) && before_ranges && ranges &&
+		changed_keys(before_ranges, ranges, &keys))
+	{
+		CheckTableNotInUse(view, "refresh incrementally");
+		inserted = keys.count || keys.has_null ?
+			vexec_matview_replace_rows(q, base, view, key, output, &keys) : 0;
+	}
+	table_close(view, NoLock);
+	if (inserted < 0)
+		RefreshMatViewByOid(b->mv, false, false, false, "vexec_matview.refresh_external", NULL);
 	CommandCounterIncrement();
-	after = read_version(base, b, GetActiveSnapshot());
+	after = read_version(base, b, GetActiveSnapshot(), 0, NULL);
 	if (!after || strcmp(b->version, after) != 0)
 		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 						errmsg("external source changed during refresh")));
 	write_binding(b, create);
+	if (key)
+		save_ranges(b->mv, key, ranges);
 	PopActiveSnapshot();
 	SPI_finish();
 	table_close(base, NoLock);
+	return inserted;
 }
 
 Datum
@@ -390,7 +517,7 @@ vexec_matview_register_external(PG_FUNCTION_ARGS)
 	}
 	else if (!PG_ARGISNULL(2) || !PG_ARGISNULL(3))
 		elog(ERROR, "unexpected freshness options");
-	refresh_binding(&b, true);
+	refresh_binding(&b, true, NULL, false);
 	PG_RETURN_VOID();
 }
 
@@ -400,6 +527,26 @@ vexec_matview_refresh_external(PG_FUNCTION_ARGS)
 	Binding		b = {0};
 
 	b.mv = PG_GETARG_OID(0);
-	refresh_binding(&b, false);
+	refresh_binding(&b, false, NULL, false);
 	PG_RETURN_VOID();
+}
+
+Datum
+vexec_matview_register_external_incremental(PG_FUNCTION_ARGS)
+{
+	Binding		b = {0};
+
+	b.mv = PG_GETARG_OID(0);
+	b.provider = *PG_GETARG_NAME(1);
+	refresh_binding(&b, true, NameStr(*PG_GETARG_NAME(2)), false);
+	PG_RETURN_VOID();
+}
+
+Datum
+vexec_matview_refresh_external_incremental(PG_FUNCTION_ARGS)
+{
+	Binding		b = {0};
+
+	b.mv = PG_GETARG_OID(0);
+	PG_RETURN_INT64(refresh_binding(&b, false, NULL, true));
 }
