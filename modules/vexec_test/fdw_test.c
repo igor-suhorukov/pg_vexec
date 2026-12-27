@@ -147,6 +147,7 @@ static void
 begin_native(ForeignScanState *scan, int flags)
 {
 	begin_scan(scan, flags);
+	pfree(scan->fdw_state);
 	scan->fdw_state = palloc0(MAXALIGN(sizeof(int)) + sizeof(TestLoan));
 }
 
@@ -166,22 +167,31 @@ native_next(ForeignScanState *scan, int room, int ncols,
 {
 	int		   *pos = scan->fdw_state;
 	int			n = Min(137, Min(room, TEST_ROWS - *pos));
-
+	int			physical = n;
 	TestLoan   *loan = (TestLoan *) ((char *) pos + MAXALIGN(sizeof(int)));
 
 	if (loan->held)
 		elog(ERROR, "previous batch still held");
 	if (!n)
 		return 0;
+	if (ncols == 1 && req[0].attnum == 3 && room > n)
+	{
+		uint64	   *visible = palloc0_array(uint64, (n + 64) / 64);
+
+		for (int i = 0; i < n; i++)
+			visible[i / 64] |= UINT64CONST(1) << (i % 64);
+		out->visible = visible;
+		physical++;
+	}
 	loan->held = true;
 	vexec_fdw_borrow(out, loan, release_test_loan);
 	for (int j = 0; j < ncols; j++)
 	{
 		VexecColumn *c = &out->columns[j];
-		uint64	   *valid = palloc0_array(uint64, (n + 63) / 64);
+		uint64	   *valid = palloc0_array(uint64, (physical + 63) / 64);
 
 		c->validity = valid;
-		c->layout = req[j].attnum == 3 ? VEXEC_DATUM : VEXEC_FIXED;
+		c->layout = req[j].attnum == 3 ? VEXEC_OFFSETS : VEXEC_FIXED;
 		if (!(req[j].layouts & (1U << c->layout)))
 			elog(ERROR, "missing native layout");
 		if (c->layout == VEXEC_FIXED)
@@ -206,7 +216,31 @@ native_next(ForeignScanState *scan, int room, int ncols,
 			c->codes = codes;
 			continue;
 		}
-		c->values = c->width ? (void *) loan->values : palloc0_array(Datum, n);
+		if (req[j].attnum == 3)
+		{
+			int32	   *offsets = palloc0_array(int32, physical + 1);
+			char	  **buffers = palloc_array(char *, 1);
+			int64	   *sizes = palloc0_array(int64, 1);
+
+			buffers[0] = palloc(physical * 16);
+			for (int i = 0; i < physical; i++)
+			{
+				int			index = *pos + i + 1;
+
+				if (index % 7)
+				{
+					valid[i / 64] |= UINT64CONST(1) << (i % 64);
+					sizes[0] += sprintf(buffers[0] + offsets[i], "row-%d", index);
+				}
+				offsets[i + 1] = sizes[0];
+			}
+			c->values = offsets;
+			c->buffers = (const void *const *) buffers;
+			c->buffer_sizes = sizes;
+			c->nbuffers = 1;
+			continue;
+		}
+		c->values = loan->values;
 		for (int i = 0; i < n; i++)
 		{
 			bool		null;
@@ -214,20 +248,17 @@ native_next(ForeignScanState *scan, int room, int ncols,
 
 			if (!null)
 				valid[i / 64] |= UINT64CONST(1) << (i % 64);
-			if (c->width)
-				((int32 *) c->values)[i] = DatumGetInt32(d);
-			else
-				((Datum *) c->values)[i] = d;
+			loan->values[i] = DatumGetInt32(d);
 		}
 	}
 	*pos += n;
-	return n;
+	return physical;
 }
 
 Datum
 vexec_test_native_handler(PG_FUNCTION_ARGS)
 {
-	static const VexecFdwRoutineV2 batch = {sizeof(batch), iterate_native, native_next};
+	static const VexecFdwRoutineV2 batch = {sizeof(batch), iterate_native, native_next, false};
 	FdwRoutine *fdw = (FdwRoutine *) DatumGetPointer(vexec_test_fdw_handler(fcinfo));
 
 	fdw->BeginForeignScan = begin_native;

@@ -94,6 +94,9 @@ typedef struct VexecFdwRoutineV2
 	IterateForeignScan_function iterate;
 	int			(*next) (ForeignScanState *, int room, int ncols,
 						 const VexecFdwRequest *, VexecSourceBatch *);
+	/* Set when decoding a later row can itself raise a data exception.
+	 * Pair this with ordered reads for error-prone local expressions. */
+	bool		may_raise;
 } VexecFdwRoutineV2;
 
 static inline const VexecFdwRoutineV2 **

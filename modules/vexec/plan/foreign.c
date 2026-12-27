@@ -249,7 +249,11 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	Plan	   *plan;
 	List	   *targets;
 	List	   *quals;
-	bool		native;
+	const VexecFdwRoutineV2 *native;
+	bool		columns;
+	bool		ordered;
+	double		demand;
+	double		fraction;
 	double		savings;
 
 	if (!vexec_enable_scan || query->hasRowSecurity || query->hasTargetSRFs)
@@ -275,7 +279,16 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 		return;
 	if (ps->record)
 		alt = vexec_alt_record(ps, VEXEC_FOREIGN_NAME, get_rel_name(rte->relid), NULL, NULL);
-	if (ps->mode != VEXEC_MODE_FORCE && child->plan_rows < vexec_min_rows)
+	demand = child->plan_rows;
+	if (limit && limit->limitCount)
+	{
+		/* Limit's cost fraction accounts for OFFSET and generic estimates. */
+		double		run = child->total_cost - child->startup_cost;
+
+		if (run > 0)
+			demand *= Min(1.0, Max(0.0, (limit->plan.total_cost - child->startup_cost) / run));
+	}
+	if (ps->mode != VEXEC_MODE_FORCE && demand < vexec_min_rows)
 	{
 		vexec_alt_refuse(ps, alt, "fewer rows than vexec.min_rows");
 		return;
@@ -306,19 +319,31 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 		return;
 	}
 
-	native = has_reader(rte->relid);
-	cost.rows = child->plan_rows;
+	native = vexec_fdw_lookup_v2(GetFdwRoutineByRelId(rte->relid));
+	columns = has_reader(rte->relid);
+	ordered = contain_volatile_functions((Node *) targets) ||
+		contain_volatile_functions((Node *) quals) ||
+		((native ? native->may_raise : !columns) &&
+		 (vexec_expr_may_raise((Node *) targets) || vexec_expr_may_raise((Node *) quals)));
+	cost.rows = demand;
+	fraction = child->plan_rows > 0 ? demand / child->plan_rows : 1;
 	cost.row_startup = child->startup_cost;
-	cost.row_total = child->total_cost;
-	cost.convert_in = native ? 0 : vexec_convert_cost * list_length(ctx.input) * cost.rows;
+	cost.row_total = cost.row_startup + fraction * (child->total_cost - cost.row_startup);
+	/* V1 still transposes Datum arrays into executor vectors. Slots also
+	 * require row extraction. Native buffers enter the kernel directly. */
+	cost.convert_in = native ? 0 : vexec_convert_cost * list_length(ctx.input) *
+		cost.rows * (columns ? 0.5 : 1.0);
 	cost.rowout = batch_parent && !steps.lazy ? 0 : vexec_convert_cost * list_length(targets) * cost.rows;
 	savings = (1 - vexec_cpu_operator_factor) * cpu_operator_cost * steps.kernel * cost.rows;
-	if (batch_parent)
+	if (ordered)
+		savings = -cpu_tuple_cost * cost.rows;
+	else if (batch_parent && !steps.lazy)
 		savings += (1 - vexec_cpu_tuple_factor) * cpu_tuple_cost * cost.rows;
 	cost.startup = child->startup_cost + vexec_batch_setup_cost;
-	cost.total = Max(cost.startup, child->total_cost + vexec_batch_setup_cost +
+	cost.total = Max(cost.startup, cost.row_total + vexec_batch_setup_cost +
 					 cost.convert_in + cost.rowout - savings);
-	vexec_alt_costed(ps, alt, &cost, native ? "FDW column reader" : "foreign scan slots");
+	vexec_alt_costed(ps, alt, &cost, ordered ? "ordered foreign reads" :
+					 native ? "native FDW buffers" : columns ? "FDW Datum arrays" : "foreign scan slots");
 	if (ps->mode == VEXEC_MODE_EXPLAIN ||
 		(ps->mode != VEXEC_MODE_FORCE && cost.total >= cost.row_total))
 		return;
@@ -330,7 +355,12 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	plan->parallel_aware = false;	/* DSM belongs to the underlying scan */
 	plan->plan_node_id = glob->lastPlanNodeId++;
 	plan->startup_cost = cost.startup;
-	plan->total_cost = cost.total;
+	plan->total_cost = child->total_cost + cost.total - cost.row_total;
+	if (limit)
+	{
+		limit->plan.startup_cost += vexec_batch_setup_cost;
+		limit->plan.total_cost += cost.total - cost.row_total;
+	}
 	plan->targetlist = targets;
 	plan->qual = quals;
 	child->qual = NIL;

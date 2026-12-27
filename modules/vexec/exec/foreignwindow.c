@@ -3,6 +3,8 @@
  * The child can reuse its borrowed buffers after each batch. */
 #include "postgres.h"
 
+#include <math.h>
+
 #include "catalog/pg_aggregate.h"
 #include "commands/explain_format.h"
 #include "executor/executor.h"
@@ -12,6 +14,7 @@
 #include "utils/tuplestore.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
 #include "utils/fmgroids.h"
 #include "utils/memutils.h"
 
@@ -66,6 +69,8 @@ typedef struct WindowReader
 	Tuplestorestate *store;
 	WindowCursor output;
 	WindowCursor peer;
+	WindowCursor *values;
+	bool		frame_values;
 	int64		peer_start;
 	int64		peer_end;
 	int64		dense;
@@ -205,6 +210,15 @@ buffered_plan(WindowAgg *w)
 			case F_CUME_DIST_:
 			case F_PERCENT_RANK_:
 				break;
+			case F_FIRST_VALUE:
+			case F_LAST_VALUE:
+			case F_NTH_VALUE:
+				if (!IsA(linitial(f->args), Var) || linitial_node(Var, f->args)->varno != OUTER_VAR ||
+					(f->winfnoid == F_NTH_VALUE &&
+					 (!IsA(lsecond(f->args), Const) || lsecond_node(Const, f->args)->constisnull ||
+					  distance(f) < 1)))
+					return false;
+				break;
 			case F_NTILE:
 				if (!IsA(linitial(f->args), Const) || linitial_node(Const, f->args)->constisnull ||
 					DatumGetInt32(linitial_node(Const, f->args)->constvalue) <= 0)
@@ -256,6 +270,18 @@ vexec_foreign_windows(Plan **link, Plan *input)
 	scan->scan.plan = w->plan;
 	scan->scan.plan.type = T_CustomScan;
 	scan->scan.plan.targetlist = NIL;
+	if (buffered && !w->partNumCols)
+	{
+		/* A single partition is blocking. Model one write and one read
+		 * of any pages that do not fit in the memory budget. */
+		Plan	   *plan = &scan->scan.plan;
+		double		bytes = input->plan_rows * (input->plan_width + (double) sizeof(MinimalTupleData));
+		double		overflow = Max(0.0, bytes - work_mem * 1024.0);
+		double		io = seq_page_cost * ceil(overflow / BLCKSZ);
+
+		plan->startup_cost = Max(plan->startup_cost, input->total_cost) + io;
+		plan->total_cost = Max(plan->total_cost + 2 * io, plan->startup_cost);
+	}
 	foreach_ptr(TargetEntry, tle, w->plan.targetlist)
 	{
 		TargetEntry *desc = copyObject(tle);
@@ -327,6 +353,7 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 		s->peers = execTuplesMatchPrepare(desc, w->ordNumCols, w->ordColIdx,
 										 w->ordOperators, w->ordCollations, &css->ss.ps);
 		s->totals = palloc0_array(FrameTotal, list_length(w->plan.targetlist));
+		s->values = palloc0_array(WindowCursor, list_length(w->plan.targetlist));
 		init_cursor(s, &s->output, estate, desc);
 		init_cursor(s, &s->peer, estate, desc);
 		if (!whole_frame(w))
@@ -347,8 +374,8 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 			}
 		}
 	}
-	s->ahead = intVal(lthird(priv));
-	s->capacity = intVal(lsecond(priv)) + s->ahead + 1;
+	s->ahead = s->store ? 0 : intVal(lthird(priv));
+	s->capacity = s->store ? 1 : intVal(lsecond(priv)) + s->ahead + 1;
 	s->ring = palloc_array(TupleTableSlot *, s->capacity);
 	for (int i = 0; i < s->capacity; i++)
 		s->ring[i] = ExecInitExtraTupleSlot(estate, desc, &TTSOpsMinimalTuple);
@@ -362,7 +389,13 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 			vexec_check_execute(f->winfnoid, GetUserId());
 			s->moving |= s->running && f->winagg;
 			s->extrema |= f->winfnoid == F_MIN_INT4 || f->winfnoid == F_MAX_INT4;
-			if (f->winfnoid == F_FIRST_VALUE || f->winfnoid == F_NTH_VALUE)
+			if (s->store && (f->winfnoid == F_FIRST_VALUE || f->winfnoid == F_LAST_VALUE ||
+							 f->winfnoid == F_NTH_VALUE))
+			{
+				s->frame_values = true;
+				init_cursor(s, &s->values[tle->resno - 1], estate, desc);
+			}
+			else if (f->winfnoid == F_FIRST_VALUE || f->winfnoid == F_NTH_VALUE)
 				s->saved[tle->resno - 1] = ExecInitExtraTupleSlot(estate, desc, &TTSOpsMinimalTuple);
 		}
 	}
@@ -550,6 +583,13 @@ load_partition(WindowReader *s)
 {
 	TupleTableSlot *first = s->ring[0];
 
+	if (s->frame_values)
+		for (int i = 0; i < list_length(s->spec->plan.targetlist); i++)
+		{
+			if (s->values[i].slot)
+				ExecClearTuple(s->values[i].slot);
+			s->values[i].next = 0;
+		}
 	ExecClearTuple(s->output.slot);
 	ExecClearTuple(s->peer.slot);
 	if (s->running)
@@ -599,6 +639,11 @@ load_partition(WindowReader *s)
 	}
 	if (s->loaded)
 	{
+		if (!s->running)
+		{
+			s->lower = 0;
+			s->upper = s->loaded;
+		}
 		s->partitions++;
 		if (!tuplestore_in_memory(s->store))
 			s->spills++;
@@ -684,6 +729,12 @@ move_frame(WindowReader *s)
 	int64		skip_hi = hi;
 
 	hi = Max(lo, hi);
+	if (!s->moving)
+	{
+		s->lower = lo;
+		s->upper = hi;
+		return;
+	}
 	if (flags & FRAMEOPTION_EXCLUDE_CURRENT_ROW)
 	{
 		skip_lo = s->position;
@@ -741,11 +792,50 @@ next_buffered(WindowReader *s)
 		} while (s->peer_end < s->loaded &&
 				 same_group(s, s->peers, current, at_row(s, &s->peer, s->peer_end)));
 	}
-	if (s->moving && (s->position == s->peer_start ||
+	if (s->running && (s->moving || s->frame_values) && (s->position == s->peer_start ||
 					  (s->spec->frameOptions & (FRAMEOPTION_ROWS | FRAMEOPTION_EXCLUDE_TIES |
 												FRAMEOPTION_EXCLUDE_CURRENT_ROW))))
 		move_frame(s);
 	return true;
+}
+
+/* Each output has its own cursor so a pass-by-reference result remains
+ * valid while the other window calls inspect different rows. */
+static Datum
+framed_value(WindowReader *s, WindowFunc *f, int col, bool *null)
+{
+	int			opts = s->spec->frameOptions;
+	bool		last = f->winfnoid == F_LAST_VALUE;
+	int64		at = last ? s->upper - 1 : s->lower + distance(f) - 1;
+	int64		from = s->peer_start;
+	int64		to = s->peer_end;
+
+	if (opts & FRAMEOPTION_EXCLUSION)
+	{
+		bool		keep = (opts & FRAMEOPTION_EXCLUDE_TIES) &&
+			s->position >= s->lower && s->position < s->upper;
+
+		if (opts & FRAMEOPTION_EXCLUDE_CURRENT_ROW)
+		{
+			from = s->position;
+			to = from + 1;
+		}
+		from = Max(from, s->lower);
+		to = Min(to, s->upper);
+		if (to > from)
+		{
+			if (last && at < to)
+				at = keep ? s->position : from - 1;
+			else if (!last && at >= from)
+				at = keep && at == from ? s->position : at + to - from - keep;
+		}
+	}
+	if (at < s->lower || at >= s->upper)
+	{
+		*null = true;
+		return 0;
+	}
+	return slot_getattr(at_row(s, &s->values[col], at), linitial_node(Var, f->args)->varattno, null);
 }
 
 static Datum
@@ -810,6 +900,8 @@ reader_exec(CustomScanState *css)
 		if (IsA(tle->expr, Var))
 			scan->tts_values[i] = slot_getattr(s->store ? s->output.slot : s->ring[s->position % s->capacity],
 											   ((Var *) tle->expr)->varattno, null);
+		else if (s->store && s->values[i].slot)
+			scan->tts_values[i] = framed_value(s, (WindowFunc *) tle->expr, i, null);
 		else if (s->store)
 		{
 			MemoryContext old = MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
@@ -863,7 +955,15 @@ reader_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyText("Window Frame", flags & FRAMEOPTION_ROWS ? "ROWS" :
 							flags & FRAMEOPTION_RANGE ? "RANGE" : "GROUPS", es);
 		if (es->analyze)
+		{
+			char	   *storage;
+			int64		bytes;
+
+			tuplestore_get_stats(s->store, &storage, &bytes);
 			ExplainPropertyInteger("Spilled Partitions", NULL, s->spills, es);
+			ExplainPropertyText("Peak Window Storage", storage, es);
+			ExplainPropertyInteger("Peak Window Space", "kB", (bytes + 1023) / 1024, es);
+		}
 	}
 	else
 		ExplainPropertyInteger("Navigation Buffer Rows", NULL, s->capacity, es);

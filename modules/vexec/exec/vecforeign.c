@@ -22,6 +22,11 @@ typedef struct ForeignBatchState
 	const VexecFdwRoutineV2 *native;
 	VexecFdwRequest *request;
 	uint64		borrowed;
+	uint64		batches;
+	uint64		rows;
+	uint64		declines;
+	uint64		dictionaries;
+	uint64		selections;
 	int64		remaining;
 	int			max_request;
 	bool		ordered;
@@ -65,13 +70,29 @@ import_column(VexecBatch *in, VexecVec *v, const VexecColumn *c, int n)
 		v->dictionary = vexec_batch_alloc0(in, sizeof(VexecVec));
 		v->dictionary->type = v->type;
 		import_column(in, v->dictionary, c->dictionary, c->ndictionary);
+		v->shape = v->dictionary->shape;
+		if (v->dictionary->validity)
+			for (int i = 0; i < c->ndictionary; i++)
+				if (!vexec_bit(v->dictionary->validity, i))
+					elog(ERROR, "NULL foreign dictionary entry");
 		return;
 	}
 	if (!c->values || c->nbuffers < 0 ||
 		(c->nbuffers && !c->buffers) ||
-		(c->layout == VEXEC_OFFSETS && c->nbuffers != 1) ||
+		(c->layout == VEXEC_OFFSETS && (c->nbuffers != 1 || !c->buffer_sizes)) ||
 		(c->layout == VEXEC_VIEW && c->nbuffers && !c->buffer_sizes))
 		elog(ERROR, "invalid foreign column buffers");
+	if (c->layout == VEXEC_OFFSETS)
+	{
+		const int32 *offset = c->values;
+
+		if (offset[0] < 0 || offset[v->nvalues] > c->buffer_sizes[0] ||
+			(offset[v->nvalues] && !c->buffers[0]))
+			elog(ERROR, "invalid foreign byte buffer");
+		for (int i = 0; i < v->nvalues; i++)
+			if (offset[i] > offset[i + 1])
+				elog(ERROR, "invalid foreign column offsets");
+	}
 	v->values = (void *) c->values;
 	v->buffers = (char **) c->buffers;
 	v->buffer_sizes = (int64 *) c->buffer_sizes;
@@ -101,6 +122,7 @@ read_native(ForeignBatchState *s, VexecBatch *in, int room)
 		InstrStopNode(child->instrument, Max(0, count));
 	if (count == -1 && !s->started)
 	{
+		s->declines++;
 		s->native = NULL;
 		return false;
 	}
@@ -110,8 +132,14 @@ read_native(ForeignBatchState *s, VexecBatch *in, int room)
 		s->borrowed++;
 	in->nrows = count;
 	in->selection = (uint64 *) batch.visible;
+	if (count && batch.visible)
+		s->selections++;
 	for (int i = 0; count && i < in->ncols; i++)
+	{
 		import_column(in, &in->cols[i], &batch.columns[i], count);
+		if (batch.columns[i].encoding == VEXEC_DICT)
+			s->dictionaries++;
+	}
 	return true;
 }
 
@@ -145,6 +173,7 @@ read_columns(ForeignBatchState *s, VexecBatch *in)
 		InstrStopNode(child->instrument, Max(count, 0));
 	if (count == -1 && !s->started)
 	{
+		s->declines++;
 		s->reader = NULL;
 		return false;
 	}
@@ -257,7 +286,12 @@ ready:
 		s->done = true;
 		return false;
 	}
-	vexec_batch_apply_config(in, &node->layout);
+	s->rows += in->nrows;
+	s->batches++;
+	if (s->native)
+		node->in_kept = vexec_batch_apply_config_keep_bytes(in, &node->layout);
+	else
+		vexec_batch_apply_config(in, &node->layout);
 	return true;
 }
 
@@ -313,7 +347,7 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 	 * ExecProject in request order. */
 	s->ordered = contain_volatile_functions((Node *) plan->qual) ||
 		contain_volatile_functions((Node *) plan->targetlist) ||
-		((!s->native && !s->reader) &&
+		((s->native ? s->native->may_raise : !s->reader) &&
 		 (vexec_expr_may_raise((Node *) plan->qual) ||
 		  vexec_expr_may_raise((Node *) plan->targetlist)));
 	if (s->ordered)
@@ -362,8 +396,18 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	ExplainPropertyText("Foreign Input", s->native || s->reader ? "FDW columns" : "FDW slots", es);
 	if (s->ordered)
 		ExplainPropertyBool("Ordered Foreign Reads", true, es);
-	if (es->analyze && s->max_request)
+	if (es->analyze)
+	{
+		ExplainPropertyUInteger("Foreign Batches", NULL, s->batches, es);
+		ExplainPropertyUInteger("Foreign Rows Read", NULL, s->rows, es);
 		ExplainPropertyInteger("Maximum Fetch Rows", NULL, s->max_request, es);
+		if (s->declines)
+			ExplainPropertyUInteger("Batch Reader Declines", NULL, s->declines, es);
+		if (s->dictionaries)
+			ExplainPropertyUInteger("Dictionary Columns", NULL, s->dictionaries, es);
+		if (s->selections)
+			ExplainPropertyUInteger("Selection Batches", NULL, s->selections, es);
+	}
 	if (es->analyze && s->borrowed)
 		ExplainPropertyUInteger("Borrowed Batches", NULL, s->borrowed, es);
 	if (s->native || s->reader)

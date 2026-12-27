@@ -148,5 +148,5 @@ postgres_batches(ForeignScanState *scan, int room, int ncols,
 }
 
 static const VexecFdwRoutineV2 pg_batch_reader = {
-	sizeof(pg_batch_reader), postgresIterateForeignScan, postgres_batches
+	sizeof(pg_batch_reader), postgresIterateForeignScan, postgres_batches, true
 };

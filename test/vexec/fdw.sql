@@ -63,9 +63,9 @@ BEGIN
 END $$;
 SELECT pg_temp.compare_scan('SELECT k,x,x*2+1 AS y,length(label) AS n,x AS again FROM batch_data',
                             ARRAY['FDW columns','"Kernel Steps": 3']);
-SELECT pg_temp.compare_scan('SELECT label FROM batch_data',ARRAY['FDW slots']);
+SELECT pg_temp.compare_scan('SELECT label FROM batch_data',ARRAY['FDW slots','"Batch Reader Declines": 1']);
 SELECT pg_temp.compare_scan('SELECT x*2+1 AS y FROM batch_data',ARRAY['FDW columns'],false,'auto');
-SELECT pg_temp.compare_scan('SELECT k FROM batch_data LIMIT 17',ARRAY['"Maximum Fetch Rows": 17'],true);
+SELECT pg_temp.compare_scan('SELECT k FROM batch_data LIMIT 17',ARRAY['"Maximum Fetch Rows": 17','"Foreign Rows Read": 17'],true);
 SELECT pg_temp.compare_scan('SELECT tableoid AS source_oid FROM batch_data',NULL);
 SET LOCAL vexec.enable_scan=off;
 SELECT pg_temp.compare_scan('SELECT x*2 FROM batch_data',NULL);
@@ -148,7 +148,7 @@ CREATE FOREIGN DATA WRAPPER batch_native HANDLER batch_native_handler;
 CREATE SERVER native_server FOREIGN DATA WRAPPER batch_native;
 CREATE FOREIGN TABLE native_data(k int,x int,label text) SERVER native_server;
 SELECT pg_temp.compare_scan('SELECT k,x,label FROM native_data WHERE k<4',
-                            ARRAY['"Foreign Batch API": 2','"Borrowed Batches": 74'],true);
+                            ARRAY['"Foreign Batch API": 2','"Borrowed Batches": 74','"Dictionary Columns": 74'],true);
 SELECT pg_temp.check_scan('SELECT sum(x),count(label) FROM native_data','FDW columns');
 SELECT pg_temp.compare_scan('SELECT x FROM native_data WHERE k<3 OFFSET 19 LIMIT 142',
                             ARRAY['"Maximum Fetch Rows": 161'],true);
@@ -251,6 +251,10 @@ SELECT pg_temp.compare_scan('SELECT k,x,sum(x) OVER w AS total,count(*) OVER w A
 SELECT pg_temp.compare_scan('SELECT k,x,avg(x) OVER w AS mean,count(*) OVER w AS n
        FROM native_data WHERE x<1800 OR x IS NULL WINDOW w AS (ORDER BY x DESC NULLS FIRST RANGE BETWEEN 8 PRECEDING AND 3 FOLLOWING EXCLUDE CURRENT ROW)',
        ARRAY['VecForeignWindow','RANGE','"Spilled Partitions": 1']);
+SELECT pg_temp.compare_scan('SELECT x,first_value(label) OVER w AS first,
+       last_value(label) OVER w AS last,nth_value(label,100) OVER w AS nth
+       FROM native_data WHERE x IS NOT NULL WINDOW w AS (ORDER BY x)',
+       ARRAY['VecForeignWindow','"Spilled Partitions": 1'],true);
 RESET work_mem;
 SELECT pg_temp.compare_scan('SELECT k,x,sum(x) OVER w AS total FROM native_data WHERE x<150
        WINDOW w AS (ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE TIES)',
@@ -258,6 +262,32 @@ SELECT pg_temp.compare_scan('SELECT k,x,sum(x) OVER w AS total FROM native_data 
 SELECT pg_temp.compare_scan('SELECT k,x,min(x) OVER w AS lo,max(x) OVER w AS hi FROM native_data WHERE x<200
        WINDOW w AS (ORDER BY x ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW)',
        ARRAY['VecForeignWindow','ROWS'],true);
+SET LOCAL vexec.batch_format=arrow;
+SELECT pg_temp.compare_scan('SELECT label,length(label) AS size FROM native_data',
+                            ARRAY['Selection Batches','Borrowed Batches'],true);
+RESET vexec.batch_format;
+SELECT pg_temp.compare_scan('SELECT label FROM native_data',ARRAY['Selection Batches'],true);
+SELECT pg_temp.compare_scan('SELECT x*2+1 AS y FROM native_data LIMIT 10',NULL,true,'auto');
+SELECT pg_temp.compare_scan('SELECT k,x,first_value(label) OVER w AS a,
+       last_value(label) OVER w AS b,nth_value(label,3) OVER w AS c
+       FROM native_data WHERE x<300 WINDOW w AS
+       (PARTITION BY k ORDER BY x RANGE BETWEEN 22 PRECEDING AND 22 FOLLOWING EXCLUDE CURRENT ROW)',
+       ARRAY['VecForeignWindow','RANGE'],true);
+SELECT pg_temp.compare_scan('SELECT x FROM native_data ORDER BY k FETCH FIRST 12 ROWS WITH TIES',
+                            ARRAY['VecSort','FDW columns']);
+\ir fdw_frames.sql
+-- A later decoding error must not mask a projection error on the first row.
+SELECT :'fn'||'.broken' bad \gset
+COPY (VALUES ('1'),('broken')) TO :'bad';
+CREATE FOREIGN TABLE native_bad(x int) SERVER direct_file OPTIONS(filename :'bad');
+DO $$ BEGIN
+    BEGIN
+        EXECUTE 'SELECT 1/(x-1) FROM native_bad';
+        RAISE EXCEPTION 'expected a division error';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    EXECUTE 'SELECT x FROM native_bad LIMIT 1';
+END $$;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

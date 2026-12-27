@@ -136,8 +136,13 @@ A top-level SELECT can compute projections such as `x * 2 + 1` or
 column once and shares it across expressions. Local comparisons, NULL
 tests and Boolean combinations can filter the batch before projection.
 Columns used only in a filter are requested from the wrapper too.
-In auto mode the estimate compares local kernel savings with batch setup
-and row conversion.
+In auto mode the estimate compares local kernel savings with batch setup,
+the projected column count, row conversion and estimated demand. A direct
+`LIMIT` or `OFFSET` bounds each request by the number of output rows still
+needed. The parent Limit node enforces the result and checks ties. An
+opaque bound or a volatile expression can require single-row reads.
+PostgreSQL evaluates scalar targets and qualifications on demand alongside
+vector expressions. The executor replays failed rows in input order.
 
 A local `VecSort` accepts foreign batches for a full sort or a bounded
 ORDER BY with LIMIT and OFFSET. Computed sort keys can run in the scan,
@@ -155,15 +160,36 @@ For window queries, a local sort orders the foreign batches by partition
 and peer keys. `StreamingWindow` reads the resulting columns directly for
 eligible `row_number`, `rank`, `dense_rank`, counts and bounded integer
 `ROWS` frames with `sum`, `min` and `max`. Frame and peer state persist
-across batches. With `EXPLAIN (ANALYZE, VERBOSE)`, look for `Window Input:
-batches` and `Window Batches`. PostgreSQL's `WindowAgg` can still evaluate
-other functions such as `lag` over a vectorized foreign input.
+across batches.
 
-Parallel-aware, asynchronous and parameterized foreign scans keep their
-existing paths. Streaming LIMIT, row locks, cursors, volatile projections
-and system columns keep ordinary scans. The adapter only changes local
-projections and filters for file_fdw, postgres_fdw and wrappers that
-publish a batch reader.
+`VecForeignWindow` also reads ordered batches. A ring of owned rows
+supports `lag` and `lead` with constant offsets up to 4096 in either
+direction and optional constant defaults. The estimated ring must fit in
+`work_mem`. For `ROWS UNBOUNDED PRECEDING` it can stream `first_value`,
+`last_value` and `nth_value` with a positive constant position.
+
+The buffered path holds one partition at a time in a PostgreSQL tuplestore
+and spills under `work_mem` pressure. It supports ranks, `ntile` with a
+positive constant, `percent_rank`, `cume_dist`, frame value functions,
+counts, smallint and integer sums and averages, and integer minima and
+maxima. It handles `ROWS`, `GROUPS` and `RANGE`, including exclusions.
+Offsets must be nonnegative integer constants within the int32 range.
+Offset RANGE uses the ordering operator family's built-in in-range
+function. Frames with moving extrema or large exclusions may require
+revisiting rows. See `Window Batches`, `Window Partitions`, `Spilled
+Partitions` and `Peak Window Space` in EXPLAIN ANALYZE.
+
+Window functions must appear directly in the window output and use
+supported column arguments. Other combinations, dynamic bounds,
+`FILTER`, null treatment clauses and window run conditions retain the
+PostgreSQL window node when no specialized path applies. Its input may
+still use vector scans and sorts.
+
+Row locks, cursors, system columns and asynchronous scans retain their
+original paths. The adapter changes local projections and filters only
+for file_fdw, postgres_fdw and wrappers that publish a batch reader.
+Parallel-aware scans require a native v2 reader. The ForeignScan owns the
+shared state, including when it runs below a Gather.
 
 Use `EXPLAIN (ANALYZE, VERBOSE)` on a query such as
 `SELECT sum(amount) FROM foreign_sales WHERE region_id = 7`. Look for
@@ -181,8 +207,42 @@ Use `EXPLAIN (ANALYZE, VERBOSE)` on a query such as
   before advancing the cursor. It must allow extra projected columns for
   local filters.
 
+### Native readers
+
+Version 1 uses arrays of Datums and NULL flags. Version 2 negotiates
+per-column layouts through `VexecFdwRequest` and accepts `VexecColumn`
+buffers, constant values, dictionary codes, validity and a visibility
+bitmap. Allocate in the callback's batch context or register a single
+loan using `vexec_fdw_borrow`. Compatible buffers can be read directly.
+Release runs on reset, rescan, early shutdown or error. Set `may_raise`
+for readers whose decoding can raise a data error. The planner and
+executor can then preserve the order of local errors. Inspect
+`Foreign Batch API`, `Foreign Batches`, `Foreign Rows Read`, `Maximum
+Fetch Rows`, `Borrowed Batches` and `Batch Reader Declines` with
+`EXPLAIN (ANALYZE, VERBOSE)`. Rows read counts physical input before
+selection. A wrapper may perform its own remote prefetch.
+
+* [vexec_file_fdw](../vexec_file_fdw/README.md) is an independent PGXS
+  extension. Text and CSV feed COPY's decoder into native columns.
+  Binary files use slots. Headerless text can use parallel byte ranges.
+* [The optional postgres_fdw build](../vexec_postgres_fdw/README.md)
+  adds cursor-to-column decoding and type-checked binary fetches to a
+  matching PostgreSQL 19 contrib source tree staged in a build directory.
+  Its install target replaces the library in that PostgreSQL installation.
+  The default project build leaves stock postgres_fdw unchanged.
+
 The [test wrapper](../vexec_test/fdw_test.c) implements both paths.
 [test/vexec/fdw.sql](../../test/vexec/fdw.sql) compares results with
 vectorization off, including a zero-column count, NULLs, short batches,
 text, local filters, joins, full and bounded sorts, window frames, prepared
-execution and callback fallback.
+execution and callback fallback. The [frame sweep](../../test/vexec/fdw_frames.sql)
+adds 140 combinations. On a disposable server with vexec preloaded and
+vexec_test installed, run the differential benchmark with
+
+```sh
+psql -X -v repetitions=5 -f test/vexec/fdw_bench.sql
+```
+
+The benchmark checks duplicate-preserving result equality for each mode
+before reporting median execution times for nine synthetic queries. The
+batch and row counts refer to the first foreign scan in each plan.

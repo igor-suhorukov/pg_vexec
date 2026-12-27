@@ -342,8 +342,14 @@ iterate_file(ForeignScanState *scan)
 {
 	TupleTableSlot *slot = scan->ss.ss_ScanTupleSlot;
 
+	MemoryContext old;
+	bool		found;
+
 	ExecClearTuple(slot);
-	if (file_row(scan, slot->tts_values, slot->tts_isnull))
+	old = MemoryContextSwitchTo(scan->ss.ps.ps_ExprContext->ecxt_per_tuple_memory);
+	found = file_row(scan, slot->tts_values, slot->tts_isnull);
+	MemoryContextSwitchTo(old);
+	if (found)
 		ExecStoreVirtualTuple(slot);
 	return slot;
 }
@@ -405,7 +411,7 @@ restart_file(ForeignScanState *scan)
 Datum
 vexec_file_handler(PG_FUNCTION_ARGS)
 {
-	static const VexecFdwRoutineV2 batch = {sizeof(batch), iterate_file, file_columns};
+	static const VexecFdwRoutineV2 batch = {sizeof(batch), iterate_file, file_columns, true};
 	FdwRoutine *fdw = makeNode(FdwRoutine);
 
 	fdw->IsForeignScanParallelSafe = parallel_file;
