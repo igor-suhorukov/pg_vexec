@@ -378,7 +378,7 @@ RESET plan_cache_mode;
 SELECT pg_temp.compare_scan('SELECT x,lag(x) OVER w AS prev,
        sum(x*2) OVER w AS total,array_agg(label) OVER w AS labels FROM native_data
        WHERE x<300 WINDOW w AS (PARTITION BY k ORDER BY x ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)',
-       ARRAY['WindowAgg','VecForeignWindow','VecResult'],true);
+       ARRAY['WindowAgg','VecForeignWindow','VecResult','"Native Window Functions": 2'],true);
 -- Consumption order includes rows discarded by OFFSET. Short-circuited
 -- branches and unread lanes must never advance a sequence.
 DO $$
@@ -416,6 +416,7 @@ BEGIN
 END $$;
 SELECT pg_temp.compare_scan('SELECT 100/(x+1) AS v FROM file_data LIMIT 64 OFFSET 5',
        ARRAY['"Deferred Decode": true','Exact Foreign Demand','"Maximum Fetch Rows": 69',
+             '"Initial Foreign Demand": 69','"Ordered Multirow Batches": 1,',
              '"Foreign Batches": 1,'],true);
 SELECT pg_temp.compare_scan('SELECT x*2 FROM native_data WHERE k=3 LIMIT 145 OFFSET 12',
        ARRAY['Safe Read Ahead','Exact Foreign Demand','"Maximum Fetch Rows": 157'],true);
@@ -432,6 +433,23 @@ DO $$ BEGIN
     EXCEPTION WHEN invalid_text_representation THEN NULL;
     END;
 END $$;
+SELECT pg_temp.compare_scan('SELECT * FROM (SELECT x,row_number() OVER (PARTITION BY k ORDER BY x) AS rn
+       FROM native_data WHERE x IS NOT NULL) q WHERE rn<=5',
+       ARRAY['Window Row Limit','Native Window Functions'],true);
+-- Compare pass-by-reference transitions, singleton statistics and
+-- negative offsets on partitions that cross a batch boundary.
+SELECT pg_temp.compare_scan('SELECT k,x,sum(9223372036854775807::bigint-x) OVER w AS wide,
+       avg(x::float8) OVER w AS a,stddev_samp(x::numeric) OVER w AS s,
+       bool_or(k=3) FILTER (WHERE x<100) OVER w AS b,
+       lag(label,-2,''missing'') OVER w AS nxt,lead(label,-1) OVER w AS prev
+       FROM native_data WHERE x IS NOT NULL WINDOW w AS
+       (PARTITION BY k ORDER BY x ROWS UNBOUNDED PRECEDING)',
+       ARRAY['"Native Window Functions": 6','"Window Value Cursors": 2'],true);
+SELECT pg_temp.compare_scan('SELECT k,x,lag(label,CASE WHEN k=2 THEN NULL ELSE -1 END,label) OVER w AS nxt,
+       lead(x,0,-1) IGNORE NULLS OVER w AS self,
+       nth_value(x,2) IGNORE NULLS OVER w AS nth FROM native_data WHERE x<100 OR x IS NULL
+       WINDOW w AS (PARTITION BY k ORDER BY x ROWS BETWEEN 1 PRECEDING AND 3 FOLLOWING EXCLUDE CURRENT ROW)',
+       ARRAY['VecForeignWindow','Window Batches'],true);
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

@@ -31,6 +31,9 @@ typedef struct ForeignBatchState
 	uint64		dictionaries;
 	uint64		selections;
 	int64		remaining;
+	int64		initial_demand;
+	int64		calls;
+	int64		ordered_batches;
 	int			max_request;
 	const VexecFdwCapabilities *caps;
 	bool		ordered;
@@ -305,11 +308,12 @@ foreign_fetch(VexecNode *node)
 	if (s->done)
 		return false;
 	if (!s->started)
-		s->remaining = fetch_budget(node);
+		s->remaining = s->initial_demand = fetch_budget(node);
 	/* After reaching the bound, Limit may request one more peer at a time. */
 	room = Min(vexec_batch_rows, Max(INT64CONST(1), s->remaining));
 	if (s->single)
 		room = 1;
+	s->calls++;
 	s->max_request = Max(room, s->max_request);
 	vexec_batch_reset(in);
 	if ((s->native || s->adapter) && read_native(s, in, room))
@@ -351,6 +355,8 @@ ready:
 	 * lanes conservatively, including filtered rows. */
 	if (list_length(castNode(CustomScan, node->css.ss.ps.plan)->custom_private) == 3)
 		s->remaining = Max(0, s->remaining - in->nrows);
+	if (s->ordered && in->nrows > 1)
+		s->ordered_batches++;
 	s->rows += in->nrows;
 	s->batches++;
 	if (s->native || s->adapter)
@@ -481,6 +487,11 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyBool("Ordered Foreign Reads", true, es);
 	if (es->analyze)
 	{
+		if (s->started && s->initial_demand < PG_INT64_MAX)
+			ExplainPropertyInteger("Initial Foreign Demand", NULL, s->initial_demand, es);
+		ExplainPropertyInteger("Foreign Fetch Calls", NULL, s->calls, es);
+		if (s->ordered)
+			ExplainPropertyInteger("Ordered Multirow Batches", NULL, s->ordered_batches, es);
 		ExplainPropertyUInteger("Foreign Batches", NULL, s->batches, es);
 		ExplainPropertyUInteger("Foreign Rows Read", NULL, s->rows, es);
 		ExplainPropertyInteger("Maximum Fetch Rows", NULL, s->max_request, es);

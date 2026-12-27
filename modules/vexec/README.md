@@ -141,9 +141,11 @@ In auto mode the estimate compares local kernel savings with batch setup,
 the projected column count, row conversion and estimated demand. A direct
 `LIMIT` or `OFFSET` bounds each request by the number of output rows still
 needed. The parent Limit node enforces the result and checks ties. An
-opaque bound or a volatile expression can require single-row reads.
-PostgreSQL evaluates scalar targets and qualifications on demand alongside
-vector expressions. The executor replays failed rows in input order.
+opaque bound can require single-row reads. The planner charges for source
+calls, scalar evaluation and conversion, including deferred decoding.
+PostgreSQL evaluates volatile expressions in row order when the consumer
+requests a row. A reader that supports safe read-ahead can still supply
+multiple rows at once. The executor replays failed rows in input order.
 
 A local `VecSort` accepts foreign batches for a full sort or a bounded
 ORDER BY with LIMIT and OFFSET. Computed sort keys can run in the scan,
@@ -169,22 +171,44 @@ direction and optional constant defaults. The estimated ring must fit in
 `work_mem`. For `ROWS UNBOUNDED PRECEDING` it can stream `first_value`,
 `last_value` and `nth_value` with a positive constant position.
 
-The buffered path holds one partition at a time in a PostgreSQL tuplestore
-and spills under `work_mem` pressure. It supports ranks, `ntile` with a
-positive constant, `percent_rank`, `cume_dist`, frame value functions,
-counts, smallint and integer sums and averages, and integer minima and
-maxima. It handles `ROWS`, `GROUPS` and `RANGE`, including exclusions.
-Offsets must be nonnegative integer constants within the int32 range.
-Offset RANGE uses the ordering operator family's built-in in-range
-function. Frames with moving extrema or large exclusions may require
-revisiting rows. See `Window Batches`, `Window Partitions`, `Spilled
-Partitions` and `Peak Window Space` in EXPLAIN ANALYZE.
+The buffered path shares a sorted partition, peer boundaries and frame
+edges across navigation, ranking and aggregate functions. A PostgreSQL
+tuplestore spills under `work_mem` pressure. Calls at the same position
+can share a cursor even after a spill. Navigation supports row-dependent
+offsets and defaults. Value functions recognize `IGNORE NULLS` and
+`RESPECT NULLS`. Ranks, `ntile` with a positive constant, `percent_rank`
+and `cume_dist` can use the same partition.
 
-Window functions must appear directly in the window output and use
-supported column arguments. Other combinations, dynamic bounds,
-`FILTER`, null treatment clauses and window run conditions retain the
-PostgreSQL window node when no specialized path applies. Its input may
-still use vector scans and sorts.
+`ROWS`, `GROUPS` and `RANGE` support exclusions and eligible integer
+constants or external parameters. Offset RANGE calls the order operator
+family's built-in in-range function. Eligible immutable aggregate inputs
+and filters run in a vector projection. A false or NULL filter masks
+the argument. For example, the following query uses a single ordering.
+
+```sql
+SELECT k, x, lag(x, k % 3) IGNORE NULLS OVER w AS previous,
+       rank() OVER w AS position,
+       sum(x * 2) FILTER (WHERE k > 1) OVER w AS total
+FROM foreign_sales
+WINDOW w AS (PARTITION BY k ORDER BY x ROWS 5 PRECEDING);
+```
+
+Aggregate support includes counts, integer minima and maxima, Boolean
+aggregates, and sums, averages, variance and standard deviation for
+integer, numeric and floating-point inputs. The extended aggregates use
+PostgreSQL's transition and final functions. Moving frames without an
+inverse transition can revisit all rows in the frame. Check `Frame
+Rebuilds`, `Native Window Functions`, `Window Value Cursors`, `Spilled
+Partitions` and `Peak Window Space` with `EXPLAIN ANALYZE`.
+
+A top-level `row_number()` with a constant `<` or `<=` run condition can
+stop after the first failing row or skip the rest of a partition. A
+partitioned query still reads the input to find the next partition.
+Where direct window outputs mix supported and unsupported functions,
+a PostgreSQL WindowAgg can consume native results and evaluate the
+remaining functions. Auto mode accounts for the extra row handoff.
+Complex expressions, unsupported run conditions and unsafe projections
+can retain PostgreSQL evaluation over vector input.
 
 Row locks, cursors, system columns and asynchronous scans retain their
 original paths. The adapter changes local projections and filters only
@@ -250,6 +274,40 @@ Fetch Rows`, `Borrowed Batches` and `Batch Reader Declines` with
 `EXPLAIN (ANALYZE, VERBOSE)`. Rows read counts physical input before
 selection. A wrapper may perform its own remote prefetch.
 
+### Optional fetch capabilities
+
+Publish a static `VexecFdwCapabilities` with
+`vexec_fdw_publish_capabilities` after registering a reader. Set
+`reader` to the address of the registered descriptor and `iterate` to the
+wrapper callback. V1, V2 and adapter layouts remain unchanged. Older
+readers work without registering capabilities. If the reader declines,
+the executor drops its capabilities before calling the row interface.
+
+| Flag | Reader contract |
+| --- | --- |
+| `VEXEC_FDW_SAFE_READAHEAD` | Reading later rows has no observable side effects. |
+| `VEXEC_FDW_DEFERRED_DECODE` | The demand callback can request that uncertain input stay undecoded. |
+| `VEXEC_FDW_ORDERED_ERRORS` | Return the successful prefix and report a later error on the next request. |
+| `VEXEC_FDW_EXACT_DEMAND` | Honor the physical row budget at the source cursor. |
+
+The optional `set_demand` callback receives the current room, remaining
+local demand, ordering requirement and decode mode before each fetch.
+Local filters can require more fetches. The executor permits one-row
+probes after the bound for ties. Readers that can raise during conversion
+need ordered error handling to batch error-sensitive local expressions.
+Sources with observable read side effects keep ordered single-row reads
+for volatile expressions. Check `Initial Foreign Demand`, `Foreign Fetch
+Calls`, `Ordered Multirow Batches` and `Deferred Decode` in the plan.
+
+The file readers can decode a prefix of complete LF-terminated COPY text
+records already present in the input buffer. The fast path handles plain
+integer, Boolean and text fields. A conversion error or a complex record
+ends the batch. PostgreSQL decodes that record on the next request and
+reports any error with the original COPY context. Ordered CSV, binary
+and unsupported type conversions can produce single-row batches.
+
+### Reader implementations
+
 * [vexec_file_fdw](../vexec_file_fdw/README.md) is an independent PGXS
   extension. Text, CSV and binary feed COPY's decoder into native columns.
   Headerless text can use parallel byte ranges.
@@ -272,5 +330,6 @@ psql -X -v repetitions=5 -f test/vexec/fdw_bench.sql
 ```
 
 The benchmark checks duplicate-preserving result equality for each mode
-before reporting median execution times for nine synthetic queries. The
-batch and row counts refer to the first foreign scan in each plan.
+before reporting median execution times for 15 synthetic queries. It
+includes mixed windows, filtered frames, partitioned top-N and ordered
+projections. Batch and row counts refer to the first foreign scan.

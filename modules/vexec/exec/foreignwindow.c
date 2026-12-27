@@ -110,6 +110,8 @@ typedef struct WindowReader
 	int64		spills;
 	int64		stop;
 	int64		skipped;
+	int			functions;
+	int64		rebuilds;
 } WindowReader;
 
 static bool
@@ -301,6 +303,9 @@ buffered_plan(WindowAgg *w)
 			return false;
 		f = (WindowFunc *) tle->expr;
 		if (f->winref != w->winref || f->aggfilter ||
+			(f->ignore_nulls != NO_NULLTREATMENT && !navigation(f->winfnoid) &&
+			 f->winfnoid != F_FIRST_VALUE && f->winfnoid != F_LAST_VALUE &&
+			 f->winfnoid != F_NTH_VALUE) ||
 			!vexec_kernel_permitted(f->winfnoid))
 			return false;
 		if (navigation(f->winfnoid))
@@ -441,7 +446,7 @@ window_copy(WindowAgg *w)
 /* Preserve the child's attribute numbers for the upper WindowAgg and
  * append native results. Both nodes consume the same ordering. */
 static WindowAgg *
-split_window(WindowAgg *upper, int *next_id, bool bounded)
+split_window(WindowAgg *upper, int *next_id, bool bounded, bool force)
 {
 	WindowAgg  *lower = window_copy(upper);
 	Plan	   *input = outerPlan(upper);
@@ -479,8 +484,19 @@ split_window(WindowAgg *upper, int *next_id, bool bounded)
 	}
 	if (!native || !residual)
 		return NULL;
+	/* A residual WindowAgg still has to consume each output row. Charge
+	 * the extra row handoff and the additional window executor before
+	 * deciding whether to separate these functions in auto mode. */
+	if (!force && native * cpu_operator_cost * (1 - vexec_cpu_operator_factor) <=
+		cpu_tuple_cost * vexec_cpu_tuple_factor + native * vexec_convert_cost)
+		return NULL;
 	lower->plan.plan_node_id = (*next_id)++;
 	lower->plan.targetlist = pass;
+	lower->plan.total_cost = input->total_cost + input->plan_rows *
+		(cpu_tuple_cost * vexec_cpu_tuple_factor + native * cpu_operator_cost * vexec_cpu_operator_factor);
+	upper->plan.total_cost += input->plan_rows *
+		(cpu_tuple_cost * vexec_cpu_tuple_factor + native * vexec_convert_cost -
+		 native * cpu_operator_cost * (1 - vexec_cpu_operator_factor));
 	lower->plan.plan_width = input->plan_width + native * sizeof(Datum);
 	if (!project_arguments(lower, next_id, bounded))
 		return NULL;
@@ -522,7 +538,7 @@ vexec_window_limit(WindowAgg *w)
  * The detached WindowAgg describes functions, key operators and types.
  * No second executor is initialized for this descriptor. */
 void
-vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded)
+vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded, bool force)
 {
 	WindowAgg  *w;
 	WindowAgg  *upper = NULL;
@@ -531,6 +547,8 @@ vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded)
 	int			ahead = 0;
 	bool		buffered;
 
+	if (IsA(*link, SubqueryScan))
+		link = &((SubqueryScan *) *link)->subplan;
 	while (*link && outerPlan(*link) != input)
 		link = &outerPlan(*link);
 	if (!*link || !IsA(*link, WindowAgg))
@@ -542,7 +560,7 @@ vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded)
 	if (!project_arguments(w, next_id, bounded) || !buffered_plan(w))
 	{
 		upper = window_copy((WindowAgg *) *link);
-		w = split_window(upper, next_id, bounded);
+		w = split_window(upper, next_id, bounded, force);
 		if (!w)
 			return;
 	}
@@ -552,6 +570,7 @@ vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded)
 	scan->scan.plan = w->plan;
 	scan->scan.plan.type = T_CustomScan;
 	scan->scan.plan.targetlist = NIL;
+	scan->scan.plan.total_cost = Max(input->total_cost, scan->scan.plan.total_cost);
 	if (buffered && !w->partNumCols)
 	{
 		/* A single partition is blocking. Model one write and one read
@@ -605,6 +624,8 @@ vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded)
 	if (upper)
 	{
 		outerPlan(upper) = &scan->scan.plan;
+		upper->plan.startup_cost = Max(upper->plan.startup_cost, scan->scan.plan.startup_cost);
+		upper->plan.total_cost = Max(upper->plan.total_cost, scan->scan.plan.total_cost);
 		*link = &upper->plan;
 	}
 	else
@@ -710,6 +731,7 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 		{
 			WindowFunc *f = (WindowFunc *) tle->expr;
 
+			s->functions++;
 			vexec_check_execute(f->winfnoid, GetUserId());
 			s->moving |= s->running && f->winagg;
 			if (extended_kernel(f->winfnoid))
@@ -1155,6 +1177,7 @@ move_frame(WindowReader *s)
 	{
 		if (s->agg)
 			MemoryContextReset(s->agg->curaggcontext);
+		s->rebuilds++;
 		memset(s->running, 0, size);
 		s->upper = lo;
 	}
@@ -1444,6 +1467,7 @@ reader_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 {
 	WindowReader *s = (WindowReader *) css;
 
+	ExplainPropertyInteger("Native Window Functions", NULL, s->functions, es);
 	if (s->store)
 	{
 		int			flags = s->spec->frameOptions;
@@ -1463,7 +1487,7 @@ reader_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyInteger("Peak Window Space", "kB", (bytes + 1023) / 1024, es);
 		}
 	}
-	else
+	else if (s->stop < 0)
 		ExplainPropertyInteger("Navigation Buffer Rows", NULL, s->capacity, es);
 	if (s->stop >= 0)
 	{
@@ -1473,6 +1497,8 @@ reader_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	}
 	if (es->analyze)
 	{
+		if (s->rebuild)
+			ExplainPropertyInteger("Frame Rebuilds", NULL, s->rebuilds, es);
 		ExplainPropertyInteger("Window Batches", NULL, s->batches, es);
 		ExplainPropertyInteger("Window Partitions", NULL, s->partitions, es);
 	}

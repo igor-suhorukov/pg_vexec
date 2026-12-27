@@ -3,6 +3,8 @@
  * wrapper's remote expressions, restrictions and cursor intact. */
 #include "postgres.h"
 
+#include <math.h>
+
 #include "foreign/foreign.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -190,6 +192,16 @@ window_input(PlannedStmt *stmt, bool bounded, Plan ***sort_slot, bool *batch_par
 	Plan	   *window = NULL;
 	bool		stops = bounded;
 
+	/* A projection dropping a partition key can leave an otherwise
+	 * transparent SubqueryScan above a pushed run condition. */
+	if (IsA(*link, SubqueryScan))
+	{
+		if ((*link)->qual || (*link)->initPlan ||
+			contain_volatile_functions((Node *) (*link)->targetlist) ||
+			contain_subplans((Node *) (*link)->targetlist))
+			return NULL;
+		link = &((SubqueryScan *) *link)->subplan;
+	}
 	while (*link)
 	{
 		Plan	   *p = *link;
@@ -259,7 +271,8 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	bool		batch_parent = false;
 	Limit	   *limit = NULL;
 	bool		bounded = query->limitCount || query->limitOffset;
-	bool		window = query->hasWindowFuncs || IsA(stmt->planTree, WindowAgg);
+	bool		window = query->hasWindowFuncs || IsA(stmt->planTree, WindowAgg) ||
+		(IsA(stmt->planTree, SubqueryScan) && IsA(((SubqueryScan *) stmt->planTree)->subplan, WindowAgg));
 	ForeignScan *scan;
 	RangeTblEntry *rte;
 	ForeignProjection ctx = {0};
@@ -276,6 +289,10 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	const VexecFdwCapabilities *caps;
 	bool		columns;
 	bool		ordered;
+	bool		effects;
+	bool		errors;
+	bool		may_raise;
+	double		calls;
 	double		demand;
 	double		fraction;
 	double		savings;
@@ -304,6 +321,8 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	if (ps->record)
 		alt = vexec_alt_record(ps, VEXEC_FOREIGN_NAME, get_rel_name(rte->relid), NULL, NULL);
 	demand = child->plan_rows;
+	if (limit && !outerPlan(limit))
+		demand = Min(demand, (double) DatumGetInt64(castNode(Const, limit->limitCount)->constvalue));
 	if (limit && limit->limitCount && outerPlan(limit))
 	{
 		/* Limit's cost fraction accounts for OFFSET and generic estimates. */
@@ -348,10 +367,11 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	adapter = native || vexec_fdw_lookup(fdw) ? NULL : vexec_fdw_adapter(fdw);
 	columns = has_reader(rte->relid);
 	caps = vexec_reader_capabilities(fdw, adapter);
-	ordered = vexec_fdw_single_read(caps ? caps->flags : 0, native ? native->may_raise : adapter ? adapter->may_raise : !columns,
-									contain_volatile_functions((Node *) targets) ||
-									contain_volatile_functions((Node *) quals),
-									vexec_expr_may_raise((Node *) targets) || vexec_expr_may_raise((Node *) quals));
+	effects = contain_volatile_functions((Node *) targets) || contain_volatile_functions((Node *) quals);
+	errors = vexec_expr_may_raise((Node *) targets) || vexec_expr_may_raise((Node *) quals);
+	may_raise = native ? native->may_raise : adapter ? adapter->may_raise : !columns;
+	ordered = vexec_fdw_single_read(caps ? caps->flags : 0, may_raise, effects, errors);
+	calls = ceil(demand / (ordered ? 1.0 : (double) vexec_batch_rows));
 	cost.rows = demand;
 	fraction = child->plan_rows > 0 ? demand / child->plan_rows : 1;
 	cost.row_startup = child->startup_cost;
@@ -366,10 +386,18 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 		savings = -cpu_tuple_cost * cost.rows;
 	else if (batch_parent && !steps.lazy)
 		savings += (1 - vexec_cpu_tuple_factor) * cpu_tuple_cost * cost.rows;
-	cost.startup = child->startup_cost + vexec_batch_setup_cost;
-	cost.total = Max(cost.startup, cost.row_total + vexec_batch_setup_cost +
+	/* Pay for each source call and for the scalar work that remains
+	 * between batches. The row plan already pays for the functions. */
+	cost.convert_in += cpu_operator_cost * calls;
+	if (caps && (caps->flags & VEXEC_FDW_DEFERRED_DECODE) && (effects || errors))
+		cost.convert_in += vexec_convert_cost * cost.rows;
+	if (steps.lazy)
+		cost.rowout += vexec_convert_cost * cost.rows * steps.lazy;
+	cost.startup = child->startup_cost + vexec_batch_setup_cost + steps.startup;
+	cost.total = Max(cost.startup, cost.row_total + vexec_batch_setup_cost + steps.startup +
 					 cost.convert_in + cost.rowout - savings);
 	vexec_alt_costed(ps, alt, &cost, ordered ? "ordered foreign reads" :
+					 caps && effects ? "batch reads with ordered evaluation" :
 					 native ? "native FDW buffers" : adapter ? adapter->name : columns ? "FDW Datum arrays" : "foreign scan slots");
 	if (ps->mode == VEXEC_MODE_EXPLAIN ||
 		(ps->mode != VEXEC_MODE_FORCE && cost.total >= cost.row_total))
@@ -385,7 +413,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	plan->total_cost = child->total_cost + cost.total - cost.row_total;
 	if (limit)
 	{
-		limit->plan.startup_cost += vexec_batch_setup_cost;
+		limit->plan.startup_cost += vexec_batch_setup_cost + steps.startup;
 		limit->plan.total_cost += cost.total - cost.row_total;
 	}
 	plan->targetlist = targets;
@@ -417,6 +445,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	if (sort_slot)
 		*sort_slot = vexec_build_sort_from_sort(castNode(Sort, *sort_slot));
 	if (window)
-		vexec_foreign_windows(&stmt->planTree, sort_slot ? *sort_slot : plan, &glob->lastPlanNodeId, bounded);
+		vexec_foreign_windows(&stmt->planTree, sort_slot ? *sort_slot : plan, &glob->lastPlanNodeId,
+								  bounded, ps->mode == VEXEC_MODE_FORCE);
 	ps->npossible++;
 }

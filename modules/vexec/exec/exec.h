@@ -587,7 +587,7 @@ extern const CustomScanMethods *vexec_motion_recv_methods(void);
 extern const CustomScanMethods *vexec_stream_window_methods(void);
 extern const CustomScanMethods *vexec_foreign_window_methods(void);
 extern int64 vexec_window_limit(WindowAgg *w);
-extern void vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded);
+extern void vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded, bool force);
 extern const CustomScanMethods *vexec_asof_methods(void);
 extern const CustomScanMethods *vexec_interval_methods(void);
 extern const CustomScanMethods *vexec_adaptive_methods(void);
