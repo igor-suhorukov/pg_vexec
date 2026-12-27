@@ -82,6 +82,7 @@
 #include "cb_explain.h"
 
 #include "vexec.h"
+#include "vexec_resource.h"
 #include "batch/batch.h"
 #include "exec/exec.h"
 #include "exec/keyhash.h"
@@ -559,6 +560,7 @@ spill_tuple(VexecWindowState *s, uint32 hash, MinimalTuple tup)
 		f->file = BufFileCreateTemp(false);
 		MemoryContextSwitchTo(old);
 		s->spill_files++;
+		vexec_report_spill(VEXEC_SPILL_WINDOW_FILE);
 	}
 	BufFileWrite(f->file, tup, tup->t_len);
 	f->rows++;
@@ -644,7 +646,7 @@ lastsort_begin(VexecWindowState *s)
 		nulls[i] = list_nth_int(s->plan.sortnullsfirst, i) != 0;
 	}
 	s->lastsort = tuplesort_begin_heap(s->desc, n, cols, ops, colls, nulls,
-									   work_mem, NULL, TUPLESORT_NONE);
+									   vexec_spill_kb(work_mem), NULL, TUPLESORT_NONE);
 	s->lastsort_done = false;
 	vwin_start_iterate(s->table, &it);
 	while ((e = vwin_iterate(s->table, &it)) != NULL)
@@ -717,6 +719,7 @@ add_row(VexecWindowState *s, TupleTableSlot *slot)
 	if ((s->ntable_rows & 255) != 0 && s->bytes_unchecked < 65536)
 		return;
 	s->bytes_unchecked = 0;
+	s->memlimit = vexec_spill_limit(s->memlimit);
 	if (table_memory(s) > s->memlimit)
 	{
 		if (s->depth < WIN_MAX_DEPTH)
@@ -1058,7 +1061,7 @@ window_begin(CustomScanState *css, EState *estate, int eflags)
 		s->ord_maxcol = Max(s->ord_maxcol, ssup->ssup_attno);
 	}
 
-	s->memlimit = get_hash_memory_limit();
+	s->memlimit = vexec_spill_limit(get_hash_memory_limit());
 	s->tablecxt = AllocSetContextCreate(node->mcxt, "VecWindowHashAgg partitions",
 										ALLOCSET_DEFAULT_SIZES);
 	s->rowcxt = BumpContextCreate(node->mcxt, "VecWindowHashAgg rows",

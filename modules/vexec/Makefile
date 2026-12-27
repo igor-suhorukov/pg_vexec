@@ -198,7 +198,8 @@ endif
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
-batch/batch.o egress/run.o: $(srcdir)/../../include/vexec_resource.h
+batch/batch.o egress/run.o exec/vecagg.o exec/vechashjoin.o exec/vecsort.o \
+	exec/vecwindow.o exec/foreignwindow.o: $(srcdir)/../../include/vexec_resource.h
 
 # Let the compiler vectorize reductions and integer series fills, using
 # the same optional flags as PostgreSQL's numeric.o.

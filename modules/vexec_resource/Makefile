@@ -2,7 +2,7 @@
 MODULE_big = vexec_resource
 OBJS = resource.o
 EXTENSION = vexec_resource
-DATA = vexec_resource--0.1.sql vexec_resource--0.1--0.2.sql
+DATA = vexec_resource--0.1.sql vexec_resource--0.1--0.2.sql vexec_resource--0.2--0.3.sql
 PGFILEDESC = "vexec_resource - admission and buffer budgets for pg_vexec"
 
 PG_CONFIG ?= pg_config

@@ -21,6 +21,16 @@ typedef enum VexecBufferKind
 	VEXEC_BUFFER_KINDS
 } VexecBufferKind;
 
+typedef enum VexecSpillKind
+{
+	VEXEC_SPILL_SORT,
+	VEXEC_SPILL_AGG_FILE,
+	VEXEC_SPILL_JOIN_FILE,
+	VEXEC_SPILL_WINDOW_FILE,
+	VEXEC_SPILL_WINDOW_STORE,
+	VEXEC_SPILL_KINDS
+} VexecSpillKind;
+
 typedef struct VexecLocalResources
 {
 	Size		size;
@@ -32,6 +42,10 @@ typedef struct VexecLocalResources
 	 * means the caller only requires ordinary PostgreSQL alignment. */
 	void	   *(*allocate) (MemoryContext context, Size size, Size alignment,
 							 int flags, VexecBufferKind kind);
+	/* Optional since 0.3. Limits in bytes, reported at operator-safe
+	 * boundaries. A provider can reduce an operator's ordinary limit. */
+	Size		(*spill_limit) (Size normal);
+	void		(*spilled) (VexecSpillKind kind);
 } VexecLocalResources;
 
 static inline const VexecLocalResources **
@@ -49,6 +63,37 @@ static inline const VexecLocalResources *
 vexec_local_resources(void)
 {
 	return *vexec_local_resource_slot();
+}
+
+#define VEXEC_LOCAL_HAS(p, member) \
+	((p) && (p)->size >= offsetof(VexecLocalResources, member) + sizeof((p)->member) && (p)->member)
+
+static inline Size
+vexec_spill_limit(Size normal)
+{
+	const VexecLocalResources *p = vexec_local_resources();
+	Size		target;
+
+	if (!VEXEC_LOCAL_HAS(p, spill_limit))
+		return normal;
+	target = p->spill_limit(normal);
+	/* PostgreSQL tuplesort's minimum work area is 64 KiB. */
+	return Min(normal, Max(target, (Size) 64 * 1024));
+}
+
+static inline int
+vexec_spill_kb(int normal_kb)
+{
+	return (int) (vexec_spill_limit((Size) normal_kb * 1024) / 1024);
+}
+
+static inline void
+vexec_report_spill(VexecSpillKind kind)
+{
+	const VexecLocalResources *p = vexec_local_resources();
+
+	if (VEXEC_LOCAL_HAS(p, spilled))
+		p->spilled(kind);
 }
 
 static inline void

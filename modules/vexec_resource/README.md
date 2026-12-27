@@ -1,6 +1,6 @@
 # Single-node resource management for pg_vexec
 
-`vexec_resource` 0.2 lets an administrator limit concurrent work and
+`vexec_resource` 0.3 lets an administrator limit concurrent work and
 instrumented buffer memory on vanilla PostgreSQL 19. A dashboard can keep
 its own capacity while clustering jobs run in a separate pool. The provider
 uses PostgreSQL dynamic shared memory, condition variables and memory
@@ -33,7 +33,7 @@ vexec_resource.batch_memory_kb = '4GB'
 
 Start with unlimited settings to observe peaks before choosing caps.
 Install the SQL functions in each database where monitoring is needed.
-For an existing 0.1 installation use `ALTER EXTENSION vexec_resource UPDATE`
+For an earlier installation use `ALTER EXTENSION vexec_resource UPDATE`
 after the restart. Preloading activates the policy across databases even
 where the SQL functions have yet to be installed.
 
@@ -51,6 +51,7 @@ ALTER ROLE training SET vexec_resource.queue_timeout_ms = '5s';
 
 SELECT * FROM vexec_resource.status();
 SELECT * FROM vexec_resource.memory();
+SELECT * FROM vexec_resource.spills();
 SELECT pid, usename FROM pg_stat_activity WHERE wait_event = 'VexecResourceSlot';
 ```
 
@@ -67,6 +68,8 @@ all databases of the same PostgreSQL instance.
 | `<pool>_memory_kb` | Shared limit on live and pending bytes for that pool, including parallel workers. Reloadable. Existing buffers survive a decrease. New reservations must fit. |
 | `pool` | Select a pool, initially `default`. Login defaults apply on connection. `SET ROLE` leaves them unchanged. |
 | `max_memory_kb` | Live byte limit per executor. Each PostgreSQL parallel worker has its own executor allowance. Use the shared pool limit to bound their combined instrumented memory. |
+| `auto_spill` | On by default. Lower operator thresholds automatically when an executor or pool has a memory budget. |
+| `spill_threshold_kb` | Additional per-operator ceiling when automatic spilling is on. Zero uses the available headroom alone. |
 | `queue_timeout_ms` | Cancellable wait for admission, at most 60 seconds. A backend already holding a slot in the pool cannot wait for itself. |
 | `max_shards`, `max_exchange_kb` | Optional IPC callers only. Limit fan-out and cumulative message payload per call. |
 
@@ -76,7 +79,7 @@ pool raises `insufficient_resources` after the configured wait. A memory
 denial raises `configuration_limit_exceeded` before allocating that buffer.
 
 The [executor hooks](../vexec/egress/run.c) establish the outer SQL
-statement during start, run and finish. The first instrumented allocation
+statement during start, run and finish. The first allocation or spill policy request
 takes a slot and pins its pool and executor allowance. Subsequent operators,
 nested SPI and repeated fetches share the admission. A suspended cursor
 retains it until executor teardown. Plain EXPLAIN and statements using
@@ -104,8 +107,7 @@ grows, the old and new copies count together until the copy completes.
 The counters exclude PostgreSQL executor overhead, uninstrumented operator
 state, tuplestores, external Arrow and DuckDB engine allocations, ML
 library internals and GPU memory. Leave headroom for them. These controls
-cannot cap total backend RSS or enforce CPU or I/O quotas. A budget denial
-does not automatically spill a query.
+cannot cap total backend RSS or enforce CPU or I/O quotas.
 
 `memory()` reports each pool's configured byte limit, outstanding
 reservations, live bytes, peak simultaneous live bytes, denied allocations
@@ -114,6 +116,32 @@ freed in sequence add 10 MiB to a cumulative counter with a 1 MiB peak.
 `status()` reports active and waiting admissions, rejections, completions,
 failures and cumulative IPC payload. Both functions are available to
 the owner and `pg_monitor`. Counters reset when PostgreSQL restarts.
+
+## Automatic spilling
+
+The provider takes half of the smaller remaining executor and pool
+allowances as a target. It also honors a configured `spill_threshold_kb`.
+Each operator keeps the lower of its ordinary limit and this target,
+subject to a 64 KiB minimum work area. Without any of these limits, the
+operator uses its ordinary threshold. `auto_spill=off` restores ordinary
+thresholds while retaining the hard buffer checks. Neither mode changes
+PostgreSQL's `work_mem` or `hash_mem_multiplier`.
+
+Vector sorts and buffered foreign windows set the target when creating
+their tuplesort or tuplestore. Hash aggregation, private hash joins and
+hash windows can reduce it further as input arrives. These operators use
+their existing spill and replay algorithms. Other allocations, including
+an individual input batch or an ML matrix, still have to fit. A soft
+target does not reserve the remaining bytes or guarantee success.
+
+`spills()` counts vector sorts that used disk, temporary partition files
+created by hash aggregates, joins and windows, and foreign window
+partitions that used disk. Counts include ordinary PostgreSQL threshold
+spills and survive query rollback. Use `EXPLAIN (ANALYZE, BUFFERS)` for
+per-query temporary I/O. Set PostgreSQL's
+[`temp_file_limit`](https://www.postgresql.org/docs/19/runtime-config-resource.html)
+to bound temporary disk usage per process. A full disk or file limit
+aborts the statement and releases its reservations.
 
 ## Write a replacement plugin
 
@@ -135,6 +163,9 @@ the complete interface without a distributed engine.
   on failure. Consumers use `vexec_buffer_alloc` only for buffers released
   by context reset or deletion. Individual `pfree` and `repalloc` need a
   separate lifetime protocol.
+- Optional `spill_limit` and `spilled` callbacks select a byte threshold
+  and receive spill events. The consumer checks descriptor size first,
+  so earlier local providers retain the standard thresholds.
 
 The original `vexec/resource_v1` call interface remains independent. Its
 `acquire`, `charge` and `release` callbacks admit calls, count IPC metadata

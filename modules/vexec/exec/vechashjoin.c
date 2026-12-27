@@ -140,6 +140,7 @@
 #include "gp_core_api.h"
 
 #include "vexec.h"
+#include "vexec_resource.h"
 #include "batch/batch.h"
 #include "exec/device.h"
 #include "exec/exec.h"
@@ -1435,7 +1436,7 @@ keep_null_row(HjState *s, HjSide *side, TupleTableSlot *row)
 	{
 		MemoryContext old = MemoryContextSwitchTo(s->node.mcxt);
 
-		side->nullrows = tuplestore_begin_heap(true, false, work_mem);
+		side->nullrows = tuplestore_begin_heap(true, false, vexec_spill_kb(work_mem));
 		MemoryContextSwitchTo(old);
 	}
 	tuplestore_puttupleslot(side->nullrows, row);
@@ -2791,6 +2792,7 @@ part_file(HjState *s, int sidx, int p)
 		MemoryContext old = MemoryContextSwitchTo(s->node.mcxt);
 
 		s->parts[sidx][p] = BufFileCreateTemp(false);
+		vexec_report_spill(VEXEC_SPILL_JOIN_FILE);
 		MemoryContextSwitchTo(old);
 	}
 	return s->parts[sidx][p];
@@ -3459,6 +3461,18 @@ build(HjState *s, bool bounded)
 		HjBatch    *hb = &in->cur;
 		int			n = hb->nrows;
 		int			nrun = 0;
+
+		if (!bounded && !s->shared && !s->spilled)
+		{
+			Size		target = vexec_spill_limit(s->memlimit);
+
+			if (target < s->memlimit)
+			{
+				s->memlimit = target;
+				if (s->nrows)
+					maybe_spill(s);
+			}
+		}
 
 		/* The slot probe budgets even rows that have NULL keys. */
 		if (bounded && (rows_left -= n) < 0)
@@ -6496,6 +6510,8 @@ hj_begin(CustomScanState *css, EState *estate, int eflags)
 	s->tablecxt = AllocSetContextCreate(node->mcxt, "VecHashJoin table", ALLOCSET_DEFAULT_SIZES);
 	s->readcxt = AllocSetContextCreate(node->mcxt, "VecHashJoin files", ALLOCSET_DEFAULT_SIZES);
 	s->memlimit = get_hash_memory_limit();
+	if (!cscan->scan.plan.parallel_aware)
+		s->memlimit = vexec_spill_limit(s->memlimit);
 	s->store_shape = palloc(sizeof(VexecShape) * Max(s->plan.ninner, 1));
 	s->store_uniform = palloc(sizeof(bool) * Max(s->plan.ninner, 1));
 	for (i = 0; i < s->plan.ninner; i++)

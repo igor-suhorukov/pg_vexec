@@ -25,6 +25,7 @@
 PG_MODULE_MAGIC;
 PG_FUNCTION_INFO_V1(vexec_resource_status);
 PG_FUNCTION_INFO_V1(vexec_resource_memory);
+PG_FUNCTION_INFO_V1(vexec_resource_spills);
 
 static const struct config_enum_entry pool_names[] = {
 	{"default", 0, false},
@@ -50,6 +51,7 @@ typedef struct Pool
 	int64		peak;
 	int64		denied;
 	int64		allocated[VEXEC_BUFFER_KINDS];
+	int64		spills[VEXEC_SPILL_KINDS];
 } Pool;
 
 typedef struct Ticket
@@ -69,6 +71,8 @@ typedef struct QueryBudget
 	int			pool;
 	bool		admitted;
 	bool		owns_slot;
+	bool		auto_spill;
+	int64		spill_threshold;
 	int64		limit;
 	int64		live;
 } QueryBudget;
@@ -87,6 +91,8 @@ static int	pool_id;
 static int	slots[NPOOLS];
 static int	pool_kb[NPOOLS];
 static int	max_memory_kb;
+static bool auto_spill;
+static int	spill_threshold_kb;
 static int	max_shards;
 static int	max_exchange_kb;
 static int	queue_timeout_ms;
@@ -150,7 +156,7 @@ attach_pools(void)
 
 	if (pools)
 		return;
-	array = GetNamedDSMSegment("vexec_resource/pools_v2", sizeof(Pool) * NPOOLS,
+	array = GetNamedDSMSegment("vexec_resource/pools_v3", sizeof(Pool) * NPOOLS,
 							   init_pools, &found, NULL);
 	wait_event = WaitEventExtensionNew("VexecResourceSlot");
 	before_shmem_exit(backend_exit, (Datum) 0);
@@ -377,6 +383,8 @@ query_budget(EState *estate)
 			q->refs = 1;
 			q->pool = pool_id;
 			q->limit = (int64) max_memory_kb * 1024;
+			q->auto_spill = auto_spill;
+			q->spill_threshold = (int64) spill_threshold_kb * 1024;
 			q->cleanup.func = forget_query;
 			q->cleanup.arg = q;
 			MemoryContextRegisterResetCallback(estate->es_query_cxt, &q->cleanup);
@@ -516,12 +524,67 @@ allocate_buffer(MemoryContext context, Size size, Size alignment, int flags,
 	return ptr;
 }
 
+/* This is a soft target for operators that already know how to spill.
+ * Leave half the remaining capacity for input/output batches and other
+ * operators. Do not change work_mem or retry arbitrary failed allocations. */
+static Size
+spill_limit(Size normal)
+{
+	EState	   *estate = managed_query ? managed_query->estate : NULL;
+	QueryBudget *q;
+	int64		target = normal;
+	int64		remaining = PG_INT64_MAX;
+	int			id;
+
+	if (!estate || (estate->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY))
+		return normal;
+	q = query_budget(estate);
+	if (!q->auto_spill)
+		return normal;
+	id = q->pool;
+	if (q->spill_threshold)
+		target = Min(target, q->spill_threshold);
+	if (q->limit)
+		remaining = q->limit - q->live;
+	if (pool_kb[id])
+	{
+		Pool	   *p = &pools[id];
+		int64		free_bytes;
+
+		SpinLockAcquire(&p->mutex);
+		free_bytes = (int64) pool_kb[id] * 1024 - p->reserved - p->live;
+		SpinLockRelease(&p->mutex);
+		remaining = Min(remaining, free_bytes);
+	}
+	return (Size) Max(INT64CONST(0), Min(target, remaining / 2));
+}
+
+static void
+record_spill(VexecSpillKind kind)
+{
+	EState	   *estate = managed_query ? managed_query->estate : NULL;
+	QueryBudget *q;
+	Pool	   *p;
+
+	if (!estate || (estate->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY) ||
+		(unsigned) kind >= VEXEC_SPILL_KINDS)
+		return;
+	q = query_budget(estate);
+	p = &pools[q->pool];
+	SpinLockAcquire(&p->mutex);
+	if (p->spills[kind] < PG_INT64_MAX)
+		p->spills[kind]++;
+	SpinLockRelease(&p->mutex);
+}
+
 static const VexecLocalResources local_resources = {
 	.size = sizeof(VexecLocalResources),
 	.name = "vexec_resource",
 	.enter = enter_query,
 	.leave = leave_query,
-	.allocate = allocate_buffer
+	.allocate = allocate_buffer,
+	.spill_limit = spill_limit,
+	.spilled = record_spill
 };
 
 static const VexecResourceProvider provider = {
@@ -555,6 +618,11 @@ _PG_init(void)
 							 NULL, NULL, NULL);
 	DefineCustomIntVariable("vexec_resource.max_memory_kb", "Live buffer capacity per executor.",
 							NULL, &max_memory_kb, 0, 0, INT_MAX, PGC_SUSET, GUC_UNIT_KB,
+							NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec_resource.auto_spill", "Reduce spill thresholds under memory pressure.",
+							 NULL, &auto_spill, true, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("vexec_resource.spill_threshold_kb", "Additional per-operator spill target (zero for automatic).",
+							NULL, &spill_threshold_kb, 0, 0, INT_MAX, PGC_SUSET, GUC_UNIT_KB,
 							NULL, NULL, NULL);
 	DefineCustomIntVariable("vexec_resource.max_shards", "Maximum shard fan-out per gather.",
 							NULL, &max_shards, 0, 0, 1024, PGC_SUSET, 0, NULL, NULL, NULL);
@@ -636,6 +704,32 @@ vexec_resource_memory(PG_FUNCTION_ARGS)
 		values[1] = Int64GetDatum((int64) pool_kb[i] * 1024);
 		for (int j = 0; j < lengthof(stats); j++)
 			values[2 + j] = Int64GetDatum(stats[j]);
+		tuplestore_putvalues(rs->setResult, rs->setDesc, values, nulls);
+	}
+	return (Datum) 0;
+}
+
+Datum
+vexec_resource_spills(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rs = (ReturnSetInfo *) fcinfo->resultinfo;
+
+	InitMaterializedSRF(fcinfo, 0);
+	attach_pools();
+	for (int i = 0; i < NPOOLS; i++)
+	{
+		Pool	   *p = &pools[i];
+		Datum		values[1 + VEXEC_SPILL_KINDS];
+		bool		nulls[1 + VEXEC_SPILL_KINDS] = {false};
+		int64		stats[VEXEC_SPILL_KINDS];
+
+		SpinLockAcquire(&p->mutex);
+		memcpy(stats, p->spills, sizeof(stats));
+		SpinLockRelease(&p->mutex);
+
+		values[0] = CStringGetTextDatum(pool_names[i].name);
+		for (int j = 0; j < lengthof(stats); j++)
+			values[j + 1] = Int64GetDatum(stats[j]);
 		tuplestore_putvalues(rs->setResult, rs->setDesc, values, nulls);
 	}
 	return (Datum) 0;

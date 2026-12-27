@@ -178,6 +178,7 @@
 #include "cb_explain.h"
 
 #include "vexec.h"
+#include "vexec_resource.h"
 #include "batch/batch.h"
 #include "exec/aggtrans.h"
 #include "exec/device.h"
@@ -2077,6 +2078,7 @@ spill_row(VexecAggState *s, uint32 hash, TupleTableSlot *slot, int row)
 		MemoryContext old = MemoryContextSwitchTo(s->node.mcxt);
 
 		part->file = BufFileCreateTemp(false);
+		vexec_report_spill(VEXEC_SPILL_AGG_FILE);
 		MemoryContextSwitchTo(old);
 	}
 	BufFileWrite(part->file, tup, tup->t_len);
@@ -4564,6 +4566,10 @@ agg_batch(VexecAggState *s)
 	int			row;
 	int			i,
 				j;
+
+	/* Recheck headroom at batch boundaries, never inside a transition. */
+	if (s->strategy == AGG_HASHED && !s->spilling)
+		s->memlimit = vexec_spill_limit(s->memlimit);
 
 	if (s->sum_expr_taken)
 	{
@@ -7774,6 +7780,7 @@ spill_packed(VexecAggState *s, uint32 hash, const char *rec)
 		MemoryContext old = MemoryContextSwitchTo(s->node.mcxt);
 
 		*fp = BufFileCreateTemp(false);
+		vexec_report_spill(VEXEC_SPILL_AGG_FILE);
 		MemoryContextSwitchTo(old);
 	}
 	BufFileWrite(*fp, rec, *(const uint32 *) (rec + sizeof(uint32)));
@@ -10659,7 +10666,7 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 	s->spillslot = MakeSingleTupleTableSlot(s->indesc, &TTSOpsVirtual);
 	s->readslot = MakeSingleTupleTableSlot(s->indesc, &TTSOpsMinimalTuple);
 
-	s->memlimit = get_hash_memory_limit();
+	s->memlimit = vexec_spill_limit(get_hash_memory_limit());
 	if (s->strategy == AGG_HASHED)
 		s->size_key = vexec_aggsize_key(estate, cscan->scan.plan.plan_node_id);
 

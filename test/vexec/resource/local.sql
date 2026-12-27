@@ -133,6 +133,7 @@ BEGIN
 END $$;
 RESET ROLE;
 \ir concurrent.sql
+\ir spill.sql
 
 -- A parallel worker does not need a second admission slot.
 ALTER TABLE sales SET (parallel_workers=2);

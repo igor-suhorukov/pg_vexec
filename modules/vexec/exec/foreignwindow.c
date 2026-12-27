@@ -25,6 +25,7 @@
 #include "utils/memutils.h"
 
 #include "vexec.h"
+#include "vexec_resource.h"
 #include "exec/exec.h"
 #include "expr/kernel.h"
 
@@ -685,7 +686,7 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 	s->pending = ExecInitExtraTupleSlot(estate, desc, &TTSOpsMinimalTuple);
 	if (boolVal(lfourth(priv)))
 	{
-		s->store = tuplestore_begin_heap(true, false, work_mem);
+		s->store = tuplestore_begin_heap(true, false, vexec_spill_kb(work_mem));
 		s->peers = execTuplesMatchPrepare(desc, w->ordNumCols, w->ordColIdx,
 										 w->ordOperators, w->ordCollations, &css->ss.ps);
 		s->totals = palloc0_array(FrameTotal, list_length(w->plan.targetlist));
@@ -1070,7 +1071,10 @@ load_partition(WindowReader *s)
 		}
 		s->partitions++;
 		if (!tuplestore_in_memory(s->store))
+		{
 			s->spills++;
+			vexec_report_spill(VEXEC_SPILL_WINDOW_STORE);
+		}
 	}
 	return s->loaded != 0;
 }

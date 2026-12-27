@@ -65,7 +65,8 @@ Datum
 resource_probe_install(PG_FUNCTION_ARGS)
 {
 	static const VexecLocalResources provider = {
-		.size = sizeof(VexecLocalResources),
+		/* Advertise only the 0.2 prefix to exercise compatibility. */
+		.size = offsetof(VexecLocalResources, spill_limit),
 		.name = "resource_probe",
 		.enter = probe_enter,
 		.leave = probe_leave,

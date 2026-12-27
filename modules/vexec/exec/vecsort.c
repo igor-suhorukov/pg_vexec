@@ -104,6 +104,7 @@
 #include "cb_explain.h"
 
 #include "vexec.h"
+#include "vexec_resource.h"
 #include "batch/batch.h"
 #include "exec/device.h"
 #include "exec/exec.h"
@@ -1750,7 +1751,7 @@ do_sort(VexecSortState *s)
 	/* the child is read forward while the sort is made, as Sort reads it */
 	estate->es_direction = ForwardScanDirection;
 	s->sort = tuplesort_begin_heap(s->packed ? s->packed_desc : s->desc, nkeys, cols, ops, colls, nulls,
-								   work_mem, NULL, opts);
+								   vexec_spill_kb(work_mem), NULL, opts);
 	if (s->plan.bound > 0)
 		tuplesort_set_bound(s->sort, s->plan.bound);
 	s->rows_sorted = 0;
@@ -1794,7 +1795,17 @@ do_sort(VexecSortState *s)
 		s->sort = NULL;
 	}
 	else
+	{
+		TuplesortInstrumentation stats;
+
 		tuplesort_performsort(s->sort);
+		if (vexec_local_resources())
+		{
+			tuplesort_get_stats(s->sort, &stats);
+			if (stats.spaceType == SORT_SPACE_TYPE_DISK)
+				vexec_report_spill(VEXEC_SPILL_SORT);
+		}
+	}
 	/* the scan is read to its end: no bound for a rescan's until it is made */
 	if (s->bound != NULL)
 		s->bound->active = false;
