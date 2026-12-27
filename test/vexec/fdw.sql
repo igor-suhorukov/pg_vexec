@@ -101,6 +101,17 @@ SET LOCAL work_mem='128kB';
 SELECT pg_temp.compare_scan('SELECT a.x,b.label FROM batch_data a JOIN file_data b ON a.x=b.x',
                             ARRAY['VecHashJoin','FDW columns','FDW slots']);
 RESET work_mem;
+-- ORDER BY must preserve key direction, null ordering and top-N offsets.
+SELECT pg_temp.compare_scan('SELECT k,x,label FROM batch_data WHERE k<8 ORDER BY k DESC,x NULLS FIRST',
+                            ARRAY['VecSort','"Input": "batches"','FDW columns'],true);
+SELECT pg_temp.compare_scan('SELECT label,x FROM batch_data ORDER BY x DESC NULLS LAST LIMIT 25 OFFSET 7',
+                            ARRAY['VecSort','"Bound": 32','FDW columns'],true);
+SELECT pg_temp.compare_scan('SELECT x,k FROM batch_data WHERE k>2 ORDER BY x*2 DESC NULLS LAST,k',
+                            ARRAY['VecSort','"Input": "batches"','"Kernel Steps": 2'],true);
+SET LOCAL work_mem='128kB';
+SELECT pg_temp.compare_scan('SELECT x,k,label FROM file_data ORDER BY x ASC NULLS LAST,k DESC',
+                            ARRAY['VecSort','FDW slots','external merge'],true);
+RESET work_mem;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

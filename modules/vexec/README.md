@@ -137,6 +137,11 @@ tests and Boolean combinations can filter the batch before projection.
 Columns used only in a filter are requested from the wrapper too.
 In auto mode the estimate
 compares local kernel savings with batch setup and row conversion.
+A local `VecSort` accepts foreign batches for a full sort or a bounded
+ORDER BY with LIMIT and OFFSET. Computed sort keys can run in the scan,
+including keys omitted from the final output. PostgreSQL's ordering
+operators and NULL placement still determine the result.
+
 A plain or hashed `VecAgg` can also read foreign batches. In a local
 `VecHashJoin`, both build and probe can read batches from foreign tables.
 A probe under LIMIT or inside a subquery keeps its original scan. A join

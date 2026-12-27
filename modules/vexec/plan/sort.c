@@ -1415,7 +1415,9 @@ plan_vecsort(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 
 	cscan->scan.plan.targetlist = tlist;
 	cscan->scan.plan.qual = NIL;
-	cscan->scan.plan.lefttree = sort->plan.lefttree;
+	/* A local sort consumes the whole input, including for bounded sorts.
+	 * Leave remote ordering and the sort keys chosen by core unchanged. */
+	cscan->scan.plan.lefttree = vexec_foreign_input(root, sort->plan.lefttree);
 	cscan->scan.scanrelid = 0;
 	cscan->flags = best_path->flags;
 	cscan->custom_plans = NIL;

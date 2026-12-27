@@ -42,6 +42,26 @@ base_scan(ForeignScan *scan, RangeTblEntry *rte)
 		!rte->securityQuals && !rte->lateral;
 }
 
+/* Collect base attributes before setrefs turns the parent projection
+ * into INDEX_VARs. A sort key may be an expression or a junk target. */
+static bool
+collect_columns(List *exprs, Index rti, List **input)
+{
+	List	   *vars = pull_var_clause((Node *) exprs, PVC_INCLUDE_PLACEHOLDERS);
+
+	foreach_ptr(Node, item, vars)
+	{
+		Var		   *v = (Var *) item;
+
+		if (!IsA(item, Var) || v->varno != rti || v->varattno <= 0 || v->varlevelsup)
+			return false;
+		if (!tlist_member((Expr *) v, *input))
+			*input = lappend(*input, makeTargetEntry((Expr *) copyObject(v),
+													 list_length(*input) + 1, NULL, false));
+	}
+	return true;
+}
+
 Plan *
 vexec_foreign_input(PlannerInfo *root, Plan *child)
 {
@@ -49,7 +69,7 @@ vexec_foreign_input(PlannerInfo *root, Plan *child)
 	RangeTblEntry *rte;
 	CustomScan *batch;
 	Plan	   *plan;
-	List	   *input;
+	List	   *input = NIL;
 	Index		rti;
 	bool		move_quals = false;
 
@@ -63,36 +83,36 @@ vexec_foreign_input(PlannerInfo *root, Plan *child)
 	rte = planner_rt_fetch(rti, root);
 	if (!base_scan(scan, rte))
 		return child;
-	foreach_ptr(TargetEntry, tle, child->targetlist)
+	if (can_project(rte->relid))
 	{
-		Var		   *v = (Var *) tle->expr;
+		VexecSteps	steps = {0};
 
-		if (!IsA(v, Var) || v->varno != rti || v->varattno <= 0 || v->varlevelsup)
+		if (contain_subplans((Node *) child->targetlist) ||
+			contain_volatile_functions((Node *) child->targetlist))
 			return child;
+		vexec_oracle_exprs(root, child->targetlist, &steps);
+		if (steps.refusal || steps.lazy || !collect_columns(child->targetlist, rti, &input))
+			return child;
+		move_quals = child->qual != NIL;
 	}
+	else
+	{
+		foreach_ptr(TargetEntry, tle, child->targetlist)
+		{
+			Var		   *v = (Var *) tle->expr;
 
-	input = copyObject(child->targetlist);
+			if (!IsA(v, Var) || v->varno != rti || v->varattno <= 0 || v->varlevelsup)
+				return child;
+		}
+		input = copyObject(child->targetlist);
+	}
 	if (child->qual)
 	{
 		if (contain_volatile_functions((Node *) child->qual) ||
 			vexec_expr_may_raise((Node *) child->qual))
 			return child;
-		/* Only lift local quals from wrappers known to allow additional
-		 * projected columns. Other FDWs still execute their own plan. */
-		move_quals = can_project(rte->relid);
-		if (move_quals)
-		{
-			List	   *vars = pull_var_clause((Node *) child->qual, 0);
-
-			foreach_ptr(Var, v, vars)
-			{
-				if (v->varno != rti || v->varattno <= 0 || v->varlevelsup)
-					return child;
-				if (!tlist_member((Expr *) v, input))
-					input = lappend(input, makeTargetEntry((Expr *) copyObject(v),
-														  list_length(input) + 1, NULL, false));
-			}
-		}
+		if (move_quals && !collect_columns(child->qual, rti, &input))
+			return child;
 	}
 	batch = makeNode(CustomScan);
 	plan = &batch->scan.plan;
