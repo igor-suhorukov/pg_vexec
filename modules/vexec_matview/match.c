@@ -56,7 +56,12 @@ unsafe_expr(Node *n, void *context)
 
 		return v->varattno <= 0 || v->varlevelsup || v->vartype >= FirstNormalObjectId;
 	}
-	if (IsA(n, Aggref))
+	if (IsA(n, GroupingFunc))
+	{
+		if (((GroupingFunc *) n)->agglevelsup)
+			return true;
+	}
+	else if (IsA(n, Aggref))
 	{
 		Aggref	   *a = (Aggref *) n;
 
@@ -101,7 +106,7 @@ vexec_matview_sources(Query *q)
 
 	if (q->commandType != CMD_SELECT || q->rowMarks || q->hasRowSecurity ||
 		q->hasTargetSRFs || q->hasSubLinks || q->hasModifyingCTE ||
-		q->cteList || q->setOperations || q->groupingSets ||
+		q->cteList || q->setOperations ||
 		q->constraintDeps || !q->jointree ||
 		list_length(q->jointree->fromlist) != 1 ||
 		!supported_from(linitial(q->jointree->fromlist)))
@@ -155,7 +160,7 @@ vexec_matview_definition(Relation mv)
 	 * relcache storage to it, even indirectly.
 	 */
 	query = copyObject(linitial_node(Query, rule->actions));
-	if (query->hasWindowFuncs || query->distinctClause ||
+	if (query->hasWindowFuncs || query->distinctClause || query->groupingSets ||
 		query->havingQual || query->limitCount || query->limitOffset)
 		return NULL;
 	if (query->hasGroupRTE)
@@ -429,6 +434,12 @@ map_expr(Node *n, Mapping *map)
 	{
 		Var		   *v = copyObject((Var *) n);
 
+		/* GROUPING SETS marks keys that can be nulled by the group RTE. */
+		if (bms_is_member(map->group_index, v->varnullingrels))
+		{
+			v->varnullingrels = bms_del_member(v->varnullingrels, map->group_index);
+			v->varnullingrels = bms_add_member(v->varnullingrels, 2);
+		}
 		v->varno = 2;
 		v->varnosyn = 0;
 		v->varattnosyn = 0;
@@ -520,16 +531,19 @@ vexec_matview_rewrite(Query *q, Relation mv)
 	if (!view->hasAggs && !groups)
 		map.kind = ROWS;
 	else if (groups && q->distinctClause && !q->hasDistinctOn &&
-			 !q->hasAggs && !q->groupClause && !q->havingQual && !q->hasWindowFuncs)
+			 !q->hasAggs && !q->groupClause && !q->groupingSets && !q->havingQual && !q->hasWindowFuncs)
 		/* Multiplicity is irrelevant when deduplicating projected keys. */
 		map.kind = SAME_GROUPS;
 	else
 	{
 		if ((!q->hasAggs && !q->groupClause) ||
-			(!groups && (q->groupClause || remaining)) ||
+			(!groups && (q->groupClause || q->groupingSets || remaining)) ||
 			list_difference(group_keys(q), groups))
 			return NULL;
-		map.kind = list_difference(groups, group_keys(q)) ? ROLLUP : SAME_GROUPS;
+		/* Even if the union of requested keys equals the stored keys,
+		 * subtotals and duplicate grouping sets still require aggregation. */
+		map.kind = (q->groupingSets || list_difference(groups, group_keys(q))) ?
+			ROLLUP : SAME_GROUPS;
 	}
 
 	rw = copyObject(q);

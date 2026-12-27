@@ -171,6 +171,9 @@ SELECT matches('SELECT label,sum(x),count(*) FROM sales a INNER JOIN regions b O
                 GROUP BY label ORDER BY label','by_region');
 SELECT matches('SELECT d,label,sum(x) FROM sales a JOIN regions b ON a.r=b.id
                 WHERE d<2 GROUP BY label,d ORDER BY d,label','by_region');
+SELECT matches('SELECT label,d,grouping(label,d),sum(x)
+                FROM sales a JOIN regions b ON a.r=b.id GROUP BY ROLLUP(label,d)
+                ORDER BY grouping(label,d),label,d','by_region');
 SELECT reads('SELECT sum(x) FROM sales a JOIN regions b ON a.d=b.id','sales') AS changed_join,
        reads('SELECT sum(x) FROM sales a LEFT JOIN regions b ON a.r=b.id','sales') AS outer_join;
 PREPARE joined AS SELECT label,sum(x) FROM sales a JOIN regions b ON a.r=b.id GROUP BY label;
@@ -215,6 +218,20 @@ INSERT INTO sales VALUES (1,2,3);
 SELECT reads('EXECUTE nested','sales') AS nested_stale;
 ROLLBACK;
 DEALLOCATE nested;
+
+-- Keep subtotal markers distinct from NULL keys, including on empty input.
+SELECT matches('SELECT d,r,grouping(d,r),count(*),avg(x),sum(x)
+                FROM sales GROUP BY CUBE(d,r) ORDER BY grouping(d,r),d,r','daily');
+SELECT matches('SELECT r,d,grouping(r,d),count(x),min(x),max(x)
+                FROM sales WHERE d<5 GROUP BY GROUPING SETS ((r,d),(d),(d),())
+                HAVING count(*)>2 ORDER BY grouping(r,d),r,d','daily');
+SELECT matches('SELECT r,grouping(r),count(*),sum(x),avg(x) FROM sales WHERE d<0
+                GROUP BY ROLLUP(r) ORDER BY grouping(r),r','daily');
+SELECT reads('SELECT r,x,sum(x) FROM sales GROUP BY CUBE(r,x)','sales') AS missing_key;
+CREATE MATERIALIZED VIEW subtotals AS
+SELECT r,d,sum(x) FROM sales GROUP BY ROLLUP(r,d) WITH NO DATA;
+SELECT vexec_matview.register('subtotals');
+DROP MATERIALIZED VIEW subtotals;
 
 -- The cached plan must check its execution snapshot, even when no DDL
 -- occurred, and preserve the original column permissions.

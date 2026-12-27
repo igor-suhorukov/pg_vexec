@@ -158,7 +158,11 @@ SELECT vexec_matview.unregister('sales_daily');
   CTEs retain their normal PostgreSQL semantics. The planner compares whole
   plans with one substitution at a time. Correlated and lateral inputs,
   recursive or modifying CTEs and security barriers are excluded.
-* Outer joins, grouping sets, volatile or
+* GROUPING SETS, ROLLUP and CUBE queries can use raw projections or a
+  single level of finer groups. PostgreSQL computes subtotals and GROUPING()
+  markers. Each requested key must be available. Definitions containing
+  multiple grouping sets are excluded to avoid counting subtotals twice.
+* Outer joins, volatile or
   user-defined functions and unsupported expressions
   keep the original plan. Each eligible candidate adds planning work.
   Registration is explicit. Refresh scheduling, incremental maintenance
