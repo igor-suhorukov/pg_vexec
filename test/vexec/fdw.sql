@@ -87,6 +87,20 @@ CREATE FOREIGN TABLE file_data(k int,x int,label text) SERVER batch_file OPTIONS
 SET LOCAL vexec.mode=force;
 SELECT pg_temp.compare_scan('SELECT length(label) AS n,x FROM file_data WHERE k=8',
                             ARRAY['FDW slots','"Vector Quals": "1 of 1"']);
+-- Both sides can use native batches, or mix FDW slots with a local scan.
+CREATE FOREIGN TABLE batch_more(k int,x int,label text) SERVER batch_server;
+CREATE TEMP TABLE dim AS SELECT i k, 'name-'||i label FROM generate_series(1,8) i;
+ANALYZE dim;
+SELECT pg_temp.compare_scan('SELECT a.x,a.label,b.k FROM batch_data a JOIN batch_more b ON a.x=b.x WHERE b.k<5 AND a.x>100',
+                            ARRAY['VecHashJoin','"Outer Input": "batches"','"Inner Input": "batches"']);
+SELECT pg_temp.compare_scan('SELECT a.x,a.k,b.label FROM batch_data a LEFT JOIN dim b USING(k)',ARRAY['VecHashJoin','FDW columns']);
+SELECT pg_temp.compare_scan('SELECT a.x,a.label FROM batch_data a WHERE NOT EXISTS (SELECT FROM batch_more b WHERE b.x=a.x AND b.k<2)',ARRAY['VecHashJoin','FDW columns']);
+SELECT pg_temp.compare_scan('SELECT f.x,d.label FROM file_data f JOIN dim d USING(k) WHERE f.k<3',
+                            ARRAY['VecHashJoin','FDW slots']);
+SET LOCAL work_mem='128kB';
+SELECT pg_temp.compare_scan('SELECT a.x,b.label FROM batch_data a JOIN file_data b ON a.x=b.x',
+                            ARRAY['VecHashJoin','FDW columns','FDW slots']);
+RESET work_mem;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

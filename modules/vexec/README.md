@@ -137,11 +137,14 @@ tests and Boolean combinations can filter the batch before projection.
 Columns used only in a filter are requested from the wrapper too.
 In auto mode the estimate
 compares local kernel savings with batch setup and row conversion.
-A plain or hashed `VecAgg` can also read foreign batches. The FDW still chooses its
+A plain or hashed `VecAgg` can also read foreign batches. In a local
+`VecHashJoin`, both build and probe can read batches from foreign tables.
+A probe under LIMIT or inside a subquery keeps its original scan. A join
+already pushed to a server stays there. The FDW still chooses its
 path, remote restrictions, user mapping and cursor. A pushed-down aggregate
 can win as usual. The adapter runs after that choice, with the aggregate's
 usual input conversion cost. Parallel-aware, asynchronous, ordered,
-parameterized and join scans stay on the existing paths. A streaming LIMIT, row locks, cursors,
+parameterized and remote join scans stay on the existing paths. A streaming LIMIT, row locks, cursors,
 volatile projections and system columns keep their ordinary plans.
 
 Use `EXPLAIN (ANALYZE, VERBOSE)` on a query such as

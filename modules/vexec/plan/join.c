@@ -1408,6 +1408,17 @@ plan_vechashjoin(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 
 	join_scan_columns(rel, scan_tlist, tlist, otherclauses);
 
+	/* Keep pushed-down joins and parameterized probes in the FDW. A
+	 * selected local hash join can read either side in batches. Its
+	 * probe can stop early under LIMIT or an enclosing query. */
+	if (!plan.slot_probe && !best_path->path.parallel_aware)
+	{
+		inner_plan = vexec_foreign_input(root, inner_plan);
+		if (root->query_level == 1 && !root->parse->limitCount &&
+			!root->parse->limitOffset)
+			outer_plan = vexec_foreign_input(root, outer_plan);
+	}
+
 	cscan->scan.plan.targetlist = tlist;
 	cscan->scan.plan.qual = otherclauses;
 	cscan->scan.plan.lefttree = outer_plan;
