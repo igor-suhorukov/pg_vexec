@@ -15,6 +15,10 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/clauses.h"
+#include "optimizer/tlist.h"
+#include "utils/lsyscache.h"
+#include "plan/plan.h"
 #include "utils/fmgroids.h"
 #include "utils/memutils.h"
 
@@ -255,11 +259,86 @@ buffered_plan(WindowAgg *w)
 	return found;
 }
 
+/* Put immutable window inputs in an ordinary vector projection. Use a
+ * searched CASE so false and unknown filters mask argument errors too.
+ * Build on a copy so a refused plan never changes the original calls. */
+static bool
+project_arguments(WindowAgg *w, int *next_id, bool bounded)
+{
+	Plan	   *input = outerPlan(w);
+	Result	   *proj = makeNode(Result);
+	List	   *columns = NIL;
+	int			flags = w->frameOptions;
+	bool		covers = !(flags & (FRAMEOPTION_EXCLUSION | FRAMEOPTION_START_OFFSET_FOLLOWING |
+									FRAMEOPTION_END_OFFSET_PRECEDING));
+
+	foreach_ptr(TargetEntry, col, input->targetlist)
+		columns = lappend(columns, makeTargetEntry((Expr *) makeVarFromTargetEntry(OUTER_VAR, col),
+												 col->resno, NULL, false));
+	foreach_ptr(TargetEntry, tle, w->plan.targetlist)
+	{
+		WindowFunc *f = (WindowFunc *) tle->expr;
+		Expr	   *arg;
+		TargetEntry *col;
+		VexecSteps	steps = {0};
+
+		if (!IsA(f, WindowFunc) || !f->winagg || list_length(f->args) > 1 ||
+			(!f->aggfilter && (!f->args || IsA(linitial(f->args), Var))))
+			continue;
+		arg = f->args ? linitial(f->args) : (Expr *) makeBoolConst(true, false);
+		if (contain_subplans((Node *) f->args) || contain_subplans((Node *) f->aggfilter) ||
+			contain_mutable_functions((Node *) f->args) || contain_mutable_functions((Node *) f->aggfilter) ||
+			((bounded || !covers) && (vexec_expr_may_raise((Node *) arg) ||
+									 vexec_expr_may_raise((Node *) f->aggfilter))))
+			return false;
+		if (f->aggfilter)
+		{
+			CaseExpr   *c = makeNode(CaseExpr);
+			CaseWhen   *when = makeNode(CaseWhen);
+
+			c->casetype = exprType((Node *) arg);
+			c->casecollid = exprCollation((Node *) arg);
+			when->expr = f->aggfilter;
+			when->result = arg;
+			c->args = list_make1(when);
+			c->defresult = (Expr *) makeNullConst(c->casetype, -1, c->casecollid);
+			arg = (Expr *) c;
+			f->aggfilter = NULL;
+		}
+		vexec_oracle_exprs(NULL, list_make1(arg), &steps);
+		if (steps.refusal)
+			return false;
+		col = tlist_member(arg, columns);
+		if (!col)
+		{
+			col = makeTargetEntry(arg, list_length(columns) + 1, NULL, false);
+			columns = lappend(columns, col);
+		}
+		f->args = list_make1(makeVarFromTargetEntry(OUTER_VAR, col));
+	}
+	if (list_length(columns) != list_length(input->targetlist))
+	{
+		proj->plan.plan_node_id = (*next_id)++;
+		proj->plan.targetlist = columns;
+		proj->plan.plan_rows = input->plan_rows;
+		proj->plan.plan_width = input->plan_width +
+			(list_length(columns) - list_length(input->targetlist)) * sizeof(Datum);
+		proj->plan.startup_cost = input->startup_cost;
+		proj->plan.total_cost = input->total_cost + cpu_operator_cost * input->plan_rows;
+		proj->plan.parallel_safe = input->parallel_safe;
+		proj->plan.extParam = input->extParam;
+		proj->plan.allParam = input->allParam;
+		outerPlan(proj) = input;
+		outerPlan(w) = vexec_build_result_from_result(proj);
+	}
+	return true;
+}
+
 /* After setrefs only a direct window over the chosen input is eligible.
  * The detached WindowAgg describes functions, key operators and types.
  * No second executor is initialized for this descriptor. */
 void
-vexec_foreign_windows(Plan **link, Plan *input)
+vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded)
 {
 	WindowAgg  *w;
 	CustomScan *scan;
@@ -274,6 +353,11 @@ vexec_foreign_windows(Plan **link, Plan *input)
 	w = (WindowAgg *) *link;
 	if (w->runCondition || w->plan.qual || w->plan.initPlan)
 		return;
+	w = copyObject(w);
+	outerPlan(w) = input;
+	if (!project_arguments(w, next_id, bounded))
+		return;
+	input = outerPlan(w);
 	buffered = w->startOffset || w->endOffset || !navigation_plan(w, &behind, &ahead);
 	if (buffered && !buffered_plan(w))
 		return;

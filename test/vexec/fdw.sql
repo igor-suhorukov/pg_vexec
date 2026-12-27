@@ -326,6 +326,11 @@ SELECT pg_temp.compare_scan('SELECT x,lag(x,3) OVER w AS a,lag(label,3) OVER w A
        WINDOW w AS (ORDER BY x ROWS BETWEEN 5 PRECEDING AND 1 FOLLOWING)',
        ARRAY['"Window Value Cursors": 2','"Spilled Partitions": 1'],true);
 RESET work_mem;
+SELECT pg_temp.compare_scan('SELECT x,sum(x*2) FILTER (WHERE k>1) OVER w AS total,
+       count(*) FILTER (WHERE x>40) OVER w AS n,
+       sum(100/k) FILTER (WHERE k<>0) OVER w AS guarded FROM native_data WHERE x<300
+       WINDOW w AS (ORDER BY x ROWS BETWEEN 7 PRECEDING AND 2 FOLLOWING)',
+       ARRAY['VecForeignWindow','VecResult','Window Batches'],true);
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];
