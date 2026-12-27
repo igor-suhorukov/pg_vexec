@@ -21,3 +21,24 @@ ROLLBACK;
 INSERT INTO ice_sales VALUES(1,10);
 SELECT vexec_matview.refresh_destination('ice_totals');
 DO $$ BEGIN ASSERT (SELECT sum(total) FROM ice_totals)=50005010; END $$;
+
+BEGIN;
+INSERT INTO ice_sales VALUES(3,100);
+DO $$ BEGIN
+    ASSERT vexec_matview.refresh_incremental('ice_totals')=1;
+    ASSERT (SELECT sum(total) FROM ice_totals)=50005110;
+END $$;
+ROLLBACK;
+DO $$ BEGIN ASSERT (SELECT sum(total) FROM ice_totals)=50005010; END $$;
+UPDATE ice_sales SET k=12 WHERE k=2;
+INSERT INTO ice_sales VALUES(NULL,34);
+DO $$ BEGIN
+    ASSERT vexec_matview.refresh_incremental('ice_totals')=2;
+    ASSERT NOT EXISTS ((SELECT k,sum(x) FROM ice_sales GROUP BY k EXCEPT ALL TABLE ice_totals)
+           UNION ALL (TABLE ice_totals EXCEPT ALL SELECT k,sum(x) FROM ice_sales GROUP BY k));
+END $$;
+DELETE FROM ice_sales WHERE k IS NULL;
+DO $$ BEGIN
+    ASSERT vexec_matview.refresh_incremental('ice_totals')=0;
+    ASSERT NOT EXISTS (SELECT FROM ice_totals WHERE k IS NULL);
+END $$;

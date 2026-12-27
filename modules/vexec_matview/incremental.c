@@ -302,16 +302,21 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 		elog(ERROR, "unexpected rewrite during incremental refresh");
 	plan = pg_plan_query(linitial_node(Query, rewritten), sql, 0, NULL, NULL);
 
+	/* Iceberg position deletes and their replacements must use one
+	 * command ID so the writer publishes exactly one snapshot. */
 	if (target && !overwrite)
-		elog(ERROR, "incremental publication is unavailable for this destination");
+		target->begin(view, false);
 	if (keys)
 		remove_old_rows(view, output, keys);
 	else if (!overwrite)
 		pending = vexec_matview_delta(view, plan, sql);
-	CommandCounterIncrement();
-	UpdateActiveSnapshotCommandId();
-	if (target)
-		target->begin(view, overwrite);
+	if (!target || overwrite)
+	{
+		CommandCounterIncrement();
+		UpdateActiveSnapshotCommandId();
+	}
+	if (overwrite)
+		target->begin(view, true);
 	out.dest = *None_Receiver;
 	out.dest.receiveSlot = insert_row;
 	out.dest.mydest = DestTransientRel;
@@ -445,10 +450,14 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 		char	   *name = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(view)),
 													RelationGetRelationName(view));
 
+		bool		destination = vexec_matview_destination(view) != NULL;
+
 		/* Native refresh also resets the statement barrier via the DDL hook. */
 		table_close(base, NoLock);
 		table_close(view, NoLock);
-		if (SPI_execute(psprintf("REFRESH MATERIALIZED VIEW %s", name), false, 0) != SPI_OK_UTILITY)
+		if (destination)
+			vexec_matview_refresh_target(mv, false);
+		else if (SPI_execute(psprintf("REFRESH MATERIALIZED VIEW %s", name), false, 0) != SPI_OK_UTILITY)
 			elog(ERROR, "could not perform full refresh");
 		inserted = -1;
 	}
