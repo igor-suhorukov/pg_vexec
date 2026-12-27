@@ -133,8 +133,8 @@ watch_active(Oid source, Oid id, TransactionId registered, ItemPointer tid)
  * A refresh replaces the physical heap even for older snapshots. Matching
  * the files as well as the OIDs prevents reading that newer generation.
  */
-List *
-vexec_matview_candidates(Oid source, Oid only_mv, Snapshot snapshot)
+static List *
+source_candidates(Oid source, Oid only_mv, Snapshot snapshot)
 {
 	Relation	base = table_open(source, NoLock);
 	Relation	registry;
@@ -209,6 +209,30 @@ vexec_matview_candidates(Oid source, Oid only_mv, Snapshot snapshot)
 	return result;
 }
 
+/* Keep exactly one lock on each view fresh for every input. */
+List *
+vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot)
+{
+	List	   *result = source_candidates(linitial_oid(sources), only_mv, snapshot);
+	ListCell   *cell;
+
+	for_each_from(cell, sources, 1)
+	{
+		ListCell   *candidate;
+
+		foreach(candidate, result)
+		{
+			Oid			mv = lfirst_oid(candidate);
+
+			if (!source_candidates(lfirst_oid(cell), mv, snapshot))
+				result = foreach_delete_current(result, candidate);
+			/* Release the extra lock on success, the original on failure. */
+			UnlockRelationOid(mv, AccessShareLock);
+		}
+	}
+	return result;
+}
+
 static Oid
 add_watch(Oid source, Oid mv)
 {
@@ -237,9 +261,10 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	Oid			mv = PG_GETARG_OID(0);
 	Relation	view;
 	Query	   *definition;
-	Oid			source;
-	Relation	base;
-	Oid			watch;
+	List	   *sources;
+	List	   *watches = NIL;
+	ListCell   *src;
+	ListCell   *trig;
 	Oid			types[] = {OIDOID, OIDOID, OIDOID};
 	Datum		args[3];
 
@@ -251,22 +276,27 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 						errmsg("register materialized views at READ COMMITTED isolation")));
 	view = table_open(mv, AccessExclusiveLock);
 	definition = vexec_matview_definition(view);
-	source = definition ? vexec_matview_source(definition) : InvalidOid;
-	if (!OidIsValid(source))
+	sources = definition ? vexec_matview_sources(definition) : NIL;
+	if (!sources)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("expected a supported single-table materialized view")));
+						errmsg("unsupported materialized view definition")));
 	table_close(view, NoLock);
 
 	/*
 	 * Drain writers before taking the snapshot used to populate the view.
 	 * Earlier commits may have been invisible to the registering SELECT.
 	 */
-	base = table_open(source, ShareRowExclusiveLock);
-	if (!supported_source(base))
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("registration requires a permanent, non-inherited heap or managed Parquet source without row security")));
-	watch = add_watch(source, mv);
-	table_close(base, NoLock);
+	sources = list_union_oid(NIL, sources);
+	foreach_oid(source, sources)
+	{
+		Relation	base = table_open(source, ShareRowExclusiveLock);
+
+		if (!supported_source(base))
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("registration requires permanent, non-inherited heap or managed Parquet sources without row security")));
+		watches = lappend_oid(watches, add_watch(source, mv));
+		table_close(base, NoLock);
+	}
 	CommandCounterIncrement();
 	PushActiveSnapshot(GetTransactionSnapshot());
 	RefreshMatViewByOid(mv, false, false, false, "vexec_matview.register", NULL);
@@ -274,14 +304,17 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	CommandCounterIncrement();
 
 	args[0] = ObjectIdGetDatum(mv);
-	args[1] = ObjectIdGetDatum(source);
-	args[2] = ObjectIdGetDatum(watch);
 	SPI_connect();
-	if (SPI_execute_with_args("INSERT INTO vexec_matview.registry "
-							  "SELECT $1,$2,$3,pg_relation_filenode($2),pg_relation_filenode($1),xmin,ctid "
-							  "FROM pg_trigger WHERE oid=$3",
-							  3, types, args, NULL, false, 0) != SPI_OK_INSERT || SPI_processed != 1)
-		elog(ERROR, "could not register materialized view");
+	forboth(src, sources, trig, watches)
+	{
+		args[1] = ObjectIdGetDatum(lfirst_oid(src));
+		args[2] = ObjectIdGetDatum(lfirst_oid(trig));
+		if (SPI_execute_with_args("INSERT INTO vexec_matview.registry "
+								  "SELECT $1,$2,$3,pg_relation_filenode($2),pg_relation_filenode($1),xmin,ctid "
+								  "FROM pg_trigger WHERE oid=$3",
+								  3, types, args, NULL, false, 0) != SPI_OK_INSERT || SPI_processed != 1)
+			elog(ERROR, "could not register materialized view");
+	}
 	SPI_finish();
 	PG_RETURN_VOID();
 }
@@ -292,7 +325,7 @@ vexec_matview_unregister(PG_FUNCTION_ARGS)
 	Oid			mv = PG_GETARG_OID(0);
 	Oid			types[] = {OIDOID};
 	Datum		args[] = {ObjectIdGetDatum(mv)};
-	ObjectAddress trigger;
+	SPITupleTable *rows;
 	bool		isnull;
 
 	if (!superuser())
@@ -302,17 +335,21 @@ vexec_matview_unregister(PG_FUNCTION_ARGS)
 	SPI_connect();
 	if (SPI_execute_with_args("DELETE FROM vexec_matview.registry WHERE mv=$1 RETURNING watch",
 							  1, types, args, NULL, false, 0) != SPI_OK_DELETE_RETURNING ||
-		SPI_processed != 1)
+		SPI_processed == 0)
 		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
 						errmsg("materialized view is not registered")));
-	ObjectAddressSet(trigger, TriggerRelationId,
-					 DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[0],
-													SPI_tuptable->tupdesc, 1, &isnull)));
-	performDeletion(&trigger, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
-	args[0] = ObjectIdGetDatum(trigger.objectId);
-	if (SPI_execute_with_args("DELETE FROM vexec_matview.changes WHERE watch=$1",
-							  1, types, args, NULL, false, 0) != SPI_OK_DELETE)
-		elog(ERROR, "could not remove tracked changes");
+	rows = SPI_tuptable;
+	for (uint64 i = 0; i < rows->numvals; ++i)
+	{
+		ObjectAddress trigger;
+
+		args[0] = SPI_getbinval(rows->vals[i], rows->tupdesc, 1, &isnull);
+		ObjectAddressSet(trigger, TriggerRelationId, DatumGetObjectId(args[0]));
+		performDeletion(&trigger, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
+		if (SPI_execute_with_args("DELETE FROM vexec_matview.changes WHERE watch=$1",
+								  1, types, args, NULL, false, 0) != SPI_OK_DELETE)
+			elog(ERROR, "could not remove tracked changes");
+	}
 	SPI_finish();
 	PG_RETURN_VOID();
 }

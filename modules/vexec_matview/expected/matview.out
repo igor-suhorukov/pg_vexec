@@ -212,7 +212,7 @@ SELECT reads('SELECT lag(x) OVER (ORDER BY d) FROM sales','sales') AS missing_wi
 
 CREATE MATERIALIZED VIEW ranked AS SELECT r,rank() OVER (ORDER BY d) FROM sales WITH NO DATA;
 SELECT vexec_matview.register('ranked');
-ERROR:  expected a supported single-table materialized view
+ERROR:  unsupported materialized view definition
 DROP MATERIALIZED VIEW ranked;
 -- Candidates must see the same original filters. The smaller r=1
 -- candidate still needs the d=1 predicate after small matched it.
@@ -326,6 +326,102 @@ SELECT matches('SELECT variance(x),stddev_pop(x) FROM sales WHERE d<0','moments'
 (1 row)
 
 DROP MATERIALIZED VIEW moments;
+-- Match the analyzed inner join, including every ON clause and input.
+CREATE TABLE regions(id int, label text);
+INSERT INTO regions VALUES (0,'A'),(1,'B'),(1,'C'),(2,'D');
+CREATE MATERIALIZED VIEW by_region AS
+SELECT s.d, g.label, sum(s.x),count(*) FROM sales s JOIN regions g ON s.r=g.id
+GROUP BY s.d,g.label;
+SELECT vexec_matview.register('by_region');
+ register 
+----------
+ 
+(1 row)
+
+ANALYZE by_region;
+ANALYZE regions;
+SELECT matches('SELECT label,sum(x),count(*) FROM sales a INNER JOIN regions b ON a.r=b.id
+                GROUP BY label ORDER BY label','by_region');
+ matches 
+---------
+ t
+(1 row)
+
+SELECT matches('SELECT d,label,sum(x) FROM sales a JOIN regions b ON a.r=b.id
+                WHERE d<2 GROUP BY label,d ORDER BY d,label','by_region');
+ matches 
+---------
+ t
+(1 row)
+
+SELECT reads('SELECT sum(x) FROM sales a JOIN regions b ON a.d=b.id','sales') AS changed_join,
+       reads('SELECT sum(x) FROM sales a LEFT JOIN regions b ON a.r=b.id','sales') AS outer_join;
+ changed_join | outer_join 
+--------------+------------
+ t            | t
+(1 row)
+
+PREPARE joined AS SELECT label,sum(x) FROM sales a JOIN regions b ON a.r=b.id GROUP BY label;
+SELECT reads('EXECUTE joined','by_region') AS fresh_join;
+ fresh_join 
+------------
+ t
+(1 row)
+
+INSERT INTO regions VALUES (2,'E');
+SELECT source,fresh FROM vexec_matview.status WHERE matview='by_region'::regclass ORDER BY source::text;
+ source  | fresh 
+---------+-------
+ regions | f
+ sales   | f
+(2 rows)
+
+SELECT reads('EXECUTE joined','sales') AS stale_dimension;
+ stale_dimension 
+-----------------
+ t
+(1 row)
+
+REFRESH MATERIALIZED VIEW by_region;
+SELECT reads('EXECUTE joined','by_region') AS refreshed_join;
+ refreshed_join 
+----------------
+ t
+(1 row)
+
+DEALLOCATE joined;
+BEGIN;
+INSERT INTO sales VALUES (1,2,3);
+SELECT reads('SELECT label,sum(x) FROM sales a JOIN regions b ON a.r=b.id GROUP BY label',
+             'sales') AS stale_fact;
+ stale_fact 
+------------
+ t
+(1 row)
+
+ROLLBACK;
+CREATE ROLE regress_matview_join;
+GRANT SELECT ON sales,by_region TO regress_matview_join;
+SET ROLE regress_matview_join;
+SELECT label,sum(x) FROM sales a JOIN regions b ON a.r=b.id GROUP BY label;
+ERROR:  permission denied for table regions
+RESET ROLE;
+DROP OWNED BY regress_matview_join;
+DROP ROLE regress_matview_join;
+SELECT vexec_matview.unregister('by_region');
+ unregister 
+------------
+ 
+(1 row)
+
+SELECT count(*) FROM pg_trigger WHERE tgrelid='regions'::regclass AND tgname LIKE 'vexec_matview_%';
+ count 
+-------
+     0
+(1 row)
+
+DROP MATERIALIZED VIEW by_region;
+DROP TABLE regions;
 -- The cached plan must check its execution snapshot, even when no DDL
 -- occurred, and preserve the original column permissions.
 SET plan_cache_mode=force_generic_plan;
@@ -529,7 +625,7 @@ SELECT count(*) FROM vexec_matview.changes;
 
 CREATE MATERIALIZED VIEW invalid AS SELECT x FROM sales LIMIT 1;
 SELECT vexec_matview.register('invalid');
-ERROR:  expected a supported single-table materialized view
+ERROR:  unsupported materialized view definition
 DROP MATERIALIZED VIEW invalid;
 CREATE TABLE prices(d date, region text, x numeric(12,2));
 INSERT INTO prices SELECT date '2026-01-01' + i%7, 'region-' || i%2, i%13+0.25

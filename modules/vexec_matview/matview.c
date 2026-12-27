@@ -14,7 +14,7 @@
 
 #include "matview.h"
 
-PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.1");
+PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.2");
 
 static bool enabled;
 static planner_hook_type previous_planner;
@@ -31,7 +31,7 @@ plan_next(Query *q, const char *sql, int options, ParamListInfo params, ExplainS
 static PlannedStmt *
 plan_matview(Query *q, const char *sql, int options, ParamListInfo params, ExplainState *es)
 {
-	Oid			source;
+	List	   *sources;
 	List	   *candidates;
 	PlannedStmt *original;
 	PlannedStmt *best;
@@ -44,8 +44,8 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 	if (!enabled || creating_extension || InSecurityRestrictedOperation() ||
 		IsParallelWorker() || (options & CURSOR_OPT_FAST_PLAN) ||
 		!ActiveSnapshotSet() || !IsMVCCSnapshot(GetActiveSnapshot()) ||
-		!OidIsValid(source = vexec_matview_source(q)) ||
-		!(candidates = vexec_matview_candidates(source, InvalidOid, GetActiveSnapshot())))
+		!(sources = vexec_matview_sources(q)) ||
+		!(candidates = vexec_matview_candidates(sources, InvalidOid, GetActiveSnapshot())))
 		return plan_next(q, sql, options, params, es);
 
 	/*
@@ -79,17 +79,25 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 
 	if (best != original)
 	{
-		RangeTblEntry *base = copyObject(linitial_node(RangeTblEntry, q->rtable));
-		RTEPermissionInfo *perm = copyObject(linitial_node(RTEPermissionInfo, q->rteperminfos));
 		DefElem    *guard;
 
-		/*
-		 * Retain the base relation lock, column privileges and both plans'
-		 * invalidation dependencies, including indexes of the fallback.
-		 */
-		best->permInfos = lappend(best->permInfos, perm);
-		base->perminfoindex = list_length(best->permInfos);
-		best->rtable = lappend(best->rtable, base);
+		/* Preserve every base lock and column privilege of the fallback. */
+		foreach_ptr(RangeTblEntry, rte, original->rtable)
+		{
+			RangeTblEntry *base;
+
+			if (rte->rtekind != RTE_RELATION)
+				continue;
+			base = copyObject(rte);
+			if (base->perminfoindex)
+			{
+				RTEPermissionInfo *perm = list_nth(original->permInfos, base->perminfoindex - 1);
+
+				best->permInfos = lappend(best->permInfos, copyObject(perm));
+				base->perminfoindex = list_length(best->permInfos);
+			}
+			best->rtable = lappend(best->rtable, base);
+		}
 		best->relationOids = list_concat(best->relationOids, original->relationOids);
 		best->invalItems = list_concat(best->invalItems, original->invalItems);
 		best->dependsOnRole = true;
@@ -100,7 +108,7 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 		 * its fallback inside the copied cached plan, never in global state.
 		 */
 		guard = makeDefElem("vexec_matview",
-							(Node *) list_make2(list_make2_oid(source, chosen), original), -1);
+							(Node *) list_make3(sources, list_make1_oid(chosen), original), -1);
 		best->extension_state = lappend(best->extension_state, guard);
 	}
 	return best;
@@ -114,18 +122,18 @@ start_matview(QueryDesc *qd, int flags)
 		foreach_ptr(DefElem, item, qd->plannedstmt->extension_state)
 		{
 			List	   *state;
-			List	   *ids;
+			List	   *sources;
 			Oid			mv;
 
 			if (strcmp(item->defname, "vexec_matview") != 0)
 				continue;
 			state = (List *) item->arg;
-			ids = linitial(state);
-			mv = lsecond_oid(ids);
+			sources = linitial(state);
+			mv = linitial_oid((List *) lsecond(state));
 			if (!enabled || InSecurityRestrictedOperation() ||
 				!qd->snapshot || !IsMVCCSnapshot(qd->snapshot) ||
-				!vexec_matview_candidates(linitial_oid(ids), mv, qd->snapshot))
-				qd->plannedstmt = lsecond_node(PlannedStmt, state);
+				!vexec_matview_candidates(sources, mv, qd->snapshot))
+				qd->plannedstmt = lthird_node(PlannedStmt, state);
 			else
 				UnlockRelationOid(mv, AccessShareLock);
 			break;

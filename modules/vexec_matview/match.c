@@ -1,8 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/*
- * Match analyzed expressions, never SQL strings. All supported queries have
- * one source at RT index 1, and at most a GROUP entry at index 2.
- */
+/* Match analyzed expressions and join trees, never SQL strings. */
 #include "postgres.h"
 
 #include "access/transam.h"
@@ -35,6 +32,7 @@ typedef enum MatchKind
 typedef struct Mapping
 {
 	MatchKind	kind;
+	Index		group_index;
 	List	   *columns;
 	TupleDesc	desc;
 	bool		failed;
@@ -77,48 +75,65 @@ unsafe_expr(Node *n, void *context)
 	return expression_tree_walker(n, unsafe_expr, NULL);
 }
 
-Oid
-vexec_matview_source(Query *q)
+static bool
+supported_from(Node *n)
 {
-	RangeTblEntry *rte;
-	List	   *from;
+	check_stack_depth();
+	if (IsA(n, RangeTblRef))
+		return true;
+	if (IsA(n, JoinExpr))
+	{
+		JoinExpr   *join = (JoinExpr *) n;
+
+		return join->jointype == JOIN_INNER && !join->alias &&
+			!join->isNatural && !join->usingClause && join->quals &&
+			!unsafe_expr(join->quals, NULL) &&
+			supported_from(join->larg) && supported_from(join->rarg);
+	}
+	return false;
+}
+
+/* Preserve source order and repeated relations for exact join matching. */
+List *
+vexec_matview_sources(Query *q)
+{
+	List	   *sources = NIL;
 
 	if (q->commandType != CMD_SELECT || q->rowMarks || q->hasRowSecurity ||
-		q->hasTargetSRFs || q->hasSubLinks ||
-		q->hasModifyingCTE || q->cteList || q->setOperations || q->groupingSets ||
+		q->hasTargetSRFs || q->hasSubLinks || q->hasModifyingCTE ||
+		q->cteList || q->setOperations || q->groupingSets ||
 		q->constraintDeps || !q->jointree ||
-		list_length(q->rtable) != (q->hasGroupRTE ? 2 : 1) ||
-		list_length(q->rteperminfos) != 1)
-		return InvalidOid;
-	from = q->jointree->fromlist;
-	if (list_length(from) != 1 || !IsA(linitial(from), RangeTblRef) ||
-		linitial_node(RangeTblRef, from)->rtindex != 1)
-		return InvalidOid;
-	rte = linitial_node(RangeTblEntry, q->rtable);
-	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION ||
-		rte->tablesample || rte->securityQuals || rte->perminfoindex != 1 ||
-		rte->rellockmode != AccessShareLock)
-		return InvalidOid;
-	if (q->hasGroupRTE)
+		list_length(q->jointree->fromlist) != 1 ||
+		!supported_from(linitial(q->jointree->fromlist)))
+		return NIL;
+	foreach_ptr(RangeTblEntry, rte, q->rtable)
 	{
-		RangeTblEntry *group = lsecond_node(RangeTblEntry, q->rtable);
-
-		if (group->rtekind != RTE_GROUP ||
-			unsafe_expr((Node *) group->groupexprs, NULL))
-			return InvalidOid;
+		if (rte->rtekind == RTE_JOIN && rte->jointype == JOIN_INNER)
+			continue;
+		if (rte->rtekind == RTE_GROUP && q->hasGroupRTE &&
+			rte == llast(q->rtable) && !unsafe_expr((Node *) rte->groupexprs, NULL))
+			continue;
+		if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION ||
+			rte->tablesample || rte->securityQuals || !rte->perminfoindex ||
+			rte->rellockmode != AccessShareLock)
+			return NIL;
+		sources = lappend_oid(sources, rte->relid);
 	}
+	if (list_length(sources) != list_length(q->rteperminfos))
+		return NIL;
+
 	/* Window keys live in the target list, including resjunk entries.
 	 * Frame offsets cannot reference input columns at this query level. */
 	foreach_ptr(WindowClause, win, q->windowClause)
 	{
 		if (unsafe_expr(win->startOffset, NULL) || unsafe_expr(win->endOffset, NULL))
-			return InvalidOid;
+			return NIL;
 	}
 	if (unsafe_expr((Node *) q->targetList, NULL) ||
 		unsafe_expr(q->jointree->quals, NULL) || unsafe_expr(q->havingQual, NULL) ||
 		unsafe_expr(q->limitCount, NULL) || unsafe_expr(q->limitOffset, NULL))
-		return InvalidOid;
-	return rte->relid;
+		return NIL;
+	return sources;
 }
 
 Query *
@@ -410,8 +425,15 @@ map_expr(Node *n, Mapping *map)
 	if (!n || map->failed)
 		return n;
 	/* Retained GROUP Vars refer to the remapped group entry, not the MV. */
-	if (IsA(n, Var) && ((Var *) n)->varno == 2)
-		return copyObject(n);
+	if (IsA(n, Var) && ((Var *) n)->varno == map->group_index)
+	{
+		Var		   *v = copyObject((Var *) n);
+
+		v->varno = 2;
+		v->varnosyn = 0;
+		v->varattnosyn = 0;
+		return (Node *) v;
+	}
 
 	/*
 	 * A constant in a raw projection must stay a constant in an aggregate
@@ -460,7 +482,7 @@ group_keys(Query *q)
 {
 	if (!q->hasGroupRTE)
 		return NIL;
-	return lsecond_node(RangeTblEntry, q->rtable)->groupexprs;
+	return llast_node(RangeTblEntry, q->rtable)->groupexprs;
 }
 
 Query *
@@ -474,7 +496,8 @@ vexec_matview_rewrite(Query *q, Relation mv)
 	RangeTblEntry *rte;
 	List	   *groups;
 
-	if (!view || vexec_matview_source(view) != linitial_node(RangeTblEntry, q->rtable)->relid)
+	if (!view || !equal(vexec_matview_sources(view), vexec_matview_sources(q)) ||
+		!equal(view->jointree->fromlist, q->jointree->fromlist))
 		return NULL;
 
 	/*
@@ -517,7 +540,6 @@ vexec_matview_rewrite(Query *q, Relation mv)
 			rw->targetList = (List *) flatten_group_exprs(NULL, rw, (Node *) rw->targetList);
 			rw->havingQual = flatten_group_exprs(NULL, rw, rw->havingQual);
 			rw->hasGroupRTE = false;
-			rw->rtable = list_truncate(rw->rtable, 1);
 		}
 		rw->groupClause = NIL;
 		rw->hasAggs = false;
@@ -529,8 +551,9 @@ vexec_matview_rewrite(Query *q, Relation mv)
 	}
 	else if (rw->hasGroupRTE)
 	{
-		RangeTblEntry *group = lsecond_node(RangeTblEntry, rw->rtable);
+		RangeTblEntry *group = llast_node(RangeTblEntry, rw->rtable);
 
+		map.group_index = list_length(rw->rtable);
 		group->groupexprs = (List *) map_expr((Node *) group->groupexprs, &map);
 	}
 	rw->targetList = (List *) map_expr((Node *) rw->targetList, &map);
@@ -542,7 +565,9 @@ vexec_matview_rewrite(Query *q, Relation mv)
 	pstate = make_parsestate(NULL);
 	addRangeTableEntryForRelation(pstate, mv, AccessShareLock, NULL, false, true);
 	rte = linitial_node(RangeTblEntry, pstate->p_rtable);
-	linitial(rw->rtable) = rte;
+	rw->rtable = rw->hasGroupRTE ? list_make2(rte, llast(rw->rtable)) : list_make1(rte);
+	rw->jointree->fromlist = list_make1(makeNode(RangeTblRef));
+	linitial_node(RangeTblRef, rw->jointree->fromlist)->rtindex = 1;
 	rw->rteperminfos = pstate->p_rteperminfos;
 	free_parsestate(pstate);
 	return rw;

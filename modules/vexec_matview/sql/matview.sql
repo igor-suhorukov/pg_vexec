@@ -158,6 +158,46 @@ SELECT matches('SELECT r,var_pop(x),var_samp(x),variance(x),stddev_pop(x),
 SELECT matches('SELECT variance(x),stddev_pop(x) FROM sales WHERE d<0','moments');
 DROP MATERIALIZED VIEW moments;
 
+-- Match the analyzed inner join, including every ON clause and input.
+CREATE TABLE regions(id int, label text);
+INSERT INTO regions VALUES (0,'A'),(1,'B'),(1,'C'),(2,'D');
+CREATE MATERIALIZED VIEW by_region AS
+SELECT s.d, g.label, sum(s.x),count(*) FROM sales s JOIN regions g ON s.r=g.id
+GROUP BY s.d,g.label;
+SELECT vexec_matview.register('by_region');
+ANALYZE by_region;
+ANALYZE regions;
+SELECT matches('SELECT label,sum(x),count(*) FROM sales a INNER JOIN regions b ON a.r=b.id
+                GROUP BY label ORDER BY label','by_region');
+SELECT matches('SELECT d,label,sum(x) FROM sales a JOIN regions b ON a.r=b.id
+                WHERE d<2 GROUP BY label,d ORDER BY d,label','by_region');
+SELECT reads('SELECT sum(x) FROM sales a JOIN regions b ON a.d=b.id','sales') AS changed_join,
+       reads('SELECT sum(x) FROM sales a LEFT JOIN regions b ON a.r=b.id','sales') AS outer_join;
+PREPARE joined AS SELECT label,sum(x) FROM sales a JOIN regions b ON a.r=b.id GROUP BY label;
+SELECT reads('EXECUTE joined','by_region') AS fresh_join;
+INSERT INTO regions VALUES (2,'E');
+SELECT source,fresh FROM vexec_matview.status WHERE matview='by_region'::regclass ORDER BY source::text;
+SELECT reads('EXECUTE joined','sales') AS stale_dimension;
+REFRESH MATERIALIZED VIEW by_region;
+SELECT reads('EXECUTE joined','by_region') AS refreshed_join;
+DEALLOCATE joined;
+BEGIN;
+INSERT INTO sales VALUES (1,2,3);
+SELECT reads('SELECT label,sum(x) FROM sales a JOIN regions b ON a.r=b.id GROUP BY label',
+             'sales') AS stale_fact;
+ROLLBACK;
+CREATE ROLE regress_matview_join;
+GRANT SELECT ON sales,by_region TO regress_matview_join;
+SET ROLE regress_matview_join;
+SELECT label,sum(x) FROM sales a JOIN regions b ON a.r=b.id GROUP BY label;
+RESET ROLE;
+DROP OWNED BY regress_matview_join;
+DROP ROLE regress_matview_join;
+SELECT vexec_matview.unregister('by_region');
+SELECT count(*) FROM pg_trigger WHERE tgrelid='regions'::regclass AND tgname LIKE 'vexec_matview_%';
+DROP MATERIALIZED VIEW by_region;
+DROP TABLE regions;
+
 -- The cached plan must check its execution snapshot, even when no DDL
 -- occurred, and preserve the original column permissions.
 SET plan_cache_mode=force_generic_plan;

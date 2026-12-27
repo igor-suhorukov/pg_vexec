@@ -92,11 +92,12 @@ SELECT vexec_matview.unregister('sales_daily');
 ```
 
 * **Registration** requires a superuser at READ COMMITTED isolation. It locks
-  the source against writers and refreshes the view once, even if it was
+  all sources against writers and refreshes the view once, even if it was
   already populated. Use `WITH NO DATA` on creation to avoid two builds.
   Keep this transaction short since locks last until commit.
-* **Writes** fire an internal, always-enabled statement trigger per registered
-  view. INSERT, UPDATE, DELETE, COPY FROM and TRUNCATE mark the view stale
+* **Writes** fire an internal, always-enabled statement trigger per distinct
+  source of each registered view. The status view lists one row per source.
+  A change to any source marks the entire view stale. INSERT, UPDATE, DELETE, COPY FROM and TRUNCATE mark the view stale
   transactionally. A statement that changes no rows can also mark it stale.
   Each trigger firing appends one small indexed record until the next refresh.
   Rollback removes the change along with the write.
@@ -121,8 +122,10 @@ SELECT vexec_matview.unregister('sales_daily');
 
 ## Matching limits
 
-* A definition reads one permanent, non-inherited heap or PostgreSQL-managed
-  Parquet table. External `location`, Iceberg and foreign tables are excluded.
+* Definitions can read one table or explicit inner joins with ON clauses.
+  Join order, source identities and analyzed ON expressions must match.
+  All sources must be permanent, non-inherited heap or PostgreSQL-managed
+  Parquet tables. External `location`, Iceberg and foreign tables are excluded.
   Use sources whose writes fire statement triggers. Logical replication
   subscribers and changes made outside PostgreSQL are unsupported.
 * Raw projections can supply columns and matching expressions. Every filter
@@ -150,7 +153,7 @@ SELECT vexec_matview.unregister('sales_daily');
   added together. Aggregate FILTER predicates must match the stored measure
   or be evaluable from the available rows or finer grouping keys. Definitions
   with a top-level DISTINCT are excluded.
-* Joins, subqueries, CTEs, grouping sets, volatile or
+* Outer joins, subqueries, CTEs, grouping sets, volatile or
   user-defined functions and unsupported expressions
   keep the original plan. Each eligible candidate adds planning work.
   Registration is explicit. Refresh scheduling, incremental maintenance
