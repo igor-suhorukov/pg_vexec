@@ -55,7 +55,7 @@ echo "building against $pg_version at $(cat "$("$PG_CONFIG" --bindir)/../.pg_ref
 # include/ here: the kernel packs on every image, vexec_flight where its
 # dependencies are -- its own dev images (modules/vexec_flight/docker) --
 # and vexec_parquet where Arrow C++ is (docker/Dockerfile.parquet's image).
-modules="vexec vexec_matview vexec_test vexec_testpack vexec_pgvector vexec_postgis"
+modules="vexec vexec_file_fdw vexec_matview vexec_test vexec_testpack vexec_pgvector vexec_postgis"
 if [ -n "${HDBSCAN_SRC:-}" ]; then modules="$modules vexec_cluster"; fi
 if [ "${VEXEC_WITH_PYTHON:-0}" = 1 ]; then modules="$modules vexec_python"; fi
 if [ "${VEXEC_WITH_DUCKDB:-0}" = 1 ]; then modules="$modules vexec_duckdb"; fi

@@ -192,6 +192,20 @@ BEGIN
     END;
     EXECUTE 'SELECT 1/(x-2) FROM native_data LIMIT 1';
 END $$;
+CREATE EXTENSION IF NOT EXISTS vexec_file_fdw;
+CREATE SERVER direct_file FOREIGN DATA WRAPPER vexec_file_fdw;
+CREATE FOREIGN TABLE native_text(k int,x int,label text) SERVER direct_file OPTIONS(filename :'fn');
+SELECT pg_temp.compare_scan('SELECT k,x,label FROM native_text WHERE k=2',
+                            ARRAY['"Foreign Batch API": 2'],true);
+SELECT :'fn'||'.csv' csv, :'fn'||'.bin' bin \gset
+COPY (SELECT k,x,label||E',\n"quoted"' FROM batch_data) TO :'csv' (FORMAT csv,HEADER);
+COPY (SELECT * FROM batch_data) TO :'bin' (FORMAT binary);
+CREATE FOREIGN TABLE native_csv(k int,x int,label text) SERVER direct_file
+ OPTIONS(filename :'csv',format 'csv',header 'true');
+CREATE FOREIGN TABLE native_binary(k int,x int,label text) SERVER direct_file
+ OPTIONS(filename :'bin',format 'binary');
+SELECT pg_temp.compare_scan('SELECT k,x,label FROM native_csv WHERE k=4',ARRAY['FDW columns'],true);
+SELECT pg_temp.compare_scan('SELECT k,x,label FROM native_binary',ARRAY['FDW slots'],true);
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

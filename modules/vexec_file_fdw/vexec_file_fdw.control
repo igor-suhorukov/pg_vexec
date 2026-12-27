@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+comment = 'Read server files through native foreign batches'
+default_version = '1.0'
+module_pathname = '$libdir/vexec_file_fdw'
+relocatable = true
