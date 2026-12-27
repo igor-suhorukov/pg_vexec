@@ -166,13 +166,16 @@ vexec_fdw_publish_adapter(const VexecFdwAdapter *adapter)
  * binary layout. Capabilities apply only to the registered reader instance,
  * never to the row path after a decline. */
 #define VEXEC_FDW_SAFE_READAHEAD (1U << 0) /* no observable read side effects */
-
+#define VEXEC_FDW_DEFERRED_DECODE (1U << 1) /* can hold undecoded input */
 #define VEXEC_FDW_ORDERED_ERRORS (1U << 2) /* return a successful prefix before errors */
+#define VEXEC_FDW_EXACT_DEMAND (1U << 3) /* respect room at the source cursor */
 
 typedef struct VexecFdwDemand
 {
-	int			room;
-	bool		ordered;
+	int			room;		/* maximum physical rows for this call */
+	bool		ordered;	/* preserve order with local evaluation */
+	bool		defer_decode;	/* leave uncertain input for the next call */
+	int64		remaining;	/* local demand, or PG_INT64_MAX when unbounded */
 } VexecFdwDemand;
 
 typedef struct VexecFdwCapabilities
@@ -181,8 +184,11 @@ typedef struct VexecFdwCapabilities
 	IterateForeignScan_function iterate;
 	const void *reader;
 	uint32		flags;
-	/* The demand is valid only during the callback. */
-	void		(*set_demand) (ForeignScanState *scan, const VexecFdwDemand *demand);
+	/* Called before each next(), including on rescan. The demand is
+	 * valid only during this call. State is NULL for v1 and v2 readers.
+	 * A zero remaining count permits a one-row probe for ties. */
+	void		(*set_demand) (ForeignScanState *scan, void *adapter_state,
+							   const VexecFdwDemand *demand);
 } VexecFdwCapabilities;
 
 static inline const VexecFdwCapabilities **
@@ -199,7 +205,9 @@ vexec_fdw_publish_capabilities(const VexecFdwCapabilities *caps)
 {
 	const VexecFdwCapabilities **slot = vexec_fdw_capability_slot(caps->iterate);
 
-	if (!caps->reader || (*slot && *slot != caps))
+	if (caps->size < sizeof(*caps) || !caps->reader || !caps->iterate ||
+		((caps->flags & VEXEC_FDW_DEFERRED_DECODE) && !caps->set_demand) ||
+		(*slot && *slot != caps))
 		elog(ERROR, "invalid or conflicting foreign reader capabilities");
 	*slot = caps;
 }

@@ -3,6 +3,8 @@
 #define VEXEC_FDW_ADAPTER_H
 #include "vexec_fdw.h"
 extern const VexecFdwAdapter *vexec_fdw_adapter(const FdwRoutine *fdw);
+extern const VexecFdwCapabilities *vexec_reader_capabilities(const FdwRoutine *fdw,
+															const VexecFdwAdapter *adapter);
 /* Expression ordering is independent of how many physical lanes can be
  * fetched. In particular a pure, non-throwing source can fill a batch
  * before a volatile projection is called on any of its selected rows. */

@@ -273,7 +273,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	const VexecFdwRoutineV2 *native;
 	const VexecFdwAdapter *adapter;
 	FdwRoutine *fdw;
-	uint32		caps;
+	const VexecFdwCapabilities *caps;
 	bool		columns;
 	bool		ordered;
 	double		demand;
@@ -347,9 +347,8 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	native = vexec_fdw_lookup_v2(fdw);
 	adapter = native || vexec_fdw_lookup(fdw) ? NULL : vexec_fdw_adapter(fdw);
 	columns = has_reader(rte->relid);
-	caps = vexec_fdw_capabilities(fdw, native ? (const void *) native :
-								  adapter ? (const void *) adapter : (const void *) vexec_fdw_lookup(fdw));
-	ordered = vexec_fdw_single_read(caps, native ? native->may_raise : adapter ? adapter->may_raise : !columns,
+	caps = vexec_reader_capabilities(fdw, adapter);
+	ordered = vexec_fdw_single_read(caps ? caps->flags : 0, native ? native->may_raise : adapter ? adapter->may_raise : !columns,
 									contain_volatile_functions((Node *) targets) ||
 									contain_volatile_functions((Node *) quals),
 									vexec_expr_may_raise((Node *) targets) || vexec_expr_may_raise((Node *) quals));

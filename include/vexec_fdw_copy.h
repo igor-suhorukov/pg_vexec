@@ -25,7 +25,8 @@ vexec_copy_try_row(CopyFromState copy, Datum *values, bool *nulls)
 
 	if (opts->format != COPY_FORMAT_TEXT || copy->eol_type != EOL_NL ||
 		opts->on_error != COPY_ON_ERROR_STOP || copy->num_defaults || opts->default_print ||
-		copy->convert_select_flags || list_length(copy->attnumlist) != desc->natts ||
+		(strchr(opts->null_print, '\\') && strcmp(opts->null_print, "\\N")) ||
+		list_length(copy->attnumlist) != desc->natts ||
 		INPUT_BUF_BYTES(copy) <= 0 || !desc->natts)
 		return false;
 	start = copy->input_buf + copy->input_buf_index;
@@ -45,10 +46,13 @@ vexec_copy_try_row(CopyFromState copy, Datum *values, bool *nulls)
 		if (next)
 			*next++ = '\0';
 		nulls[i] = strcmp(field, opts->null_print) == 0;
+		if (!nulls[i] && strchr(field, '\\'))
+			return false;
+		if (copy->convert_select_flags && !copy->convert_select_flags[i])
+			nulls[i] = true;
 		if (!nulls[i] &&
-			(strchr(field, '\\') ||
-			 !InputFunctionCallSafe(&copy->in_functions[i], field, copy->typioparams[i],
-									a->atttypmod, (Node *) &error, &values[i])))
+			!InputFunctionCallSafe(&copy->in_functions[i], field, copy->typioparams[i],
+									a->atttypmod, (Node *) &error, &values[i]))
 			return false;
 		field = next;
 	}

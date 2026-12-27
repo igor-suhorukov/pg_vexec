@@ -130,6 +130,7 @@ iterate_native(ForeignScanState *scan)
 typedef struct TestLoan
 {
 	bool		held;
+	int			demand;
 	int32		values[137];
 } TestLoan;
 
@@ -161,6 +162,16 @@ end_native(ForeignScanState *scan)
 	end_scan(scan);
 }
 
+static void
+native_demand(ForeignScanState *scan, void *state, const VexecFdwDemand *demand)
+{
+	TestLoan   *loan = (TestLoan *) ((char *) scan->fdw_state + MAXALIGN(sizeof(int)));
+
+	if (state || demand->room > Max(INT64CONST(1), demand->remaining) || demand->defer_decode)
+		elog(ERROR, "invalid native demand");
+	loan->demand = demand->room;
+}
+
 static int
 native_next(ForeignScanState *scan, int room, int ncols,
 			const VexecFdwRequest *req, VexecSourceBatch *out)
@@ -172,6 +183,9 @@ native_next(ForeignScanState *scan, int room, int ncols,
 
 	if (loan->held)
 		elog(ERROR, "previous batch still held");
+	if (loan->demand != room)
+		elog(ERROR, "native demand did not match request");
+	loan->demand = 0;
 	if (!n)
 		return 0;
 	if (ncols == 1 && req[0].attnum == 3 && room > n)
@@ -260,7 +274,7 @@ vexec_test_native_handler(PG_FUNCTION_ARGS)
 {
 	static const VexecFdwRoutineV2 batch = {sizeof(batch), iterate_native, native_next, false};
 	static const VexecFdwCapabilities caps = {
-		sizeof(caps), iterate_native, &batch, VEXEC_FDW_SAFE_READAHEAD, NULL
+		sizeof(caps), iterate_native, &batch, VEXEC_FDW_SAFE_READAHEAD | VEXEC_FDW_EXACT_DEMAND, native_demand
 	};
 	FdwRoutine *fdw = (FdwRoutine *) DatumGetPointer(vexec_test_fdw_handler(fcinfo));
 

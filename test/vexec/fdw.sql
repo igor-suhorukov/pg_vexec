@@ -414,6 +414,24 @@ BEGIN
         ASSERT currval('batch_seq')=1 AND message LIKE '%broken%' AND detail LIKE '%line 2%',detail;
     END;
 END $$;
+SELECT pg_temp.compare_scan('SELECT 100/(x+1) AS v FROM file_data LIMIT 64 OFFSET 5',
+       ARRAY['"Deferred Decode": true','Exact Foreign Demand','"Maximum Fetch Rows": 69',
+             '"Foreign Batches": 1,'],true);
+SELECT pg_temp.compare_scan('SELECT x*2 FROM native_data WHERE k=3 LIMIT 145 OFFSET 12',
+       ARRAY['Safe Read Ahead','Exact Foreign Demand','"Maximum Fetch Rows": 157'],true);
+CREATE FOREIGN TABLE stock_bad(x int) SERVER batch_file OPTIONS(filename :'bad');
+DO $$ BEGIN
+    BEGIN
+        EXECUTE 'SELECT 1/(x-1) FROM stock_bad';
+        RAISE EXCEPTION 'expected the first projection failure';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    BEGIN
+        EXECUTE 'SELECT x+1 FROM stock_bad';
+        RAISE EXCEPTION 'expected a deferred conversion failure';
+    EXCEPTION WHEN invalid_text_representation THEN NULL;
+    END;
+END $$;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

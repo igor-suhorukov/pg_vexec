@@ -115,6 +115,21 @@ end_adapter(ForeignBatchState *s)
 		MemoryContextReset(s->adapter_context);
 }
 
+static void
+notify_demand(ForeignBatchState *s, int room)
+{
+	if (s->caps && s->caps->set_demand)
+	{
+		VexecFdwDemand demand = {
+			.room = room, .ordered = s->ordered,
+			.defer_decode = s->ordered && (s->caps->flags & VEXEC_FDW_DEFERRED_DECODE),
+			.remaining = s->remaining
+		};
+
+		s->caps->set_demand((ForeignScanState *) s->child, s->adapter_state, &demand);
+	}
+}
+
 static bool
 read_native(ForeignBatchState *s, VexecBatch *in, int room)
 {
@@ -130,12 +145,6 @@ read_native(ForeignBatchState *s, VexecBatch *in, int room)
 		InstrStartNode(child->instrument);
 	old = MemoryContextSwitchTo(in->mcxt);
 	batch.columns = palloc0_array(VexecColumn, Max(in->ncols, 1));
-	if (s->caps && s->caps->set_demand)
-	{
-		VexecFdwDemand demand = {room, s->ordered};
-
-		s->caps->set_demand((ForeignScanState *) child, &demand);
-	}
 	if (s->adapter)
 	{
 		if (!s->adapter_state)
@@ -144,11 +153,16 @@ read_native(ForeignBatchState *s, VexecBatch *in, int room)
 			s->adapter_state = s->adapter->begin((ForeignScanState *) child, in->ncols, s->request);
 			MemoryContextSwitchTo(in->mcxt);
 		}
+		if (s->adapter_state)
+			notify_demand(s, room);
 		count = s->adapter_state ? s->adapter->next(s->adapter_state, room, &batch) : -1;
 	}
 	else
+	{
+		notify_demand(s, room);
 		count = s->native->next((ForeignScanState *) child, room, in->ncols,
 								s->request, &batch);
+	}
 	MemoryContextSwitchTo(old);
 	if (child->instrument)
 		InstrStopNode(child->instrument, Max(0, count));
@@ -202,6 +216,7 @@ read_columns(ForeignBatchState *s, VexecBatch *in)
 		col->values = palloc_array(Datum, in->room);
 		col->nulls = palloc0_array(bool, in->room);
 	}
+	notify_demand(s, in->room);
 	count = s->reader->next((ForeignScanState *) child, in->room, in->ncols, cols);
 	MemoryContextSwitchTo(old);
 	if (child->instrument)
@@ -210,6 +225,7 @@ read_columns(ForeignBatchState *s, VexecBatch *in)
 	{
 		s->declines++;
 		s->reader = NULL;
+		s->caps = NULL;
 		return false;
 	}
 	if (count < 0 || count > in->room)
@@ -364,8 +380,7 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 		s->reader = vexec_fdw_lookup(fdw);
 		if (!s->native && !s->reader)
 			s->adapter = vexec_fdw_adapter(fdw);
-		s->caps = vexec_fdw_lookup_capabilities(fdw, s->native ? (const void *) s->native :
-										 s->adapter ? (const void *) s->adapter : (const void *) s->reader);
+		s->caps = vexec_reader_capabilities(fdw, s->adapter);
 		if (s->adapter)
 			s->adapter_context = AllocSetContextCreate(node->mcxt, "foreign batch adapter",
 													 ALLOCSET_SMALL_SIZES);
@@ -454,6 +469,12 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	ExplainPropertyText("Foreign Input", s->native || s->adapter || s->reader ? "FDW columns" : "FDW slots", es);
 	if (s->ordered)
 		ExplainPropertyBool("Ordered Foreign Evaluation", true, es);
+	if (s->caps && (s->caps->flags & VEXEC_FDW_SAFE_READAHEAD))
+		ExplainPropertyBool("Safe Read Ahead", true, es);
+	if (s->caps && (s->caps->flags & VEXEC_FDW_EXACT_DEMAND))
+		ExplainPropertyBool("Exact Foreign Demand", true, es);
+	if (s->caps && (s->caps->flags & VEXEC_FDW_DEFERRED_DECODE))
+		ExplainPropertyBool("Deferred Decode", s->ordered, es);
 	if (s->caps && (s->caps->flags & VEXEC_FDW_ORDERED_ERRORS))
 		ExplainPropertyBool("Ordered Source Errors", true, es);
 	if (s->single)

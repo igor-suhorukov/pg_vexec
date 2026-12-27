@@ -357,11 +357,11 @@ iterate_file(ForeignScanState *scan)
 }
 
 static void
-file_demand(ForeignScanState *scan, const VexecFdwDemand *demand)
+file_demand(ForeignScanState *scan, void *state, const VexecFdwDemand *demand)
 {
 	FileReader *s = scan->fdw_state;
 
-	s->ordered = demand->ordered;
+	s->ordered = demand->defer_decode;
 }
 
 /* Feed COPY's decoder into column buffers directly. No heap
@@ -428,7 +428,8 @@ vexec_file_handler(PG_FUNCTION_ARGS)
 	static const VexecFdwRoutineV2 batch = {sizeof(batch), iterate_file, file_columns, true};
 	static const VexecFdwCapabilities caps = {
 		sizeof(caps), iterate_file, &batch,
-		VEXEC_FDW_SAFE_READAHEAD | VEXEC_FDW_ORDERED_ERRORS, file_demand
+		VEXEC_FDW_SAFE_READAHEAD | VEXEC_FDW_ORDERED_ERRORS | VEXEC_FDW_DEFERRED_DECODE |
+		VEXEC_FDW_EXACT_DEMAND, file_demand
 	};
 	FdwRoutine *fdw = makeNode(FdwRoutine);
 

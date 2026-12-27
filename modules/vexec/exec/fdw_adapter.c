@@ -17,6 +17,7 @@
 #include "vexec.h"
 #include "exec/fdw_adapter.h"
 #include "vexec_fdw_writer.h"
+#include "vexec_fdw_copy.h"
 
 /* These read-only layouts are specific to the PostgreSQL 19.0 contrib
  * modules. Do not infer compatibility from the catalog wrapper name.
@@ -55,6 +56,7 @@ typedef struct CopyReader
 	AdapterColumns cols;
 	CopyFromState copy;
 	ExprContext *ec;
+	bool		defer_decode;
 } CopyReader;
 
 static void *
@@ -76,6 +78,12 @@ begin_copy(ForeignScanState *scan, int n, const VexecFdwRequest *req)
 	reader->copy = file.copy;
 	reader->ec = scan->ss.ps.ps_ExprContext;
 	return reader;
+}
+
+static void
+copy_demand(ForeignScanState *scan, void *state, const VexecFdwDemand *demand)
+{
+	((CopyReader *) state)->defer_decode = demand->defer_decode;
 }
 
 static int
@@ -101,7 +109,9 @@ read_copy(void *state, int room, VexecSourceBatch *out)
 		CHECK_FOR_INTERRUPTS();
 		ResetExprContext(reader->ec);
 		old = MemoryContextSwitchTo(reader->ec->ecxt_per_tuple_memory);
-		found = NextCopyFrom(reader->copy, reader->ec, values, nulls);
+		found = row > 0 && reader->defer_decode ?
+			vexec_copy_try_row(reader->copy, values, nulls) :
+			NextCopyFrom(reader->copy, reader->ec, values, nulls);
 		MemoryContextSwitchTo(old);
 		if (!found)
 			break;
@@ -370,4 +380,26 @@ vexec_fdw_adapter(const FdwRoutine *fdw)
 #else
 	return NULL;
 #endif
+}
+
+const VexecFdwCapabilities *
+vexec_reader_capabilities(const FdwRoutine *fdw, const VexecFdwAdapter *adapter)
+{
+	const VexecFdwRoutineV2 *native;
+
+#if PG_VERSION_NUM == 190000
+	if (adapter && adapter->next == read_copy)
+	{
+		static const VexecFdwCapabilities copy = {
+			sizeof(copy), NULL, NULL, VEXEC_FDW_SAFE_READAHEAD | VEXEC_FDW_DEFERRED_DECODE |
+			VEXEC_FDW_ORDERED_ERRORS | VEXEC_FDW_EXACT_DEMAND, copy_demand
+		};
+
+		return &copy;
+	}
+#endif
+	if (adapter)
+		return vexec_fdw_lookup_capabilities(fdw, adapter);
+	native = vexec_fdw_lookup_v2(fdw);
+	return vexec_fdw_lookup_capabilities(fdw, native ? (const void *) native : (const void *) vexec_fdw_lookup(fdw));
 }
