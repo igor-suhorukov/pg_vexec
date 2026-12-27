@@ -33,6 +33,10 @@ END $$;
 
 CREATE EXTENSION vexec_resource VERSION '0.1';
 ALTER EXTENSION vexec_resource UPDATE;
+DO $$ BEGIN
+    ASSERT (SELECT count(*)=3 AND bool_and(controllers='' AND cpu_throttled IS NULL
+            AND memory_current IS NULL) FROM vexec_resource.cgroups());
+END $$;
 SET vexec_resource.pool=batch;
 CREATE FUNCTION pg_temp.idle() RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
@@ -122,9 +126,18 @@ SELECT pg_temp.expect_limit('SELECT resource_probe(513),pg_temp.nested()', 'quer
 RESET vexec_resource.max_memory_kb;
 SELECT pg_temp.idle();
 CREATE ROLE limited;
+DO $$ BEGIN
+    ASSERT NOT has_function_privilege('limited','vexec_resource.cgroups()', 'execute');
+    ASSERT has_function_privilege('pg_monitor','vexec_resource.cgroups()', 'execute');
+END $$;
 SET ROLE limited;
 DO $$
 BEGIN
+    BEGIN
+        SET vexec_resource.pool=batch;
+        RAISE EXCEPTION 'unprivileged user changed the pool';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
     BEGIN
         SET vexec_resource.max_memory_kb=0;
         RAISE EXCEPTION 'unprivileged user changed the budget';

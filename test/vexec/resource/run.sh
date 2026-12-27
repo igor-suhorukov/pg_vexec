@@ -16,6 +16,14 @@ cleanup() {
 }
 trap cleanup EXIT
 libs=vexec
+extra=()
+script=local.sql
+if [[ ${1:-} == --cgroup ]]; then
+    extra=("vexec_resource.cgroup_root = '$2'"
+           "vexec_resource.batch_controllers = 'cpu,memory'"
+           "vexec_resource.interactive_controllers = 'cpu'")
+    script=cgroup.sql
+fi
 if [[ ${WITHOUT_PROVIDER:-0} != 1 ]]; then libs+=,vexec_resource; fi
 if [[ ${WITH_PARQUET:-0} == 1 ]]; then
     libs+=,vexec_parquet
@@ -27,7 +35,7 @@ if [[ ${WITH_PGVECTOR:-0} == 1 ]]; then libs+=,vexec_pgvector; fi
 server_init "$work" "shared_preload_libraries = '$libs'" "vexec.mode = 'auto'" \
     "max_parallel_workers_per_gather = 0" "plpgsql.check_asserts = on" \
     "statement_timeout = '30s'" "vexec_resource.batch_slots = 1" \
-    "vexec_resource.interactive_memory_kb = 64"
+    "vexec_resource.interactive_memory_kb = 64" "${extra[@]}"
 server_start "$work" || { tail -30 "$work/log"; exit 1; }
 inc="$("$BINDIR/pg_config" --includedir-server)"
 cc -Werror -fPIC -shared -I"$inc" -I"$inc/extension/vexec" \
@@ -36,4 +44,4 @@ cc -Werror -fPIC -shared -I"$inc" -I"$inc/extension/vexec" \
     -v no_provider="${WITHOUT_PROVIDER:-0}" -v parquet="${WITH_PARQUET:-0}" \
     -v duckdb="${WITH_DUCKDB:-0}" -v cluster="${WITH_CLUSTER:-0}" \
     -v pgvector="${WITH_PGVECTOR:-0}" -v meta="$work/iceberg/metadata/table.metadata.json" \
-    -f "$here/local.sql"
+    -f "$here/$script"

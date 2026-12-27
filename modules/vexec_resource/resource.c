@@ -21,11 +21,13 @@
 #include "utils/wait_event.h"
 
 #include "vexec_resource.h"
+#include "cgroup.h"
 
 PG_MODULE_MAGIC;
 PG_FUNCTION_INFO_V1(vexec_resource_status);
 PG_FUNCTION_INFO_V1(vexec_resource_memory);
 PG_FUNCTION_INFO_V1(vexec_resource_spills);
+PG_FUNCTION_INFO_V1(vexec_resource_cgroups);
 
 static const struct config_enum_entry pool_names[] = {
 	{"default", 0, false},
@@ -88,6 +90,7 @@ typedef struct BufferOwner
 /* The selected pool and per-call limits are superuser-controlled defaults
  * that can vary by login. Everyone in a pool shares its slot ceiling. */
 static int	pool_id;
+static VexecCgroup groups[NPOOLS];
 static int	slots[NPOOLS];
 static int	pool_kb[NPOOLS];
 static int	max_memory_kb;
@@ -267,6 +270,13 @@ acquire_ticket(const VexecResourceRequest *request)
 	}
 	ticket->shared_slot = current_budget && current_budget->owns_slot &&
 		current_budget->pool == id;
+	if (groups[id].mask)
+	{
+		if (!managed_query)
+			ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							errmsg("vexec cgroup placement requires an executor scope")));
+		vexec_cgroup_enter(&groups[id]);
+	}
 	if (!ticket->shared_slot)
 		take_slot(id, request->kind == VEXEC_RESOURCE_GATHER);
 	calls[id]++;
@@ -320,14 +330,39 @@ release_ticket(void *reservation, bool success)
 	return_slot(ticket->pool, success, ticket->shared_slot, ticket->bytes);
 }
 
+static QueryBudget *
+find_budget(EState *estate)
+{
+	dlist_iter	iter;
+
+	if (estate)
+		dlist_foreach(iter, &budgets)
+		{
+			QueryBudget *q = dlist_container(QueryBudget, node, iter.cur);
+
+			if (q->estate == estate)
+				return q;
+		}
+	return NULL;
+}
+
 /* ExecutorStart, successive portal fetches and ExecutorFinish visit the
  * same EState. Only enter the outermost scope. Plain PostgreSQL queries
  * never allocate a budget or attach DSM. */
 static bool
 enter_query(QueryDesc *query)
 {
+	QueryBudget *q;
+
 	if (managed_query || exiting)
 		return false;
+	/* A resumed portal can execute entirely from existing buffers.
+	 * Rejoin before returning control to the executor. On failure no
+	 * scope has been published and the caller need not run leave(). */
+	q = find_budget(query->estate);
+	if (q && q->admitted && groups[q->pool].mask)
+		vexec_cgroup_enter(&groups[q->pool]);
+	current_budget = q;
 	managed_query = query;
 	return true;
 }
@@ -337,6 +372,7 @@ leave_query(void)
 {
 	managed_query = NULL;
 	current_budget = NULL;
+	vexec_cgroup_leave();
 }
 
 static void
@@ -361,39 +397,26 @@ query_budget(EState *estate)
 
 	if (!q)
 	{
-		dlist_iter	iter;
-
-		dlist_foreach(iter, &budgets)
-		{
-			QueryBudget *b = dlist_container(QueryBudget, node, iter.cur);
-
-			if (b->estate == estate)
-			{
-				q = b;
-				break;
-			}
-		}
-		if (!q)
-		{
-			attach_pools();
-			/* A retained buffer can outlive the executor. Keep its budget
-			 * until the last context releases its reference. */
-			q = MemoryContextAllocZero(TopMemoryContext, sizeof(*q));
-			q->estate = estate;
-			q->refs = 1;
-			q->pool = pool_id;
-			q->limit = (int64) max_memory_kb * 1024;
-			q->auto_spill = auto_spill;
-			q->spill_threshold = (int64) spill_threshold_kb * 1024;
-			q->cleanup.func = forget_query;
-			q->cleanup.arg = q;
-			MemoryContextRegisterResetCallback(estate->es_query_cxt, &q->cleanup);
-			dlist_push_head(&budgets, &q->node);
-		}
+		attach_pools();
+		/* A retained buffer can outlive the executor. Keep its budget
+		 * until the last context releases its reference. */
+		q = MemoryContextAllocZero(TopMemoryContext, sizeof(*q));
+		q->estate = estate;
+		q->refs = 1;
+		q->pool = pool_id;
+		q->limit = (int64) max_memory_kb * 1024;
+		q->auto_spill = auto_spill;
+		q->spill_threshold = (int64) spill_threshold_kb * 1024;
+		q->cleanup.func = forget_query;
+		q->cleanup.arg = q;
+		MemoryContextRegisterResetCallback(estate->es_query_cxt, &q->cleanup);
+		dlist_push_head(&budgets, &q->node);
 		current_budget = q;
 	}
 	if (!q->admitted)
 	{
+		if (groups[q->pool].mask)
+			vexec_cgroup_enter(&groups[q->pool]);
 		/* A parallel worker runs under the leader's admission. Its
 		 * allocations still compete for the shared pool byte limit. */
 		if (!IsParallelWorker() && !calls[q->pool])
@@ -601,8 +624,10 @@ _PG_init(void)
 	if (!process_shared_preload_libraries_in_progress)
 		elog(ERROR, "vexec_resource must be in shared_preload_libraries");
 
+	vexec_cgroup_init();
 	for (int i = 0; i < NPOOLS; i++)
 	{
+		vexec_cgroup_pool_init(&groups[i], pool_names[i].name);
 		DefineCustomIntVariable(psprintf("vexec_resource.%s_slots", pool_names[i].name),
 								"Concurrent admissions in this pool (zero is unlimited).",
 								NULL, &slots[i], 0, 0, INT_MAX, PGC_SIGHUP, 0,
@@ -635,6 +660,31 @@ _PG_init(void)
 	MarkGUCPrefixReserved("vexec_resource");
 	vexec_local_resource_publish(&local_resources);
 	vexec_resource_publish(&provider);
+}
+
+Datum
+vexec_resource_cgroups(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rs = (ReturnSetInfo *) fcinfo->resultinfo;
+
+	InitMaterializedSRF(fcinfo, 0);
+	for (int i = 0; i < NPOOLS; i++)
+	{
+		int64		stats[4] = {-1, -1, -1, -1};
+		Datum		values[6];
+		bool		nulls[6] = {false};
+
+		vexec_cgroup_stats(&groups[i], stats);
+		values[0] = CStringGetTextDatum(groups[i].name);
+		values[1] = CStringGetTextDatum(groups[i].controllers);
+		for (int j = 0; j < lengthof(stats); j++)
+		{
+			nulls[2 + j] = stats[j] < 0;
+			values[2 + j] = Int64GetDatum(stats[j]);
+		}
+		tuplestore_putvalues(rs->setResult, rs->setDesc, values, nulls);
+	}
+	return (Datum) 0;
 }
 
 Datum
