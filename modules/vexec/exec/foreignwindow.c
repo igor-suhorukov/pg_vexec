@@ -108,6 +108,8 @@ typedef struct WindowReader
 	int64		lower;
 	int64		upper;
 	int64		spills;
+	int64		stop;
+	int64		skipped;
 } WindowReader;
 
 static bool
@@ -485,6 +487,37 @@ split_window(WindowAgg *upper, int *next_id, bool bounded)
 	return lower;
 }
 
+/* A monotone upper bound on a top-level row_number needs only the
+ * current partition key. Leave other run conditions to WindowAgg. */
+int64
+vexec_window_limit(WindowAgg *w)
+{
+	OpExpr	   *op;
+	Const	   *c;
+	int64		n;
+
+	if (!w->topWindow || w->plan.qual || w->plan.initPlan || w->startOffset || w->endOffset ||
+		list_length(w->runConditionOrig) != 1 || !IsA(linitial(w->runConditionOrig), OpExpr))
+		return -1;
+	op = linitial_node(OpExpr, w->runConditionOrig);
+	if ((op->opfuncid != F_INT84LE && op->opfuncid != F_INT84LT &&
+		 op->opfuncid != F_INT8LE && op->opfuncid != F_INT8LT) ||
+		!IsA(linitial(op->args), WindowFunc) ||
+		linitial_node(WindowFunc, op->args)->winfnoid != F_ROW_NUMBER ||
+		!IsA(lsecond(op->args), Const) || !vexec_kernel_permitted(op->opfuncid) ||
+		!vexec_kernel_permitted(F_ROW_NUMBER))
+		return -1;
+	foreach_ptr(TargetEntry, tle, w->plan.targetlist)
+		if (!IsA(tle->expr, Var) && (!IsA(tle->expr, WindowFunc) ||
+									((WindowFunc *) tle->expr)->winfnoid != F_ROW_NUMBER))
+			return -1;
+	c = lsecond_node(Const, op->args);
+	if (c->constisnull)
+		return -1;
+	n = c->consttype == INT4OID ? DatumGetInt32(c->constvalue) : DatumGetInt64(c->constvalue);
+	return n <= 0 ? 0 : n - (op->opfuncid == F_INT84LT || op->opfuncid == F_INT8LT);
+}
+
 /* After setrefs only a direct window over the chosen input is eligible.
  * The detached WindowAgg describes functions, key operators and types.
  * No second executor is initialized for this descriptor. */
@@ -503,7 +536,7 @@ vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded)
 	if (!*link || !IsA(*link, WindowAgg))
 		return;
 	w = (WindowAgg *) *link;
-	if (w->runCondition || w->plan.qual || w->plan.initPlan)
+	if ((w->runCondition && vexec_window_limit(w) < 0) || w->plan.qual || w->plan.initPlan)
 		return;
 	w = window_copy(w);
 	if (!project_arguments(w, next_id, bounded) || !buffered_plan(w))
@@ -514,7 +547,7 @@ vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded)
 			return;
 	}
 	input = outerPlan(w);
-	buffered = w->startOffset || w->endOffset || !navigation_plan(w, &behind, &ahead);
+	buffered = !w->runCondition && (w->startOffset || w->endOffset || !navigation_plan(w, &behind, &ahead));
 	scan = makeNode(CustomScan);
 	scan->scan.plan = w->plan;
 	scan->scan.plan.type = T_CustomScan;
@@ -664,6 +697,7 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 			}
 		}
 	}
+	s->stop = vexec_window_limit(w);
 	s->ahead = s->store ? 0 : intVal(lthird(priv));
 	s->capacity = s->store ? 1 : intVal(lsecond(priv)) + s->ahead + 1;
 	s->ring = palloc_array(TupleTableSlot *, s->capacity);
@@ -1333,8 +1367,18 @@ reader_exec(CustomScanState *css)
 
 	ResetExprContext(ec);
 	ExecClearTuple(scan);
-	if (!(s->store ? next_buffered(s) : next_navigation(s)))
-		return NULL;
+	for (;;)
+	{
+		if (!(s->store ? next_buffered(s) : next_navigation(s)))
+			return NULL;
+		if (s->stop < 0 || s->position < s->stop)
+			break;
+		s->skipped++;
+		if (!s->spec->partNumCols)
+			return NULL;
+		s->position++;
+		CHECK_FOR_INTERRUPTS();
+	}
 	foreach_ptr(TargetEntry, tle, s->spec->plan.targetlist)
 	{
 		int			i = tle->resno - 1;
@@ -1343,6 +1387,11 @@ reader_exec(CustomScanState *css)
 		if (IsA(tle->expr, Var))
 			scan->tts_values[i] = slot_getattr(s->store ? s->output.slot : s->ring[s->position % s->capacity],
 											   ((Var *) tle->expr)->varattno, null);
+		else if (s->stop >= 0)
+		{
+			*null = false;
+			scan->tts_values[i] = Int64GetDatum(s->position + 1);
+		}
 		else if (s->store && s->values[i])
 			scan->tts_values[i] = framed_value(s, (WindowFunc *) tle->expr, i, null);
 		else if (s->store)
@@ -1416,6 +1465,12 @@ reader_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	}
 	else
 		ExplainPropertyInteger("Navigation Buffer Rows", NULL, s->capacity, es);
+	if (s->stop >= 0)
+	{
+		ExplainPropertyInteger("Window Row Limit", NULL, s->stop, es);
+		if (es->analyze)
+			ExplainPropertyInteger("Window Rows Skipped", NULL, s->skipped, es);
+	}
 	if (es->analyze)
 	{
 		ExplainPropertyInteger("Window Batches", NULL, s->batches, es);

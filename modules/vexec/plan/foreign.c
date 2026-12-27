@@ -182,9 +182,9 @@ project_column(Node *node, ForeignProjection *ctx)
 
 /* Find the input of the innermost local window. A plain Sort below it
  * must still order by the full partition and peer keys. It consumes all
- * rows even under a LIMIT. Without a sort, never batch an early exit. */
+ * rows even under a LIMIT. An ordered, streaming input needs a demand bound. */
 static Plan **
-window_input(PlannedStmt *stmt, bool bounded, Plan ***sort_slot, bool *batch_parent)
+window_input(PlannedStmt *stmt, bool bounded, Plan ***sort_slot, bool *batch_parent, Limit **limit)
 {
 	Plan	  **link = &stmt->planTree;
 	Plan	   *window = NULL;
@@ -214,8 +214,28 @@ window_input(PlannedStmt *stmt, bool bounded, Plan ***sort_slot, bool *batch_par
 		}
 		else if (IsA(p, ForeignScan))
 		{
-			if (!window || stops || outerPlan(window) != p)
+			if (!window || outerPlan(window) != p)
 				return NULL;
+			if (stops)
+			{
+				Plan	   *root = stmt->planTree;
+
+				if (IsA(root, Limit) && outerPlan(root) == window && IsA(window, CustomScan) &&
+					((CustomScan *) window)->methods == vexec_stream_window_methods())
+					*limit = (Limit *) root;
+				else if (root == window && IsA(window, WindowAgg) &&
+						 !((WindowAgg *) window)->partNumCols && vexec_window_limit((WindowAgg *) window) >= 0)
+				{
+					int64		n = vexec_window_limit((WindowAgg *) window);
+
+					/* Core checks the first row outside the bound. */
+					*limit = makeNode(Limit);
+					(*limit)->limitCount = (Node *) makeConst(INT8OID, -1, InvalidOid, 8,
+															 Int64GetDatum(n + (n < PG_INT64_MAX)), false, true);
+				}
+				else
+					return NULL;
+			}
 			*batch_parent = IsA(window, CustomScan);
 			return link;
 		}
@@ -239,6 +259,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	bool		batch_parent = false;
 	Limit	   *limit = NULL;
 	bool		bounded = query->limitCount || query->limitOffset;
+	bool		window = query->hasWindowFuncs || IsA(stmt->planTree, WindowAgg);
 	ForeignScan *scan;
 	RangeTblEntry *rte;
 	ForeignProjection ctx = {0};
@@ -259,8 +280,8 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 
 	if (!vexec_enable_scan || query->hasRowSecurity || query->hasTargetSRFs)
 		return;
-	if (query->hasWindowFuncs && vexec_enable_window)
-		link = window_input(stmt, bounded, &sort_slot, &batch_parent);
+	if (window && vexec_enable_window)
+		link = window_input(stmt, bounded, &sort_slot, &batch_parent, &limit);
 	else if (!bounded && IsA(*link, Gather) && !(*link)->qual)
 		link = &outerPlan(*link);
 	else if (bounded && IsA(*link, Limit))
@@ -281,7 +302,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	if (ps->record)
 		alt = vexec_alt_record(ps, VEXEC_FOREIGN_NAME, get_rel_name(rte->relid), NULL, NULL);
 	demand = child->plan_rows;
-	if (limit && limit->limitCount)
+	if (limit && limit->limitCount && outerPlan(limit))
 	{
 		/* Limit's cost fraction accounts for OFFSET and generic estimates. */
 		double		run = child->total_cost - child->startup_cost;
@@ -384,12 +405,14 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 				b = (Node *) makeBoolean(false);
 			batch->custom_private = lappend(batch->custom_private, copyObject(b));
 		}
+		if (window)
+			batch->custom_private = lappend(batch->custom_private, makeBoolean(true));
 	}
 	child->targetlist = ctx.input;
 	*link = plan;
 	if (sort_slot)
 		*sort_slot = vexec_build_sort_from_sort(castNode(Sort, *sort_slot));
-	if (query->hasWindowFuncs)
+	if (window)
 		vexec_foreign_windows(&stmt->planTree, sort_slot ? *sort_slot : plan, &glob->lastPlanNodeId, bounded);
 	ps->npossible++;
 }

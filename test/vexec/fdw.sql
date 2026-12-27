@@ -132,7 +132,13 @@ SELECT pg_temp.compare_scan('SELECT k,label,row_number() OVER () AS n FROM batch
 SELECT pg_temp.compare_scan('SELECT x,k,lag(label) OVER (PARTITION BY k ORDER BY x) AS prev FROM batch_data WHERE x IS NOT NULL',
                             ARRAY['VecForeignWindow','VecSort','FDW columns'],true);
 SELECT pg_temp.compare_scan('SELECT x, sum(x) OVER () AS n FROM batch_data',ARRAY['Window Storage','FDW columns']);
-SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER () AS n FROM batch_data LIMIT 5',NULL,true);
+SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER () AS n FROM batch_data LIMIT 5',
+                            ARRAY['"Foreign Rows Read": 5'],true);
+SELECT pg_temp.compare_scan('SELECT * FROM (SELECT k,x,row_number() OVER (PARTITION BY k ORDER BY x) AS rn
+       FROM batch_data WHERE x IS NOT NULL) q WHERE rn<=3',
+       ARRAY['VecForeignWindow','"Window Row Limit": 3','Window Rows Skipped'],true);
+SELECT pg_temp.compare_scan('SELECT * FROM (SELECT x,row_number() OVER () AS rn FROM batch_data) q WHERE rn<6',
+       ARRAY['VecForeignWindow','"Foreign Rows Read": 6'],true);
 SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER (PARTITION BY k ORDER BY x) AS rn FROM batch_data WHERE x IS NOT NULL LIMIT 15',
                             ARRAY['StreamingWindow','VecSort','Window Batches'],true);
 SELECT pg_temp.compare_scan('SELECT k,x,count(*) OVER (PARTITION BY k ORDER BY x

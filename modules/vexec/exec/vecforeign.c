@@ -312,6 +312,10 @@ ready:
 		s->done = true;
 		return false;
 	}
+	/* A streaming window can consume batches directly. Count physical
+	 * lanes conservatively, including filtered rows. */
+	if (list_length(castNode(CustomScan, node->css.ss.ps.plan)->custom_private) == 3)
+		s->remaining = Max(0, s->remaining - in->nrows);
 	s->rows += in->nrows;
 	s->batches++;
 	if (s->native || s->adapter)
