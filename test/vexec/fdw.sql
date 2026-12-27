@@ -315,6 +315,11 @@ AS '$libdir/vexec_test','vexec_test_attach_reader' LANGUAGE C STRICT;
 SELECT attach_reader();
 SELECT pg_temp.compare_scan('SELECT x,label FROM plain_data WHERE k=1',
                             ARRAY['"Foreign Adapter": "test external reader"','FDW columns'],true);
+SELECT pg_temp.compare_scan('SELECT k,x,lag(label,3,''none'') OVER w AS prev,
+       lead(x,2,-1) OVER w AS nxt, rank() OVER w AS r, sum(x) OVER w AS total
+       FROM native_data WHERE x IS NOT NULL WINDOW w AS
+       (PARTITION BY k ORDER BY x ROWS BETWEEN 5 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)',
+       ARRAY['VecForeignWindow','Window Storage','"Window Partitions": 11'],true);
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

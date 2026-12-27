@@ -202,6 +202,16 @@ buffered_plan(WindowAgg *w)
 		if (f->winref != w->winref || f->aggfilter || f->ignore_nulls != NO_NULLTREATMENT ||
 			!vexec_kernel_permitted(f->winfnoid))
 			return false;
+		if (navigation(f->winfnoid))
+		{
+			if (!IsA(linitial(f->args), Var) || linitial_node(Var, f->args)->varno != OUTER_VAR ||
+				(list_length(f->args) > 1 && (!IsA(lsecond(f->args), Const) ||
+											 lsecond_node(Const, f->args)->constisnull)) ||
+				(list_length(f->args) > 2 && !IsA(lthird(f->args), Const)))
+				return false;
+			found = true;
+			continue;
+		}
 		switch (f->winfnoid)
 		{
 			case F_RANK_:
@@ -389,7 +399,7 @@ reader_begin(CustomScanState *css, EState *estate, int flags)
 			vexec_check_execute(f->winfnoid, GetUserId());
 			s->moving |= s->running && f->winagg;
 			s->extrema |= f->winfnoid == F_MIN_INT4 || f->winfnoid == F_MAX_INT4;
-			if (s->store && (f->winfnoid == F_FIRST_VALUE || f->winfnoid == F_LAST_VALUE ||
+			if (s->store && (navigation(f->winfnoid) || f->winfnoid == F_FIRST_VALUE || f->winfnoid == F_LAST_VALUE ||
 							 f->winfnoid == F_NTH_VALUE))
 			{
 				s->frame_values = true;
@@ -810,6 +820,23 @@ framed_value(WindowReader *s, WindowFunc *f, int col, bool *null)
 	int64		from = s->peer_start;
 	int64		to = s->peer_end;
 
+	/* Navigation addresses the partition, independent of frame exclusion. */
+	if (navigation(f->winfnoid))
+	{
+		at = s->position + distance(f);
+		if (at >= 0 && at < s->loaded)
+			return slot_getattr(at_row(s, &s->values[col], at),
+								linitial_node(Var, f->args)->varattno, null);
+		if (list_length(f->args) == 3)
+		{
+			Const	   *d = lthird_node(Const, f->args);
+
+			*null = d->constisnull;
+			return d->constvalue;
+		}
+		*null = true;
+		return 0;
+	}
 	if (opts & FRAMEOPTION_EXCLUSION)
 	{
 		bool		keep = (opts & FRAMEOPTION_EXCLUDE_TIES) &&
