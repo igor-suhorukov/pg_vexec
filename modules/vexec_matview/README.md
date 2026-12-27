@@ -218,3 +218,22 @@ off and on in each cluster.
 The standalone cluster uses no preload libraries. The other clusters force
 batch execution and check that the selected view uses a VecScan. The third
 also uses managed Parquet sources for the reporting and concurrency tests.
+
+## External freshness providers
+
+Version 1.4 adds a separate registry for single-source external views.
+Install the PGXS header `vexec_matview_source.h` to implement a provider
+in an optional storage module. Publish its static descriptor from `_PG_init`
+with `vexec_matview_publish`. The callback must return the identity of the
+data and access policy visible to the actual scan, or NULL to decline.
+Keep credentials out of the identity. Neither module links to the other.
+
+A superuser calls `register_external('report', freshness => 'provider')`
+in the `vexec_matview` schema. Registration and `refresh_external('report')`
+check the version before and after rebuilding. Only the materialized view
+owner can substitute it. Other readers keep their original plan.
+Native REFRESH invalidates external reuse until a verified refresh.
+`external_status` reports the recorded state, without remote I/O.
+`mark_stale('report')` disables reuse and `unregister('report')` removes it.
+Every execution checks the current provider identity, including cached plans.
+A missing provider or changed version selects the original query.

@@ -45,8 +45,8 @@ PG_FUNCTION_INFO_V1(vexec_matview_refreshed);
  * Only trust objects belonging to this extension. The library can be
  * preloaded in a database where the extension has never been created.
  */
-static Oid
-catalog_oid(const char *name)
+Oid
+vexec_matview_catalog(const char *name)
 {
 	Oid			nsp = get_namespace_oid("vexec_matview", true);
 	Oid			oid = OidIsValid(nsp) ? get_relname_relid(name, nsp) : InvalidOid;
@@ -148,9 +148,15 @@ source_candidates(Oid source, Oid only_mv, Snapshot snapshot)
 	HeapTuple	tup;
 	List	   *result = NIL;
 
-	if (!base->trigdesc || !vexec_matview_supported_source(base) ||
-		!OidIsValid(regid = catalog_oid("registry")) ||
-		!OidIsValid(changeid = catalog_oid("changes")))
+	if (!vexec_matview_supported_source(base))
+	{
+		result = vexec_matview_external_candidates(base, only_mv, snapshot);
+		table_close(base, NoLock);
+		return result;
+	}
+	if (!base->trigdesc ||
+		!OidIsValid(regid = vexec_matview_catalog("registry")) ||
+		!OidIsValid(changeid = vexec_matview_catalog("changes")))
 	{
 		table_close(base, NoLock);
 		return NIL;
@@ -372,6 +378,8 @@ vexec_matview_unregister(PG_FUNCTION_ARGS)
 		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 						errmsg("only a superuser can unregister a materialized view")));
 	LockRelationOid(mv, AccessExclusiveLock);
+	if (vexec_matview_external_remove(mv))
+		PG_RETURN_VOID();
 	SPI_connect();
 	if (SPI_execute_with_args("DELETE FROM vexec_matview.registry WHERE mv=$1 RETURNING watch",
 							  1, types, args, NULL, false, 0) != SPI_OK_DELETE_RETURNING ||
@@ -428,7 +436,7 @@ vexec_matview_invalidate(PG_FUNCTION_ARGS)
 	if (!CALLED_AS_TRIGGER(fcinfo) || !data->tg_trigger->tgisinternal)
 		elog(ERROR, "expected an internal vexec_matview trigger");
 	trigger = data->tg_trigger;
-	changes = table_open(catalog_oid("changes"), RowExclusiveLock);
+	changes = table_open(vexec_matview_catalog("changes"), RowExclusiveLock);
 	if (RelationGetDescr(changes)->natts != 1 && RelationGetDescr(changes)->natts != 3)
 		elog(ERROR, "unexpected vexec_matview change log layout");
 	if (TRIGGER_FIRED_FOR_ROW(data->tg_event))

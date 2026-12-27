@@ -15,7 +15,7 @@
 
 #include "matview.h"
 
-PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.3");
+PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.4");
 
 static bool enabled;
 static planner_hook_type previous_planner;
@@ -90,7 +90,7 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 	 * REFRESH itself runs in a security-restricted context. It must always
 	 * evaluate the stored query against its actual source.
 	 */
-	if (!enabled || creating_extension || InSecurityRestrictedOperation() ||
+	if (!enabled || vexec_matview_checking || creating_extension || InSecurityRestrictedOperation() ||
 		IsParallelWorker() || (options & CURSOR_OPT_FAST_PLAN) ||
 		!ActiveSnapshotSet() || !IsMVCCSnapshot(GetActiveSnapshot()))
 		return plan_next(q, sql, options, params, es);

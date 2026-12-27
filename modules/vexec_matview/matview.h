@@ -19,4 +19,8 @@ extern bool vexec_matview_supported_source(Relation rel);
 extern int64 vexec_matview_key(Datum value, Oid type);
 extern AttrNumber vexec_matview_key_column(Query *query, Oid source, const char *key,
 										  AttrNumber *output);
+extern bool vexec_matview_checking;
+extern Oid vexec_matview_catalog(const char *name);
+extern List *vexec_matview_external_candidates(Relation base, Oid only_mv, Snapshot snapshot);
+extern bool vexec_matview_external_remove(Oid mv);
 #endif
