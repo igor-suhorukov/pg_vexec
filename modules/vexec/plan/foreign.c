@@ -272,6 +272,8 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	List	   *quals;
 	const VexecFdwRoutineV2 *native;
 	const VexecFdwAdapter *adapter;
+	FdwRoutine *fdw;
+	uint32		caps;
 	bool		columns;
 	bool		ordered;
 	double		demand;
@@ -341,13 +343,16 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 		return;
 	}
 
-	native = vexec_fdw_lookup_v2(GetFdwRoutineByRelId(rte->relid));
-	adapter = native ? NULL : vexec_fdw_adapter(GetFdwRoutineByRelId(rte->relid));
+	fdw = GetFdwRoutineByRelId(rte->relid);
+	native = vexec_fdw_lookup_v2(fdw);
+	adapter = native || vexec_fdw_lookup(fdw) ? NULL : vexec_fdw_adapter(fdw);
 	columns = has_reader(rte->relid);
-	ordered = contain_volatile_functions((Node *) targets) ||
-		contain_volatile_functions((Node *) quals) ||
-		((native ? native->may_raise : adapter ? adapter->may_raise : !columns) &&
-		 (vexec_expr_may_raise((Node *) targets) || vexec_expr_may_raise((Node *) quals)));
+	caps = vexec_fdw_capabilities(fdw, native ? (const void *) native :
+								  adapter ? (const void *) adapter : (const void *) vexec_fdw_lookup(fdw));
+	ordered = vexec_fdw_single_read(caps, native ? native->may_raise : adapter ? adapter->may_raise : !columns,
+									contain_volatile_functions((Node *) targets) ||
+									contain_volatile_functions((Node *) quals),
+									vexec_expr_may_raise((Node *) targets) || vexec_expr_may_raise((Node *) quals));
 	cost.rows = demand;
 	fraction = child->plan_rows > 0 ? demand / child->plan_rows : 1;
 	cost.row_startup = child->startup_cost;

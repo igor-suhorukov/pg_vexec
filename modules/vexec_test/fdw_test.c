@@ -259,12 +259,16 @@ Datum
 vexec_test_native_handler(PG_FUNCTION_ARGS)
 {
 	static const VexecFdwRoutineV2 batch = {sizeof(batch), iterate_native, native_next, false};
+	static const VexecFdwCapabilities caps = {
+		sizeof(caps), iterate_native, &batch, VEXEC_FDW_SAFE_READAHEAD
+	};
 	FdwRoutine *fdw = (FdwRoutine *) DatumGetPointer(vexec_test_fdw_handler(fcinfo));
 
 	fdw->BeginForeignScan = begin_native;
 	fdw->EndForeignScan = end_native;
 	fdw->IterateForeignScan = iterate_native;
 	vexec_fdw_publish_v2(&batch);
+	vexec_fdw_publish_capabilities(&caps);
 	PG_RETURN_POINTER(fdw);
 }
 

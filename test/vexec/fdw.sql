@@ -191,8 +191,11 @@ DECLARE p json; seq bigint[];
 BEGIN
     EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) SELECT x*2,nextval(''batch_seq'')
         FROM native_data WHERE k=4 LIMIT 9' INTO p;
-    ASSERT p::text LIKE '%Ordered Foreign Reads%',p::text;
+    ASSERT p::text LIKE '%Ordered Foreign Evaluation%' AND p::text LIKE '%"Maximum Fetch Rows": 9,%',p::text;
     ASSERT currval('batch_seq')=9;
+    EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) SELECT nextval(''batch_seq'') FROM batch_data LIMIT 4' INTO p;
+    ASSERT p::text LIKE '%Ordered Foreign Reads%' AND p::text LIKE '%"Maximum Fetch Rows": 1,%',p::text;
+    ASSERT currval('batch_seq')=13;
     PERFORM setval('batch_seq',1,false);
     EXECUTE 'SELECT x FROM native_data WHERE nextval(''batch_seq'')%2=0 LIMIT 5';
     ASSERT currval('batch_seq')=10;

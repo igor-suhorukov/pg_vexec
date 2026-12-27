@@ -32,7 +32,9 @@ typedef struct ForeignBatchState
 	uint64		selections;
 	int64		remaining;
 	int			max_request;
+	uint32		caps;
 	bool		ordered;
+	bool		single;
 	bool		started;
 	bool		done;
 } ForeignBatchState;
@@ -283,15 +285,25 @@ foreign_fetch(VexecNode *node)
 		s->remaining = fetch_budget(node);
 	/* After reaching the bound, Limit may request one more peer at a time. */
 	room = Min(vexec_batch_rows, Max(INT64CONST(1), s->remaining));
-	if (s->ordered)
+	if (s->single)
 		room = 1;
 	s->max_request = Max(room, s->max_request);
 	vexec_batch_reset(in);
 	if ((s->native || s->adapter) && read_native(s, in, room))
 		goto ready;
+	if (!s->native && !s->adapter && s->declines && s->ordered)
+	{
+		s->single = true;
+		room = 1;
+	}
 	vexec_batch_begin_rows_limit(in, room);
 	if (!s->reader || !read_columns(s, in))
 	{
+		if (s->ordered && s->declines)
+		{
+			s->single = true;
+			in->room = 1;
+		}
 		while (in->nrows < in->room)
 		{
 			TupleTableSlot *slot = ExecProcNode(s->child);
@@ -345,6 +357,8 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 		s->reader = vexec_fdw_lookup(fdw);
 		if (!s->native && !s->reader)
 			s->adapter = vexec_fdw_adapter(fdw);
+		s->caps = vexec_fdw_capabilities(fdw, s->native ? (const void *) s->native :
+										 s->adapter ? (const void *) s->adapter : (const void *) s->reader);
 		if (s->adapter)
 			s->adapter_context = AllocSetContextCreate(node->mcxt, "foreign batch adapter",
 													 ALLOCSET_SMALL_SIZES);
@@ -375,16 +389,16 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 	node->input_slot = css->ss.ss_ScanTupleSlot;
 	node->in = vexec_batch_create(node->mcxt, desc->natts, types);
 	vexec_node_compile(node, plan->qual, plan->targetlist);
-	/* A slot read can itself throw (e.g. malformed COPY input). Do not
-	 * allow a subsequent conversion to preempt a local error. Volatile
-	 * calls must also precede the next read, even with a native reader.
-	 * The regular vector evaluator replays failed rows via ExecQual and
-	 * ExecProject in request order. */
-	s->ordered = contain_volatile_functions((Node *) plan->qual) ||
-		contain_volatile_functions((Node *) plan->targetlist) ||
-		((s->native ? s->native->may_raise : s->adapter ? s->adapter->may_raise : !s->reader) &&
-		 (vexec_expr_may_raise((Node *) plan->qual) ||
-		  vexec_expr_may_raise((Node *) plan->targetlist)));
+	{
+		bool		effects = contain_volatile_functions((Node *) plan->qual) ||
+			contain_volatile_functions((Node *) plan->targetlist);
+		bool		errors = vexec_expr_may_raise((Node *) plan->qual) ||
+			vexec_expr_may_raise((Node *) plan->targetlist);
+		bool		may_raise = s->native ? s->native->may_raise : s->adapter ? s->adapter->may_raise : !s->reader;
+
+		s->ordered = effects || errors;
+		s->single = vexec_fdw_single_read(s->caps, may_raise, effects, errors);
+	}
 	if (s->ordered)
 		node->adaptive = false;
 }
@@ -432,6 +446,8 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	vexec_node_explain(&s->node, ancestors, es);
 	ExplainPropertyText("Foreign Input", s->native || s->adapter || s->reader ? "FDW columns" : "FDW slots", es);
 	if (s->ordered)
+		ExplainPropertyBool("Ordered Foreign Evaluation", true, es);
+	if (s->single)
 		ExplainPropertyBool("Ordered Foreign Reads", true, es);
 	if (es->analyze)
 	{

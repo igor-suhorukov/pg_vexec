@@ -162,4 +162,44 @@ vexec_fdw_publish_adapter(const VexecFdwAdapter *adapter)
 		elog(ERROR, "duplicate adapter for foreign scan");
 	*slot = adapter;
 }
+/* Optional, separately published descriptor. Existing readers keep their
+ * binary layout. Capabilities apply only to the registered reader instance,
+ * never to the row path after a decline. */
+#define VEXEC_FDW_SAFE_READAHEAD (1U << 0) /* no observable read side effects */
+
+typedef struct VexecFdwCapabilities
+{
+	uint32		size;
+	IterateForeignScan_function iterate;
+	const void *reader;
+	uint32		flags;
+} VexecFdwCapabilities;
+
+static inline const VexecFdwCapabilities **
+vexec_fdw_capability_slot(IterateForeignScan_function iterate)
+{
+	char		slot[64];
+
+	snprintf(slot, sizeof(slot), "vexec/fdw_caps_v1/%p", (void *) iterate);
+	return (const VexecFdwCapabilities **) find_rendezvous_variable(slot);
+}
+
+static inline void
+vexec_fdw_publish_capabilities(const VexecFdwCapabilities *caps)
+{
+	const VexecFdwCapabilities **slot = vexec_fdw_capability_slot(caps->iterate);
+
+	if (!caps->reader || (*slot && *slot != caps))
+		elog(ERROR, "invalid or conflicting foreign reader capabilities");
+	*slot = caps;
+}
+
+static inline uint32
+vexec_fdw_capabilities(const FdwRoutine *fdw, const void *reader)
+{
+	const VexecFdwCapabilities *caps = *vexec_fdw_capability_slot(fdw->IterateForeignScan);
+
+	return caps && caps->size >= sizeof(*caps) && caps->iterate == fdw->IterateForeignScan &&
+		caps->reader == reader ? caps->flags : 0;
+}
 #endif
