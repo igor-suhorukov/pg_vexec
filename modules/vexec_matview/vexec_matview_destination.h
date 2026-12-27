@@ -3,6 +3,7 @@
 #define VEXEC_MATVIEW_DESTINATION_H
 
 #include "fmgr.h"
+#include "access/tableam.h"
 #include "utils/rel.h"
 
 /* One optional provider per access method. The consumer owns the relation
@@ -17,6 +18,8 @@ typedef struct VexecMatviewDestination
 	char	   *(*version) (Relation rel);
 	void		(*begin) (Relation rel, bool overwrite);
 	void		(*finish) (Relation rel);
+	/* Conservative file pruning only. The caller rechecks every row. */
+	int			(*prune) (TableScanDesc scan, Expr *predicate);
 } VexecMatviewDestination;
 
 static inline const VexecMatviewDestination **

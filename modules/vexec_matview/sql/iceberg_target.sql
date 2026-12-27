@@ -60,3 +60,10 @@ BEGIN
 END $$;
 DEALLOCATE ice_report;
 RESET vexec_matview.enabled;
+
+INSERT INTO ice_sales VALUES (3,150);
+DO $$ BEGIN
+    ASSERT vexec_matview.refresh_incremental('ice_totals')=1;
+    ASSERT (SELECT files_pruned=9 FROM vexec_matview.destination_versions WHERE mv='ice_totals'::regclass);
+    ASSERT (SELECT sum(total) FROM ice_totals)=50005160;
+END $$;

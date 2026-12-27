@@ -22,7 +22,7 @@ extern Tuplestorestate *vexec_matview_delta(Relation view, PlannedStmt *plan, co
 extern AttrNumber vexec_matview_range_key(Query *query, Oid source, const char *key,
 										 AttrNumber *output);
 extern bool vexec_matview_destination_current(Relation view, Snapshot snapshot);
-extern void vexec_matview_record_destination(Relation view, const VexecMatviewDestination *d);
+extern void vexec_matview_record_destination(Relation view, const VexecMatviewDestination *d, int skipped);
 extern int64 vexec_matview_refresh_target(Oid id, bool concurrent);
 extern int64 vexec_matview_rebuild(Relation view, Query *query);
 extern int64 vexec_matview_replace_rows(Query *query, Relation base, Relation view,

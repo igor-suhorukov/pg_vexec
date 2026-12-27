@@ -151,10 +151,10 @@ vexec_matview_destination_current(Relation view, Snapshot snapshot)
 }
 
 void
-vexec_matview_record_destination(Relation view, const VexecMatviewDestination *d)
+vexec_matview_record_destination(Relation view, const VexecMatviewDestination *d, int skipped)
 {
-	Oid			types[] = {OIDOID, TEXTOID, TEXTOID};
-	Datum		args[3];
+	Oid			types[] = {OIDOID, TEXTOID, TEXTOID, INT4OID};
+	Datum		args[4];
 	char	   *version;
 
 	CommandCounterIncrement();
@@ -165,12 +165,13 @@ vexec_matview_record_destination(Relation view, const VexecMatviewDestination *d
 	args[0] = ObjectIdGetDatum(RelationGetRelid(view));
 	args[1] = CStringGetTextDatum(d->name);
 	args[2] = CStringGetTextDatum(version);
+	args[3] = Int32GetDatum(skipped);
 	SPI_connect();
 	if (SPI_execute_with_args(
-			"INSERT INTO vexec_matview.destination_versions AS d(mv,provider,version) "
-			"VALUES ($1,$2::name,$3) ON CONFLICT (mv) DO UPDATE SET "
-			"provider=excluded.provider,version=excluded.version,refreshed_at=clock_timestamp()",
-			3, types, args, NULL, false, 0) != SPI_OK_INSERT)
+			"INSERT INTO vexec_matview.destination_versions AS d(mv,provider,version,files_pruned) "
+			"VALUES ($1,$2::name,$3,$4) ON CONFLICT (mv) DO UPDATE SET "
+			"provider=excluded.provider,version=excluded.version,files_pruned=excluded.files_pruned,refreshed_at=clock_timestamp()",
+			4, types, args, NULL, false, 0) != SPI_OK_INSERT)
 		elog(ERROR, "could not record materialized view publication");
 	SPI_finish();
 }

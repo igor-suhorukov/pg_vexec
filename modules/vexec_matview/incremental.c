@@ -162,13 +162,18 @@ key_changed(ChangedKeys *keys, int64 key)
 	return false;
 }
 
-static void
+static Expr *key_predicate(Relation base, AttrNumber att, ChangedKeys *keys);
+
+static int
 remove_old_rows(Relation view, AttrNumber output, ChangedKeys *keys)
 {
 	Snapshot	snapshot = GetActiveSnapshot();
 	TableScanDesc scan = table_beginscan(view, snapshot, 0, NULL, 0);
 	TupleTableSlot *slot = table_slot_create(view, NULL);
 	Oid			type = TupleDescAttr(RelationGetDescr(view), output - 1)->atttypid;
+
+	const VexecMatviewDestination *d = vexec_matview_destination(view);
+	int			skipped = d && d->prune ? d->prune(scan, key_predicate(view, output, keys)) : 0;
 
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{
@@ -183,6 +188,7 @@ remove_old_rows(Relation view, AttrNumber output, ChangedKeys *keys)
 	}
 	ExecDropSingleTupleTableSlot(slot);
 	table_endscan(scan);
+	return skipped;
 }
 
 static Datum
@@ -284,6 +290,7 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 	Tuplestorestate *pending = NULL;
 	InsertReceiver out = {0};
 	const VexecMatviewDestination *target = vexec_matview_destination(view);
+	int			skipped = 0;
 	bool		overwrite = target && !base;
 	const char *sql = overwrite ? "vexec_matview.refresh_destination" : "vexec_matview.refresh_incremental";
 
@@ -307,7 +314,7 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 	if (target && !overwrite)
 		target->begin(view, false);
 	if (keys)
-		remove_old_rows(view, output, keys);
+		skipped = remove_old_rows(view, output, keys);
 	else if (!overwrite)
 		pending = vexec_matview_delta(view, plan, sql);
 	if (!target || overwrite)
@@ -356,7 +363,7 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 	AtEOXact_GUC(false, level);
 	SetUserIdAndSecContext(userid, context);
 	if (target)
-		vexec_matview_record_destination(view, target);
+		vexec_matview_record_destination(view, target, skipped);
 	return out.inserted;
 }
 

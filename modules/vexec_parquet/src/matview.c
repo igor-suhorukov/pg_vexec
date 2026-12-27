@@ -132,7 +132,7 @@ iceberg_version(Relation rel, Snapshot snapshot, bool writable)
 	t = vpq_table(rel);
 	if (!t->opts.iceberg || t->opts.iceberg_writable != writable || t->staged)
 		return NULL;
-	l = vpq_listing(rel, t, snapshot);
+	l = writable ? vpq_iceberg_listing(t) : vpq_listing(rel, t, snapshot);
 	ctx = start_identity(rel, t);
 	uuid = vpq_iceberg_identity(t->iceberg, &schema);
 	field(ctx, uuid);
@@ -180,6 +180,23 @@ target_begin(Relation rel, bool overwrite)
 						errmsg("expected a PostgreSQL-managed Iceberg destination")));
 	if (overwrite)
 		vpq_begin_overwrite(rel);
+}
+
+static int
+target_prune(TableScanDesc scan, Expr *predicate)
+{
+	VpqTable   *t = vpq_scan_table(scan);
+	VpqListing *l = vpq_scan_listing(scan);
+	VpqPruner  *pruner = vpq_pruner_make(t, list_make1(predicate), 0, NULL);
+	int			skipped = 0;
+
+	/* Files are grouped by partition tuple. Use inclusive manifest
+	 * metrics without renumbering the offsets used by position deletes. */
+	vpq_iceberg_units(l, t, pruner, false);
+	for (int i = 0; i < l->nfiles; i++)
+		if (l->files[i].rows && !l->files[i].nunits)
+			skipped++;
+	return skipped;
 }
 
 static void
@@ -326,7 +343,7 @@ vpq_register_matview(void)
 #ifdef VEXEC_MATVIEW_DESTINATION_H
 	static const VexecMatviewDestination dest = {
 		sizeof(dest), "vexec_parquet", "iceberg", iceberg_target,
-		target_version, target_begin, target_finish
+		target_version, target_begin, target_finish, target_prune
 	};
 
 	vexec_matview_publish_destination(&dest);

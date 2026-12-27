@@ -14,6 +14,7 @@ CREATE TABLE vexec_matview.destination_versions (
     mv oid PRIMARY KEY,
     provider name NOT NULL,
     version text NOT NULL,
+    files_pruned integer NOT NULL DEFAULT 0,
     refreshed_at timestamptz NOT NULL DEFAULT clock_timestamp()
 ) USING heap;
 REVOKE ALL ON vexec_matview.destination_versions FROM PUBLIC;
