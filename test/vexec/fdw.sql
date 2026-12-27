@@ -27,7 +27,7 @@ END $$;
 SELECT pg_temp.check_scan('SELECT count(*) FROM batch_data','FDW columns');
 SELECT pg_temp.check_scan('SELECT sum(x),count(label),sum(length(label)) FROM batch_data WHERE k=3','FDW columns');
 SELECT pg_temp.check_scan('SELECT count(label) FROM batch_data','FDW slots');
-SELECT pg_temp.check_scan('SELECT x FROM batch_data LIMIT 1',NULL);
+SELECT pg_temp.check_scan('SELECT x FROM batch_data LIMIT 1','FDW columns');
 SELECT pg_temp.check_scan('SELECT sum(x) FROM batch_data WHERE x+1>0',NULL);
 -- Materialize the full output, including duplicate rows and NULLs, without
 -- putting a SQL cursor or a parent aggregate above the scan under test.
@@ -65,7 +65,7 @@ SELECT pg_temp.compare_scan('SELECT k,x,x*2+1 AS y,length(label) AS n,x AS again
                             ARRAY['FDW columns','"Kernel Steps": 3']);
 SELECT pg_temp.compare_scan('SELECT label FROM batch_data',ARRAY['FDW slots']);
 SELECT pg_temp.compare_scan('SELECT x*2+1 AS y FROM batch_data',ARRAY['FDW columns'],false,'auto');
-SELECT pg_temp.compare_scan('SELECT k FROM batch_data LIMIT 17',NULL);
+SELECT pg_temp.compare_scan('SELECT k FROM batch_data LIMIT 17',ARRAY['"Maximum Fetch Rows": 17'],true);
 SELECT pg_temp.compare_scan('SELECT tableoid AS source_oid FROM batch_data',NULL);
 SET LOCAL vexec.enable_scan=off;
 SELECT pg_temp.compare_scan('SELECT x*2 FROM batch_data',NULL);
@@ -77,7 +77,7 @@ SELECT pg_temp.compare_scan('SELECT x*2 AS doubled FROM batch_data WHERE k IN (1
                             ARRAY['FDW columns','"Vector Quals": "1 of 1"']);
 SELECT pg_temp.compare_scan('SELECT 42 AS v FROM batch_data WHERE k<0',ARRAY['FDW columns']);
 SELECT pg_temp.compare_scan('SELECT x FROM batch_data WHERE x+1>0',NULL);
-SELECT pg_temp.compare_scan('SELECT x FROM batch_data WHERE k=4 LIMIT 12',NULL);
+SELECT pg_temp.compare_scan('SELECT x FROM batch_data WHERE k=4 LIMIT 12',ARRAY['"Maximum Fetch Rows": 12'],true);
 CREATE EXTENSION IF NOT EXISTS file_fdw;
 CREATE SERVER batch_file FOREIGN DATA WRAPPER file_fdw;
 SELECT current_setting('data_directory')||'/batch-stream-'||pg_backend_pid() AS fn \gset
@@ -150,6 +150,24 @@ CREATE FOREIGN TABLE native_data(k int,x int,label text) SERVER native_server;
 SELECT pg_temp.compare_scan('SELECT k,x,label FROM native_data WHERE k<4',
                             ARRAY['"Foreign Batch API": 2','"Borrowed Batches": 74'],true);
 SELECT pg_temp.check_scan('SELECT sum(x),count(label) FROM native_data','FDW columns');
+SELECT pg_temp.compare_scan('SELECT x FROM native_data WHERE k<3 OFFSET 19 LIMIT 142',
+                            ARRAY['"Maximum Fetch Rows": 161'],true);
+SELECT pg_temp.compare_scan('SELECT x FROM file_data LIMIT 8 OFFSET 25',
+                            ARRAY['FDW slots','"Maximum Fetch Rows": 33'],true);
+SET LOCAL plan_cache_mode=force_generic_plan;
+PREPARE page(bigint,bigint) AS SELECT x FROM batch_data WHERE k=1 LIMIT $1 OFFSET $2;
+DO $$
+DECLARE p json; r record;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) EXECUTE page(5,3)' INTO p;
+    ASSERT p::text LIKE '%"Maximum Fetch Rows": 8,%',p::text;
+    EXECUTE 'EXECUTE page(5,3)' INTO r;
+    ASSERT r.x=34;
+    EXECUTE 'EXECUTE page(NULL,45)' INTO r;
+    ASSERT r.x=496;
+END $$;
+DEALLOCATE page;
+RESET plan_cache_mode;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

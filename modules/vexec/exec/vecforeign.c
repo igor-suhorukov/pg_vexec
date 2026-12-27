@@ -20,6 +20,8 @@ typedef struct ForeignBatchState
 	const VexecFdwRoutineV2 *native;
 	VexecFdwRequest *request;
 	uint64		borrowed;
+	int64		remaining;
+	int			max_request;
 	bool		started;
 	bool		done;
 } ForeignBatchState;
@@ -157,17 +159,78 @@ read_columns(ForeignBatchState *s, VexecBatch *in)
 	return true;
 }
 
+/* The parent Limit has evaluated these already. Never invoke a parameter
+ * hook, volatile count or subplan again. Use single rows for opaque bounds. */
+static bool
+bound_value(Node *b, EState *estate, int64 *value)
+{
+	if (!b)
+		return true;
+	if (IsA(b, Const))
+	{
+		Const	   *c = (Const *) b;
+
+		if (!c->constisnull)
+			*value = DatumGetInt64(c->constvalue);
+		return true;
+	}
+	if (IsA(b, Param))
+	{
+		int			id = ((Param *) b)->paramid;
+		ParamListInfo params = estate->es_param_list_info;
+
+		if (params && !params->paramFetch && id > 0 && id <= params->numParams)
+		{
+			ParamExternData *p = &params->params[id - 1];
+
+			if (p->ptype != INT8OID)
+				return false;
+			if (!p->isnull)
+				*value = DatumGetInt64(p->value);
+			return true;
+		}
+	}
+	return false;
+}
+
+static int64
+fetch_budget(VexecNode *node)
+{
+	List	   *bounds = castNode(CustomScan, node->css.ss.ps.plan)->custom_private;
+	EState	   *estate = node->css.ss.ps.state;
+	int64		count = PG_INT64_MAX;
+	int64		offset = 0;
+
+	if (!bounds)
+		return count;
+	if (!bound_value(linitial(bounds), estate, &count) ||
+		!bound_value(lsecond(bounds), estate, &offset))
+		return 0;
+	if (count < 0 || offset < 0 || count > PG_INT64_MAX - offset)
+		return PG_INT64_MAX;
+	return count + offset;
+}
+
 static bool
 foreign_fetch(VexecNode *node)
 {
 	ForeignBatchState *s = (ForeignBatchState *) node;
 	VexecBatch *in = node->in;
 
+	int			room;
+
 	if (s->done)
 		return false;
+	if (!s->started)
+		s->remaining = fetch_budget(node);
+	/* After reaching the bound, Limit may request one more peer at a time. */
+	room = Min(vexec_batch_rows, Max(INT64CONST(1), s->remaining));
+	s->max_request = Max(room, s->max_request);
 	vexec_batch_reset(in);
-	if ((!s->native || !read_native(s, in, VEXEC_BATCH_ROWS)) &&
-		(vexec_batch_begin_rows(in), !s->reader || !read_columns(s, in)))
+	if (s->native && read_native(s, in, room))
+		goto ready;
+	vexec_batch_begin_rows_limit(in, room);
+	if (!s->reader || !read_columns(s, in))
 	{
 		while (in->nrows < in->room)
 		{
@@ -182,6 +245,7 @@ foreign_fetch(VexecNode *node)
 			vexec_batch_add_values(in, slot->tts_values, slot->tts_isnull);
 		}
 	}
+ready:
 	s->started = true;
 	if (!in->nrows)
 	{
@@ -242,7 +306,12 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 static TupleTableSlot *
 foreign_exec(CustomScanState *css)
 {
-	return vexec_node_exec(&((ForeignBatchState *) css)->node);
+	ForeignBatchState *s = (ForeignBatchState *) css;
+	TupleTableSlot *slot = vexec_node_exec(&s->node);
+
+	if (!TupIsNull(slot) && s->remaining > 0)
+		s->remaining--;
+	return slot;
 }
 
 static void
@@ -274,6 +343,8 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 
 	vexec_node_explain(&s->node, ancestors, es);
 	ExplainPropertyText("Foreign Input", s->native || s->reader ? "FDW columns" : "FDW slots", es);
+	if (es->analyze && s->max_request)
+		ExplainPropertyInteger("Maximum Fetch Rows", NULL, s->max_request, es);
 	if (es->analyze && s->borrowed)
 		ExplainPropertyUInteger("Borrowed Batches", NULL, s->borrowed, es);
 	if (s->native || s->reader)

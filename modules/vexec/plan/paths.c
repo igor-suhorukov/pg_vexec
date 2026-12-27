@@ -493,6 +493,10 @@ vexec_planner_setup(PlannerGlobal *glob, Query *parse, const char *query_string,
 			/* A bare LIMIT 1 probe needs the first tuple, not the first
 			 * batch. Retain startup-cost selection also for extension tables
 			 * queried through SPI. Filtered scans still compete as usual. */
+			if (existence && ps->mode == VEXEC_MODE_FORCE &&
+				rt_fetch(linitial_node(RangeTblRef, parse->jointree->fromlist)->rtindex,
+						 parse->rtable)->relkind == RELKIND_FOREIGN_TABLE)
+				existence = false;
 			if (ps->mode == VEXEC_MODE_FORCE &&
 				(existence || (!noncatalog_walker((Node *) parse, &seen) && seen)))
 				ps->mode = VEXEC_MODE_AUTO;

@@ -226,7 +226,7 @@ window_input(PlannedStmt *stmt, bool bounded, Plan ***sort_slot, bool *batch_par
 }
 
 /* Only the completed plan reveals which expressions the FDW has kept
- * local. A top-level streaming scan must have no early-stop consumer.
+ * local. A direct Limit supplies a conservative fetch budget.
  * In auto mode charge both crossings and credit only local kernel work. */
 void
 vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
@@ -236,6 +236,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	Plan	  **sort_slot = NULL;
 	Plan	   *child;
 	bool		batch_parent = false;
+	Limit	   *limit = NULL;
 	bool		bounded = query->limitCount || query->limitOffset;
 	ForeignScan *scan;
 	RangeTblEntry *rte;
@@ -254,8 +255,11 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 		return;
 	if (query->hasWindowFuncs && vexec_enable_window)
 		link = window_input(stmt, bounded, &sort_slot, &batch_parent);
-	else if (bounded)
-		return;
+	else if (bounded && IsA(*link, Limit))
+	{
+		limit = (Limit *) *link;
+		link = &outerPlan(limit);
+	}
 	if (!link || !(child = *link) || !IsA(child, ForeignScan) || child->initPlan || child->extParam)
 		return;
 	scan = (ForeignScan *) child;
@@ -332,6 +336,22 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	outerPlan(plan) = child;
 	batch->custom_scan_tlist = copyObject(ctx.input);
 	batch->methods = vexec_foreign_methods();
+	if (limit)
+	{
+		/* Leave enforcement, expression evaluation and WITH TIES to Limit.
+		 * A NULL entry represents an absent bound, a boolean an opaque one. */
+		Node	   *bounds[] = {limit->limitCount, limit->limitOffset};
+
+		for (int i = 0; i < 2; i++)
+		{
+			Node	   *b = bounds[i];
+
+			if (b && !IsA(b, Const) && !(IsA(b, Param) &&
+										 ((Param *) b)->paramkind == PARAM_EXTERN))
+				b = (Node *) makeBoolean(false);
+			batch->custom_private = lappend(batch->custom_private, copyObject(b));
+		}
+	}
 	child->targetlist = ctx.input;
 	*link = plan;
 	if (sort_slot)
