@@ -426,6 +426,65 @@ project_arguments(WindowAgg *w, int *next_id, bool bounded)
 	return true;
 }
 
+static WindowAgg *
+window_copy(WindowAgg *w)
+{
+	WindowAgg  *copy = makeNode(WindowAgg);
+
+	*copy = *w;
+	copy->plan.targetlist = copyObject(w->plan.targetlist);
+	return copy;
+}
+
+/* Preserve the child's attribute numbers for the upper WindowAgg and
+ * append native results. Both nodes consume the same ordering. */
+static WindowAgg *
+split_window(WindowAgg *upper, int *next_id, bool bounded)
+{
+	WindowAgg  *lower = window_copy(upper);
+	Plan	   *input = outerPlan(upper);
+	List	   *pass = NIL;
+	int			native = 0;
+	int			residual = 0;
+
+	if (contain_volatile_functions((Node *) upper->plan.targetlist) ||
+		contain_subplans((Node *) upper->plan.targetlist))
+		return NULL;
+	foreach_ptr(TargetEntry, col, input->targetlist)
+		pass = lappend(pass, makeTargetEntry((Expr *) makeVarFromTargetEntry(OUTER_VAR, col),
+										   col->resno, NULL, false));
+	foreach_ptr(TargetEntry, tle, upper->plan.targetlist)
+	{
+		WindowAgg	probe = *upper;
+		TargetEntry *out;
+
+		if (IsA(tle->expr, Var))
+			continue;
+		if (!IsA(tle->expr, WindowFunc))
+			return NULL;
+		out = copyObject(tle);
+		probe.plan.targetlist = list_make1(copyObject(tle));
+		if (!project_arguments(&probe, next_id, bounded) || !buffered_plan(&probe))
+		{
+			residual++;
+			continue;
+		}
+		out->resno = list_length(pass) + 1;
+		out->resjunk = false;
+		pass = lappend(pass, out);
+		tle->expr = (Expr *) makeVarFromTargetEntry(OUTER_VAR, out);
+		native++;
+	}
+	if (!native || !residual)
+		return NULL;
+	lower->plan.plan_node_id = (*next_id)++;
+	lower->plan.targetlist = pass;
+	lower->plan.plan_width = input->plan_width + native * sizeof(Datum);
+	if (!project_arguments(lower, next_id, bounded))
+		return NULL;
+	return lower;
+}
+
 /* After setrefs only a direct window over the chosen input is eligible.
  * The detached WindowAgg describes functions, key operators and types.
  * No second executor is initialized for this descriptor. */
@@ -433,6 +492,7 @@ void
 vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded)
 {
 	WindowAgg  *w;
+	WindowAgg  *upper = NULL;
 	CustomScan *scan;
 	int			behind = 0;
 	int			ahead = 0;
@@ -445,14 +505,16 @@ vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded)
 	w = (WindowAgg *) *link;
 	if (w->runCondition || w->plan.qual || w->plan.initPlan)
 		return;
-	w = copyObject(w);
-	outerPlan(w) = input;
-	if (!project_arguments(w, next_id, bounded))
-		return;
+	w = window_copy(w);
+	if (!project_arguments(w, next_id, bounded) || !buffered_plan(w))
+	{
+		upper = window_copy((WindowAgg *) *link);
+		w = split_window(upper, next_id, bounded);
+		if (!w)
+			return;
+	}
 	input = outerPlan(w);
 	buffered = w->startOffset || w->endOffset || !navigation_plan(w, &behind, &ahead);
-	if (buffered && !buffered_plan(w))
-		return;
 	scan = makeNode(CustomScan);
 	scan->scan.plan = w->plan;
 	scan->scan.plan.type = T_CustomScan;
@@ -507,7 +569,13 @@ vexec_foreign_windows(Plan **link, Plan *input, int *next_id, bool bounded)
 	outerPlan(w) = NULL;
 	scan->custom_private = list_make4(w, makeInteger(behind), makeInteger(ahead), makeBoolean(buffered));
 	scan->methods = vexec_foreign_window_methods();
-	*link = &scan->scan.plan;
+	if (upper)
+	{
+		outerPlan(upper) = &scan->scan.plan;
+		*link = &upper->plan;
+	}
+	else
+		*link = &scan->scan.plan;
 }
 
 static void
@@ -1130,7 +1198,7 @@ framed_value(WindowReader *s, WindowFunc *f, int col, bool *null)
 	ExprContext *ec = s->css.ss.ps.ps_ExprContext;
 	AttrNumber	arg = linitial_node(Var, f->args)->varattno;
 	WindowCursor *cursor = s->values[col];
-	int64		n = 1;
+	int64		n = direction(f, 1);
 	int64		at;
 	int64		from = s->peer_start;
 	int64		to = s->peer_end;

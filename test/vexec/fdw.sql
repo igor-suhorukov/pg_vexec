@@ -366,6 +366,10 @@ BEGIN
 END $$;
 DEALLOCATE frame_page;
 RESET plan_cache_mode;
+SELECT pg_temp.compare_scan('SELECT x,lag(x) OVER w AS prev,
+       sum(x*2) OVER w AS total,array_agg(label) OVER w AS labels FROM native_data
+       WHERE x<300 WINDOW w AS (PARTITION BY k ORDER BY x ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)',
+       ARRAY['WindowAgg','VecForeignWindow','VecResult'],true);
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];
