@@ -40,6 +40,7 @@ for config in standalone vector parquet; do
 		REGRESS_OPTS="$opts" ISOLATION_OPTS="$opts"
 	"${psql[@]}" -v am="$am" -f "$here/matview_compare.sql"
 	if [ "$config" = parquet ]; then
+		"${psql[@]}" -v target=vexec_parquet -f "$module/sql/managed_target.sql"
 		bash "$here/matview_external.sh"
 	fi
 	server_stop "$dir"

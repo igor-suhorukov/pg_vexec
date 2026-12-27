@@ -15,6 +15,7 @@ extern List *vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snaps
 #define MV_KEY 1
 #define MV_TRUNCATE 2
 
+extern bool vexec_matview_managed_storage(Relation rel);
 extern bool vexec_matview_supported_source(Relation rel);
 extern int64 vexec_matview_key(Datum value, Oid type);
 extern AttrNumber vexec_matview_key_column(Query *query, Oid source, const char *key,

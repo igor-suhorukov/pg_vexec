@@ -148,7 +148,7 @@ vexec_matview_definition(Relation mv)
 	RewriteRule *rule;
 	Query	   *query;
 
-	if (mv->rd_rel->relkind != RELKIND_MATVIEW ||
+	if (mv->rd_rel->relkind != RELKIND_MATVIEW || !vexec_matview_managed_storage(mv) ||
 		mv->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT ||
 		!mv->rd_rules || mv->rd_rules->numLocks != 1)
 		return NULL;

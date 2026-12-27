@@ -120,9 +120,25 @@ SELECT vexec_matview.unregister('sales_daily');
   the views again after a logical dump and restore because tracking uses local
   object identifiers.
 
+## Materialization storage
+
+The view may use heap, managed Parquet or managed DuckDB independent of
+its input. Preload and install the selected storage module. This example stores regional totals in Parquet.
+
+```sql
+CREATE MATERIALIZED VIEW totals USING vexec_parquet AS
+SELECT region, sum(amount) FROM sales GROUP BY region WITH NO DATA;
+SELECT vexec_matview.register('totals');
+```
+
+For DuckDB use `USING vexec_duckdb`. Managed targets support native full
+refresh and keyed maintenance, including indexes. A read-only external
+binding is not a storage destination. The optional `sql/managed_target.sql`
+test accepts `psql -v target=vexec_duckdb` or `-v target=vexec_parquet`.
+
 ## Incremental maintenance
 
-A superuser can opt in when registering a heap materialized view that
+A superuser can opt in when registering a managed materialized view that
 projects or groups rows from one supported table. Choose a source column
 of type smallint, integer, bigint or date. The view must expose that column
 directly, possibly under an alias. For grouped views it must be a grouping

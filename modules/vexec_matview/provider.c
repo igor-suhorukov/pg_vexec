@@ -254,6 +254,7 @@ vexec_matview_external_candidates(Relation base, Oid only_mv, Snapshot snapshot)
 			continue;
 		mv = try_table_open(b.mv, NoLock);
 		if (mv && mv->rd_rel->relkind == RELKIND_MATVIEW && RelationIsPopulated(mv) &&
+			vexec_matview_managed_storage(mv) &&
 			mv->rd_rel->relowner == b.reader && mv->rd_rel->relfilenode == b.file &&
 			pg_class_aclcheck(b.mv, b.reader, ACL_SELECT) == ACLCHECK_OK &&
 			current_binding(base, &b, snapshot))

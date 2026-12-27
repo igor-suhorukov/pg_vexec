@@ -8,7 +8,6 @@
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/xact.h"
-#include "catalog/pg_am_d.h"
 #include "catalog/pg_type_d.h"
 #include "commands/tablecmds.h"
 #include "executor/executor.h"
@@ -211,6 +210,7 @@ insert_row(TupleTableSlot *input, DestReceiver *dest)
 	ResetPerTupleExprContext(out->estate);
 	old = MemoryContextSwitchTo(GetPerTupleMemoryContext(out->estate));
 	ExecCopySlot(out->slot, input);
+	out->slot->tts_tableOid = RelationGetRelid(out->result.ri_RelationDesc);
 	simple_table_tuple_insert(out->result.ri_RelationDesc, out->slot);
 	if (out->result.ri_NumIndices > 0 &&
 		ExecInsertIndexTuples(&out->result, out->estate, 0, out->slot, NIL, NULL) != NIL)
@@ -262,6 +262,8 @@ replace_rows(Query *query, Relation base, Relation view, AttrNumber att,
 						 &out.dest, NULL, NULL, 0);
 	ExecutorStart(qd, 0);
 	ExecutorRun(qd, ForwardScanDirection, 0);
+	/* Complete buffered inserts before validating or publishing the new rows. */
+	table_finish_bulk_insert(view, 0);
 	ExecutorFinish(qd);
 	ExecutorEnd(qd);
 	FreeQueryDesc(qd);
@@ -305,7 +307,7 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 	view = table_open(mv, ExclusiveLock);
 	query = vexec_matview_definition(view);
 	sources = query ? vexec_matview_sources(query) : NIL;
-	if (list_length(sources) != 1 || view->rd_rel->relam != HEAP_TABLE_AM_OID)
+	if (list_length(sources) != 1)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("expected an incremental materialized view")));
 	base = table_open(linitial_oid(sources), ShareRowExclusiveLock);

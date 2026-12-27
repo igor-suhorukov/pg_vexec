@@ -59,7 +59,7 @@ vexec_matview_catalog(const char *name)
 }
 
 bool
-vexec_matview_supported_source(Relation rel)
+vexec_matview_managed_storage(Relation rel)
 {
 	Form_pg_class form = rel->rd_rel;
 	Oid			id = RelationGetRelid(rel);
@@ -68,14 +68,10 @@ vexec_matview_supported_source(Relation rel)
 	bool		isnull;
 	bool		managed = true;
 
-	if (form->relkind != RELKIND_RELATION ||
-		form->relpersistence != RELPERSISTENCE_PERMANENT ||
-		form->relrowsecurity || form->relispartition || form->relhassubclass ||
-		IsCatalogRelationOid(id) || has_superclass(id) ||
-		RelationGetNamespace(rel) == get_namespace_oid("vexec_matview", true))
+	if (!OidIsValid(form->relam))
 		return false;
 	if (form->relam == HEAP_TABLE_AM_OID ||
-		(OidIsValid(form->relam) && form->relam == get_table_am_oid("vexec_duckdb", true)))
+		form->relam == get_table_am_oid("vexec_duckdb", true))
 		return true;
 	if (form->relam != get_table_am_oid("vexec_parquet", true))
 		return false;
@@ -99,6 +95,20 @@ vexec_matview_supported_source(Relation rel)
 	}
 	ReleaseSysCache(tuple);
 	return managed;
+}
+
+bool
+vexec_matview_supported_source(Relation rel)
+{
+	Form_pg_class form = rel->rd_rel;
+	Oid			id = RelationGetRelid(rel);
+
+	return form->relkind == RELKIND_RELATION &&
+		form->relpersistence == RELPERSISTENCE_PERMANENT &&
+		!form->relrowsecurity && !form->relispartition && !form->relhassubclass &&
+		!IsCatalogRelationOid(id) && !has_superclass(id) &&
+		RelationGetNamespace(rel) != get_namespace_oid("vexec_matview", true) &&
+		vexec_matview_managed_storage(rel);
 }
 
 /* Even if a disabled trigger is later re-enabled, it may have missed
@@ -202,7 +212,7 @@ source_candidates(Oid source, Oid only_mv, Snapshot snapshot)
 			continue;
 		view = try_table_open(mv, NoLock);
 		if (view && view->rd_rel->relkind == RELKIND_MATVIEW &&
-			RelationIsPopulated(view) &&
+			RelationIsPopulated(view) && vexec_matview_managed_storage(view) &&
 			view->rd_rel->relfilenode == DatumGetObjectId(values[4]) &&
 			pg_class_aclcheck(mv, GetUserId(), ACL_SELECT) == ACLCHECK_OK)
 			result = lappend_oid(result, mv);
@@ -305,10 +315,9 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	if (!sources)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("unsupported materialized view definition")));
-	if (PG_NARGS() == 2 && (list_length(sources) != 1 ||
-							view->rd_rel->relam != HEAP_TABLE_AM_OID))
+	if (PG_NARGS() == 2 && list_length(sources) != 1)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("incremental registration requires a heap materialized view over one table")));
+						errmsg("incremental registration requires a managed materialized view over one table")));
 	table_close(view, NoLock);
 
 	/*

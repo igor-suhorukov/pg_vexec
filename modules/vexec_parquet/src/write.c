@@ -1854,8 +1854,19 @@ vpq_buffer_put_batch(Relation rel, CommandId cid, int nrows, const VexecColumn *
 void
 vpq_pending_delete(const char *path, bool dir, bool at_commit)
 {
-	MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
-	PendingDelete *p = palloc(sizeof(PendingDelete));
+	MemoryContext old;
+	PendingDelete *p;
+
+	/* A second writer inside a savepoint can reuse a directory created
+	 * by its parent. Only the first writer owns directory rollback. */
+	if (dir && !at_commit)
+	{
+		foreach_ptr(PendingDelete, prior, pending)
+			if (prior->dir && !prior->at_commit && strcmp(prior->path, path) == 0)
+				return;
+	}
+	old = MemoryContextSwitchTo(TopTransactionContext);
+	p = palloc(sizeof(PendingDelete));
 
 	p->path = pstrdup(path);
 	p->dir = dir;
