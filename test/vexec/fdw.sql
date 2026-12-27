@@ -28,7 +28,7 @@ SELECT pg_temp.check_scan('SELECT count(*) FROM batch_data','FDW columns');
 SELECT pg_temp.check_scan('SELECT sum(x),count(label),sum(length(label)) FROM batch_data WHERE k=3','FDW columns');
 SELECT pg_temp.check_scan('SELECT count(label) FROM batch_data','FDW slots');
 SELECT pg_temp.check_scan('SELECT x FROM batch_data LIMIT 1','FDW columns');
-SELECT pg_temp.check_scan('SELECT sum(x) FROM batch_data WHERE x+1>0',NULL);
+SELECT pg_temp.check_scan('SELECT sum(x) FROM batch_data WHERE x+1>0','FDW columns');
 -- Materialize the full output, including duplicate rows and NULLs, without
 -- putting a SQL cursor or a parent aggregate above the scan under test.
 CREATE FUNCTION pg_temp.compare_scan(sql text, required text[], ordered boolean DEFAULT false,
@@ -76,7 +76,7 @@ SELECT pg_temp.compare_scan('SELECT label FROM batch_data WHERE k=2 AND x>100',
 SELECT pg_temp.compare_scan('SELECT x*2 AS doubled FROM batch_data WHERE k IN (1,4) OR x IS NULL',
                             ARRAY['FDW columns','"Vector Quals": "1 of 1"']);
 SELECT pg_temp.compare_scan('SELECT 42 AS v FROM batch_data WHERE k<0',ARRAY['FDW columns']);
-SELECT pg_temp.compare_scan('SELECT x FROM batch_data WHERE x+1>0',NULL);
+SELECT pg_temp.compare_scan('SELECT x FROM batch_data WHERE x+1>0',ARRAY['FDW columns']);
 SELECT pg_temp.compare_scan('SELECT x FROM batch_data WHERE k=4 LIMIT 12',ARRAY['"Maximum Fetch Rows": 12'],true);
 CREATE EXTENSION IF NOT EXISTS file_fdw;
 CREATE SERVER batch_file FOREIGN DATA WRAPPER file_fdw;
@@ -172,6 +172,26 @@ SELECT pg_temp.compare_scan('SELECT x*2 AS y,ARRAY[x,k] AS pair FROM native_data
                             ARRAY['Row-by-Row Targets','Kernel Steps'],true);
 SELECT pg_temp.compare_scan('SELECT x+10 AS y,ARRAY[label] AS labels FROM file_data WHERE k=3 LIMIT 5',
                             ARRAY['Row-by-Row Targets','FDW slots'],true);
+SELECT pg_temp.compare_scan('SELECT 42/(x-3) AS v FROM native_data WHERE x<>3 AND 99/(x-3)>0',
+                            ARRAY['FDW columns'],true);
+CREATE TEMP SEQUENCE batch_seq;
+DO $$
+DECLARE p json; seq bigint[];
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) SELECT x*2,nextval(''batch_seq'')
+        FROM native_data WHERE k=4 LIMIT 9' INTO p;
+    ASSERT p::text LIKE '%Ordered Foreign Reads%',p::text;
+    ASSERT currval('batch_seq')=9;
+    PERFORM setval('batch_seq',1,false);
+    EXECUTE 'SELECT x FROM native_data WHERE nextval(''batch_seq'')%2=0 LIMIT 5';
+    ASSERT currval('batch_seq')=10;
+    BEGIN
+        EXECUTE 'SELECT 1/(x-2) FROM native_data WHERE 1/(x-4) IS NOT NULL';
+        RAISE EXCEPTION 'missing error';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    EXECUTE 'SELECT 1/(x-2) FROM native_data LIMIT 1';
+END $$;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

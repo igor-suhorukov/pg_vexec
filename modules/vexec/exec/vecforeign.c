@@ -6,6 +6,8 @@
 #include "executor/executor.h"
 #include "executor/instrument.h"
 #include "miscadmin.h"
+#include "optimizer/optimizer.h"
+#include "plan/plan.h"
 
 #include "vexec.h"
 #include "vexec_fdw.h"
@@ -22,6 +24,7 @@ typedef struct ForeignBatchState
 	uint64		borrowed;
 	int64		remaining;
 	int			max_request;
+	bool		ordered;
 	bool		started;
 	bool		done;
 } ForeignBatchState;
@@ -225,6 +228,8 @@ foreign_fetch(VexecNode *node)
 		s->remaining = fetch_budget(node);
 	/* After reaching the bound, Limit may request one more peer at a time. */
 	room = Min(vexec_batch_rows, Max(INT64CONST(1), s->remaining));
+	if (s->ordered)
+		room = 1;
 	s->max_request = Max(room, s->max_request);
 	vexec_batch_reset(in);
 	if (s->native && read_native(s, in, room))
@@ -301,6 +306,18 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 	node->input_slot = css->ss.ss_ScanTupleSlot;
 	node->in = vexec_batch_create(node->mcxt, desc->natts, types);
 	vexec_node_compile(node, plan->qual, plan->targetlist);
+	/* A slot read can itself throw (e.g. malformed COPY input). Do not
+	 * allow a subsequent conversion to preempt a local error. Volatile
+	 * calls must also precede the next read, even with a native reader.
+	 * The regular vector evaluator replays failed rows via ExecQual and
+	 * ExecProject in request order. */
+	s->ordered = contain_volatile_functions((Node *) plan->qual) ||
+		contain_volatile_functions((Node *) plan->targetlist) ||
+		((!s->native && !s->reader) &&
+		 (vexec_expr_may_raise((Node *) plan->qual) ||
+		  vexec_expr_may_raise((Node *) plan->targetlist)));
+	if (s->ordered)
+		node->adaptive = false;
 }
 
 static TupleTableSlot *
@@ -343,6 +360,8 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 
 	vexec_node_explain(&s->node, ancestors, es);
 	ExplainPropertyText("Foreign Input", s->native || s->reader ? "FDW columns" : "FDW slots", es);
+	if (s->ordered)
+		ExplainPropertyBool("Ordered Foreign Reads", true, es);
 	if (es->analyze && s->max_request)
 		ExplainPropertyInteger("Maximum Fetch Rows", NULL, s->max_request, es);
 	if (es->analyze && s->borrowed)

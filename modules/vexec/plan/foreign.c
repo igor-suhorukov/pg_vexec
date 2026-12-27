@@ -116,8 +116,8 @@ vexec_foreign_input(PlannerInfo *root, Plan *child)
 	}
 	if (child->qual)
 	{
-		if (contain_volatile_functions((Node *) child->qual) ||
-			vexec_expr_may_raise((Node *) child->qual))
+		if (contain_subplans((Node *) child->qual) ||
+			contain_volatile_functions((Node *) child->qual))
 			return child;
 		if (move_quals && !collect_columns(child->qual, rti, &input))
 			return child;
@@ -277,20 +277,14 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 		return;
 	}
 	if (contain_subplans((Node *) child->targetlist) ||
-		contain_volatile_functions((Node *) child->targetlist))
+		contain_subplans((Node *) child->qual))
 	{
-		vexec_alt_refuse(ps, alt, "a subplan or volatile projection");
+		vexec_alt_refuse(ps, alt, "a local subplan");
 		return;
 	}
 	/* Remote restrictions and recheck quals stay on the ForeignScan.
 	 * A local filter may require columns absent from the SELECT list.
 	 * Keep error-prone conditions in their original evaluation order. */
-	if (child->qual && (vexec_expr_may_raise((Node *) child->qual) ||
-						contain_volatile_functions((Node *) child->qual)))
-	{
-		vexec_alt_refuse(ps, alt, "an unsafe local filter");
-		return;
-	}
 	vexec_oracle_exprs(NULL, child->qual, &steps);
 	vexec_oracle_exprs(NULL, child->targetlist, &steps);
 	/* The executor compiles each qual and target independently. A scalar
