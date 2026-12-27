@@ -289,3 +289,12 @@ guarantees immutable file names. Publish new files at new paths. Both modes
 require files to remain stable throughout an individual statement, including
 refresh. Changes between statements cause fallback. The Parquet test leg
 exercises a local glob and a loopback S3 service.
+
+### Iceberg snapshots
+
+Use `SELECT vexec_matview.register_external('daily','snapshot');` with a
+read-only Iceberg table. The provider resolves the same transaction pin as
+a scan, including on first access from a prepared statement. The token
+covers the table UUID, metadata location, resolved snapshot, schema, field
+mapping, ref and catalog read restrictions. A new version requires a
+verified refresh. Writable or staged Iceberg sources are excluded.

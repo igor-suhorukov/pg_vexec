@@ -109,12 +109,46 @@ immutable_version(Relation rel, Oid unused, Snapshot snapshot)
 	return manifest(rel, snapshot, true);
 }
 
+/* Resolve even when no scan has yet opened the table in this transaction.
+ * The listing shares the planner and scanner's catalog pin and policy. */
+static char *
+snapshot_version(Relation rel, Oid unused, Snapshot snapshot)
+{
+	VpqTable   *t;
+	VpqListing *l;
+	pg_cryptohash_ctx *ctx;
+	int64_t		schema;
+	const char *uuid;
+
+	if (rel->rd_tableam != vpq_routine())
+		return NULL;
+	t = vpq_table(rel);
+	if (!t->opts.iceberg || t->opts.iceberg_writable || t->staged)
+		return NULL;
+	l = vpq_listing(rel, t, snapshot);
+	ctx = start_identity(rel, t);
+	uuid = vpq_iceberg_identity(t->iceberg, &schema);
+	field(ctx, uuid);
+	field(ctx, l->metadata);
+	field(ctx, t->opts.iceberg_ref);
+	field(ctx, l->policy);
+	field(ctx, psprintf(INT64_FORMAT "/" INT64_FORMAT, (int64) schema,
+						(int64) vpq_snapshot_id(t->iceberg)));
+	for (int i = 0; i < l->nids; ++i)
+		field(ctx, psprintf("%d", l->ids[i]));
+	vpq_listing_release(l);
+	return finish_identity(ctx);
+}
+
 void
 vpq_register_matview(void)
 {
 	static const VexecMatviewSource files = {sizeof(files), "manifest", manifest_version};
 	static const VexecMatviewSource immutable = {sizeof(immutable), "immutable_manifest", immutable_version};
 
+	static const VexecMatviewSource iceberg = {sizeof(iceberg), "snapshot", snapshot_version};
+
+	vexec_matview_publish(&iceberg);
 	vexec_matview_publish(&files);
 	vexec_matview_publish(&immutable);
 }

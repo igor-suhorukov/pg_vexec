@@ -1192,6 +1192,8 @@ vpq::load_iceberg(const std::string &metadata, const char *policy, int64_t snaps
 	const Json &schema = version == 1 && !table.contains("schemas") ? table.at("schema") :
 		by_id(table.at("schemas"), "schema-id", number(historical && snapshot->contains("schema-id") ?
 													  snapshot->at("schema-id") : table.at("current-schema-id")));
+	out->table_uuid = table.value("table-uuid", "");
+	out->schema_id = schema.contains("schema-id") ? number(schema.at("schema-id")) : -1;
 	auto widths = bind_schema(schema, ncols, names, ids);
 	// Unbound optional fields are null on append. A replacement must preserve them.
 	if (!ref && !historical && (table.contains("partition-specs") || version == 1))
@@ -1433,6 +1435,13 @@ vpq_iceberg_get(const vpq_iceberg *snapshot, int index)
 {
 	const auto &f = snapshot->files[index];
 	return {f.path.c_str(), f.size, f.rows, int(f.bounds.size()), f.bounds.data(), nullptr, 0};
+}
+
+extern "C" const char *
+vpq_iceberg_identity(const vpq_iceberg *snapshot, int64_t *schema_id)
+{
+	*schema_id = snapshot->schema_id;
+	return snapshot->table_uuid.c_str();
 }
 
 extern "C" int64_t

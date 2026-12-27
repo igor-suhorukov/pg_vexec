@@ -43,6 +43,8 @@ struct vpq_iceberg
 	std::vector<int> filter_ids;
 	std::unordered_map<int, vpq_mask> masks;
 	int64_t snapshot_id = -1;
+	std::string table_uuid;
+	int64_t schema_id = -1;
 	std::string metadata;
 	std::string root;
 	bool gzip = false;

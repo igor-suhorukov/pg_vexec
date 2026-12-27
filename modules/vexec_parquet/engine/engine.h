@@ -235,6 +235,7 @@ extern int	vpq_iceberg_open(const vpq_grant *grant, const char *metadata, const 
 							 int64_t snapshot_id, const char *ref, int ncols,
 							 const char *const *names, int *ids, int threads, vpq_iceberg **out);
 extern void vpq_iceberg_close(vpq_iceberg *snapshot);
+extern const char *vpq_iceberg_identity(const vpq_iceberg *snapshot, int64_t *schema_id);
 extern int64_t vpq_snapshot_id(const vpq_iceberg *snapshot);
 extern int	vpq_iceberg_count(const vpq_iceberg *snapshot);
 extern bool vpq_iceberg_has_deletes(const vpq_iceberg *snapshot);

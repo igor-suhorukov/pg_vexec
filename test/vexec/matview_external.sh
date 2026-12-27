@@ -24,3 +24,4 @@ s3.create_bucket(Bucket="vpq-test")
 s3.upload_file(os.environ["MV_FILES"]+"/first.parquet","vpq-test","data/first.parquet")
 PY
 psql -X -q -v ON_ERROR_STOP=1 -d postgres -v root="$MV_FILES" -f "$tests/manifest.sql"
+psql -X -q -v ON_ERROR_STOP=1 -d postgres -v root="$MV_FILES" -f "$tests/iceberg.sql"
