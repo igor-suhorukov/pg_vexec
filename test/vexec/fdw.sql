@@ -168,6 +168,10 @@ BEGIN
 END $$;
 DEALLOCATE page;
 RESET plan_cache_mode;
+SELECT pg_temp.compare_scan('SELECT x*2 AS y,ARRAY[x,k] AS pair FROM native_data WHERE k<5',
+                            ARRAY['Row-by-Row Targets','Kernel Steps'],true);
+SELECT pg_temp.compare_scan('SELECT x+10 AS y,ARRAY[label] AS labels FROM file_data WHERE k=3 LIMIT 5',
+                            ARRAY['Row-by-Row Targets','FDW slots'],true);
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

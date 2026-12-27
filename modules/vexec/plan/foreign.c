@@ -99,7 +99,7 @@ vexec_foreign_input(PlannerInfo *root, Plan *child)
 			contain_volatile_functions((Node *) child->targetlist))
 			return child;
 		vexec_oracle_exprs(root, child->targetlist, &steps);
-		if (steps.refusal || steps.lazy || !collect_columns(child->targetlist, rti, &input))
+		if (steps.refusal || !collect_columns(child->targetlist, rti, &input))
 			return child;
 		move_quals = child->qual != NIL;
 	}
@@ -293,9 +293,11 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	}
 	vexec_oracle_exprs(NULL, child->qual, &steps);
 	vexec_oracle_exprs(NULL, child->targetlist, &steps);
-	if (steps.refusal || steps.lazy)
+	/* The executor compiles each qual and target independently. A scalar
+	 * target reads the surviving rows through the remapped input slot. */
+	if (steps.refusal)
 	{
-		vexec_alt_refuse(ps, alt, steps.refusal ? steps.refusal : "a row filter or projection");
+		vexec_alt_refuse(ps, alt, steps.refusal);
 		return;
 	}
 	targets = (List *) project_column((Node *) child->targetlist, &ctx);
@@ -311,7 +313,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	cost.row_startup = child->startup_cost;
 	cost.row_total = child->total_cost;
 	cost.convert_in = native ? 0 : vexec_convert_cost * list_length(ctx.input) * cost.rows;
-	cost.rowout = batch_parent ? 0 : vexec_convert_cost * list_length(targets) * cost.rows;
+	cost.rowout = batch_parent && !steps.lazy ? 0 : vexec_convert_cost * list_length(targets) * cost.rows;
 	savings = (1 - vexec_cpu_operator_factor) * cpu_operator_cost * steps.kernel * cost.rows;
 	if (batch_parent)
 		savings += (1 - vexec_cpu_tuple_factor) * cpu_tuple_cost * cost.rows;
