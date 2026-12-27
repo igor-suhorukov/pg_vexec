@@ -126,7 +126,7 @@ SELECT pg_temp.compare_scan('SELECT k,label,row_number() OVER () AS n FROM batch
                             ARRAY['FDW columns','Window Batches','Vector Quals'],true);
 SELECT pg_temp.compare_scan('SELECT x,k,lag(label) OVER (PARTITION BY k ORDER BY x) AS prev FROM batch_data WHERE x IS NOT NULL',
                             ARRAY['VecForeignWindow','VecSort','FDW columns'],true);
-SELECT pg_temp.compare_scan('SELECT x, sum(x) OVER () AS n FROM batch_data',ARRAY['WindowAgg','FDW columns']);
+SELECT pg_temp.compare_scan('SELECT x, sum(x) OVER () AS n FROM batch_data',ARRAY['Window Storage','FDW columns']);
 SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER () AS n FROM batch_data LIMIT 5',NULL,true);
 SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER (PARTITION BY k ORDER BY x) AS rn FROM batch_data WHERE x IS NOT NULL LIMIT 15',
                             ARRAY['StreamingWindow','VecSort','Window Batches'],true);
@@ -236,6 +236,14 @@ SELECT pg_temp.compare_scan('SELECT k,x,lag(label,3,''none'') OVER w AS prev,
        FROM native_data WHERE x IS NOT NULL
        WINDOW w AS (PARTITION BY k ORDER BY x ROWS UNBOUNDED PRECEDING)',
        ARRAY['VecForeignWindow','"Navigation Buffer Rows": 11','"Window Partitions": 11'],true);
+SELECT pg_temp.compare_scan('SELECT k,x,ntile(7) OVER w AS bucket,
+       percent_rank() OVER w AS pct,cume_dist() OVER w AS cd,
+       avg(x) OVER w AS mean,sum(x) OVER w AS total,count(label) OVER w AS n
+       FROM native_data WHERE x IS NOT NULL
+       WINDOW w AS (PARTITION BY k ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)',
+       ARRAY['VecForeignWindow','Window Storage','"Window Partitions": 11'],true);
+SELECT pg_temp.compare_scan('SELECT k,cume_dist() OVER (ORDER BY k) AS cd FROM batch_data',
+                            ARRAY['VecForeignWindow','Window Batches'],true);
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];
