@@ -1,0 +1,377 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * The registry and its write barriers live in the database, so even a
+ * backend that never enables the planner hook participates in freshness.
+ */
+#include "postgres.h"
+
+#include "access/genam.h"
+#include "access/reloptions.h"
+#include "access/table.h"
+#include "access/xact.h"
+#include "catalog/catalog.h"
+#include "catalog/dependency.h"
+#include "catalog/index.h"
+#include "catalog/indexing.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_extension_d.h"
+#include "catalog/pg_inherits.h"
+#include "catalog/pg_trigger.h"
+#include "commands/defrem.h"
+#include "commands/event_trigger.h"
+#include "commands/extension.h"
+#include "commands/matview.h"
+#include "commands/trigger.h"
+#include "executor/spi.h"
+#include "miscadmin.h"
+#include "nodes/makefuncs.h"
+#include "storage/lmgr.h"
+#include "utils/acl.h"
+#include "utils/fmgroids.h"
+#include "utils/lsyscache.h"
+#include "utils/snapmgr.h"
+#include "utils/syscache.h"
+
+#include "matview.h"
+
+PG_FUNCTION_INFO_V1(vexec_matview_register);
+PG_FUNCTION_INFO_V1(vexec_matview_unregister);
+PG_FUNCTION_INFO_V1(vexec_matview_invalidate);
+PG_FUNCTION_INFO_V1(vexec_matview_refreshed);
+
+/*
+ * Only trust objects belonging to this extension. The library can be
+ * preloaded in a database where the extension has never been created.
+ */
+static Oid
+catalog_oid(const char *name)
+{
+	Oid			nsp = get_namespace_oid("vexec_matview", true);
+	Oid			oid = OidIsValid(nsp) ? get_relname_relid(name, nsp) : InvalidOid;
+	Oid			ext = get_extension_oid("vexec_matview", true);
+
+	if (!OidIsValid(oid) || !OidIsValid(ext) ||
+		getExtensionOfObject(RelationRelationId, oid) != ext)
+		return InvalidOid;
+	return oid;
+}
+
+static bool
+supported_source(Relation rel)
+{
+	Form_pg_class form = rel->rd_rel;
+	Oid			id = RelationGetRelid(rel);
+	HeapTuple	tuple;
+	Datum		options;
+	bool		isnull;
+	bool		managed = true;
+
+	if (form->relkind != RELKIND_RELATION ||
+		form->relpersistence != RELPERSISTENCE_PERMANENT ||
+		form->relrowsecurity || form->relispartition || form->relhassubclass ||
+		IsCatalogRelationOid(id) || has_superclass(id) ||
+		RelationGetNamespace(rel) == get_namespace_oid("vexec_matview", true))
+		return false;
+	if (form->relam == HEAP_TABLE_AM_OID)
+		return true;
+	if (form->relam != get_table_am_oid("vexec_parquet", true))
+		return false;
+
+	/*
+	 * Only a PostgreSQL-managed Parquet table has a complete DML history.
+	 * External files and Iceberg snapshots can change outside PostgreSQL.
+	 */
+	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(id));
+	options = SysCacheGetAttr(RELOID, tuple, Anum_pg_class_reloptions, &isnull);
+	if (!isnull)
+	{
+		foreach_ptr(DefElem, d, untransformRelOptions(options))
+		{
+			if (strcmp(d->defname, "location") == 0 ||
+				strncmp(d->defname, "iceberg_", 8) == 0 ||
+				strncmp(d->defname, "lakekeeper_", 11) == 0 ||
+				strncmp(d->defname, "lakefs_", 7) == 0)
+				managed = false;
+		}
+	}
+	ReleaseSysCache(tuple);
+	return managed;
+}
+
+/* Even if a disabled trigger is later re-enabled, it may have missed
+ * changes. Compare the trigger version that the refresh observed. */
+static bool
+watch_active(Oid source, Oid id, TransactionId registered, ItemPointer tid)
+{
+	Relation	triggers = table_open(TriggerRelationId, AccessShareLock);
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tup;
+	bool		active = false;
+
+	ScanKeyInit(&key, Anum_pg_trigger_oid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(id));
+	scan = systable_beginscan(triggers, TriggerOidIndexId, true, NULL, 1, &key);
+	tup = systable_getnext(scan);
+	if (tup)
+	{
+		Form_pg_trigger t = (Form_pg_trigger) GETSTRUCT(tup);
+
+		active = t->tgrelid == source && t->tgisinternal &&
+			t->tgenabled == TRIGGER_FIRES_ALWAYS &&
+			TransactionIdEquals(HeapTupleHeaderGetRawXmin(tup->t_data), registered) &&
+			ItemPointerEquals(&tup->t_self, tid);
+	}
+	systable_endscan(scan);
+	table_close(triggers, AccessShareLock);
+	return active;
+}
+
+/*
+ * Both the planner and ExecutorStart use the caller's MVCC snapshot.
+ * A refresh replaces the physical heap even for older snapshots. Matching
+ * the files as well as the OIDs prevents reading that newer generation.
+ */
+List *
+vexec_matview_candidates(Oid source, Oid only_mv, Snapshot snapshot)
+{
+	Relation	base = table_open(source, NoLock);
+	Relation	registry;
+	Relation	changes;
+	Oid			regid;
+	Oid			changeid;
+	Oid			idx;
+	SysScanDesc scan;
+	ScanKeyData key;
+	HeapTuple	tup;
+	List	   *result = NIL;
+
+	if (!base->trigdesc || !supported_source(base) ||
+		!OidIsValid(regid = catalog_oid("registry")) ||
+		!OidIsValid(changeid = catalog_oid("changes")))
+	{
+		table_close(base, NoLock);
+		return NIL;
+	}
+	registry = table_open(regid, AccessShareLock);
+	changes = table_open(changeid, AccessShareLock);
+	/* Indexes depend on their table, not directly on the extension. */
+	idx = get_relname_relid("changes_watch", RelationGetNamespace(changes));
+	if (OidIsValid(idx) && IndexGetRelation(idx, true) != changeid)
+		idx = InvalidOid;
+	if (RelationGetDescr(registry)->natts != 7 || RelationGetDescr(changes)->natts != 1)
+		elog(ERROR, "unexpected vexec_matview catalog layout");
+	ScanKeyInit(&key, 2, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(source));
+	scan = systable_beginscan(registry, InvalidOid, false, snapshot, 1, &key);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		/* Column order is defined in vexec_matview--1.0.sql. */
+		Datum		values[7];
+		bool		nulls[7];
+		Oid			mv;
+		Oid			watch;
+		Relation	view;
+		SysScanDesc dirty;
+		ScanKeyData watchkey;
+		bool		clean;
+
+		heap_deform_tuple(tup, RelationGetDescr(registry), values, nulls);
+		mv = DatumGetObjectId(values[0]);
+		watch = DatumGetObjectId(values[2]);
+		if ((OidIsValid(only_mv) && only_mv != mv) ||
+			DatumGetObjectId(values[3]) != base->rd_rel->relfilenode ||
+			!watch_active(source, watch, DatumGetTransactionId(values[5]),
+						  (ItemPointer) DatumGetPointer(values[6])))
+			continue;
+		ScanKeyInit(&watchkey, 1, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(watch));
+		dirty = systable_beginscan(changes, idx, OidIsValid(idx), snapshot, 1, &watchkey);
+		clean = !HeapTupleIsValid(systable_getnext(dirty));
+		systable_endscan(dirty);
+		/* A query should not have to wait for an optional refresh. */
+		if (!clean || !ConditionalLockRelationOid(mv, AccessShareLock))
+			continue;
+		view = try_table_open(mv, NoLock);
+		if (view && view->rd_rel->relkind == RELKIND_MATVIEW &&
+			RelationIsPopulated(view) &&
+			view->rd_rel->relfilenode == DatumGetObjectId(values[4]) &&
+			pg_class_aclcheck(mv, GetUserId(), ACL_SELECT) == ACLCHECK_OK)
+			result = lappend_oid(result, mv);
+		else
+			UnlockRelationOid(mv, AccessShareLock);
+		if (view)
+			table_close(view, NoLock);
+	}
+	systable_endscan(scan);
+	table_close(changes, AccessShareLock);
+	table_close(registry, AccessShareLock);
+	table_close(base, NoLock);
+	return result;
+}
+
+static Oid
+add_watch(Oid source, Oid mv)
+{
+	CreateTrigStmt *stmt = makeNode(CreateTrigStmt);
+	ObjectAddress trigger;
+	ObjectAddress ref;
+
+	stmt->trigname = "vexec_matview";
+	stmt->funcname = list_make2(makeString("vexec_matview"), makeString("invalidate"));
+	stmt->timing = TRIGGER_TYPE_BEFORE;
+	stmt->events = TRIGGER_TYPE_INSERT | TRIGGER_TYPE_UPDATE |
+		TRIGGER_TYPE_DELETE | TRIGGER_TYPE_TRUNCATE;
+	trigger = CreateTriggerFiringOn(stmt, NULL, source, InvalidOid, InvalidOid,
+									InvalidOid, InvalidOid, InvalidOid, NULL,
+									true, false, TRIGGER_FIRES_ALWAYS);
+	ObjectAddressSet(ref, RelationRelationId, mv);
+	recordDependencyOn(&trigger, &ref, DEPENDENCY_AUTO);
+	ObjectAddressSet(ref, ExtensionRelationId, get_extension_oid("vexec_matview", false));
+	recordDependencyOn(&trigger, &ref, DEPENDENCY_AUTO);
+	return trigger.objectId;
+}
+
+Datum
+vexec_matview_register(PG_FUNCTION_ARGS)
+{
+	Oid			mv = PG_GETARG_OID(0);
+	Relation	view;
+	Query	   *definition;
+	Oid			source;
+	Relation	base;
+	Oid			watch;
+	Oid			types[] = {OIDOID, OIDOID, OIDOID};
+	Datum		args[3];
+
+	if (!superuser())
+		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						errmsg("only a superuser can register a materialized view")));
+	if (IsolationUsesXactSnapshot())
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("register materialized views at READ COMMITTED isolation")));
+	view = table_open(mv, AccessExclusiveLock);
+	definition = vexec_matview_definition(view);
+	source = definition ? vexec_matview_source(definition) : InvalidOid;
+	if (!OidIsValid(source))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("expected a supported single-table materialized view")));
+	table_close(view, NoLock);
+
+	/*
+	 * Drain writers before taking the snapshot used to populate the view.
+	 * Earlier commits may have been invisible to the registering SELECT.
+	 */
+	base = table_open(source, ShareRowExclusiveLock);
+	if (!supported_source(base))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("registration requires a permanent, non-inherited heap or managed Parquet source without row security")));
+	watch = add_watch(source, mv);
+	table_close(base, NoLock);
+	CommandCounterIncrement();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	RefreshMatViewByOid(mv, false, false, false, "vexec_matview.register", NULL);
+	PopActiveSnapshot();
+	CommandCounterIncrement();
+
+	args[0] = ObjectIdGetDatum(mv);
+	args[1] = ObjectIdGetDatum(source);
+	args[2] = ObjectIdGetDatum(watch);
+	SPI_connect();
+	if (SPI_execute_with_args("INSERT INTO vexec_matview.registry "
+							  "SELECT $1,$2,$3,pg_relation_filenode($2),pg_relation_filenode($1),xmin,ctid "
+							  "FROM pg_trigger WHERE oid=$3",
+							  3, types, args, NULL, false, 0) != SPI_OK_INSERT || SPI_processed != 1)
+		elog(ERROR, "could not register materialized view");
+	SPI_finish();
+	PG_RETURN_VOID();
+}
+
+Datum
+vexec_matview_unregister(PG_FUNCTION_ARGS)
+{
+	Oid			mv = PG_GETARG_OID(0);
+	Oid			types[] = {OIDOID};
+	Datum		args[] = {ObjectIdGetDatum(mv)};
+	ObjectAddress trigger;
+	bool		isnull;
+
+	if (!superuser())
+		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						errmsg("only a superuser can unregister a materialized view")));
+	LockRelationOid(mv, AccessExclusiveLock);
+	SPI_connect();
+	if (SPI_execute_with_args("DELETE FROM vexec_matview.registry WHERE mv=$1 RETURNING watch",
+							  1, types, args, NULL, false, 0) != SPI_OK_DELETE_RETURNING ||
+		SPI_processed != 1)
+		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
+						errmsg("materialized view is not registered")));
+	ObjectAddressSet(trigger, TriggerRelationId,
+					 DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[0],
+													SPI_tuptable->tupdesc, 1, &isnull)));
+	performDeletion(&trigger, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
+	args[0] = ObjectIdGetDatum(trigger.objectId);
+	if (SPI_execute_with_args("DELETE FROM vexec_matview.changes WHERE watch=$1",
+							  1, types, args, NULL, false, 0) != SPI_OK_DELETE)
+		elog(ERROR, "could not remove tracked changes");
+	SPI_finish();
+	PG_RETURN_VOID();
+}
+
+/*
+ * One small row per modifying statement, independent of the rows affected.
+ * An update-in-place flag would serialize writers and could lose a change
+ * committed by another transaction while REFRESH was running.
+ */
+Datum
+vexec_matview_invalidate(PG_FUNCTION_ARGS)
+{
+	TriggerData *data = (TriggerData *) fcinfo->context;
+	Relation	changes;
+	Datum		value;
+	bool		isnull = false;
+	HeapTuple	tuple;
+
+	if (!CALLED_AS_TRIGGER(fcinfo) || !data->tg_trigger->tgisinternal)
+		elog(ERROR, "expected an internal vexec_matview trigger");
+	changes = table_open(catalog_oid("changes"), RowExclusiveLock);
+	if (RelationGetDescr(changes)->natts != 1)
+		elog(ERROR, "unexpected vexec_matview change log layout");
+	value = ObjectIdGetDatum(data->tg_trigger->tgoid);
+	tuple = heap_form_tuple(RelationGetDescr(changes), &value, &isnull);
+	CatalogTupleInsert(changes, tuple);
+	heap_freetuple(tuple);
+	table_close(changes, NoLock);
+	PG_RETURN_POINTER(NULL);
+}
+
+/*
+ * DDL event triggers also run for REFRESH from a session without preload.
+ * Use the refresh statement's snapshot, never a new SPI snapshot that
+ * could see writes the materialized view itself did not read.
+ */
+Datum
+vexec_matview_refreshed(PG_FUNCTION_ARGS)
+{
+	SPIPlanPtr	plan;
+
+	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))
+		elog(ERROR, "expected a materialized view event trigger");
+	SPI_connect();
+	plan = SPI_prepare(
+					   "WITH updated AS ("
+					   " UPDATE vexec_matview.registry r SET"
+					   " mv_file=pg_relation_filenode(r.mv), watch_xmin=t.xmin, watch_tid=t.ctid,"
+					   " source_file=CASE WHEN s.relrowsecurity OR s.relhassubclass OR pg_trigger_depth()>0"
+					   " THEN 0::oid ELSE pg_relation_filenode(r.source) END"
+					   " FROM pg_event_trigger_ddl_commands() d, pg_class s, pg_trigger t"
+					   " WHERE d.classid='pg_class'::regclass AND d.objid=r.mv AND s.oid=r.source AND t.oid=r.watch"
+					   " AND d.command_tag='REFRESH MATERIALIZED VIEW'"
+					   " RETURNING r.watch)"
+					   " DELETE FROM vexec_matview.changes c USING updated u WHERE u.watch=c.watch",
+					   0, NULL);
+	if (!plan || SPI_execute_snapshot(plan, NULL, NULL, GetActiveSnapshot(),
+									  InvalidSnapshot, false, true, 0) != SPI_OK_DELETE)
+		elog(ERROR, "could not record materialized view refresh");
+	SPI_finish();
+	PG_RETURN_NULL();
+}

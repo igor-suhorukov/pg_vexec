@@ -1,0 +1,119 @@
+Parsed test spec with 3 sessions
+
+starting permutation: prepare start change report publish report refresh report
+step prepare: PREPARE report AS SELECT sum(amount) FROM ledger; EXECUTE report;
+  sum
+-----
+10000
+(1 row)
+
+step start: BEGIN;
+step change: INSERT INTO ledger VALUES (25);
+step report: EXECUTE report;
+  sum
+-----
+10000
+(1 row)
+
+step publish: COMMIT;
+step report: EXECUTE report;
+  sum
+-----
+10025
+(1 row)
+
+step refresh: REFRESH MATERIALIZED VIEW total;
+step report: EXECUTE report;
+  sum
+-----
+10025
+(1 row)
+
+
+starting permutation: start change other abort_write state refresh state
+step start: BEGIN;
+step change: INSERT INTO ledger VALUES (25);
+step other: INSERT INTO ledger VALUES (5);
+step abort_write: ROLLBACK;
+step state: SELECT fresh FROM vexec_matview.status; SELECT sum(amount) FROM ledger;
+fresh
+-----
+f    
+(1 row)
+
+  sum
+-----
+10005
+(1 row)
+
+step refresh: REFRESH MATERIALIZED VIEW total;
+step state: SELECT fresh FROM vexec_matview.status; SELECT sum(amount) FROM ledger;
+fresh
+-----
+t    
+(1 row)
+
+  sum
+-----
+10005
+(1 row)
+
+
+starting permutation: start lock_source change refresh publish state refresh state
+step start: BEGIN;
+step lock_source: LOCK TABLE ledger IN ACCESS EXCLUSIVE MODE;
+step change: INSERT INTO ledger VALUES (25);
+step refresh: REFRESH MATERIALIZED VIEW total; <waiting ...>
+step publish: COMMIT;
+step refresh: <... completed>
+step state: SELECT fresh FROM vexec_matview.status; SELECT sum(amount) FROM ledger;
+fresh
+-----
+f    
+(1 row)
+
+  sum
+-----
+10025
+(1 row)
+
+step refresh: REFRESH MATERIALIZED VIEW total;
+step state: SELECT fresh FROM vexec_matview.status; SELECT sum(amount) FROM ledger;
+fresh
+-----
+t    
+(1 row)
+
+  sum
+-----
+10025
+(1 row)
+
+
+starting permutation: snapshot change refresh old finish state
+step snapshot: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT fresh FROM vexec_matview.status;
+fresh
+-----
+t    
+(1 row)
+
+step change: INSERT INTO ledger VALUES (25);
+step refresh: REFRESH MATERIALIZED VIEW total;
+step old: SELECT sum(amount) FROM ledger;
+  sum
+-----
+10000
+(1 row)
+
+step finish: COMMIT;
+step state: SELECT fresh FROM vexec_matview.status; SELECT sum(amount) FROM ledger;
+fresh
+-----
+t    
+(1 row)
+
+  sum
+-----
+10025
+(1 row)
+

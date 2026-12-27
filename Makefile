@@ -4,6 +4,7 @@
 # modules/, against vanilla PostgreSQL 19 or the Cloudberry port's server:
 #
 #   vexec            the vectorized planner and executor
+#   vexec_matview    standalone materialized view substitution (also builds alone)
 #   vexec_duckdb     optional DuckDB storage (modules/vexec_duckdb/README.md)
 #   vexec_pgvector   its kernel pack for pgvector (VK)
 #   vexec_postgis    its kernel pack for PostGIS (VK)
@@ -27,7 +28,7 @@
 
 PG_CONFIG ?= pg_config
 PROTOC_C ?= protoc-c
-EXTENSIONS ?= vexec vexec_pgvector vexec_postgis vexec_flight vexec_cluster
+EXTENSIONS ?= vexec vexec_matview vexec_pgvector vexec_postgis vexec_flight vexec_cluster
 
 all install uninstall clean:
 	@set -e; for m in $(EXTENSIONS); do \

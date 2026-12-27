@@ -1,0 +1,398 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Match analyzed expressions, never SQL strings. All supported queries have
+ * one source at RT index 1, and at most a GROUP entry at index 2.
+ */
+#include "postgres.h"
+
+#include "access/transam.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_proc.h"
+#include "catalog/pg_type_d.h"
+#include "miscadmin.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
+#include "parser/parse_relation.h"
+#include "parser/parsetree.h"
+#include "rewrite/prs2lock.h"
+#include "utils/acl.h"
+#include "utils/fmgroids.h"
+#include "utils/lsyscache.h"
+
+#include "matview.h"
+
+typedef enum MatchKind
+{
+	ROWS,						/* keep the query's aggregation */
+	SAME_GROUPS,				/* read one result row per group */
+	ROLLUP						/* combine measures from finer groups */
+} MatchKind;
+
+typedef struct Mapping
+{
+	MatchKind	kind;
+	List	   *columns;
+	TupleDesc	desc;
+	bool		failed;
+} Mapping;
+
+static bool
+unsafe_function(Oid fn, void *context)
+{
+	return fn >= FirstNormalObjectId || func_volatile(fn) != PROVOLATILE_IMMUTABLE ||
+		object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK;
+}
+
+static bool
+unsafe_expr(Node *n, void *context)
+{
+	if (!n)
+		return false;
+	if (IsA(n, Var))
+	{
+		Var		   *v = (Var *) n;
+
+		return v->varattno <= 0 || v->varlevelsup || v->vartype >= FirstNormalObjectId;
+	}
+	if (IsA(n, Aggref))
+	{
+		Aggref	   *a = (Aggref *) n;
+
+		if (a->aggorder || a->aggdistinct || a->aggfilter || a->aggdirectargs ||
+			a->agglevelsup || a->aggvariadic)
+			return true;
+	}
+	else if (!IsA(n, List) && !IsA(n, TargetEntry) && !IsA(n, Const) &&
+			 !IsA(n, Param) && !IsA(n, OpExpr) && !IsA(n, FuncExpr) &&
+			 !IsA(n, BoolExpr) && !IsA(n, NullTest) && !IsA(n, BooleanTest) &&
+			 !IsA(n, RelabelType) && !IsA(n, CoalesceExpr))
+		return true;
+	if (check_functions_in_node(n, unsafe_function, NULL))
+		return true;
+	return expression_tree_walker(n, unsafe_expr, NULL);
+}
+
+Oid
+vexec_matview_source(Query *q)
+{
+	RangeTblEntry *rte;
+	List	   *from;
+
+	if (q->commandType != CMD_SELECT || q->rowMarks || q->hasRowSecurity ||
+		q->hasWindowFuncs || q->hasTargetSRFs || q->hasSubLinks ||
+		q->hasModifyingCTE || q->cteList || q->setOperations || q->groupingSets ||
+		q->distinctClause || q->constraintDeps || !q->jointree ||
+		list_length(q->rtable) != (q->hasGroupRTE ? 2 : 1) ||
+		list_length(q->rteperminfos) != 1)
+		return InvalidOid;
+	from = q->jointree->fromlist;
+	if (list_length(from) != 1 || !IsA(linitial(from), RangeTblRef) ||
+		linitial_node(RangeTblRef, from)->rtindex != 1)
+		return InvalidOid;
+	rte = linitial_node(RangeTblEntry, q->rtable);
+	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION ||
+		rte->tablesample || rte->securityQuals || rte->perminfoindex != 1 ||
+		rte->rellockmode != AccessShareLock)
+		return InvalidOid;
+	if (q->hasGroupRTE)
+	{
+		RangeTblEntry *group = lsecond_node(RangeTblEntry, q->rtable);
+
+		if (group->rtekind != RTE_GROUP ||
+			unsafe_expr((Node *) group->groupexprs, NULL))
+			return InvalidOid;
+	}
+	if (unsafe_expr((Node *) q->targetList, NULL) ||
+		unsafe_expr(q->jointree->quals, NULL) || unsafe_expr(q->havingQual, NULL) ||
+		unsafe_expr(q->limitCount, NULL) || unsafe_expr(q->limitOffset, NULL))
+		return InvalidOid;
+	return rte->relid;
+}
+
+Query *
+vexec_matview_definition(Relation mv)
+{
+	RewriteRule *rule;
+	Query	   *query;
+
+	if (mv->rd_rel->relkind != RELKIND_MATVIEW ||
+		mv->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT ||
+		!mv->rd_rules || mv->rd_rules->numLocks != 1)
+		return NULL;
+	rule = mv->rd_rules->rules[0];
+	if (rule->event != CMD_SELECT || !rule->isInstead || list_length(rule->actions) != 1)
+		return NULL;
+
+	/*
+	 * The planner is allowed to modify expressions. Never pass the rule's
+	 * relcache storage to it, even indirectly.
+	 */
+	query = copyObject(linitial_node(Query, rule->actions));
+	if (query->havingQual || query->limitCount || query->limitOffset)
+		return NULL;
+	if (query->hasGroupRTE)
+	{
+		RangeTblEntry *group = llast_node(RangeTblEntry, query->rtable);
+
+		foreach_ptr(Node, key, group->groupexprs)
+		{
+			Oid			coll = exprCollation(key);
+
+			if (!IsA(key, Var) || (OidIsValid(coll) && !get_collation_isdeterministic(coll)))
+				return NULL;
+		}
+	}
+	return query;
+}
+
+static Var *
+column_for(Node *expr, Mapping *map)
+{
+	foreach_ptr(TargetEntry, tle, map->columns)
+	{
+		Form_pg_attribute attr;
+
+		if (tle->resjunk || tle->resno > map->desc->natts ||
+			!equal(expr, tle->expr))
+			continue;
+		attr = TupleDescAttr(map->desc, tle->resno - 1);
+		if (!attr->attisdropped && attr->atttypid == exprType(expr) &&
+			attr->atttypmod == exprTypmod(expr) && attr->attcollation == exprCollation(expr))
+			return makeVar(1, tle->resno, attr->atttypid, attr->atttypmod,
+						   attr->attcollation, 0);
+	}
+	return NULL;
+}
+
+/*
+ * COUNT and SUM(int2/int4) have bigint results. SUM(bigint) returns
+ * numeric, so restore the original result type after combining groups.
+ */
+static Expr *
+combine(Aggref *a, Var *column, bool count)
+{
+	Aggref	   *agg = copyObject(a);
+	Expr	   *result = (Expr *) agg;
+
+	agg->args = list_make1(makeTargetEntry((Expr *) column, 1, NULL, false));
+	agg->aggargtypes = list_make1_oid(column->vartype);
+	agg->aggstar = false;
+	agg->aggtranstype = InvalidOid;
+	agg->inputcollid = column->varcollid;
+	switch (a->aggfnoid)
+	{
+		case F_COUNT_:
+		case F_COUNT_ANY:
+		case F_SUM_INT2:
+		case F_SUM_INT4:
+		case F_SUM_INT8:
+		case F_SUM_NUMERIC:
+			agg->aggfnoid = column->vartype == INT8OID ? F_SUM_INT8 : F_SUM_NUMERIC;
+			agg->aggtype = NUMERICOID;
+			if (a->aggtype == INT8OID)
+				result = (Expr *) makeFuncExpr(F_INT8_NUMERIC, INT8OID, list_make1(agg),
+											   InvalidOid, InvalidOid, COERCE_EXPLICIT_CAST);
+			if (count)
+			{
+				CoalesceExpr *coalesce = makeNode(CoalesceExpr);
+				Const	   *zero = makeConst(INT8OID, -1, InvalidOid, sizeof(int64),
+											 Int64GetDatum(0), false, FLOAT8PASSBYVAL);
+
+				coalesce->coalescetype = INT8OID;
+				coalesce->args = list_make2(result, zero);
+				coalesce->location = -1;
+				result = (Expr *) coalesce;
+			}
+			return result;
+		case F_MIN_INT2:
+		case F_MIN_INT4:
+		case F_MIN_INT8:
+		case F_MIN_DATE:
+		case F_MIN_NUMERIC:
+		case F_MAX_INT2:
+		case F_MAX_INT4:
+		case F_MAX_INT8:
+		case F_MAX_DATE:
+		case F_MAX_NUMERIC:
+			return result;
+		default:
+			return NULL;
+	}
+}
+
+/*
+ * Never average averages. The count must refer to the same nullable
+ * expression, not COUNT(*). A NULL sum keeps an empty average NULL.
+ */
+static Expr *
+weighted_average(Aggref *a, Mapping *map)
+{
+	Aggref	   *sum = copyObject(a);
+	Aggref	   *count = copyObject(a);
+	Var		   *s;
+	Var		   *n;
+	Expr	   *numerator;
+	Expr	   *denominator;
+
+	switch (a->aggfnoid)
+	{
+		case F_AVG_INT2:
+			sum->aggfnoid = F_SUM_INT2;
+			break;
+		case F_AVG_INT4:
+			sum->aggfnoid = F_SUM_INT4;
+			break;
+		case F_AVG_INT8:
+			sum->aggfnoid = F_SUM_INT8;
+			break;
+		case F_AVG_NUMERIC:
+			sum->aggfnoid = F_SUM_NUMERIC;
+			break;
+		default:
+			return NULL;
+	}
+	sum->aggtype = get_func_rettype(sum->aggfnoid);
+	count->aggfnoid = F_COUNT_ANY;
+	count->aggtype = INT8OID;
+	s = column_for((Node *) sum, map);
+	n = column_for((Node *) count, map);
+	if (!s || !n)
+		return NULL;
+	/* Keep both intermediate totals numeric. */
+	sum->aggtype = count->aggtype = NUMERICOID;
+	numerator = combine(sum, s, false);
+	denominator = combine(count, n, false);
+	return (Expr *) makeFuncExpr(F_NUMERIC_DIV, NUMERICOID,
+								 list_make2(numerator, denominator),
+								 InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+}
+
+static Node *
+map_expr(Node *n, Mapping *map)
+{
+	Var		   *column;
+
+	if (!n || map->failed)
+		return n;
+	/* Retained GROUP Vars refer to the remapped group entry, not the MV. */
+	if (IsA(n, Var) && ((Var *) n)->varno == 2)
+		return copyObject(n);
+
+	/*
+	 * A constant in a raw projection must stay a constant in an aggregate
+	 * query. A scalar expression around a measure must be evaluated after
+	 * combining groups, never taken from an arbitrary input group.
+	 */
+	column = (IsA(n, Var) || IsA(n, Aggref) ||
+			  (map->kind == ROWS && (IsA(n, OpExpr) || IsA(n, FuncExpr)) &&
+			   contain_var_clause(n))) ? column_for(n, map) : NULL;
+	if (IsA(n, Aggref) && map->kind == ROLLUP)
+	{
+		Aggref	   *a = (Aggref *) n;
+		Expr	   *e = column ? combine(a, column, a->aggfnoid == F_COUNT_ ||
+										 a->aggfnoid == F_COUNT_ANY) : NULL;
+
+		if (!e)
+			e = weighted_average(a, map);
+		if (e)
+			return (Node *) e;
+	}
+	else if (column)
+		return (Node *) column;
+	if (IsA(n, Var) || (IsA(n, Aggref) && map->kind != ROWS))
+	{
+		map->failed = true;
+		return n;
+	}
+	return expression_tree_mutator(n, map_expr, map);
+}
+
+static List *
+group_keys(Query *q)
+{
+	if (!q->hasGroupRTE)
+		return NIL;
+	return lsecond_node(RangeTblEntry, q->rtable)->groupexprs;
+}
+
+Query *
+vexec_matview_rewrite(Query *q, Relation mv)
+{
+	Query	   *view = vexec_matview_definition(mv);
+	Mapping		map = {0};
+	List	   *remaining;
+	Query	   *rw;
+	ParseState *pstate;
+	RangeTblEntry *rte;
+	List	   *groups;
+
+	if (!view || vexec_matview_source(view) != linitial_node(RangeTblEntry, q->rtable)->relid)
+		return NULL;
+
+	/*
+	 * Require each conjunct of the stored filter. Only predicates on
+	 * available output columns may be applied to the surviving rows.
+	 * make_ands_implicit may return the query's own list. Each candidate must
+	 * start with all the original predicates, even after a failed match.
+	 */
+	remaining = list_copy(make_ands_implicit((Expr *) q->jointree->quals));
+	foreach_ptr(Expr, clause, make_ands_implicit((Expr *) view->jointree->quals))
+	{
+		if (!list_member(remaining, clause))
+			return NULL;
+		remaining = list_delete(remaining, clause);
+	}
+	map.desc = RelationGetDescr(mv);
+	map.columns = view->hasGroupRTE ?
+		(List *) flatten_group_exprs(NULL, view, (Node *) view->targetList) : view->targetList;
+	groups = group_keys(view);
+	if (!view->hasAggs && !groups)
+		map.kind = ROWS;
+	else
+	{
+		if ((!q->hasAggs && !q->groupClause) ||
+			(!groups && (q->groupClause || remaining)) ||
+			list_difference(group_keys(q), groups))
+			return NULL;
+		map.kind = list_difference(groups, group_keys(q)) ? ROLLUP : SAME_GROUPS;
+	}
+
+	rw = copyObject(q);
+	if (map.kind == SAME_GROUPS)
+	{
+		if (rw->hasGroupRTE)
+		{
+			rw->targetList = (List *) flatten_group_exprs(NULL, rw, (Node *) rw->targetList);
+			rw->havingQual = flatten_group_exprs(NULL, rw, rw->havingQual);
+			rw->hasGroupRTE = false;
+			rw->rtable = list_truncate(rw->rtable, 1);
+		}
+		rw->groupClause = NIL;
+		rw->hasAggs = false;
+		if (rw->havingQual)
+		{
+			remaining = lappend(remaining, rw->havingQual);
+			rw->havingQual = NULL;
+		}
+	}
+	else if (rw->hasGroupRTE)
+	{
+		RangeTblEntry *group = lsecond_node(RangeTblEntry, rw->rtable);
+
+		group->groupexprs = (List *) map_expr((Node *) group->groupexprs, &map);
+	}
+	rw->targetList = (List *) map_expr((Node *) rw->targetList, &map);
+	rw->jointree->quals = map_expr((Node *) make_ands_explicit(remaining), &map);
+	rw->havingQual = map_expr(rw->havingQual, &map);
+	if (map.failed)
+		return NULL;
+
+	pstate = make_parsestate(NULL);
+	addRangeTableEntryForRelation(pstate, mv, AccessShareLock, NULL, false, true);
+	rte = linitial_node(RangeTblEntry, pstate->p_rtable);
+	linitial(rw->rtable) = rte;
+	rw->rteperminfos = pstate->p_rteperminfos;
+	free_parsestate(pstate);
+	return rw;
+}

@@ -1,0 +1,157 @@
+# vexec_matview
+
+An experimental [Apache-2.0](LICENSE) PGXS extension for PostgreSQL 19.
+A report can keep querying its source table while PostgreSQL reads a smaller
+materialized view. The planner compares the original plan with each matching
+fresh view and keeps the one with the lowest estimated total cost. A tie
+keeps the original plan.
+
+The module builds independently with PostgreSQL 19 server headers and PGXS.
+The optional extensions below participate through PostgreSQL's planner hooks
+and table access methods.
+
+## Install
+
+Point `PG_CONFIG` at your PostgreSQL 19 installation. Run these commands in
+`modules/vexec_matview` with permission to install server extensions.
+
+```sh
+make PG_CONFIG=/usr/local/pgsql/bin/pg_config
+make PG_CONFIG=/usr/local/pgsql/bin/pg_config install
+```
+
+From the repository root, `make EXTENSIONS=vexec_matview` and
+`make EXTENSIONS=vexec_matview install` build and install the same module.
+
+For a single-session trial, a superuser can run `CREATE EXTENSION vexec_matview`
+and the example below in the same connection. On subsequent connections,
+use `LOAD 'vexec_matview'` as a superuser or preload the library.
+To make the planner available to reporting roles, add the corresponding
+libraries to `shared_preload_libraries` in `postgresql.conf`, preserve other
+entries and restart the server.
+
+| Configuration | Libraries in preload order | Additional SQL before installing vexec_matview |
+| --- | --- | --- |
+| PostgreSQL 19 | `vexec_matview` | None |
+| PostgreSQL 19 with batch execution | `vexec,vexec_matview` | `CREATE EXTENSION vexec;` |
+| PostgreSQL 19 with managed Parquet | `vexec,vexec_parquet,vexec_matview` | `CREATE EXTENSION vexec;` and `CREATE EXTENSION vexec_parquet;` |
+
+Run `CREATE EXTENSION vexec_matview;` once per database as a superuser.
+Substitution is **off by default**. Enable it in reporting sessions with
+`SET vexec_matview.enabled = on;`. With vexec installed, use
+`SET vexec.mode = auto;` to let vectorized and row execution compete.
+A session that only writes the base table needs no settings.
+
+## Try a regional sales report
+
+Run the following as a superuser in a scratch database. For the Parquet
+configuration, add `USING vexec_parquet` to the end of `CREATE TABLE`.
+
+```sql
+CREATE TABLE sales (sold date, region text, amount integer);
+INSERT INTO sales
+SELECT date '2026-01-01' + i % 30, 'region-' || i % 7, i % 500
+FROM generate_series(1, 100000) AS g(i);
+
+CREATE MATERIALIZED VIEW sales_daily AS
+SELECT sold, region, sum(amount) AS revenue,
+       count(amount) AS priced, count(*) AS orders
+FROM sales GROUP BY sold, region
+WITH NO DATA;
+
+SELECT vexec_matview.register('sales_daily');
+ANALYZE sales;
+ANALYZE sales_daily;
+TABLE vexec_matview.status;
+
+SET vexec_matview.enabled = on;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)
+SELECT region, sum(amount), count(*), avg(amount)
+FROM sales WHERE sold >= date '2026-01-15'
+GROUP BY region ORDER BY region;
+```
+
+Look for a scan of `sales_daily` in the plan. The view contains at most 210
+rows. PostgreSQL can filter daily totals before grouping them by region.
+The average uses total revenue divided by the number of non-null prices.
+To compare with the original plan, set `vexec_matview.enabled = off`
+and repeat the same report.
+
+## Freshness and administration
+
+```sql
+INSERT INTO sales VALUES ('2026-01-25', 'region-0', 200);
+TABLE vexec_matview.status;
+-- A fresh plan now reads sales, as does a previously prepared report.
+REFRESH MATERIALIZED VIEW sales_daily;
+ANALYZE sales_daily;
+TABLE vexec_matview.status;
+-- Stop substituting the view while keeping the view and its data.
+SELECT vexec_matview.unregister('sales_daily');
+```
+
+* **Registration** requires a superuser at READ COMMITTED isolation. It locks
+  the source against writers and refreshes the view once, even if it was
+  already populated. Use `WITH NO DATA` on creation to avoid two builds.
+  Keep this transaction short since locks last until commit.
+* **Writes** fire an internal, always-enabled statement trigger per registered
+  view. INSERT, UPDATE, DELETE, COPY FROM and TRUNCATE mark the view stale
+  transactionally. A statement that changes no rows can also mark it stale.
+  Each trigger firing appends one small indexed record until the next refresh.
+  Rollback removes the change along with the write.
+* **Refresh** uses native PostgreSQL commands. The extension installs event
+  triggers to track refresh and drop. A refresh clears only changes visible
+  to its snapshot. Concurrent commits can leave the view stale. Standard
+  `REFRESH MATERIALIZED VIEW CONCURRENTLY` works when the view has a qualifying
+  unique index. `WITH NO DATA` makes the view ineligible.
+* **Prepared queries** keep the original plan alongside the chosen materialized view.
+  At executor startup the extension checks the execution snapshot, source and
+  view storage identities, tracking trigger and permissions. It falls back to
+  the original plan if needed. A query first planned while stale can keep its
+  base plan until PostgreSQL replans it.
+* **Permissions** on the original source columns still apply. A reader also
+  needs table-level SELECT on the materialized view for it to be considered.
+  Grant that access only if reading the entire view directly is appropriate.
+  Tables with row-level security are excluded even for a superuser.
+* **Removal** of a registered view removes its tracking trigger. Dropping
+  the extension leaves user tables and materialized views intact. Register
+  the views again after a logical dump and restore because tracking uses local
+  object identifiers.
+
+## Matching limits
+
+* A definition reads one permanent, non-inherited heap or PostgreSQL-managed
+  Parquet table. External `location`, Iceberg and foreign tables are excluded.
+  Use sources whose writes fire statement triggers. Logical replication
+  subscribers and changes made outside PostgreSQL are unsupported.
+* Raw projections can supply columns and matching expressions. Every filter
+  conjunct in the view must occur in the query. Additional filters must be
+  expressible from the stored columns. Matching uses analyzed expressions
+  and object identifiers. It does not infer range implications.
+* Grouped views use plain source columns as keys. Queries can reuse identical
+  groups or group by a subset. Rollups support COUNT, integer and numeric SUM,
+  integer and numeric AVG from matching SUM and COUNT(expression), and
+  integer, numeric and date MIN/MAX. Empty totals retain PostgreSQL's NULL
+  and zero semantics. Some matching queries also support HAVING, ORDER BY
+  and LIMIT.
+* Joins, subqueries, CTEs, windows, DISTINCT, grouping sets, volatile or
+  user-defined functions, aggregate FILTER clauses and unsupported expressions
+  keep the original plan. Each eligible candidate adds planning work.
+  Registration is explicit. Refresh scheduling, incremental maintenance
+  and automatic recommendations are outside this version.
+
+## Verification
+
+With the extension installed, run `make installcheck PG_CONFIG=...` against
+a disposable PostgreSQL 19 test instance as a superuser. PGXS creates its
+regression databases. The SQL suite checks both query results and scanned
+relation names. The isolation suite interleaves writers, a prepared reader
+and a refresh, including a repeatable-read transaction across a heap swap.
+
+From the repository root, `test/vexec/run.sh matview` runs both suites in
+three fresh clusters using the repository's PostgreSQL 19 Parquet test image.
+It also compares the ordered results of 225 generated queries with substitution
+off and on in each cluster.
+The standalone cluster uses no preload libraries. The other clusters force
+batch execution and check that the selected view uses a VecScan. The third
+also uses managed Parquet sources for the reporting and concurrency tests.

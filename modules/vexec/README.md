@@ -100,6 +100,7 @@ for the datasets and settings behind the published results.
 
 | If you want to… | Guide |
 | --- | --- |
+| Reuse a materialized view without changing reporting SQL | [vexec_matview](../vexec_matview/README.md) (experimental, also works on vanilla PostgreSQL 19) |
 | Read and write Parquet locally or on S3 | [Parquet tables](../vexec_parquet/README.md) |
 | Query Iceberg snapshots or publish changes through a REST catalog | [Iceberg, Lakekeeper, Polaris and Gravitino](../vexec_parquet/README.md#iceberg-snapshots) |
 | Version Parquet exports on S3 | [lakeFS branches, tags and commits](../vexec_parquet/README.md#lakefs-versions-of-parquet-exports) |

@@ -1,0 +1,440 @@
+-- SPDX-License-Identifier: Apache-2.0
+CREATE EXTENSION vexec_matview;
+SHOW vexec_matview.enabled;
+ vexec_matview.enabled 
+-----------------------
+ off
+(1 row)
+
+SET max_parallel_workers_per_gather = 0;
+CREATE FUNCTION reads(text, text) RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p json;
+BEGIN
+    EXECUTE 'EXPLAIN (FORMAT JSON, COSTS OFF) ' || $1 INTO p;
+    RETURN position('"Relation Name": "' || $2 || '"' IN p::text) > 0;
+END $$;
+-- The matrix installs optional extensions with pg_regress --load-extension.
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM pg_extension WHERE extname='vexec_parquet') THEN
+        CREATE TABLE sales (d int, r int, x int) USING vexec_parquet;
+    ELSE
+        CREATE TABLE sales (d int, r int, x int);
+    END IF;
+END $$;
+INSERT INTO sales SELECT i%10, i%3, CASE WHEN i%7<>0 THEN i%13 END
+FROM generate_series(1,30000) i;
+CREATE MATERIALIZED VIEW daily AS
+SELECT d, r, sum(x) AS revenue, count(*) AS n, count(x) AS valid,
+       min(x) AS lo, max(x) AS hi FROM sales GROUP BY d, r;
+-- Registration refreshes a view that was stale before tracking began.
+INSERT INTO sales VALUES (1,1,800), (2,NULL,NULL);
+SELECT vexec_matview.register('daily');
+ register 
+----------
+ 
+(1 row)
+
+CREATE UNIQUE INDEX daily_keys ON daily(d,r);
+ANALYZE sales;
+ANALYZE daily;
+TABLE vexec_matview.status;
+ matview | source | fresh 
+---------+--------+-------
+ daily   | sales  | t
+(1 row)
+
+SELECT reads('SELECT count(*) FROM sales', 'sales') AS disabled;
+ disabled 
+----------
+ t
+(1 row)
+
+CREATE TEMP TABLE baseline AS
+SELECT r, sum(x) AS s, count(*) AS n, count(x) AS c, avg(x) AS a, min(x) AS lo, max(x) AS hi
+FROM sales GROUP BY r;
+SET vexec_matview.enabled = on;
+SELECT reads('SELECT r, d, sum(x) AS s FROM sales GROUP BY r,d', 'daily') AS same_groups,
+       reads('SELECT r, sum(x), count(*), count(x), avg(x), min(x), max(x) FROM sales GROUP BY r', 'daily') AS rollup,
+       reads('SELECT r, sum(x) FROM sales WHERE d=2 GROUP BY r HAVING sum(x)>0 ORDER BY 2 LIMIT 1', 'daily') AS filtered,
+       reads('SELECT sum(x) FROM sales WHERE x>0', 'sales') AS missing_input,
+       reads('SELECT count(distinct x) FROM sales', 'sales') AS unsupported,
+       reads('SELECT random(), count(*) FROM sales', 'sales') AS volatile;
+ same_groups | rollup | filtered | missing_input | unsupported | volatile 
+-------------+--------+----------+---------------+-------------+----------
+ t           | t      | t        | t             | t           | t
+(1 row)
+
+CREATE TEMP TABLE actual AS
+SELECT r, sum(x) AS s, count(*) AS n, count(x) AS c, avg(x) AS a, min(x) AS lo, max(x) AS hi
+FROM sales GROUP BY r;
+SELECT * FROM actual ORDER BY r;
+ r |   s   |   n   |  c   |         a          | lo | hi  
+---+-------+-------+------+--------------------+----+-----
+ 0 | 51425 | 10000 | 8572 | 5.9991833877741484 |  0 |  12
+ 1 | 52226 | 10001 | 8572 | 6.0926271581894540 |  0 | 800
+ 2 | 51434 | 10000 | 8572 | 6.0002333177788147 |  0 |  12
+   |       |     1 |    0 |                    |    |    
+(4 rows)
+
+SELECT count(*) AS mismatches FROM (
+    (TABLE actual EXCEPT ALL TABLE baseline)
+    UNION ALL
+    (TABLE baseline EXCEPT ALL TABLE actual)
+) diff;
+ mismatches 
+------------
+          0
+(1 row)
+
+SELECT r, sum(x) FROM sales WHERE d=2 GROUP BY r HAVING sum(x)>0 ORDER BY 2 LIMIT 1;
+ r | sum  
+---+------
+ 0 | 5140
+(1 row)
+
+SELECT sum(x), count(*), count(x), avg(x), min(x), max(x) FROM sales WHERE d = -1;
+ sum | count | count | avg | min | max 
+-----+-------+-------+-----+-----+-----
+     |     0 |     0 |     |     |    
+(1 row)
+
+SELECT pg_typeof(sum(x)), pg_typeof(count(*)), pg_typeof(avg(x)) FROM sales;
+ pg_typeof | pg_typeof | pg_typeof 
+-----------+-----------+-----------
+ bigint    | bigint    | numeric
+(1 row)
+
+-- Verify that the optional executor participates when the matrix forces it.
+DO $$
+DECLARE p json;
+BEGIN
+    IF current_setting('vexec.mode', true)='force' THEN
+        EXECUTE 'EXPLAIN (FORMAT JSON) SELECT r, sum(x) FROM sales GROUP BY r' INTO p;
+        IF position('"Custom Plan Provider": "VecScan"' IN p::text) = 0 OR
+           position('"Relation Name": "daily"' IN p::text) = 0 THEN
+            RAISE EXCEPTION 'expected a vector scan of daily, got %', p;
+        END IF;
+    END IF;
+END $$;
+-- A raw projection can answer extra conditions that use available fields.
+CREATE MATERIALIZED VIEW small AS SELECT d, r, x AS price FROM sales WHERE d=1;
+SELECT vexec_matview.register('small');
+ register 
+----------
+ 
+(1 row)
+
+ANALYZE small;
+SELECT reads('SELECT x FROM sales WHERE d=1 AND r=2 ORDER BY x LIMIT 4', 'small') AS narrower,
+       reads('SELECT x FROM sales WHERE d=3', 'sales') AS wrong_filter,
+       reads('SELECT r, count(*) FROM sales WHERE d=1 AND x>10 GROUP BY r', 'small') AS grouped_raw,
+       reads('SELECT count(*) FROM sales WHERE d=1', 'daily') AS cheaper;
+ narrower | wrong_filter | grouped_raw | cheaper 
+----------+--------------+-------------+---------
+ t        | t            | t           | t
+(1 row)
+
+SELECT r, count(*) FROM sales WHERE d=1 AND x>10 GROUP BY r ORDER BY r;
+ r | count 
+---+-------
+ 0 |   132
+ 1 |   133
+ 2 |   132
+(3 rows)
+
+-- Candidates must see the same original filters. The smaller r=1
+-- candidate still needs the d=1 predicate after small matched it.
+CREATE MATERIALIZED VIEW tiny AS SELECT d,r,x FROM sales WHERE r=1 AND x=12;
+SELECT vexec_matview.register('tiny');
+ register 
+----------
+ 
+(1 row)
+
+ANALYZE tiny;
+SELECT reads('SELECT x FROM sales WHERE d=1 AND r=1 AND x=12','tiny') AS selective;
+ selective 
+-----------
+ t
+(1 row)
+
+SELECT count(*) FROM sales WHERE d=1 AND r=1 AND x=12;
+ count 
+-------
+    66
+(1 row)
+
+DROP MATERIALIZED VIEW tiny;
+SELECT vexec_matview.unregister('small');
+ unregister 
+------------
+ 
+(1 row)
+
+SELECT reads('SELECT x FROM sales WHERE d=1', 'sales') AS removed;
+ removed 
+---------
+ t
+(1 row)
+
+DROP MATERIALIZED VIEW small;
+-- The cached plan must check its execution snapshot, even when no DDL
+-- occurred, and preserve the original column permissions.
+SET plan_cache_mode=force_generic_plan;
+PREPARE totals AS SELECT sum(x), count(*) FROM sales;
+SELECT reads('EXECUTE totals', 'daily') AS prepared;
+ prepared 
+----------
+ t
+(1 row)
+
+EXECUTE totals;
+  sum   | count 
+--------+-------
+ 155085 | 30002
+(1 row)
+
+SET vexec_matview.enabled=off;
+SELECT reads('EXECUTE totals', 'sales') AS switched_off;
+ switched_off 
+--------------
+ t
+(1 row)
+
+SET vexec_matview.enabled=on;
+BEGIN;
+SAVEPOINT before_write;
+UPDATE sales SET x=901 WHERE x=800;
+SELECT reads('EXECUTE totals', 'sales') AS modified;
+ modified 
+----------
+ t
+(1 row)
+
+EXECUTE totals;
+  sum   | count 
+--------+-------
+ 155186 | 30002
+(1 row)
+
+ROLLBACK TO before_write;
+SELECT reads('EXECUTE totals', 'daily') AS rolled_back;
+ rolled_back 
+-------------
+ t
+(1 row)
+
+EXECUTE totals;
+  sum   | count 
+--------+-------
+ 155085 | 30002
+(1 row)
+
+COMMIT;
+INSERT INTO sales VALUES (0,0,300);
+SELECT reads('EXECUTE totals', 'sales') AS stale;
+ stale 
+-------
+ t
+(1 row)
+
+EXECUTE totals;
+  sum   | count 
+--------+-------
+ 155385 | 30003
+(1 row)
+
+REFRESH MATERIALIZED VIEW CONCURRENTLY daily;
+SELECT reads('EXECUTE totals', 'daily') AS refreshed;
+ refreshed 
+-----------
+ t
+(1 row)
+
+EXECUTE totals;
+  sum   | count 
+--------+-------
+ 155385 | 30003
+(1 row)
+
+DEALLOCATE totals;
+RESET plan_cache_mode;
+BEGIN;
+DELETE FROM sales WHERE x=300;
+SELECT fresh FROM vexec_matview.status;
+ fresh 
+-------
+ f
+(1 row)
+
+REFRESH MATERIALIZED VIEW daily WITH NO DATA;
+SELECT reads('SELECT count(*) FROM sales', 'sales') AS unpopulated;
+ unpopulated 
+-------------
+ t
+(1 row)
+
+ROLLBACK;
+BEGIN;
+TRUNCATE sales;
+SELECT count(*) FROM sales;
+ count 
+-------
+     0
+(1 row)
+
+ROLLBACK;
+BEGIN;
+COPY sales FROM STDIN;
+SELECT fresh FROM vexec_matview.status;
+ fresh 
+-------
+ f
+(1 row)
+
+ROLLBACK;
+BEGIN;
+ALTER TABLE sales DISABLE TRIGGER ALL;
+INSERT INTO sales VALUES (4,5,6);
+DO $$
+BEGIN
+    EXECUTE (SELECT format('ALTER TABLE sales ENABLE ALWAYS TRIGGER %I', tgname)
+             FROM pg_trigger WHERE tgrelid = 'sales'::regclass AND tgname LIKE 'vexec_matview_%');
+END $$;
+SELECT reads('SELECT sum(x) FROM sales', 'sales') AS missed_writes;
+ missed_writes 
+---------------
+ t
+(1 row)
+
+ROLLBACK;
+BEGIN;
+ALTER TABLE sales ENABLE ROW LEVEL SECURITY;
+SELECT reads('SELECT count(*) FROM sales', 'sales') AS row_security;
+ row_security 
+--------------
+ t
+(1 row)
+
+ROLLBACK;
+CREATE ROLE regress_matview_reader;
+GRANT SELECT ON daily TO regress_matview_reader;
+SET ROLE regress_matview_reader;
+SELECT count(*) FROM sales;
+ERROR:  permission denied for table sales
+RESET ROLE;
+GRANT SELECT (x) ON sales TO regress_matview_reader;
+SET ROLE regress_matview_reader;
+SELECT sum(x) FROM sales;
+  sum   
+--------
+ 155385
+(1 row)
+
+SELECT sum(d) FROM sales;
+ERROR:  permission denied for table sales
+RESET ROLE;
+REVOKE SELECT ON daily FROM regress_matview_reader;
+SET ROLE regress_matview_reader;
+SELECT reads('SELECT sum(x) FROM sales', 'sales') AS no_view_privilege;
+ no_view_privilege 
+-------------------
+ t
+(1 row)
+
+RESET ROLE;
+BEGIN;
+GRANT INSERT ON sales TO regress_matview_reader;
+SET ROLE regress_matview_reader;
+INSERT INTO sales VALUES (1,2,3);
+RESET ROLE;
+SELECT fresh FROM vexec_matview.status;
+ fresh 
+-------
+ f
+(1 row)
+
+ROLLBACK;
+DROP OWNED BY regress_matview_reader;
+DROP ROLE regress_matview_reader;
+-- A native REFRESH clears only committed changes visible to the refresh.
+INSERT INTO sales VALUES (1,2,3);
+REFRESH MATERIALIZED VIEW daily;
+SELECT fresh FROM vexec_matview.status;
+ fresh 
+-------
+ t
+(1 row)
+
+DROP MATERIALIZED VIEW daily;
+SELECT count(*) FROM vexec_matview.registry;
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*) FROM vexec_matview.changes;
+ count 
+-------
+     0
+(1 row)
+
+CREATE MATERIALIZED VIEW invalid AS SELECT x FROM sales LIMIT 1;
+SELECT vexec_matview.register('invalid');
+ERROR:  expected a supported single-table materialized view
+DROP MATERIALIZED VIEW invalid;
+CREATE TABLE prices(d date, region text, x numeric(12,2));
+INSERT INTO prices SELECT date '2026-01-01' + i%7, 'region-' || i%2, i%13+0.25
+FROM generate_series(1,10000) i;
+CREATE MATERIALIZED VIEW by_day AS
+SELECT d, region, sum(x) AS revenue, count(x) AS n FROM prices GROUP BY 1,2 WITH NO DATA;
+SELECT vexec_matview.register('by_day');
+ register 
+----------
+ 
+(1 row)
+
+ANALYZE prices;
+ANALYZE by_day;
+SELECT reads('SELECT region, sum(x), avg(x) FROM prices GROUP BY region','by_day') AS numeric_rollup;
+ numeric_rollup 
+----------------
+ t
+(1 row)
+
+SELECT region, sum(x), round(avg(x),4) FROM prices WHERE d>=date '2026-01-03'
+GROUP BY region ORDER BY region;
+  region  |   sum    | round  
+----------+----------+--------
+ region-0 | 22318.00 | 6.2480
+ region-1 | 22308.75 | 6.2472
+(2 rows)
+
+DROP MATERIALIZED VIEW by_day;
+DROP TABLE prices;
+CREATE MATERIALIZED VIEW total AS SELECT sum(x) AS s FROM sales;
+SELECT vexec_matview.register('total');
+ register 
+----------
+ 
+(1 row)
+
+ANALYZE total;
+SELECT reads('SELECT sum(x) FROM sales', 'total') AS scalar,
+       reads('SELECT sum(x) FROM sales GROUP BY r', 'sales') AS different_groups;
+ scalar | different_groups 
+--------+------------------
+ t      | t
+(1 row)
+
+DROP EXTENSION vexec_matview;
+SELECT count(*) FROM pg_trigger WHERE tgrelid='sales'::regclass AND tgname LIKE 'vexec_matview_%';
+ count 
+-------
+     0
+(1 row)
+
+DROP MATERIALIZED VIEW total;
+DROP TABLE sales;
+DROP FUNCTION reads(text, text);

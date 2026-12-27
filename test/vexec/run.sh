@@ -82,6 +82,7 @@
 #                                the differential runner's sessions over
 #                                mergetree tables, and loads into them in both
 #                                of its stores (chte.sh; CHTE_PARTS)
+#   run.sh matview               standalone, with vexec, and with vexec_parquet
 #   run.sh parquet               vexec_parquet's leg (modules/vexec_parquet):
 #                                vexec's suite with it preloaded, its own
 #                                suite -- S3 through moto's server, files of
@@ -367,7 +368,7 @@ case "$cmd" in
 		in_leg chte "$run" "/src/test/vexec/chte.sh" | tee "$run/output"
 		exit "${PIPESTATUS[0]}"
 		;;
-	parquet)
+	parquet|matview)
 		image="pg_accel/vexec-dev:${VEXEC_VANILLA_FLAVOR:-vanilla}-parquet"
 		if ! docker run --rm --pull=never --network none --entrypoint pg_config "$image" --version 2>/dev/null |
 				grep -Eq '^PostgreSQL 19\.[0-9]+([[:space:]]|$)'; then
@@ -376,9 +377,9 @@ case "$cmd" in
 				docker compose -f "$COMPOSE" --profile build build "$service" || exit 1
 			done
 		fi
-		run="$(new_run parquet)"
-		echo "== vexec_parquet's leg: $run"
-		in_leg parquet "$run" "/src/test/vexec/parquet.sh" | tee "$run/output"
+		run="$(new_run "$cmd")"
+		echo "== vexec_$cmd's leg: $run"
+		in_leg parquet "$run" "/src/test/vexec/$cmd.sh" | tee "$run/output"
 		exit "${PIPESTATUS[0]}"
 		;;
 	v0)

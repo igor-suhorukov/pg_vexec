@@ -46,6 +46,12 @@ fail=0
 n=0
 while IFS= read -r f; do
 	n=$((n + 1))
+	# The standalone module ships the full Apache 2.0 license text.
+	if [ "$f" = modules/vexec_matview/LICENSE ]; then
+		echo "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30  $f" |
+			sha256sum --check --status || { echo "  $f: unexpected license text"; fail=1; }
+		continue
+	fi
 	if third_party "$f"; then
 		if ! grep -q "Licensed to the Apache Software Foundation" "$f" && [ "$(basename "$f")" != README ]; then
 			echo "  $f: a copied file without its Apache-2.0 notice"
