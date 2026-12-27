@@ -31,3 +31,8 @@ CREATE TRIGGER remove_destination AFTER DELETE ON vexec_matview.registry
 FOR EACH ROW EXECUTE FUNCTION vexec_matview.remove_destination();
 CREATE TRIGGER remove_external_destination AFTER DELETE ON vexec_matview.external_sources
 FOR EACH ROW EXECUTE FUNCTION vexec_matview.remove_destination();
+
+CREATE FUNCTION vexec_matview.publish_iceberg(matview regclass, destination regclass) RETURNS bigint
+AS 'MODULE_PATHNAME', 'vexec_matview_publish_iceberg'
+LANGUAGE C STRICT VOLATILE SET search_path = pg_catalog, pg_temp;
+REVOKE ALL ON FUNCTION vexec_matview.publish_iceberg(regclass,regclass) FROM PUBLIC;

@@ -20,6 +20,7 @@ typedef struct VexecMatviewDestination
 	void		(*finish) (Relation rel);
 	/* Conservative file pruning only. The caller rechecks every row. */
 	int			(*prune) (TableScanDesc scan, Expr *predicate);
+	bool		(*replica) (Relation rel);
 } VexecMatviewDestination;
 
 static inline const VexecMatviewDestination **

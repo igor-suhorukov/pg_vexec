@@ -166,6 +166,19 @@ iceberg_target(Relation rel)
 		!opts.iceberg_location && !opts.iceberg_ref && opts.iceberg_snapshot_id < 0;
 }
 
+/* REST publication owns a separate virtual-XID transaction. The target
+ * is an existing, explicitly writable table with a complete schema. */
+static bool
+rest_replica(Relation rel)
+{
+	VpqOptions	opts;
+
+	if (rel->rd_tableam != vpq_routine() || rel->rd_rel->relkind != RELKIND_RELATION)
+		return false;
+	vpq_relation_options(rel, &opts);
+	return opts.iceberg_writable && opts.iceberg_table;
+}
+
 static char *
 target_version(Relation rel)
 {
@@ -175,7 +188,7 @@ target_version(Relation rel)
 static void
 target_begin(Relation rel, bool overwrite)
 {
-	if (!iceberg_target(rel))
+	if (!iceberg_target(rel) && !rest_replica(rel))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("expected a PostgreSQL-managed Iceberg destination")));
 	if (overwrite)
@@ -343,7 +356,7 @@ vpq_register_matview(void)
 #ifdef VEXEC_MATVIEW_DESTINATION_H
 	static const VexecMatviewDestination dest = {
 		sizeof(dest), "vexec_parquet", "iceberg", iceberg_target,
-		target_version, target_begin, target_finish, target_prune
+		target_version, target_begin, target_finish, target_prune, rest_replica
 	};
 
 	vexec_matview_publish_destination(&dest);

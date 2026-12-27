@@ -7,6 +7,9 @@
 #include "utils/fmgroids.h"
 #include "access/xact.h"
 #include "executor/spi.h"
+#include "executor/executor.h"
+#include "utils/lsyscache.h"
+#include "storage/lmgr.h"
 #include "utils/snapmgr.h"
 #include "commands/defrem.h"
 #include "utils/builtins.h"
@@ -174,4 +177,80 @@ vexec_matview_record_destination(Relation view, const VexecMatviewDestination *d
 			4, types, args, NULL, false, 0) != SPI_OK_INSERT)
 		elog(ERROR, "could not record materialized view publication");
 	SPI_finish();
+}
+
+PG_FUNCTION_INFO_V1(vexec_matview_publish_iceberg);
+
+/* A REST catalog cannot participate in the transaction which clears
+ * local change records. Publish a verified, already committed generation
+ * in a separate transaction and leave the registry untouched. */
+Datum
+vexec_matview_publish_iceberg(PG_FUNCTION_ARGS)
+{
+	Oid			mv = PG_GETARG_OID(0);
+	Oid			oid = PG_GETARG_OID(1);
+	Relation	view;
+	Relation	table;
+	Query	   *query;
+	List	   *sources;
+	const VexecMatviewDestination *d;
+	TableScanDesc scan;
+	TupleTableSlot *input;
+	TupleTableSlot *output;
+	int64		rows = 0;
+
+	if (!superuser() || InSecurityRestrictedOperation())
+		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						errmsg("Iceberg publication requires a superuser")));
+	if (XactReadOnly || TransactionIdIsValid(GetTopTransactionIdIfAny()))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("publish to a REST catalog in a separate writable transaction")));
+	view = table_open(mv, AccessShareLock);
+	query = vexec_matview_definition(view);
+	sources = query ? vexec_matview_sources(query) : NIL;
+	foreach_oid(source, sources)
+		LockRelationOid(source, AccessShareLock);
+	if (!sources || !vexec_matview_candidates(sources, mv, GetActiveSnapshot()))
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("a fresh registered materialized view is required")));
+	table = table_open(oid, ExclusiveLock);
+	d = *vexec_matview_destination_slot("vexec_parquet");
+	if (!d || d->size < sizeof(*d) || !d->replica || !d->replica(table) ||
+		table->rd_rel->relrowsecurity || table->rd_rel->relispartition ||
+		table->trigdesc || table->rd_rel->relhasindex || table->rd_rel->relchecks ||
+		RelationGetNumberOfAttributes(view) != RelationGetNumberOfAttributes(table))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("expected a matching writable Iceberg REST table")));
+	for (int i = 0; i < RelationGetNumberOfAttributes(view); i++)
+	{
+		Form_pg_attribute a = TupleDescAttr(RelationGetDescr(view), i);
+		Form_pg_attribute b = TupleDescAttr(RelationGetDescr(table), i);
+
+		if (a->attisdropped || b->attisdropped || b->attgenerated || b->attidentity ||
+			a->atttypid != b->atttypid || a->atttypmod != b->atttypmod ||
+			strcmp(NameStr(a->attname), NameStr(b->attname)) != 0)
+			ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH),
+							errmsg("Iceberg publication column %d does not match", i + 1)));
+	}
+	d->begin(table, true);
+	scan = table_beginscan(view, GetActiveSnapshot(), 0, NULL, 0);
+	input = table_slot_create(view, NULL);
+	output = table_slot_create(table, NULL);
+	while (table_scan_getnextslot(scan, ForwardScanDirection, input))
+	{
+		CHECK_FOR_INTERRUPTS();
+		ExecCopySlot(output, input);
+		output->tts_tableOid = oid;
+		simple_table_tuple_insert(table, output);
+		ExecClearTuple(output);
+		ExecClearTuple(input);
+		rows++;
+	}
+	ExecDropSingleTupleTableSlot(output);
+	ExecDropSingleTupleTableSlot(input);
+	table_endscan(scan);
+	d->finish(table);
+	table_close(table, NoLock);
+	table_close(view, NoLock);
+	PG_RETURN_INT64(rows);
 }
