@@ -1,0 +1,44 @@
+-- SPDX-License-Identifier: Apache-2.0
+\set ON_ERROR_STOP on
+-- Run against a fresh PostgreSQL instance on a Unix socket with local trust.
+CREATE EXTENSION IF NOT EXISTS postgres_fdw;
+CREATE TABLE mv_remote_data AS SELECT i%5 AS k,i AS x FROM generate_series(1,20000) i;
+CREATE TABLE mv_remote_version(generation bigint);
+INSERT INTO mv_remote_version VALUES(1);
+SELECT current_setting('port') AS port,current_database() AS db,
+       split_part(current_setting('unix_socket_directories'),',',1) AS sock \gset
+CREATE SERVER mv_loopback FOREIGN DATA WRAPPER postgres_fdw
+OPTIONS (host :'sock', port :'port', dbname :'db');
+CREATE USER MAPPING FOR CURRENT_USER SERVER mv_loopback;
+CREATE FOREIGN TABLE sales_fdw(k int,x int) SERVER mv_loopback
+OPTIONS (schema_name 'public',table_name 'mv_remote_data');
+CREATE FOREIGN TABLE generation_fdw(generation bigint) SERVER mv_loopback
+OPTIONS (schema_name 'public',table_name 'mv_remote_version');
+ANALYZE sales_fdw;
+CREATE MATERIALIZED VIEW fdw_report AS SELECT k,sum(x) FROM sales_fdw GROUP BY k WITH NO DATA;
+SELECT vexec_matview.register_external('fdw_report','remote_version',version_relation=>'generation_fdw');
+ANALYZE fdw_report;
+SET vexec_matview.enabled=on;
+PREPARE remote_total AS SELECT sum(x) FROM sales_fdw;
+CREATE FUNCTION pg_temp.check_report(expected boolean, amount bigint) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE p json; n bigint;
+BEGIN
+    EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE remote_total' INTO p;
+    ASSERT (p::text LIKE '%"Relation Name": "fdw_report"%')=expected, p::text;
+    EXECUTE 'EXECUTE remote_total' INTO n;
+    ASSERT n=amount;
+END $$;
+SELECT pg_temp.check_report(true,200010000);
+BEGIN;
+INSERT INTO mv_remote_data VALUES(4,42);
+UPDATE mv_remote_version SET generation=generation+1;
+COMMIT;
+SELECT pg_temp.check_report(false,200010042);
+SELECT vexec_matview.refresh_external('fdw_report');
+SELECT pg_temp.check_report(true,200010042);
+INSERT INTO mv_remote_version VALUES (3);
+SELECT pg_temp.check_report(false,200010042);
+DEALLOCATE remote_total;
+DROP MATERIALIZED VIEW fdw_report;
+DROP SERVER mv_loopback CASCADE;
+DROP TABLE mv_remote_data,mv_remote_version;

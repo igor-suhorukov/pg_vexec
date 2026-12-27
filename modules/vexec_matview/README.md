@@ -259,3 +259,21 @@ Run `sql/external_fdw.sql` in a disposable test cluster with the extension
 loaded and file_fdw available. It checks invalidation and TTL at execution
 of a prepared report. A plan compiled while stale may need DISCARD PLANS
 to reconsider a subsequently registered view.
+
+### Transactional remote versions
+
+For postgres_fdw, expose a second foreign table with exactly one non-null
+bigint in one row on the same server. The remote publisher must increment
+it in the same transaction as every relevant change, including policy or
+schema changes. Never reuse versions. Require equivalent data visibility
+for the report owner and its remote mapping. Restrict writes to the counter.
+
+```sql
+SELECT vexec_matview.register_external('hourly', 'remote_version',
+    version_relation => 'hourly_generation');
+```
+
+The version read shares postgres_fdw's transaction and user mapping with
+the data. Missing or duplicate rows disable substitution. Remote errors
+propagate. See `sql/remote_version.sql` for a loopback test with a prepared
+query, out-of-band writes and a verified refresh.

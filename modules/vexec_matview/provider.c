@@ -11,6 +11,7 @@
 #include "common/int.h"
 #include "foreign/foreign.h"
 #include "utils/syscache.h"
+#include "utils/lsyscache.h"
 #include "executor/spi.h"
 #include "miscadmin.h"
 #include "storage/lmgr.h"
@@ -103,12 +104,69 @@ foreign_identity(Relation rel, Oid version_relation, Snapshot snapshot)
 	return buf.data;
 }
 
+/* Read exactly one generation through the same remote transaction and
+ * mapping as the data. The remote writer must advance it atomically. */
+static char *
+remote_version(Relation rel, Oid id, Snapshot snapshot)
+{
+	Relation	counter;
+	ForeignTable *source;
+	ForeignServer *server;
+	char	   *identity;
+	char	   *sql;
+	char	   *result = NULL;
+	MemoryContext caller = CurrentMemoryContext;
+
+	if (!OidIsValid(id) || id == RelationGetRelid(rel) ||
+		rel->rd_rel->relkind != RELKIND_FOREIGN_TABLE)
+		return NULL;
+	source = GetForeignTable(RelationGetRelid(rel));
+	server = GetForeignServer(source->serverid);
+	if (strcmp(GetForeignDataWrapper(server->fdwid)->fdwname, "postgres_fdw") != 0)
+		return NULL;
+	counter = try_table_open(id, AccessShareLock);
+	if (!counter)
+		return NULL;
+	if (counter->rd_rel->relkind != RELKIND_FOREIGN_TABLE ||
+		GetForeignTable(id)->serverid != source->serverid ||
+		counter->rd_rel->relrowsecurity || counter->rd_rel->relhassubclass ||
+		RelationGetDescr(counter)->natts != 1 ||
+		TupleDescAttr(RelationGetDescr(counter), 0)->atttypid != INT8OID ||
+		TupleDescAttr(RelationGetDescr(counter), 0)->attisdropped ||
+		pg_class_aclcheck(id, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+	{
+		table_close(counter, AccessShareLock);
+		return NULL;
+	}
+	identity = psprintf("%s/%s", foreign_identity(rel, id, snapshot),
+						foreign_identity(counter, id, snapshot));
+	sql = psprintf("SELECT * FROM ONLY %s LIMIT 2",
+				   quote_qualified_identifier(get_namespace_name(RelationGetNamespace(counter)),
+											  RelationGetRelationName(counter)));
+	SPI_connect();
+	if (SPI_execute(sql, true, 2) == SPI_OK_SELECT && SPI_processed == 1)
+	{
+		bool		isnull;
+		Datum		gen = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+
+		if (!isnull)
+			result = MemoryContextStrdup(caller, psprintf("%s/" INT64_FORMAT,
+														 identity, DatumGetInt64(gen)));
+	}
+	SPI_finish();
+	table_close(counter, NoLock);
+	return result;
+}
+
 void
 vexec_matview_init_providers(void)
 {
 	static const VexecMatviewSource manual = {sizeof(manual), "manual", foreign_identity};
 	static const VexecMatviewSource ttl = {sizeof(ttl), "ttl", foreign_identity};
 
+	static const VexecMatviewSource remote = {sizeof(remote), "remote_version", remote_version};
+
+	vexec_matview_publish(&remote);
 	vexec_matview_publish(&manual);
 	vexec_matview_publish(&ttl);
 }
@@ -322,6 +380,12 @@ vexec_matview_register_external(PG_FUNCTION_ARGS)
 		if (age->month != 0 || pg_mul_s64_overflow(age->day, USECS_PER_DAY, &days) ||
 			pg_add_s64_overflow(days, age->time, &b.age) || b.age <= 0)
 			elog(ERROR, "max_age must be positive and contain no months");
+	}
+	else if (strcmp(NameStr(b.provider), "remote_version") == 0)
+	{
+		if (PG_ARGISNULL(3) || !PG_ARGISNULL(2))
+			elog(ERROR, "remote_version requires version_relation only");
+		b.version_rel = PG_GETARG_OID(3);
 	}
 	else if (!PG_ARGISNULL(2) || !PG_ARGISNULL(3))
 		elog(ERROR, "unexpected freshness options");
