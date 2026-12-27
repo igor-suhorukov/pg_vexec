@@ -4,6 +4,9 @@
 #include "access/parallel.h"
 #include "access/table.h"
 #include "commands/extension.h"
+#include "catalog/namespace.h"
+#include "tcop/utility.h"
+#include "utils/lsyscache.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
@@ -15,11 +18,12 @@
 
 #include "matview.h"
 
-PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.5");
+PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.7");
 
 static bool enabled;
 static planner_hook_type previous_planner;
 static ExecutorStart_hook_type previous_start;
+static ProcessUtility_hook_type previous_utility;
 
 static PlannedStmt *
 plan_next(Query *q, const char *sql, int options, ParamListInfo params, ExplainState *es)
@@ -205,6 +209,46 @@ start_matview(QueryDesc *qd, int flags)
 		standard_ExecutorStart(qd, flags);
 }
 
+/* Heap swapping would discard the destination's metadata pointer. Route
+ * registered snapshot refreshes through the same atomic publication as
+ * the SQL API. Keep ordinary materialized views on the utility chain. */
+static void
+destination_utility(PlannedStmt *pstmt, const char *sql, bool read_only,
+					ProcessUtilityContext context, ParamListInfo params,
+					QueryEnvironment *env, DestReceiver *dest, QueryCompletion *qc)
+{
+	if (IsA(pstmt->utilityStmt, RefreshMatViewStmt))
+	{
+		RefreshMatViewStmt *stmt = (RefreshMatViewStmt *) pstmt->utilityStmt;
+		Oid			id = RangeVarGetRelid(stmt->relation, NoLock, true);
+
+		if (OidIsValid(id) && get_rel_relkind(id) == RELKIND_MATVIEW)
+		{
+			Relation	rel = try_table_open(id, AccessShareLock);
+			bool		target = rel && vexec_matview_destination(rel);
+
+			if (rel)
+				table_close(rel, target ? NoLock : AccessShareLock);
+			if (target)
+			{
+				int64		rows;
+
+				if (stmt->skipData)
+					ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									errmsg("WITH NO DATA is unavailable for a published destination")));
+				rows = vexec_matview_refresh_target(id, stmt->concurrent);
+				if (qc)
+					SetQueryCompletion(qc, CMDTAG_REFRESH_MATERIALIZED_VIEW, rows);
+				return;
+			}
+		}
+	}
+	if (previous_utility)
+		previous_utility(pstmt, sql, read_only, context, params, env, dest, qc);
+	else
+		standard_ProcessUtility(pstmt, sql, read_only, context, params, env, dest, qc);
+}
+
 void
 _PG_init(void)
 {
@@ -213,6 +257,8 @@ _PG_init(void)
 							 NULL, &enabled, false, PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	vexec_matview_init_providers();
 	MarkGUCPrefixReserved("vexec_matview");
+	previous_utility = ProcessUtility_hook;
+	ProcessUtility_hook = destination_utility;
 	previous_planner = planner_hook;
 	planner_hook = plan_matview;
 	previous_start = ExecutorStart_hook;

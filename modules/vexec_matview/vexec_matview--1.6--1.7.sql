@@ -36,3 +36,9 @@ CREATE FUNCTION vexec_matview.publish_iceberg(matview regclass, destination regc
 AS 'MODULE_PATHNAME', 'vexec_matview_publish_iceberg'
 LANGUAGE C STRICT VOLATILE SET search_path = pg_catalog, pg_temp;
 REVOKE ALL ON FUNCTION vexec_matview.publish_iceberg(regclass,regclass) FROM PUBLIC;
+
+CREATE FUNCTION vexec_matview.refresh_destination(matview regclass, allow_readers boolean,
+                                                   expected_version text) RETURNS bigint
+AS 'MODULE_PATHNAME', 'vexec_matview_refresh_destination'
+LANGUAGE C STRICT VOLATILE SET search_path = pg_catalog, pg_temp;
+REVOKE ALL ON FUNCTION vexec_matview.refresh_destination(regclass,boolean,text) FROM PUBLIC;

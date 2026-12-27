@@ -335,7 +335,11 @@ iceberg_begin(WriteBuffer *b, VpqTable *t, Relation rel)
 						errmsg("Iceberg writes require pg_read_server_files and pg_write_server_files")));
 	/* Never wait in a lock upgrade behind a concurrent writer with the
 	 * same snapshot. Readers and writers can retry the whole transaction. */
-	if (!t->opts.iceberg_table && !ConditionalLockRelation(rel, AccessExclusiveLock))
+	/* A materialized destination publishes immutable generations. An
+	 * existing reader keeps its pinned descriptor through transaction end. */
+	if (!t->opts.iceberg_table &&
+		!ConditionalLockRelation(rel, rel->rd_rel->relkind == RELKIND_MATVIEW ?
+								 ExclusiveLock : AccessExclusiveLock))
 		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 						errmsg("Iceberg table is in use, retry the write")));
 	l = vpq_iceberg_listing(t);

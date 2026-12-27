@@ -67,3 +67,19 @@ DO $$ BEGIN
     ASSERT (SELECT files_pruned=9 FROM vexec_matview.destination_versions WHERE mv='ice_totals'::regclass);
     ASSERT (SELECT sum(total) FROM ice_totals)=50005160;
 END $$;
+
+DO $$
+DECLARE old_version text;
+BEGIN
+    SELECT version INTO STRICT old_version FROM vexec_matview.destination_versions
+        WHERE mv='ice_totals'::regclass;
+    ASSERT vexec_matview.refresh_destination('ice_totals',true,old_version)=10;
+    BEGIN
+        PERFORM vexec_matview.refresh_destination('ice_totals',true,old_version);
+        RAISE EXCEPTION 'stale refresh succeeded';
+    EXCEPTION WHEN serialization_failure THEN NULL;
+    END;
+END $$;
+REFRESH MATERIALIZED VIEW ice_totals;
+REFRESH MATERIALIZED VIEW CONCURRENTLY ice_totals;
+DO $$ BEGIN ASSERT (SELECT sum(total) FROM ice_totals)=50005160; END $$;

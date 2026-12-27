@@ -76,7 +76,10 @@ vexec_matview_refresh_target(Oid id, bool concurrent)
 	if (IsolationUsesXactSnapshot() || XactReadOnly)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("refresh destinations in a writable READ COMMITTED transaction")));
-	view = table_open(id, concurrent ? ExclusiveLock : AccessExclusiveLock);
+	if (concurrent && !ConditionalLockRelationOid(id, ExclusiveLock))
+		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						errmsg("materialized destination is busy, retry refresh")));
+	view = table_open(id, concurrent ? NoLock : AccessExclusiveLock);
 	q = vexec_matview_definition(view);
 	sources = q ? list_union_oid(NIL, vexec_matview_sources(q)) : NIL;
 	if (!sources || !vexec_matview_destination(view))
@@ -113,7 +116,30 @@ vexec_matview_refresh_target(Oid id, bool concurrent)
 Datum
 vexec_matview_refresh_destination(PG_FUNCTION_ARGS)
 {
-	PG_RETURN_INT64(vexec_matview_refresh_target(PG_GETARG_OID(0), false));
+	Oid			id = PG_GETARG_OID(0);
+	bool		concurrent = PG_NARGS() > 1 && PG_GETARG_BOOL(1);
+
+	if (PG_NARGS() == 3)
+	{
+		Relation	rel;
+		const VexecMatviewDestination *d;
+		char	   *version;
+
+		if (!superuser() || InSecurityRestrictedOperation())
+			ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+							errmsg("refreshing a materialized destination requires a superuser")));
+		if (!ConditionalLockRelationOid(id, concurrent ? ExclusiveLock : AccessExclusiveLock))
+			ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+							errmsg("materialized destination is busy, retry refresh")));
+		rel = table_open(id, NoLock);
+		d = vexec_matview_destination(rel);
+		version = d ? d->version(rel) : NULL;
+		if (!version || strcmp(version, text_to_cstring(PG_GETARG_TEXT_PP(2))) != 0)
+			ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+							errmsg("materialized destination generation changed")));
+		table_close(rel, NoLock);
+	}
+	PG_RETURN_INT64(vexec_matview_refresh_target(id, concurrent));
 }
 
 /* Planner and ExecutorStart use the same caller-visible generation. A
