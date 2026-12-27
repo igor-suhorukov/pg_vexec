@@ -22,6 +22,7 @@
 #include "varatt.h"
 
 #include "vexec.h"
+#include "vexec_resource.h"
 #include "batch/batch.h"
 #include "exec/keyhash.h"
 
@@ -174,7 +175,8 @@ vexec_batch_reset(VexecBatch *batch)
 	batch->nrows = 0;
 	batch->selection = NULL;
 	batch->filling = false;
-	batch->cols = MemoryContextAllocZero(batch->mcxt, sizeof(VexecVec) * Max(batch->ncols, 1));
+	batch->cols = vexec_buffer_alloc(batch->mcxt, sizeof(VexecVec) * Max(batch->ncols, 1),
+									 0, MCXT_ALLOC_ZERO, VEXEC_BUFFER_BATCH);
 	for (i = 0; i < batch->ncols; i++)
 	{
 		batch->cols[i].type = batch->types[i];
@@ -196,14 +198,15 @@ vexec_batch_free(VexecBatch *batch)
 void *
 vexec_batch_alloc(VexecBatch *batch, Size size)
 {
-	return MemoryContextAllocAligned(batch->mcxt, Max(size, 1), VEXEC_ALIGN, MCXT_ALLOC_HUGE);
+	return vexec_buffer_alloc(batch->mcxt, Max(size, 1), VEXEC_ALIGN,
+							  MCXT_ALLOC_HUGE, VEXEC_BUFFER_BATCH);
 }
 
 void *
 vexec_batch_alloc0(VexecBatch *batch, Size size)
 {
-	return MemoryContextAllocAligned(batch->mcxt, Max(size, 1), VEXEC_ALIGN,
-									 MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+	return vexec_buffer_alloc(batch->mcxt, Max(size, 1), VEXEC_ALIGN,
+							  MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO, VEXEC_BUFFER_BATCH);
 }
 
 /*
@@ -266,7 +269,8 @@ vexec_arena_alloc(VexecArena *arena, Size len, Size align, int *chunkno, int32 *
 			arena->maxchunks = newmax;
 		}
 		c = &arena->chunks[arena->nchunks++];
-		c->data = MemoryContextAllocAligned(arena->mcxt, size, VEXEC_ALIGN, MCXT_ALLOC_HUGE);
+		c->data = vexec_buffer_alloc(arena->mcxt, size, VEXEC_ALIGN,
+									 MCXT_ALLOC_HUGE, VEXEC_BUFFER_ARENA);
 		c->size = size;
 		c->used = 0;
 		start = 0;

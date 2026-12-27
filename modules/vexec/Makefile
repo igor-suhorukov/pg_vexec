@@ -146,7 +146,8 @@ DATA = vexec--1.0.sql vexec--1.0--1.1.sql vexec--1.1--1.2.sql vexec--1.2--1.3.sq
 # an extension that serves Arrow to clients (V10): installed into the
 # server's include directory, under extension/vexec/.
 HEADERS = ../../include/vexec_fdw.h ../../include/vexec_fdw_writer.h ../../include/vexec_table.h ../../include/vexec_window.h batch/arrow_abi.h ../../include/vexec_vector.h ../../include/vexec_source.h ../../include/vexec_kernels.h ../../include/vexec_egress.h \
-	../../include/vexec_sink.h ../../include/vexec_device.h ../../include/vexec_device_format.h
+	../../include/vexec_sink.h ../../include/vexec_device.h ../../include/vexec_device_format.h \
+	../../include/vexec_resource.h
 
 REGRESS = vexec_settings vexec_oracle vexec_explain vexec_layouts vexec_ipc vexec_egress vexec_ingest vexec_insert vexec_frames vexec_scan vexec_agg vexec_join vexec_heap vexec_sort vexec_packs vexec_source vexec_regex vexec_otel vexec_rewrites vexec_invariants vexec_indexpaths vexec_costs vexec_prefix vexec_short_queries vexec_limits
 REGRESS += vexec_asof
@@ -196,6 +197,8 @@ endif
 
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
+
+batch/batch.o egress/run.o: $(srcdir)/../../include/vexec_resource.h
 
 # Let the compiler vectorize reductions and integer series fills, using
 # the same optional flags as PostgreSQL's numeric.o.

@@ -82,4 +82,5 @@ engine/engine.o: engine/range_cost.h
 engine/engine.o engine/lakefs.o: engine/lakefs.h
 $(filter src/%.o,$(OBJS)): src/vexec_parquet.h engine/engine.h
 src/vexec.o src/year.o: src/year.h $(VEXEC_INCLUDE)/vexec_source.h
+src/vexec.o: $(VEXEC_INCLUDE)/vexec_resource.h
 src/geo.o: $(VEXEC_INCLUDE)/vexec_geo_bounds.h

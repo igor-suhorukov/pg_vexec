@@ -16,6 +16,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/tuplestore.h"
+#include "vexec_resource.h"
 
 typedef struct Neighbor
 {
@@ -105,7 +106,8 @@ vexec_pgvector_batch_topk(PG_FUNCTION_ARGS)
 			ereport(ERROR, (errmsg("NULL query vector at position %d", q+1)));
 	if ((Size) k > MaxAllocSize / sizeof(Neighbor) / nq)
 		ereport(ERROR, (errmsg("batch top-k heaps exceed PostgreSQL allocation limit")));
-	heaps = palloc(sizeof(Neighbor) * (Size) k * nq);
+	heaps = vexec_buffer_alloc(CurrentMemoryContext, sizeof(Neighbor) * (Size) k * nq,
+								0, 0, VEXEC_BUFFER_ML);
 	schema = get_namespace_name(get_extension_schema(get_extension_oid("vector", false)));
 	fmgr_info(get_opcode(LookupOperName(NULL, list_make2(makeString(schema), makeString("<->")),
 										typid, typid, false, -1)), &distance);

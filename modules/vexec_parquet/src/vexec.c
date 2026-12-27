@@ -69,6 +69,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "vexec_resource.h"
 
 #include <math.h>
 #include <unistd.h>
@@ -1229,6 +1230,15 @@ next_out(SrcState *st)
 	return out;
 }
 
+/* Borrowed Arrow arrays remain with the reader. Charge the PostgreSQL
+ * buffers we build for each output, including retained batches. */
+static inline void *
+source_buffer(SrcOut *out, Size size, bool zero)
+{
+	return vexec_buffer_alloc(out->cxt, size, 0, zero ? MCXT_ALLOC_ZERO : 0,
+							  VEXEC_BUFFER_PARQUET);
+}
+
 static void
 set_shape(VexecColumn *vc, uint8 layout, int width, int scale)
 {
@@ -1258,7 +1268,7 @@ validity_of(SrcOut *out, const vpq_array *a, int64 pos, int n)
 	start = a->offset + pos;
 	if (start % 64 == 0 && ((uintptr_t) (a->validity + start / 8)) % sizeof(uint64) == 0)
 		return (const uint64 *) (a->validity + start / 8);
-	w = MemoryContextAllocZero(out->cxt, sizeof(uint64) * ((n + 63) / 64 + 1));
+	w = source_buffer(out, sizeof(uint64) * ((n + 63) / 64 + 1), true);
 	for (int k = 0; k < n; k++)
 		if (bit_at(a->validity, start + k))
 			w[k >> 6] |= UINT64CONST(1) << (k & 63);
@@ -1298,7 +1308,7 @@ nested_as_it_lies(SrcState *st, int i, VpqReadCol *rc, const vpq_array *a)
 static VexecColumn *
 nested_child(SrcOut *out, VpqReadCol *k, const vpq_array *c, int32 lo, int32 count)
 {
-	VexecColumn *cc = MemoryContextAllocZero(out->cxt, sizeof(VexecColumn));
+	VexecColumn *cc = source_buffer(out, sizeof(VexecColumn), true);
 
 	if (k->mode == VPQ_RM_FIXED)
 	{
@@ -1309,9 +1319,9 @@ nested_child(SrcOut *out, VpqReadCol *k, const vpq_array *c, int32 lo, int32 cou
 	{
 		set_shape(cc, VEXEC_OFFSETS, 0, 0);
 		cc->values = c->values + (c->offset + lo) * sizeof(int32);
-		cc->buffers = (const void *const *) MemoryContextAlloc(out->cxt, sizeof(void *));
+		cc->buffers = (const void *const *) source_buffer(out, sizeof(void *), false);
 		((const void **) cc->buffers)[0] = c->data ? c->data : (const uint8 *) zeros;
-		cc->buffer_sizes = MemoryContextAlloc(out->cxt, sizeof(int64));
+		cc->buffer_sizes = source_buffer(out, sizeof(int64), false);
 		((int64 *) cc->buffer_sizes)[0] = c->data_size;
 		cc->nbuffers = 1;
 	}
@@ -1327,15 +1337,15 @@ nested_column(SrcState *st, SrcOut *out, VexecColumn *vc, int i, VpqReadCol *rc,
 	const int32 *aoff = (const int32 *) a->values + (a->offset + pos);
 	int32		lo = aoff[0];
 	int32		count = aoff[n] - lo;
-	int32	   *off = MemoryContextAlloc(out->cxt, sizeof(int32) * (n + 1));
+	int32	   *off = source_buffer(out, sizeof(int32) * (n + 1), false);
 
 	/* the batch's offsets from its first element: its children begin there, a batch's elements alone */
 	for (int k = 0; k <= n; k++)
 		off[k] = aoff[k] - lo;
 	if (out->children == NULL)
 	{
-		out->children = MemoryContextAllocZero(out->cxt, sizeof(VexecColumn *) * 2 * Max(st->ncols, 1));
-		out->nested = MemoryContextAllocZero(out->cxt, sizeof(SrcNested) * Max(st->ncols, 1));
+		out->children = source_buffer(out, sizeof(VexecColumn *) * 2 * Max(st->ncols, 1), true);
+		out->nested = source_buffer(out, sizeof(SrcNested) * Max(st->ncols, 1), true);
 	}
 	memset(vc, 0, sizeof(*vc));
 	set_shape(vc, (uint8) st->want[i], 0, 0);
@@ -1366,7 +1376,7 @@ const_column(SrcOut *out, VexecColumn *vc, VpqColumn *col, Datum value, bool isn
 	memset(vc, 0, sizeof(*vc));
 	if (col->typlen > 0)
 	{
-		char	   *v = MemoryContextAllocZero(out->cxt, Max(col->typlen, (int) sizeof(Datum)));
+		char	   *v = source_buffer(out, Max(col->typlen, (int) sizeof(Datum)), true);
 
 		if (!isnull)
 		{
@@ -1380,7 +1390,7 @@ const_column(SrcOut *out, VexecColumn *vc, VpqColumn *col, Datum value, bool isn
 	}
 	else
 	{
-		Datum	   *d = MemoryContextAlloc(out->cxt, sizeof(Datum));
+		Datum	   *d = source_buffer(out, sizeof(Datum), false);
 
 		*d = isnull ? (Datum) 0 : value;
 		set_shape(vc, VEXEC_DATUM, 0, 0);
@@ -1402,7 +1412,7 @@ generic_column(SrcState *st, SrcOut *out, VexecColumn *vc, VpqReadCol *rc, const
 	memset(vc, 0, sizeof(*vc));
 	if (col->typlen > 0)
 	{
-		char	   *values = palloc0((Size) n * col->typlen);
+		char	   *values = source_buffer(out, (Size) n * col->typlen, true);
 
 		for (int k = 0; k < n; k++)
 		{
@@ -1413,7 +1423,7 @@ generic_column(SrcState *st, SrcOut *out, VexecColumn *vc, VpqReadCol *rc, const
 			{
 				if (w == NULL)
 				{
-					w = palloc(sizeof(uint64) * ((n + 63) / 64 + 1));
+					w = source_buffer(out, sizeof(uint64) * ((n + 63) / 64 + 1), false);
 					memset(w, 0xff, sizeof(uint64) * ((n + 63) / 64 + 1));
 				}
 				w[k >> 6] &= ~(UINT64CONST(1) << (k & 63));
@@ -1429,7 +1439,7 @@ generic_column(SrcState *st, SrcOut *out, VexecColumn *vc, VpqReadCol *rc, const
 	}
 	else
 	{
-		Datum	   *datums = palloc0(sizeof(Datum) * Max(n, 1));
+		Datum	   *datums = source_buffer(out, sizeof(Datum) * Max(n, 1), true);
 
 		for (int k = 0; k < n; k++)
 		{
@@ -1440,7 +1450,7 @@ generic_column(SrcState *st, SrcOut *out, VexecColumn *vc, VpqReadCol *rc, const
 			{
 				if (w == NULL)
 				{
-					w = palloc(sizeof(uint64) * ((n + 63) / 64 + 1));
+					w = source_buffer(out, sizeof(uint64) * ((n + 63) / 64 + 1), false);
 					memset(w, 0xff, sizeof(uint64) * ((n + 63) / 64 + 1));
 				}
 				w[k >> 6] &= ~(UINT64CONST(1) << (k & 63));
@@ -1641,7 +1651,7 @@ dictionary_column(SrcState *st, SrcOut *out, int i, const vpq_array *a, int64 po
 		 (!(resident && st->dict_ids[i]) &&
 		  !text_whole(d->data ? (const char *) d->data : zeros, offsets, NULL, d->length))))
 		return false;
-	codes = MemoryContextAlloc(out->cxt, sizeof(int32) * Max(n, 1));
+	codes = source_buffer(out, sizeof(int32) * Max(n, 1), false);
 	for (int k = 0; k < n; k++)
 	{
 		int64		code = vpq_array_null(a, pos + k) ? 0 : vpq_dict_index(a, a->offset + pos + k);
@@ -1650,9 +1660,9 @@ dictionary_column(SrcState *st, SrcOut *out, int i, const vpq_array *a, int64 po
 			elog(ERROR, "invalid Parquet dictionary index");
 		codes[k] = (int32) code;
 	}
-	dict = MemoryContextAllocZero(out->cxt, sizeof(*dict));
-	buffers = MemoryContextAlloc(out->cxt, sizeof(*buffers));
-	sizes = MemoryContextAlloc(out->cxt, sizeof(*sizes));
+	dict = source_buffer(out, sizeof(*dict), true);
+	buffers = source_buffer(out, sizeof(*buffers), false);
+	sizes = source_buffer(out, sizeof(*sizes), false);
 	buffers[0] = d->data ? (const void *) d->data : (const void *) zeros;
 	sizes[0] = d->data_size;
 	set_shape(dict, VEXEC_OFFSETS, 0, 0);
@@ -1774,7 +1784,7 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 			break;
 		case VPQ_RM_BOOL:
 			{
-				uint8	   *bytes = MemoryContextAlloc(out->cxt, Max(n, 1));
+				uint8	   *bytes = source_buffer(out, Max(n, 1), false);
 
 				for (int k = 0; k < n; k++)
 					bytes[k] = bit_at(a->values, start + k);
@@ -1807,7 +1817,7 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 		case VPQ_RM_INT_DAYS:
 			{
 				/* PQ6: PostgreSQL's dates of the file's days since 1970, each checked as read.c checks it */
-				DateADT    *days = MemoryContextAlloc(out->cxt, sizeof(DateADT) * Max(n, 1));
+				DateADT    *days = source_buffer(out, sizeof(DateADT) * Max(n, 1), false);
 
 				for (int k = 0; k < n; k++)
 				{
@@ -1824,7 +1834,7 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 		case VPQ_RM_INT_SECONDS:
 			{
 				/* PQ6: PostgreSQL's timestamps of the file's seconds since 1970, each checked as read.c checks it */
-				Timestamp  *ts = MemoryContextAlloc(out->cxt, sizeof(Timestamp) * Max(n, 1));
+				Timestamp  *ts = source_buffer(out, sizeof(Timestamp) * Max(n, 1), false);
 
 				for (int k = 0; k < n; k++)
 				{
@@ -1879,7 +1889,7 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 					 rc->ftype.id != VPQ_T_DECIMAL256)
 			{
 				/* a narrower scale or width: scaled up exactly, its digits within the column's */
-				int128	   *values = MemoryContextAlloc(out->cxt, sizeof(int128) * Max(n, 1));
+				int128	   *values = source_buffer(out, sizeof(int128) * Max(n, 1), false);
 				int128		mul = vpq_pow10_128(col->scale - rc->ftype.scale);
 
 				for (int k = 0; k < n; k++)
@@ -1897,9 +1907,9 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 			{
 				set_shape(vc, VEXEC_OFFSETS, 0, 0);
 				vc->values = a->values + start * sizeof(int32);
-				vc->buffers = (const void *const *) MemoryContextAlloc(out->cxt, sizeof(void *));
+				vc->buffers = (const void *const *) source_buffer(out, sizeof(void *), false);
 				((const void **) vc->buffers)[0] = a->data ? a->data : (const uint8 *) zeros;
-				vc->buffer_sizes = MemoryContextAlloc(out->cxt, sizeof(int64));
+				vc->buffer_sizes = source_buffer(out, sizeof(int64), false);
 				((int64 *) vc->buffer_sizes)[0] = a->data_size;
 				vc->nbuffers = 1;
 				vc->validity = validity_of(out, a, pos, n);
@@ -1927,7 +1937,7 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 				 strings_as_they_lie(st, i, rc, a, pos, upos, n)) && col->kind != VPQ_K_BPCHAR)
 			{
 				/* the values gathered into Arrow's string layout: int32 offsets and their bytes */
-				int32	   *off = MemoryContextAlloc(out->cxt, sizeof(int32) * (n + 1));
+				int32	   *off = source_buffer(out, sizeof(int32) * (n + 1), false);
 				Size		total = 0;
 				char	   *data;
 
@@ -1957,7 +1967,7 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 					generic_column(st, out, vc, rc, a, pos, n);
 					break;
 				}
-				data = MemoryContextAlloc(out->cxt, Max(total, 1));
+				data = source_buffer(out, Max(total, 1), false);
 				off[0] = 0;
 				for (int k = 0; k < n; k++)
 				{
@@ -1998,9 +2008,9 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 				}
 				set_shape(vc, VEXEC_OFFSETS, 0, 0);
 				vc->values = off;
-				vc->buffers = (const void *const *) MemoryContextAlloc(out->cxt, sizeof(void *));
+				vc->buffers = (const void *const *) source_buffer(out, sizeof(void *), false);
 				((const void **) vc->buffers)[0] = data;
-				vc->buffer_sizes = MemoryContextAlloc(out->cxt, sizeof(int64));
+				vc->buffer_sizes = source_buffer(out, sizeof(int64), false);
 				((int64 *) vc->buffer_sizes)[0] = (int64) total;
 				vc->nbuffers = 1;
 				vc->validity = validity_of(out, a, pos, n);
@@ -2039,7 +2049,7 @@ visible_of(SrcState *st, SrcOut *out, int n, int64 *nvisible)
 
 		if (w == NULL)
 		{
-			w = MemoryContextAllocZero(out->cxt, sizeof(uint64) * ((n + 63) / 64 + 1));
+			w = source_buffer(out, sizeof(uint64) * ((n + 63) / 64 + 1), true);
 			memset(w, 0xff, sizeof(uint64) * (n / 64));
 			if (n % 64 != 0)
 				w[n / 64] = (UINT64CONST(1) << (n % 64)) - 1;
@@ -2111,21 +2121,21 @@ src_next(void *arg, VexecSourceBatch *batch)
 	out = next_out(st);
 	out->pos = st->pos;
 	out->n = n;
-	out->columns = MemoryContextAllocZero(out->cxt, sizeof(VexecColumn) * Max(st->ncols, 1));
+	out->columns = source_buffer(out, sizeof(VexecColumn) * Max(st->ncols, 1), true);
 	/* PQ21: the nested columns' children and Datums, every step's, where vexec asked for one */
 	out->children = NULL;
 	out->nested = NULL;
 	if (st->any_nested)
 	{
-		out->children = MemoryContextAllocZero(out->cxt, sizeof(VexecColumn *) * 2 * Max(st->ncols, 1));
-		out->nested = MemoryContextAllocZero(out->cxt, sizeof(SrcNested) * Max(st->ncols, 1));
+		out->children = source_buffer(out, sizeof(VexecColumn *) * 2 * Max(st->ncols, 1), true);
+		out->nested = source_buffer(out, sizeof(SrcNested) * Max(st->ncols, 1), true);
 	}
 	for (int i = 0; i < st->ncols; i++)
 		if (st->col_step[i] == 0)
 			fill_column(st, out, i, st->pos, n);
 	if (st->tids)
 	{
-		out->tids = MemoryContextAlloc(out->cxt, sizeof(ItemPointerData) * Max(n, 1));
+		out->tids = source_buffer(out, sizeof(ItemPointerData) * Max(n, 1), false);
 		for (int k = 0; k < n; k++)
 			vpq_set_tid(&out->tids[k], st->first_rowid + (uint64) (st->pos + k));
 	}

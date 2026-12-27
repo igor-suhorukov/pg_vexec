@@ -28,6 +28,7 @@ typedef struct Dataset
 	int64	   *ids;
 	float	   *points32;
 	double	   *points64;
+	MemoryContext matrix;		/* tracked table input, replaced on growth */
 } Dataset;
 
 extern Dataset load_vectors(const Source *source, bool single_precision);

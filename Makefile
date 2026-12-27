@@ -4,6 +4,7 @@
 # modules/, against vanilla PostgreSQL 19 or the Cloudberry port's server:
 #
 #   vexec            the vectorized planner and executor
+#   vexec_resource   optional single-node admission and buffer budgets
 #   vexec_matview    standalone materialized view substitution (also builds alone)
 #   vexec_duckdb     optional DuckDB storage (modules/vexec_duckdb/README.md)
 #   vexec_pgvector   its kernel pack for pgvector (VK)

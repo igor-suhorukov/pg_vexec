@@ -24,6 +24,7 @@
 
 #include "vd.h"
 #include "vexec_geo_bounds.h"
+#include "vexec_resource.h"
 
 typedef struct VDParallel
 {
@@ -1217,6 +1218,15 @@ text_payload(Oid type)
 		type == JSONOID || type == XMLOID;
 }
 
+/* Only PostgreSQL copies in the output batch context. DuckDB owns the
+ * original chunk and any vectors borrowed directly from it. */
+static inline void *
+source_buffer(Size size, bool zero)
+{
+	return vexec_buffer_alloc(CurrentMemoryContext, size, 0, zero ? MCXT_ALLOC_ZERO : 0,
+							  VEXEC_BUFFER_DUCKDB);
+}
+
 /* A retained batch can outlive the DuckDB chunk, including across rescans. */
 static void
 expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
@@ -1230,10 +1240,10 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 		Datum value = getmissingattr(RelationGetDescr(s->base.rs_rd), s->attrs[i], &isnull);
 
 		if (isnull)
-			out->validity = palloc0_array(uint64, (n + 63) / 64);
+			out->validity = source_buffer(sizeof(uint64) * ((n + 63) / 64), true);
 		if (vd_binary(s->types[i]))
 		{
-			Datum *values = palloc_array(Datum, n);
+			Datum *values = source_buffer(sizeof(Datum) * n, false);
 
 			for (int j = 0; j < n; j++)
 				values[j] = value;
@@ -1244,15 +1254,15 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 		{
 			struct varlena *vl = isnull ? NULL : PG_DETOAST_DATUM_PACKED(value);
 			int len = vl ? VARSIZE_ANY_EXHDR(vl) : 0;
-			int32 *offsets = palloc0_array(int32, n + 1);
+			int32 *offsets = source_buffer(sizeof(int32) * (n + 1), true);
 			char *bytes;
-			int64 *size = palloc(sizeof(int64));
-			const void **buf = palloc(sizeof(void *));
+			int64 *size = source_buffer(sizeof(int64), false);
+			const void **buf = source_buffer(sizeof(void *), false);
 
 			if (len > INT_MAX / n)
 				ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 								errmsg("DuckDB missing column vector exceeds 2 GB")));
-			bytes = palloc(Max(1, len * n));
+			bytes = source_buffer(Max(1, len * n), false);
 			for (int j = 0; j < n; j++)
 			{
 				if (len)
@@ -1272,7 +1282,7 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 		else
 		{
 			int stride = att_align_nominal(a->attlen, a->attalign);
-			char *values = palloc0((Size) n * stride);
+			char *values = source_buffer((Size) n * stride, true);
 
 			if (!isnull)
 				for (int j = 0; j < n; j++)
@@ -1295,7 +1305,7 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 			out->validity = in->valid + start / 64;
 		else
 		{
-			uint64	   *valid = palloc0_array(uint64, (n + 63) / 64);
+			uint64	   *valid = source_buffer(sizeof(uint64) * ((n + 63) / 64), true);
 
 			for (int j = 0; j < n; j++)
 				if (in->valid[(j + start) >> 6] & (UINT64CONST(1) << ((j + start) & 63)))
@@ -1305,7 +1315,7 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 	}
 	if (vd_binary(s->types[i]))
 	{
-		Datum	   *values = palloc0_array(Datum, n);
+		Datum	   *values = source_buffer(sizeof(Datum) * n, true);
 
 		for (int j = 0; j < n; j++)
 			if (!out->validity || (out->validity[j / 64] & (UINT64CONST(1) << (j % 64))))
@@ -1316,7 +1326,7 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 	else if (s->types[i] == VD_BLOB && a->attlen > 0)
 	{
 		int stride = att_align_nominal(a->attlen, a->attalign);
-		char *values = palloc0((Size) n * stride);
+		char *values = source_buffer((Size) n * stride, true);
 
 		for (int j = 0; j < n; j++)
 			if (!out->validity || (out->validity[j / 64] & (UINT64CONST(1) << (j % 64))))
@@ -1329,8 +1339,8 @@ expose_column(VDScan *s, int i, int start, int n, VexecColumn *out)
 	else if (a->attlen < 0)
 	{
 		const int32 *off = (const int32 *) in->data + start;
-		int64	   *size = palloc(sizeof(int64));
-		const void **buf = palloc(sizeof(void *));
+		int64	   *size = source_buffer(sizeof(int64), false);
+		const void **buf = source_buffer(sizeof(void *), false);
 
 		*size = off[n];
 		*buf = in->bytes;
@@ -1391,14 +1401,14 @@ src_next(void *state, VexecSourceBatch *batch)
 	else
 		ctx = AllocSetContextCreate(s->context, "vexec_duckdb batch", ALLOCSET_SMALL_SIZES);
 	old = MemoryContextSwitchTo(ctx);
-	s->batch = owner = palloc0(sizeof(VDBatch));
+	s->batch = owner = source_buffer(sizeof(VDBatch), true);
 	owner->context = ctx;
 	batch->owner = owner;
 	batch->nrows = n;
 	batch->visible = NULL;
 	if (s->list.ndead)
 	{
-		uint64 *visible = palloc0_array(uint64, (n + 63) / 64);
+		uint64 *visible = source_buffer(sizeof(uint64) * ((n + 63) / 64), true);
 		int64 first = s->file->first + s->pos - s->file->start;
 
 		for (int j = 0; j < n; j++)
@@ -1406,12 +1416,12 @@ src_next(void *state, VexecSourceBatch *batch)
 				visible[j / 64] |= UINT64CONST(1) << (j % 64);
 		batch->visible = visible;
 	}
-	batch->columns = palloc0_array(VexecColumn, s->total_cols);
+	batch->columns = source_buffer(sizeof(VexecColumn) * s->total_cols, true);
 	for (int i = 0; i < s->ncols; i++)
 		expose_column(s, i, start, n, &batch->columns[i]);
 	if (s->tids)
 	{
-		ItemPointerData *tids = palloc_array(ItemPointerData, n);
+		ItemPointerData *tids = source_buffer(sizeof(ItemPointerData) * n, false);
 
 		for (int j = 0; j < n; j++)
 			vd_tid(&tids[j], s->file->first + (s->pos - s->file->start) + j);

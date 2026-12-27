@@ -37,13 +37,69 @@
 #include "nodes/plannodes.h"
 
 #include "vexec.h"
+#include "vexec_resource.h"
 #include "plan/feedback.h"
 #include "egress/egress.h"
 #include "exec/exec.h"
 #include "exec/vector_udf.h"
 
 static ExecutorRun_hook_type prev_executor_run = NULL;
+static ExecutorStart_hook_type prev_executor_start;
+static ExecutorFinish_hook_type prev_executor_finish;
 static QueryDesc *running_query;
+
+/* Include allocations in BeginCustomScan, nested SPI and the direct
+ * egress loop regardless of preload order. The scope only identifies the
+ * executing portal. Providers admit work lazily and own its lifetime. */
+static inline const VexecLocalResources *
+enter_resources(QueryDesc *query)
+{
+	const VexecLocalResources *local = vexec_local_resources();
+
+	return local && local->enter(query) ? local : NULL;
+}
+
+static void
+vexec_executor_start(QueryDesc *query, int eflags)
+{
+	const VexecLocalResources *local = enter_resources(query);
+
+	if (!local)
+	{
+		prev_executor_start(query, eflags);
+		return;
+	}
+	PG_TRY();
+	{
+		prev_executor_start(query, eflags);
+	}
+	PG_FINALLY();
+	{
+		local->leave();
+	}
+	PG_END_TRY();
+}
+
+static void
+vexec_executor_finish(QueryDesc *query)
+{
+	const VexecLocalResources *local = enter_resources(query);
+
+	if (!local)
+	{
+		prev_executor_finish(query);
+		return;
+	}
+	PG_TRY();
+	{
+		prev_executor_finish(query);
+	}
+	PG_FINALLY();
+	{
+		local->leave();
+	}
+	PG_END_TRY();
+}
 
 PlanState *
 vexec_running_plan(void)
@@ -169,6 +225,7 @@ vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
 	QueryDesc  *saved = running_query;
 	DestReceiver *dest = queryDesc->dest;
+	const VexecLocalResources *local = enter_resources(queryDesc);
 
 	running_query = queryDesc;
 	PG_TRY();
@@ -202,6 +259,8 @@ vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 		if (!prev_executor_run)
 			queryDesc->dest = dest;
 		running_query = saved;
+		if (local)
+			local->leave();
 	}
 	PG_END_TRY();
 }
@@ -209,6 +268,10 @@ vexec_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 void
 vexec_egress_run_install(void)
 {
+	prev_executor_start = ExecutorStart_hook ? ExecutorStart_hook : standard_ExecutorStart;
+	ExecutorStart_hook = vexec_executor_start;
+	prev_executor_finish = ExecutorFinish_hook ? ExecutorFinish_hook : standard_ExecutorFinish;
+	ExecutorFinish_hook = vexec_executor_finish;
 	prev_executor_run = ExecutorRun_hook;
 	ExecutorRun_hook = vexec_executor_run;
 	vexec_ctas_install();

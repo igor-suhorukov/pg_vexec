@@ -31,3 +31,5 @@ EXTRA_CLEAN = test/results test/regression.diffs test/regression.out
 
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
+
+src/batch_topk.o: $(VEXEC_INCLUDE)/vexec_resource.h

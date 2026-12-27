@@ -12,6 +12,7 @@
 #include "utils/tuplestore.h"
 
 #include "kmeans.h"
+#include "vexec_resource.h"
 
 void
 kmeans_options(Step *step, text *backend, text *device, text *precision)
@@ -342,7 +343,8 @@ run_kmeans(FunctionCallInfo fcinfo)
 		{
 			if ((Size) k > (MaxAllocSize - ARR_OVERHEAD_NONULLS(2)) / sizeof(double) / step.dim)
 				ereport(ERROR, (errmsg("K-means centers exceed PostgreSQL allocation limit")));
-			step.centers = palloc_array(double, (Size) k * step.dim);
+			step.centers = vexec_buffer_alloc(CurrentMemoryContext,
+											 sizeof(double) * k * step.dim, 0, 0, VEXEC_BUFFER_ML);
 		}
 		memcpy(step.centers + (Size) step.k * step.dim, step.seed, sizeof(double) * step.dim);
 		pfree(step.seed);
@@ -351,8 +353,10 @@ run_kmeans(FunctionCallInfo fcinfo)
 		pfree(nearest);
 
 	step.phase = UPDATE;
-	step.sums = palloc_array(double, (Size) k * step.dim);
-	step.counts = palloc_array(int64, k);
+	step.sums = vexec_buffer_alloc(CurrentMemoryContext, sizeof(double) * k * step.dim,
+								  0, 0, VEXEC_BUFFER_ML);
+	step.counts = vexec_buffer_alloc(CurrentMemoryContext, sizeof(int64) * k,
+									0, 0, VEXEC_BUFFER_ML);
 	for (int iter = 0; iter < iterations; iter++)
 	{
 		double		movement = 0;

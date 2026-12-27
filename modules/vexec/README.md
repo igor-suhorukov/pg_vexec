@@ -100,6 +100,7 @@ for the datasets and settings behind the published results.
 
 | If you want to… | Guide |
 | --- | --- |
+| Limit concurrent work and buffer memory on one PostgreSQL server | [vexec_resource](../vexec_resource/README.md) |
 | Reuse a materialized view without changing reporting SQL | [vexec_matview](../vexec_matview/README.md) (experimental, also works on vanilla PostgreSQL 19) |
 | Try a report across PostgreSQL 19 workers | [vexec_dist prototype](../vexec_dist/README.md) and [distributed execution design](../../doc/distributed-execution.md) |
 | Read and write Parquet locally or on S3 | [Parquet tables](../vexec_parquet/README.md) |

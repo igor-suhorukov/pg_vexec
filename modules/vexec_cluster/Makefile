@@ -15,7 +15,8 @@ hdbscan_dir := $(if $(strip $(HDBSCAN_SRC)),$(HDBSCAN_SRC),.cache/duckdb-hdbscan
 engine := $(hdbscan_dir)/src
 headers := $(addprefix $(engine)/,cpu_hdbscan.hpp distance.hpp parallel.hpp postprocess.hpp)
 sources := $(addprefix $(engine)/,cpu_hdbscan.cpp distance.cpp parallel.cpp postprocess.cpp)
-PG_CPPFLAGS = -I$(engine)
+VEXEC_INCLUDE ?= $(srcdir)/../../include
+PG_CPPFLAGS = -I$(engine) -I$(VEXEC_INCLUDE)
 PG_CFLAGS = -ffp-contract=off
 PG_CXXFLAGS = -std=c++17 -ffp-contract=off
 SHLIB_LINK = -lstdc++ -pthread
@@ -46,6 +47,8 @@ endif
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
+
+src/fit.o src/kmeans.o: $(VEXEC_INCLUDE)/vexec_resource.h
 
 BITCODE_CXXFLAGS += -std=c++17 -ffp-contract=off
 src/hdbscan.o src/hdbscan.bc: src/vulkan_kmeans.inc

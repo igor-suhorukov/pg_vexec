@@ -15,6 +15,7 @@
 
 #include "cluster.h"
 #include "hdbscan.h"
+#include "vexec_resource.h"
 
 /* The C++ fit unwinds first. CHECK_FOR_INTERRUPTS then handles the signal. */
 int
@@ -38,11 +39,36 @@ append_point(void *state, int64 id, int dim, const double *point)
 		if (capacity <= data->rows)
 			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 							errmsg("local clustering matrix exceeds PostgreSQL allocation limit")));
-		data->ids = repalloc(data->ids, capacity * sizeof(int64));
-		if (single)
-			data->points32 = repalloc(data->points32, capacity * width);
+		if (data->matrix)
+		{
+			/* Budget the copy peak. Only release the old matrix once
+			 * both new buffers have been allocated successfully. */
+			MemoryContext next = AllocSetContextCreate(MemoryContextGetParent(data->matrix),
+													   "vexec_cluster matrix", ALLOCSET_SMALL_SIZES);
+			int64	   *ids = vexec_buffer_alloc(next, capacity * sizeof(int64),
+												0, 0, VEXEC_BUFFER_ML);
+			void	   *points = vexec_buffer_alloc(next, capacity * width,
+												   0, 0, VEXEC_BUFFER_ML);
+
+			memcpy(ids, data->ids, data->rows * sizeof(int64));
+			memcpy(points, single ? (void *) data->points32 : (void *) data->points64,
+				   data->rows * width);
+			MemoryContextDelete(data->matrix);
+			data->matrix = next;
+			data->ids = ids;
+			if (single)
+				data->points32 = points;
+			else
+				data->points64 = points;
+		}
 		else
-			data->points64 = repalloc(data->points64, capacity * width);
+		{
+			data->ids = repalloc(data->ids, capacity * sizeof(int64));
+			if (single)
+				data->points32 = repalloc(data->points32, capacity * width);
+			else
+				data->points64 = repalloc(data->points64, capacity * width);
+		}
 		data->capacity = capacity;
 		data->dim = dim;
 	}
@@ -69,12 +95,16 @@ Dataset
 load_vectors(const Source *source, bool single_precision)
 {
 	Dataset		data = {0};
+	MemoryContext context = CurrentMemoryContext;
 
-	data.ids = palloc(0);
+	if (vexec_local_resources())
+		data.matrix = context = AllocSetContextCreate(context, "vexec_cluster matrix",
+													 ALLOCSET_SMALL_SIZES);
+	data.ids = MemoryContextAlloc(context, 0);
 	if (single_precision)
-		data.points32 = palloc(0);
+		data.points32 = MemoryContextAlloc(context, 0);
 	else
-		data.points64 = palloc(0);
+		data.points64 = MemoryContextAlloc(context, 0);
 	/* HDBSCAN resolves tied edges by input position. */
 	scan_vectors(source, single_precision, append_point, &data);
 	return data;

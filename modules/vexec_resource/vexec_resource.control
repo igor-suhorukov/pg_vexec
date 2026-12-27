@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+comment = 'Local admission and buffer budgets for pg_vexec'
+default_version = '0.2'
+module_pathname = '$libdir/vexec_resource'
+schema = vexec_resource
+relocatable = false
