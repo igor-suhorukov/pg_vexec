@@ -127,6 +127,17 @@ SELECT vexec_matview.unregister('small');
 SELECT reads('SELECT x FROM sales WHERE d=1', 'sales') AS removed;
 DROP MATERIALIZED VIEW small;
 
+-- Variance needs all three exact moments. Include uneven groups and NULLs.
+SELECT reads('SELECT var_pop(x) FROM sales','sales') AS no_squares;
+CREATE MATERIALIZED VIEW moments AS
+SELECT r,d,sum(x),count(x),sum(x::numeric*x::numeric) AS ss FROM sales GROUP BY r,d;
+SELECT vexec_matview.register('moments');
+ANALYZE moments;
+SELECT matches('SELECT r,var_pop(x),var_samp(x),variance(x),stddev_pop(x),
+                  stddev_samp(x),stddev(x) FROM sales GROUP BY r ORDER BY r','moments');
+SELECT matches('SELECT variance(x),stddev_pop(x) FROM sales WHERE d<0','moments');
+DROP MATERIALIZED VIEW moments;
+
 -- The cached plan must check its execution snapshot, even when no DDL
 -- occurred, and preserve the original column permissions.
 SET plan_cache_mode=force_generic_plan;
@@ -230,6 +241,17 @@ SELECT reads('SELECT region, sum(x), avg(x) FROM prices GROUP BY region','by_day
 SELECT region, sum(x), round(avg(x),4) FROM prices WHERE d>=date '2026-01-03'
 GROUP BY region ORDER BY region;
 DROP MATERIALIZED VIEW by_day;
+INSERT INTO prices VALUES ('2026-01-09','only',9.00),('2026-01-09','only',NULL),
+    ('2026-01-09','same',3.00),('2026-01-10','same',3.00),
+    ('2026-01-10','large',999999998.01),('2026-01-11','large',999999999.03),
+    ('2026-01-12','nan','NaN'),('2026-01-12','nan',0.00);
+CREATE MATERIALIZED VIEW stats AS
+SELECT d,region,count(x),sum(x),sum(x*x) AS ss FROM prices GROUP BY d,region;
+SELECT vexec_matview.register('stats');
+ANALYZE stats;
+SELECT matches('SELECT region,variance(x),var_pop(x),stddev(x),stddev_pop(x)
+                FROM prices GROUP BY region ORDER BY region','stats');
+DROP MATERIALIZED VIEW stats;
 DROP TABLE prices;
 CREATE MATERIALIZED VIEW total AS SELECT sum(x) AS s FROM sales;
 SELECT vexec_matview.register('total');

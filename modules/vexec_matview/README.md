@@ -37,7 +37,8 @@ entries and restart the server.
 | PostgreSQL 19 with managed Parquet | `vexec,vexec_parquet,vexec_matview` | `CREATE EXTENSION vexec;` and `CREATE EXTENSION vexec_parquet;` |
 
 Run `CREATE EXTENSION vexec_matview;` once per database as a superuser.
-Substitution is **off by default**. Enable it in reporting sessions with
+For an existing installation, run `ALTER EXTENSION vexec_matview UPDATE;`
+after installing the new files. Substitution is **off by default**. Enable it in reporting sessions with
 `SET vexec_matview.enabled = on;`. With vexec installed, use
 `SET vexec.mode = auto;` to let vectorized and row execution compete.
 A session that only writes the base table needs no settings.
@@ -134,6 +135,11 @@ SELECT vexec_matview.unregister('sales_daily');
   integer, numeric and date MIN/MAX. Empty totals retain PostgreSQL's NULL
   and zero semantics. Some matching queries also support HAVING, ORDER BY
   and LIMIT.
+* Integer and numeric VAR_POP, VAR_SAMP, VARIANCE, STDDEV_POP, STDDEV_SAMP
+  and STDDEV rollups need COUNT(x), SUM(x) and SUM(x::numeric*x::numeric).
+  SUM(x*x) also works when the product fits its type. Use the numeric casts
+  to avoid integer overflow. The planner combines the three moments before
+  dividing and handles empty and single-value samples.
 * PostgreSQL evaluates window functions over the substituted rows, after any
   filtering, grouping and HAVING. This includes ranking, offsets and window
   aggregates with frames. Specify a unique window order for deterministic

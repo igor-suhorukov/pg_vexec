@@ -6,13 +6,16 @@
 #include "postgres.h"
 
 #include "access/transam.h"
+#include "catalog/dependency.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
+#include "commands/extension.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
+#include "parser/parse_func.h"
 #include "parser/parse_relation.h"
 #include "parser/parsetree.h"
 #include "rewrite/prs2lock.h"
@@ -229,12 +232,56 @@ combine(Aggref *a, Var *column, bool count)
 	}
 }
 
+/* Match SUM(x*x) or SUM(x::numeric*x::numeric) on the same input. */
+static Var *
+square_sum(Aggref *a, Mapping *map)
+{
+	Node	   *input = (Node *) linitial_node(TargetEntry, a->args)->expr;
+
+	foreach_ptr(TargetEntry, tle, map->columns)
+	{
+		Aggref	   *sum;
+		OpExpr	   *op;
+		Node	   *arg;
+		Oid			mul;
+
+		if (tle->resjunk || !IsA(tle->expr, Aggref))
+			continue;
+		sum = (Aggref *) tle->expr;
+		if ((sum->aggfnoid != F_SUM_NUMERIC && sum->aggfnoid != F_SUM_INT8 &&
+			 sum->aggfnoid != F_SUM_INT4 && sum->aggfnoid != F_SUM_INT2) ||
+			sum->aggdistinct || !equal(sum->aggfilter, a->aggfilter))
+			continue;
+		arg = (Node *) linitial_node(TargetEntry, sum->args)->expr;
+		if (!IsA(arg, OpExpr))
+			continue;
+		op = (OpExpr *) arg;
+		mul = get_opcode(op->opno);
+		if ((mul != F_NUMERIC_MUL && mul != F_INT8MUL &&
+			 mul != F_INT4MUL && mul != F_INT2MUL) ||
+			!equal(linitial(op->args), lsecond(op->args)))
+			continue;
+		arg = linitial(op->args);
+		if (IsA(arg, FuncExpr))
+		{
+			FuncExpr   *cast = (FuncExpr *) arg;
+
+			if (cast->funcid == F_NUMERIC_INT2 || cast->funcid == F_NUMERIC_INT4 ||
+				cast->funcid == F_NUMERIC_INT8)
+				arg = linitial(cast->args);
+		}
+		if (equal(input, arg))
+			return column_for((Node *) sum, map);
+	}
+	return NULL;
+}
+
 /*
  * Never average averages. The count must refer to the same nullable
  * expression, not COUNT(*). A NULL sum keeps an empty average NULL.
  */
 static Expr *
-weighted_average(Aggref *a, Mapping *map)
+rollup_moments(Aggref *a, Mapping *map)
 {
 	Aggref	   *sum = copyObject(a);
 	Aggref	   *count = copyObject(a);
@@ -242,19 +289,66 @@ weighted_average(Aggref *a, Mapping *map)
 	Var		   *n;
 	Expr	   *numerator;
 	Expr	   *denominator;
+	Var		   *squares = NULL;
+	bool		sample = true;
+	bool		stddev = false;
+	bool		average = false;
 
 	switch (a->aggfnoid)
 	{
 		case F_AVG_INT2:
+		case F_AVG_INT4:
+		case F_AVG_INT8:
+		case F_AVG_NUMERIC:
+			average = true;
+			break;
+		case F_STDDEV_POP_INT2:
+		case F_STDDEV_POP_INT4:
+		case F_STDDEV_POP_INT8:
+		case F_STDDEV_POP_NUMERIC:
+			sample = false;
+			stddev = true;
+			break;
+		case F_STDDEV_INT2:
+		case F_STDDEV_INT4:
+		case F_STDDEV_INT8:
+		case F_STDDEV_NUMERIC:
+		case F_STDDEV_SAMP_INT2:
+		case F_STDDEV_SAMP_INT4:
+		case F_STDDEV_SAMP_INT8:
+		case F_STDDEV_SAMP_NUMERIC:
+			stddev = true;
+			break;
+		case F_VAR_POP_INT2:
+		case F_VAR_POP_INT4:
+		case F_VAR_POP_INT8:
+		case F_VAR_POP_NUMERIC:
+			sample = false;
+			break;
+		case F_VARIANCE_INT2:
+		case F_VARIANCE_INT4:
+		case F_VARIANCE_INT8:
+		case F_VARIANCE_NUMERIC:
+		case F_VAR_SAMP_INT2:
+		case F_VAR_SAMP_INT4:
+		case F_VAR_SAMP_INT8:
+		case F_VAR_SAMP_NUMERIC:
+			break;
+		default:
+			return NULL;
+	}
+	switch (linitial_oid(a->aggargtypes))
+	{
+		case INT2OID:
 			sum->aggfnoid = F_SUM_INT2;
 			break;
-		case F_AVG_INT4:
+		case INT4OID:
 			sum->aggfnoid = F_SUM_INT4;
 			break;
-		case F_AVG_INT8:
+		case INT8OID:
 			sum->aggfnoid = F_SUM_INT8;
 			break;
-		case F_AVG_NUMERIC:
+		case NUMERICOID:
 			sum->aggfnoid = F_SUM_NUMERIC;
 			break;
 		default:
@@ -271,6 +365,24 @@ weighted_average(Aggref *a, Mapping *map)
 	sum->aggtype = count->aggtype = NUMERICOID;
 	numerator = combine(sum, s, false);
 	denominator = combine(count, n, false);
+	if (!average)
+	{
+		Oid			types[] = {NUMERICOID, NUMERICOID, NUMERICOID, BOOLOID, BOOLOID};
+		Oid			fn = LookupFuncName(list_make2(makeString("vexec_matview"),
+												   makeString("finish_variance")), 5, types, true);
+		Expr	   *ss;
+
+		squares = square_sum(a, map);
+		if (!squares || !OidIsValid(fn) ||
+			getExtensionOfObject(ProcedureRelationId, fn) != get_extension_oid("vexec_matview", false) ||
+			object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+			return NULL;
+		ss = combine(sum, squares, false);
+		return (Expr *) makeFuncExpr(fn, NUMERICOID,
+									 list_make5(denominator, numerator, ss, makeBoolConst(sample, false),
+												makeBoolConst(stddev, false)),
+									 InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+	}
 	return (Expr *) makeFuncExpr(F_NUMERIC_DIV, NUMERICOID,
 								 list_make2(numerator, denominator),
 								 InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
@@ -302,7 +414,7 @@ map_expr(Node *n, Mapping *map)
 										 a->aggfnoid == F_COUNT_ANY) : NULL;
 
 		if (!e)
-			e = weighted_average(a, map);
+			e = rollup_moments(a, map);
 		if (e)
 			return (Node *) e;
 	}
