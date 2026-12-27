@@ -126,7 +126,8 @@ vexec_alt_costed(VexecPlanState *ps, VexecAlt *alt, const VexecCost *cost, const
 	alt->possible = true;
 	alt->cost = *cost;
 	alt->detail = detail ? MemoryContextStrdup(ps->mcxt, detail) : NULL;
-	built_now = strcmp(alt->node, "VecScan") == 0 || strcmp(alt->node, "VecResult") == 0 ||
+	built_now = strcmp(alt->node, "VecForeignScan") == 0 ||
+		strcmp(alt->node, "VecScan") == 0 || strcmp(alt->node, "VecResult") == 0 ||
 		strcmp(alt->node, "VecAgg") == 0 || strcmp(alt->node, "VecHashJoin") == 0 ||
 		strcmp(alt->node, "VecSort") == 0 || strcmp(alt->node, "VecBitmapHeapScan") == 0 ||
 		strcmp(alt->node, "VecWindowHashAgg") == 0 || strcmp(alt->node, "VecInsert") == 0 ||
@@ -166,7 +167,9 @@ vexec_alt_costed(VexecPlanState *ps, VexecAlt *alt, const VexecCost *cost, const
 	{
 		/* ORCA's plans: built or not, here */
 		alt->status = "not chosen";
-		alt->reason = "dearer than ORCA's row node, by vexec's cost model";
+		alt->reason = strcmp(alt->node, "VecForeignScan") == 0 ?
+			"batch conversion exceeds local savings" :
+			"dearer than ORCA's row node, by vexec's cost model";
 	}
 	else
 	{

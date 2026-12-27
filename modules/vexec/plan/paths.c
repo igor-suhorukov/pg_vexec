@@ -592,6 +592,9 @@ vexec_planner_shutdown(PlannerGlobal *glob, Query *parse, const char *query_stri
 	if (ps && ps->gate_open && (ps->mode == VEXEC_MODE_AUTO || ps->mode == VEXEC_MODE_FORCE))
 		vexec_trajectory_finish_plan(glob, parse, pstmt);
 
+	if (ps && ps->gate_open && parse->commandType == CMD_SELECT)
+		vexec_foreign_finish_plan(glob, parse, pstmt, ps);
+
 	if (vexec_debug_check_plans || vexec_debug_require_vector)
 		nodes = vexec_check_plan(pstmt, ps ? ps->mode : VEXEC_MODE_OFF);
 
@@ -1317,7 +1320,8 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 	List	   *bitmap_paths = NIL;
 	ListCell   *lc;
 
-	if (rte->rtekind != RTE_RELATION || rte->inh)
+	/* Foreign scans retain their FDW paths until local work is known. */
+	if (rte->rtekind != RTE_RELATION || rte->inh || rte->relkind == RELKIND_FOREIGN_TABLE)
 		return;					/* not a table's own scan */
 	if (rel->reloptkind != RELOPT_BASEREL && rel->reloptkind != RELOPT_OTHER_MEMBER_REL)
 		return;
@@ -1378,7 +1382,7 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 	}
 
 	if (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_MATVIEW)
-		refusal = rte->relkind == RELKIND_FOREIGN_TABLE ? "a foreign table" : "not a table";
+		refusal = "not a table";
 	else if (rte->tablesample != NULL)
 		refusal = "TABLESAMPLE";
 	else if (root->rowMarks != NIL)

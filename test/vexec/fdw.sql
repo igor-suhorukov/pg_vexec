@@ -29,6 +29,47 @@ SELECT pg_temp.check_scan('SELECT sum(x),count(label),sum(length(label)) FROM ba
 SELECT pg_temp.check_scan('SELECT count(label) FROM batch_data','FDW slots');
 SELECT pg_temp.check_scan('SELECT x FROM batch_data LIMIT 1',NULL);
 SELECT pg_temp.check_scan('SELECT sum(x) FROM batch_data WHERE x+1>0',NULL);
+-- Materialize the full output, including duplicate rows and NULLs, without
+-- putting a SQL cursor or a parent aggregate above the scan under test.
+CREATE FUNCTION pg_temp.compare_scan(sql text, required text[], ordered boolean DEFAULT false,
+                                     mode text DEFAULT 'force') RETURNS void LANGUAGE plpgsql AS $$
+DECLARE p json; detail text; same boolean;
+BEGIN
+    PERFORM set_config('vexec.mode','off',true);
+    EXECUTE 'CREATE TEMP TABLE expected_rows AS '||sql;
+    PERFORM set_config('vexec.mode',mode,true);
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF,FORMAT JSON) '||sql INTO p;
+    IF required IS NULL THEN
+        ASSERT p::text NOT LIKE '%VecForeignScan%',p::text;
+    ELSE
+        ASSERT p::text LIKE '%VecForeignScan%',p::text;
+        FOREACH detail IN ARRAY required LOOP
+            ASSERT position(detail IN p::text)>0,p::text;
+        END LOOP;
+    END IF;
+    EXECUTE 'CREATE TEMP TABLE actual_rows AS '||sql;
+    PERFORM set_config('vexec.mode','off',true);
+    IF ordered THEN
+        SELECT (SELECT jsonb_agg(to_jsonb(r) ORDER BY ctid) FROM expected_rows r)
+           IS NOT DISTINCT FROM (SELECT jsonb_agg(to_jsonb(r) ORDER BY ctid) FROM actual_rows r)
+           INTO same;
+    ELSE
+        SELECT NOT EXISTS ((TABLE expected_rows EXCEPT ALL TABLE actual_rows)
+                           UNION ALL (TABLE actual_rows EXCEPT ALL TABLE expected_rows)) INTO same;
+    END IF;
+    ASSERT same,sql;
+    DROP TABLE expected_rows,actual_rows;
+    PERFORM set_config('vexec.mode','force',true);
+END $$;
+SELECT pg_temp.compare_scan('SELECT k,x,x*2+1 AS y,length(label) AS n,x AS again FROM batch_data',
+                            ARRAY['FDW columns','"Kernel Steps": 3']);
+SELECT pg_temp.compare_scan('SELECT label FROM batch_data',ARRAY['FDW slots']);
+SELECT pg_temp.compare_scan('SELECT x*2+1 AS y FROM batch_data',ARRAY['FDW columns'],false,'auto');
+SELECT pg_temp.compare_scan('SELECT k FROM batch_data LIMIT 17',NULL);
+SELECT pg_temp.compare_scan('SELECT tableoid AS source_oid FROM batch_data',NULL);
+SET LOCAL vexec.enable_scan=off;
+SELECT pg_temp.compare_scan('SELECT x*2 FROM batch_data',NULL);
+SET LOCAL vexec.enable_scan=on;
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

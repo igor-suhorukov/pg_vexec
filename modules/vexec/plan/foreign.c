@@ -1,19 +1,46 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* A foreign scan chosen by the FDW below a blocking vector aggregate.
- * The aggregate path already prices slot conversion. Keep the FDW's
- * projection and remote restrictions, including recheck expressions. */
+/* Adapt the FDW's chosen scan after remote path selection. Keep the
+ * wrapper's remote expressions, restrictions and cursor intact. */
 #include "postgres.h"
 
 #include "foreign/foreign.h"
 #include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/clauses.h"
+#include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/tlist.h"
 #include "parser/parsetree.h"
+#include "utils/lsyscache.h"
 
 #include "vexec.h"
 #include "vexec_fdw.h"
 #include "exec/exec.h"
 #include "plan/plan.h"
+
+/* A wrapper must allow the local target list to be reduced to its input
+ * attributes. Unknown wrappers keep their original projections and quals. */
+static bool
+can_project(Oid relid)
+{
+	ForeignServer *server = GetForeignServer(GetForeignTable(relid)->serverid);
+	const char *name = GetForeignDataWrapper(server->fdwid)->fdwname;
+
+	return strcmp(name, "file_fdw") == 0 || strcmp(name, "postgres_fdw") == 0 ||
+		vexec_fdw_lookup(GetFdwRoutineByRelId(relid)) != NULL;
+}
+
+static bool
+base_scan(ForeignScan *scan, RangeTblEntry *rte)
+{
+	Plan	   *child = &scan->scan.plan;
+
+	return vexec_enable_scan && !child->parallel_aware && !child->async_capable &&
+		!outerPlan(child) && !innerPlan(child) && scan->operation == CMD_SELECT &&
+		!scan->fdw_scan_tlist && !scan->fsSystemCol &&
+		rte->rtekind == RTE_RELATION && rte->relkind == RELKIND_FOREIGN_TABLE &&
+		!rte->securityQuals && !rte->lateral;
+}
 
 Plan *
 vexec_foreign_input(PlannerInfo *root, Plan *child)
@@ -26,17 +53,15 @@ vexec_foreign_input(PlannerInfo *root, Plan *child)
 	Index		rti;
 	bool		move_quals = false;
 
-	if (!child || !IsA(child, ForeignScan) || child->parallel_aware || child->async_capable ||
-		outerPlan(child) || innerPlan(child) || root->parse->commandType != CMD_SELECT ||
+	if (!child || !IsA(child, ForeignScan) || root->parse->commandType != CMD_SELECT ||
 		root->rowMarks || root->parse->hasRowSecurity || root->parse->hasModifyingCTE)
 		return child;
 	scan = (ForeignScan *) child;
 	rti = scan->scan.scanrelid;
-	if (!rti || scan->operation != CMD_SELECT || scan->fdw_scan_tlist || scan->fsSystemCol)
+	if (!rti)
 		return child;
 	rte = planner_rt_fetch(rti, root);
-	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_FOREIGN_TABLE ||
-		rte->securityQuals || rte->lateral)
+	if (!base_scan(scan, rte))
 		return child;
 	foreach_ptr(TargetEntry, tle, child->targetlist)
 	{
@@ -49,18 +74,12 @@ vexec_foreign_input(PlannerInfo *root, Plan *child)
 	input = copyObject(child->targetlist);
 	if (child->qual)
 	{
-		ForeignServer *server;
-		const char *name;
-
 		if (contain_volatile_functions((Node *) child->qual) ||
 			vexec_expr_may_raise((Node *) child->qual))
 			return child;
 		/* Only lift local quals from wrappers known to allow additional
 		 * projected columns. Other FDWs still execute their own plan. */
-		server = GetForeignServer(GetForeignTable(rte->relid)->serverid);
-		name = GetForeignDataWrapper(server->fdwid)->fdwname;
-		move_quals = strcmp(name, "file_fdw") == 0 || strcmp(name, "postgres_fdw") == 0 ||
-			vexec_fdw_lookup(GetFdwRoutineByRelId(rte->relid)) != NULL;
+		move_quals = can_project(rte->relid);
 		if (move_quals)
 		{
 			List	   *vars = pull_var_clause((Node *) child->qual, 0);
@@ -93,4 +112,129 @@ vexec_foreign_input(PlannerInfo *root, Plan *child)
 	batch->custom_scan_tlist = copyObject(input);
 	batch->methods = vexec_foreign_methods();
 	return plan;
+}
+
+/* A final ForeignScan can project expressions directly. Once setrefs has
+ * run, collect the attributes needed by the projection and map each use
+ * to its position in the batch. Keep labels, junk flags and sort refs. */
+typedef struct ForeignProjection
+{
+	Index		rti;
+	List	   *input;
+	bool		invalid;
+} ForeignProjection;
+
+static Node *
+project_column(Node *node, ForeignProjection *ctx)
+{
+	if (!node)
+		return NULL;
+	if (IsA(node, Var))
+	{
+		Var		   *v = (Var *) node;
+		TargetEntry *tle;
+
+		if (v->varno != ctx->rti || v->varattno <= 0 || v->varlevelsup)
+		{
+			ctx->invalid = true;
+			return node;
+		}
+		tle = tlist_member((Expr *) v, ctx->input);
+		if (!tle)
+		{
+			tle = makeTargetEntry((Expr *) copyObject(v), list_length(ctx->input) + 1,
+								  NULL, false);
+			ctx->input = lappend(ctx->input, tle);
+		}
+		return (Node *) makeVarFromTargetEntry(INDEX_VAR, tle);
+	}
+	return expression_tree_mutator(node, project_column, ctx);
+}
+
+/* Only the completed plan reveals which expressions the FDW has kept
+ * local. A top-level streaming scan must have no early-stop consumer.
+ * In auto mode charge both crossings and credit only local kernel work. */
+void
+vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
+						  VexecPlanState *ps)
+{
+	Plan	   *child = stmt->planTree;
+	ForeignScan *scan;
+	RangeTblEntry *rte;
+	ForeignProjection ctx = {0};
+	VexecSteps	steps = {0};
+	VexecCost	cost = {0};
+	VexecAlt   *alt = NULL;
+	CustomScan *batch;
+	Plan	   *plan;
+	List	   *targets;
+	bool		native;
+	double		savings;
+
+	if (!child || !IsA(child, ForeignScan) || query->hasRowSecurity ||
+		query->limitCount || query->limitOffset || query->hasTargetSRFs ||
+		child->initPlan || child->extParam || child->qual)
+		return;
+	scan = (ForeignScan *) child;
+	ctx.rti = scan->scan.scanrelid;
+	if (!ctx.rti)
+		return;
+	rte = rt_fetch(ctx.rti, stmt->rtable);
+	if (!base_scan(scan, rte) || !can_project(rte->relid))
+		return;
+	if (ps->record)
+		alt = vexec_alt_record(ps, VEXEC_FOREIGN_NAME, get_rel_name(rte->relid), NULL, NULL);
+	if (ps->mode != VEXEC_MODE_FORCE && child->plan_rows < vexec_min_rows)
+	{
+		vexec_alt_refuse(ps, alt, "fewer rows than vexec.min_rows");
+		return;
+	}
+	if (contain_subplans((Node *) child->targetlist) ||
+		contain_volatile_functions((Node *) child->targetlist))
+	{
+		vexec_alt_refuse(ps, alt, "a subplan or volatile projection");
+		return;
+	}
+	vexec_oracle_exprs(NULL, child->targetlist, &steps);
+	if (steps.refusal || steps.lazy)
+	{
+		vexec_alt_refuse(ps, alt, steps.refusal ? steps.refusal : "a row projection");
+		return;
+	}
+	targets = (List *) project_column((Node *) child->targetlist, &ctx);
+	if (ctx.invalid)
+	{
+		vexec_alt_refuse(ps, alt, "a system or whole-row column");
+		return;
+	}
+
+	native = vexec_fdw_lookup(GetFdwRoutineByRelId(rte->relid)) != NULL;
+	cost.rows = child->plan_rows;
+	cost.row_startup = child->startup_cost;
+	cost.row_total = child->total_cost;
+	cost.convert_in = native ? 0 : vexec_convert_cost * list_length(ctx.input) * cost.rows;
+	cost.rowout = vexec_convert_cost * list_length(targets) * cost.rows;
+	savings = (1 - vexec_cpu_operator_factor) * cpu_operator_cost * steps.kernel * cost.rows;
+	cost.startup = child->startup_cost + vexec_batch_setup_cost;
+	cost.total = Max(cost.startup, child->total_cost + vexec_batch_setup_cost +
+					 cost.convert_in + cost.rowout - savings);
+	vexec_alt_costed(ps, alt, &cost, native ? "FDW column reader" : "foreign scan slots");
+	if (ps->mode == VEXEC_MODE_EXPLAIN ||
+		(ps->mode != VEXEC_MODE_FORCE && cost.total >= cost.row_total))
+		return;
+
+	batch = makeNode(CustomScan);
+	plan = &batch->scan.plan;
+	*plan = *child;
+	plan->type = T_CustomScan;
+	plan->plan_node_id = glob->lastPlanNodeId++;
+	plan->startup_cost = cost.startup;
+	plan->total_cost = cost.total;
+	plan->targetlist = targets;
+	outerPlan(plan) = child;
+	batch->custom_scan_tlist = copyObject(ctx.input);
+	batch->methods = vexec_foreign_methods();
+	child->targetlist = ctx.input;
+	stmt->planTree = plan;
+	ps->npossible++;
 }

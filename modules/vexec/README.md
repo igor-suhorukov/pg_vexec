@@ -130,13 +130,16 @@ for the datasets and settings behind the published results.
 
 ## Foreign scan batches
 
-When PostgreSQL selects a plain or hashed `VecAgg` over a simple foreign
-table, `VecForeignScan` can feed it batches. The FDW still chooses its
+A top-level SELECT can compute projections such as `x * 2 + 1` or
+`length(label)` in `VecForeignScan`. The reader requests each input
+column once and shares it across expressions. In auto mode the estimate
+compares local kernel savings with batch setup and row conversion.
+A plain or hashed `VecAgg` can also read foreign batches. The FDW still chooses its
 path, remote restrictions, user mapping and cursor. A pushed-down aggregate
 can win as usual. The adapter runs after that choice, with the aggregate's
 usual input conversion cost. Parallel-aware, asynchronous, ordered,
-parameterized and join scans stay on the existing paths. An ordinary
-streaming SELECT or LIMIT does not read extra rows through this adapter.
+parameterized and join scans stay on the existing paths. A streaming LIMIT, row locks, cursors,
+volatile projections and system columns keep their ordinary plans.
 
 Use `EXPLAIN (ANALYZE, VERBOSE)` on a query such as
 `SELECT sum(amount) FROM foreign_sales WHERE region_id = 7`. Look for
