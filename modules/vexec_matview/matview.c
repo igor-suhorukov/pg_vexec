@@ -15,7 +15,7 @@
 
 #include "matview.h"
 
-PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.2");
+PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.3");
 
 static bool enabled;
 static planner_hook_type previous_planner;

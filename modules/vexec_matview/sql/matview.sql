@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
-CREATE EXTENSION vexec_matview;
+-- Exercise upgrades with an existing registration and a pending write.
+CREATE EXTENSION vexec_matview VERSION '1.0';
 SHOW vexec_matview.enabled;
 SET max_parallel_workers_per_gather = 0;
 CREATE FUNCTION reads(text, text) RETURNS boolean LANGUAGE plpgsql AS $$
@@ -50,6 +51,12 @@ SELECT d, r, sum(x) AS revenue, count(*) AS n, count(x) AS valid,
 -- Registration refreshes a view that was stale before tracking began.
 INSERT INTO sales VALUES (1,1,800), (2,NULL,NULL);
 SELECT vexec_matview.register('daily');
+BEGIN;
+INSERT INTO sales VALUES (1,1,42);
+ALTER EXTENSION vexec_matview UPDATE;
+SELECT fresh FROM vexec_matview.status;
+ROLLBACK;
+ALTER EXTENSION vexec_matview UPDATE;
 CREATE UNIQUE INDEX daily_keys ON daily(d,r);
 ANALYZE sales;
 ANALYZE daily;
@@ -155,7 +162,7 @@ SELECT vexec_matview.register('moments');
 ANALYZE moments;
 SELECT matches('SELECT r,var_pop(x),var_samp(x),variance(x),stddev_pop(x),
                   stddev_samp(x),stddev(x) FROM sales GROUP BY r ORDER BY r','moments');
-SELECT matches('SELECT variance(x),stddev_pop(x) FROM sales WHERE d<0','moments');
+SELECT matches('SELECT variance(x),stddev_pop(x) FROM sales WHERE d+1<0','moments');
 DROP MATERIALIZED VIEW moments;
 
 -- Match the analyzed inner join, including every ON clause and input.
@@ -225,7 +232,7 @@ SELECT matches('SELECT d,r,grouping(d,r),count(*),avg(x),sum(x)
 SELECT matches('SELECT r,d,grouping(r,d),count(x),min(x),max(x)
                 FROM sales WHERE d<5 GROUP BY GROUPING SETS ((r,d),(d),(d),())
                 HAVING count(*)>2 ORDER BY grouping(r,d),r,d','daily');
-SELECT matches('SELECT r,grouping(r),count(*),sum(x),avg(x) FROM sales WHERE d<0
+SELECT matches('SELECT r,grouping(r),count(*),sum(x),avg(x) FROM sales WHERE d+1<0
                 GROUP BY ROLLUP(r) ORDER BY grouping(r),r','daily');
 SELECT reads('SELECT r,x,sum(x) FROM sales GROUP BY CUBE(r,x)','sales') AS missing_key;
 CREATE MATERIALIZED VIEW subtotals AS
@@ -321,6 +328,61 @@ SELECT fresh FROM vexec_matview.status;
 DROP MATERIALIZED VIEW daily;
 SELECT count(*) FROM vexec_matview.registry;
 SELECT count(*) FROM vexec_matview.changes;
+-- Incremental refresh tracks moves, deletes, null keys and repeated keys.
+BEGIN;
+CREATE MATERIALIZED VIEW keyed AS
+SELECT d AS day,sum(x),count(*),min(x),max(x) FROM sales GROUP BY d WITH NO DATA;
+SELECT vexec_matview.register_incremental('keyed','x');
+ROLLBACK;
+BEGIN;
+CREATE MATERIALIZED VIEW keyed AS
+SELECT d AS day,sum(x),count(*),min(x),max(x) FROM sales GROUP BY d WITH NO DATA;
+SELECT vexec_matview.register_incremental('keyed','d');
+CREATE UNIQUE INDEX keyed_day ON keyed(day) NULLS NOT DISTINCT;
+ANALYZE keyed;
+CREATE TEMP TABLE unchanged AS SELECT ctid AS tid FROM keyed WHERE day=4;
+SELECT vexec_matview.refresh_incremental('keyed') AS no_changes;
+INSERT INTO sales VALUES (NULL,1,17),(NULL,2,21),(10,1,NULL);
+UPDATE sales SET d=11 WHERE x=800;
+DELETE FROM sales WHERE d=2;
+SELECT fresh FROM vexec_matview.status;
+SAVEPOINT pending;
+SELECT vexec_matview.refresh_incremental('keyed') AS inserted;
+SELECT fresh FROM vexec_matview.status;
+SELECT ctid=(SELECT tid FROM unchanged) AS same_tuple FROM keyed WHERE day=4;
+SELECT matches('SELECT d,sum(x),count(*),min(x),max(x) FROM sales GROUP BY d ORDER BY d','keyed');
+ROLLBACK TO pending;
+SELECT fresh FROM vexec_matview.status;
+SELECT vexec_matview.refresh_incremental('keyed') AS retried;
+DELETE FROM sales WHERE d IS NULL;
+SELECT vexec_matview.refresh_incremental('keyed') AS removed_null;
+SELECT count(*) FROM keyed WHERE day IS NULL;
+COPY sales FROM STDIN;
+7	1	43
+7	1	44
+\.
+SELECT vexec_matview.refresh_incremental('keyed') AS copied;
+SELECT matches('SELECT d,sum(x),count(*),min(x),max(x) FROM sales GROUP BY d ORDER BY d','keyed');
+TRUNCATE sales;
+SELECT vexec_matview.refresh_incremental('keyed') AS full_refresh;
+SELECT count(*) FROM keyed;
+INSERT INTO sales VALUES (1,1,10);
+REFRESH MATERIALIZED VIEW keyed;
+SELECT vexec_matview.refresh_incremental('keyed') AS native_cleared_log;
+ALTER TABLE sales DISABLE TRIGGER ALL;
+INSERT INTO sales VALUES (2,2,20);
+DO $$
+DECLARE t record;
+BEGIN
+    FOR t IN SELECT tgname FROM pg_trigger WHERE tgrelid='sales'::regclass LOOP
+        EXECUTE format('ALTER TABLE sales ENABLE ALWAYS TRIGGER %I', t.tgname);
+    END LOOP;
+END $$;
+SELECT vexec_matview.refresh_incremental('keyed') AS missed_changes;
+SELECT count(*) FROM keyed;
+SELECT vexec_matview.unregister('keyed');
+SELECT count(*) FROM pg_trigger WHERE tgrelid='sales'::regclass AND tgname LIKE 'vexec_matview_%';
+ROLLBACK;
 CREATE MATERIALIZED VIEW invalid AS SELECT x FROM sales LIMIT 1;
 SELECT vexec_matview.register('invalid');
 DROP MATERIALIZED VIEW invalid;
@@ -347,6 +409,28 @@ ANALYZE stats;
 SELECT matches('SELECT region,variance(x),var_pop(x),stddev(x),stddev_pop(x)
                 FROM prices GROUP BY region ORDER BY region','stats');
 DROP MATERIALIZED VIEW stats;
+CREATE MATERIALIZED VIEW raw_prices AS SELECT d,x FROM prices WHERE x>2 WITH NO DATA;
+SELECT vexec_matview.register_incremental('raw_prices','d');
+INSERT INTO prices VALUES ('2027-01-01','new',1),('2027-01-01','new',4);
+SELECT vexec_matview.refresh_incremental('raw_prices');
+SELECT * FROM raw_prices WHERE d='2027-01-01';
+-- Index maintenance is atomic with log cleanup, even on a failed refresh.
+CREATE UNIQUE INDEX one_price ON raw_prices(d) WHERE d>=date '2027-01-01';
+INSERT INTO prices VALUES ('2027-01-01','duplicate',8);
+DO $$
+BEGIN
+    PERFORM vexec_matview.refresh_incremental('raw_prices');
+    RAISE EXCEPTION 'expected unique violation';
+EXCEPTION WHEN unique_violation THEN NULL;
+END $$;
+SELECT fresh FROM vexec_matview.status;
+SELECT * FROM raw_prices WHERE d='2027-01-01';
+DELETE FROM prices WHERE region='duplicate';
+SELECT vexec_matview.refresh_incremental('raw_prices') AS retry;
+INSERT INTO prices SELECT date '2028-01-01'+i,'bulk',3 FROM generate_series(1,10001) i;
+SELECT vexec_matview.refresh_incremental('raw_prices') AS large_batch;
+SELECT count(*) FROM raw_prices WHERE d>=date '2028-01-01';
+DROP MATERIALIZED VIEW raw_prices;
 DROP TABLE prices;
 CREATE MATERIALIZED VIEW total AS SELECT sum(x) AS s FROM sales;
 SELECT vexec_matview.register('total');

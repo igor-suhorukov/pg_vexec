@@ -28,6 +28,7 @@
 #include "nodes/makefuncs.h"
 #include "storage/lmgr.h"
 #include "utils/acl.h"
+#include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/snapmgr.h"
@@ -57,8 +58,8 @@ catalog_oid(const char *name)
 	return oid;
 }
 
-static bool
-supported_source(Relation rel)
+bool
+vexec_matview_supported_source(Relation rel)
 {
 	Form_pg_class form = rel->rd_rel;
 	Oid			id = RelationGetRelid(rel);
@@ -147,7 +148,7 @@ source_candidates(Oid source, Oid only_mv, Snapshot snapshot)
 	HeapTuple	tup;
 	List	   *result = NIL;
 
-	if (!base->trigdesc || !supported_source(base) ||
+	if (!base->trigdesc || !vexec_matview_supported_source(base) ||
 		!OidIsValid(regid = catalog_oid("registry")) ||
 		!OidIsValid(changeid = catalog_oid("changes")))
 	{
@@ -160,15 +161,16 @@ source_candidates(Oid source, Oid only_mv, Snapshot snapshot)
 	idx = get_relname_relid("changes_watch", RelationGetNamespace(changes));
 	if (OidIsValid(idx) && IndexGetRelation(idx, true) != changeid)
 		idx = InvalidOid;
-	if (RelationGetDescr(registry)->natts != 7 || RelationGetDescr(changes)->natts != 1)
+	if (!((RelationGetDescr(registry)->natts == 7 && RelationGetDescr(changes)->natts == 1) ||
+		  (RelationGetDescr(registry)->natts == 12 && RelationGetDescr(changes)->natts == 3)))
 		elog(ERROR, "unexpected vexec_matview catalog layout");
 	ScanKeyInit(&key, 2, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(source));
 	scan = systable_beginscan(registry, InvalidOid, false, snapshot, 1, &key);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		/* Column order is defined in vexec_matview--1.0.sql. */
-		Datum		values[7];
-		bool		nulls[7];
+		Datum		values[12];
+		bool		nulls[12];
 		Oid			mv;
 		Oid			watch;
 		Relation	view;
@@ -234,7 +236,7 @@ vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot)
 }
 
 static Oid
-add_watch(Oid source, Oid mv)
+add_watch(Oid source, Oid mv, Oid watch, AttrNumber key)
 {
 	CreateTrigStmt *stmt = makeNode(CreateTrigStmt);
 	ObjectAddress trigger;
@@ -242,13 +244,26 @@ add_watch(Oid source, Oid mv)
 
 	stmt->trigname = "vexec_matview";
 	stmt->funcname = list_make2(makeString("vexec_matview"), makeString("invalidate"));
-	stmt->timing = TRIGGER_TYPE_BEFORE;
-	stmt->events = TRIGGER_TYPE_INSERT | TRIGGER_TYPE_UPDATE |
-		TRIGGER_TYPE_DELETE | TRIGGER_TYPE_TRUNCATE;
+	stmt->events = TRIGGER_TYPE_INSERT | TRIGGER_TYPE_UPDATE | TRIGGER_TYPE_DELETE;
+	if (OidIsValid(watch))
+	{
+		stmt->row = true;
+		stmt->timing = TRIGGER_TYPE_AFTER;
+		stmt->args = list_make2(makeString(psprintf("%u", watch)),
+								makeString(psprintf("%d", key)));
+	}
+	else
+	{
+		stmt->timing = TRIGGER_TYPE_BEFORE;
+		stmt->events |= TRIGGER_TYPE_TRUNCATE;
+	}
 	trigger = CreateTriggerFiringOn(stmt, NULL, source, InvalidOid, InvalidOid,
 									InvalidOid, InvalidOid, InvalidOid, NULL,
 									true, false, TRIGGER_FIRES_ALWAYS);
-	ObjectAddressSet(ref, RelationRelationId, mv);
+	if (OidIsValid(watch))
+		ObjectAddressSet(ref, TriggerRelationId, watch);
+	else
+		ObjectAddressSet(ref, RelationRelationId, mv);
 	recordDependencyOn(&trigger, &ref, DEPENDENCY_AUTO);
 	ObjectAddressSet(ref, ExtensionRelationId, get_extension_oid("vexec_matview", false));
 	recordDependencyOn(&trigger, &ref, DEPENDENCY_AUTO);
@@ -265,8 +280,11 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	List	   *watches = NIL;
 	ListCell   *src;
 	ListCell   *trig;
-	Oid			types[] = {OIDOID, OIDOID, OIDOID};
-	Datum		args[3];
+	Oid			types[] = {OIDOID, OIDOID, OIDOID, OIDOID, INT2OID, INT2OID};
+	Datum		args[6];
+	Oid			capture = InvalidOid;
+	AttrNumber	key = InvalidAttrNumber;
+	AttrNumber	output = InvalidAttrNumber;
 
 	if (!superuser())
 		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
@@ -280,6 +298,10 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	if (!sources)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("unsupported materialized view definition")));
+	if (PG_NARGS() == 2 && (list_length(sources) != 1 ||
+							view->rd_rel->relam != HEAP_TABLE_AM_OID))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("incremental registration requires a heap materialized view over one table")));
 	table_close(view, NoLock);
 
 	/*
@@ -291,10 +313,15 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	{
 		Relation	base = table_open(source, ShareRowExclusiveLock);
 
-		if (!supported_source(base))
+		if (!vexec_matview_supported_source(base))
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("registration requires permanent, non-inherited heap or managed Parquet sources without row security")));
-		watches = lappend_oid(watches, add_watch(source, mv));
+		watches = lappend_oid(watches, add_watch(source, mv, InvalidOid, InvalidAttrNumber));
+		if (PG_NARGS() == 2)
+		{
+			key = vexec_matview_key_column(definition, source, NameStr(*PG_GETARG_NAME(1)), &output);
+			capture = add_watch(source, mv, linitial_oid(watches), key);
+		}
 		table_close(base, NoLock);
 	}
 	CommandCounterIncrement();
@@ -310,10 +337,23 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 		args[1] = ObjectIdGetDatum(lfirst_oid(src));
 		args[2] = ObjectIdGetDatum(lfirst_oid(trig));
 		if (SPI_execute_with_args("INSERT INTO vexec_matview.registry "
+								  "(mv,source,watch,source_file,mv_file,watch_xmin,watch_tid) "
 								  "SELECT $1,$2,$3,pg_relation_filenode($2),pg_relation_filenode($1),xmin,ctid "
 								  "FROM pg_trigger WHERE oid=$3",
 								  3, types, args, NULL, false, 0) != SPI_OK_INSERT || SPI_processed != 1)
 			elog(ERROR, "could not register materialized view");
+	}
+	if (OidIsValid(capture))
+	{
+		args[3] = ObjectIdGetDatum(capture);
+		args[4] = Int16GetDatum(key);
+		args[5] = Int16GetDatum(output);
+		if (SPI_execute_with_args("UPDATE vexec_matview.registry r SET "
+								  "capture=t.oid,capture_xmin=t.xmin,capture_tid=t.ctid,"
+								  "key_attnum=$5,output_attnum=$6 FROM pg_trigger t "
+								  "WHERE r.mv=$1 AND t.oid=$4",
+								  6, types, args, NULL, false, 0) != SPI_OK_UPDATE || SPI_processed != 1)
+			elog(ERROR, "could not register incremental tracking");
 	}
 	SPI_finish();
 	PG_RETURN_VOID();
@@ -354,29 +394,56 @@ vexec_matview_unregister(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+static void
+record_change(Relation changes, Oid watch, int16 kind, TupleTableSlot *slot, AttrNumber key)
+{
+	Datum		values[3] = {ObjectIdGetDatum(watch), 0, Int16GetDatum(kind)};
+	bool		nulls[3] = {false, true, false};
+	HeapTuple	tuple;
+
+	if (slot)
+	{
+		Datum		value = slot_getattr(slot, key, &nulls[1]);
+		Oid			type = TupleDescAttr(slot->tts_tupleDescriptor, key - 1)->atttypid;
+
+		if (!nulls[1])
+			values[1] = Int64GetDatum(vexec_matview_key(value, type));
+	}
+	tuple = heap_form_tuple(RelationGetDescr(changes), values, nulls);
+	CatalogTupleInsert(changes, tuple);
+	heap_freetuple(tuple);
+}
+
 /*
- * One small row per modifying statement, independent of the rows affected.
- * An update-in-place flag would serialize writers and could lose a change
- * committed by another transaction while REFRESH was running.
+ * Every watch has a statement barrier. Opt-in row triggers also capture
+ * old and new keys, including both sides of a move between groups.
  */
 Datum
 vexec_matview_invalidate(PG_FUNCTION_ARGS)
 {
 	TriggerData *data = (TriggerData *) fcinfo->context;
 	Relation	changes;
-	Datum		value;
-	bool		isnull = false;
-	HeapTuple	tuple;
+	Trigger    *trigger;
 
 	if (!CALLED_AS_TRIGGER(fcinfo) || !data->tg_trigger->tgisinternal)
 		elog(ERROR, "expected an internal vexec_matview trigger");
+	trigger = data->tg_trigger;
 	changes = table_open(catalog_oid("changes"), RowExclusiveLock);
-	if (RelationGetDescr(changes)->natts != 1)
+	if (RelationGetDescr(changes)->natts != 1 && RelationGetDescr(changes)->natts != 3)
 		elog(ERROR, "unexpected vexec_matview change log layout");
-	value = ObjectIdGetDatum(data->tg_trigger->tgoid);
-	tuple = heap_form_tuple(RelationGetDescr(changes), &value, &isnull);
-	CatalogTupleInsert(changes, tuple);
-	heap_freetuple(tuple);
+	if (TRIGGER_FIRED_FOR_ROW(data->tg_event))
+	{
+		Oid			watch = atooid(trigger->tgargs[0]);
+		AttrNumber	key = pg_strtoint16(trigger->tgargs[1]);
+
+		record_change(changes, watch, MV_KEY, data->tg_trigslot, key);
+		if (TRIGGER_FIRED_BY_UPDATE(data->tg_event))
+			record_change(changes, watch, MV_KEY, data->tg_newslot, key);
+	}
+	else
+		record_change(changes, trigger->tgoid,
+					  TRIGGER_FIRED_BY_TRUNCATE(data->tg_event) ? MV_TRUNCATE : MV_STATEMENT,
+					  NULL, InvalidAttrNumber);
 	table_close(changes, NoLock);
 	PG_RETURN_POINTER(NULL);
 }

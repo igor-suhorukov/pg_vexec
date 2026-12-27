@@ -97,8 +97,8 @@ SELECT vexec_matview.unregister('sales_daily');
   Keep this transaction short since locks last until commit.
 * **Writes** fire an internal, always-enabled statement trigger per distinct
   source of each registered view. The status view lists one row per source.
-  A change to any source marks the entire view stale. INSERT, UPDATE, DELETE, COPY FROM and TRUNCATE mark the view stale
-  transactionally. A statement that changes no rows can also mark it stale.
+  INSERT, UPDATE, DELETE, COPY FROM and TRUNCATE on any source mark the
+  entire view stale transactionally. A statement that changes no rows can also mark it stale.
   Each trigger firing appends one small indexed record until the next refresh.
   Rollback removes the change along with the write.
 * **Refresh** uses native PostgreSQL commands. The extension installs event
@@ -119,6 +119,41 @@ SELECT vexec_matview.unregister('sales_daily');
   the extension leaves user tables and materialized views intact. Register
   the views again after a logical dump and restore because tracking uses local
   object identifiers.
+
+## Incremental maintenance
+
+A superuser can opt in when registering a heap materialized view that
+projects or groups rows from one supported table. Choose a source column
+of type smallint, integer, bigint or date. The view must expose that column
+directly, possibly under an alias. For grouped views it must be a grouping
+key. The following example continues after unregistering `sales_daily`
+above.
+
+```sql
+SELECT vexec_matview.register_incremental('sales_daily', 'sold');
+INSERT INTO sales VALUES ('2026-01-25', 'region-0', 125);
+SELECT vexec_matview.refresh_incremental('sales_daily');
+TABLE vexec_matview.status;
+```
+
+Registration performs a full refresh. An additional row trigger records
+changed keys, including old and new values on UPDATE and null keys. Writes
+therefore cost extra log space proportional to the number of changed rows.
+Until refresh, readers fall back to the source in the usual way.
+
+`refresh_incremental` waits for writers at READ COMMITTED, then locks out
+new writers until commit. Ordinary readers can still see the previous rows.
+The extension scans the view for affected rows, deletes those rows, and
+executes the stored definition with a key restriction to repopulate them.
+An index on the source key can reduce the input scan. Unchanged rows retain
+their physical IDs. The operation and log cleanup roll back together.
+
+The return value counts replacement rows inserted. It can be zero when
+groups disappear. A return value of `-1` means a native full refresh ran,
+for example after TRUNCATE, a storage or trigger change, an unpopulated
+view, or more than 10,000 distinct changed keys. A full refresh can block
+readers. Re-register after modifying the row trigger to restore incremental
+tracking. Normal `REFRESH MATERIALIZED VIEW` and `unregister` remain available.
 
 ## Matching limits
 
@@ -162,19 +197,19 @@ SELECT vexec_matview.unregister('sales_daily');
   single level of finer groups. PostgreSQL computes subtotals and GROUPING()
   markers. Each requested key must be available. Definitions containing
   multiple grouping sets are excluded to avoid counting subtotals twice.
-* Outer joins, volatile or
-  user-defined functions and unsupported expressions
+* Outer joins, volatile or user-defined functions and unsupported expressions
   keep the original plan. Each eligible candidate adds planning work.
-  Registration is explicit. Refresh scheduling, incremental maintenance
-  and automatic recommendations are outside this version.
+  Registration and refresh are explicit. Scheduling and automatic
+  recommendations are outside this version.
 
 ## Verification
 
 With the extension installed, run `make installcheck PG_CONFIG=...` against
 a disposable PostgreSQL 19 test instance as a superuser. PGXS creates its
 regression databases. The SQL suite checks both query results and scanned
-relation names. The isolation suite interleaves writers, a prepared reader
-and a refresh, including a repeatable-read transaction across a heap swap.
+relation names, extension upgrades and incremental refresh. Isolation tests
+interleave writers, a prepared reader and a refresh, including repeatable-read
+transactions across a heap swap and incremental changes.
 
 From the repository root, `test/vexec/run.sh matview` runs both suites in
 three fresh clusters using the repository's PostgreSQL 19 Parquet test image.

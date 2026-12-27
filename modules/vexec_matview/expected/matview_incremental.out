@@ -1,0 +1,180 @@
+Parsed test spec with 3 sessions
+
+starting permutation: prepare write refresh publish state
+step prepare: PREPARE report AS SELECT sum(amount) FROM events; EXECUTE report;
+  sum
+-----
+10000
+(1 row)
+
+step write: BEGIN; INSERT INTO events VALUES (1,10),(2,5);
+step refresh: SELECT vexec_matview.refresh_incremental('totals'); <waiting ...>
+step publish: COMMIT;
+step refresh: <... completed>
+refresh_incremental
+-------------------
+                  2
+(1 row)
+
+step state: SELECT fresh FROM vexec_matview.status; EXECUTE report; SELECT sum(s) FROM totals;
+fresh
+-----
+t    
+(1 row)
+
+  sum
+-----
+10015
+(1 row)
+
+  sum
+-----
+10015
+(1 row)
+
+
+starting permutation: prepare write refresh cancel state
+step prepare: PREPARE report AS SELECT sum(amount) FROM events; EXECUTE report;
+  sum
+-----
+10000
+(1 row)
+
+step write: BEGIN; INSERT INTO events VALUES (1,10),(2,5);
+step refresh: SELECT vexec_matview.refresh_incremental('totals'); <waiting ...>
+step cancel: ROLLBACK;
+step refresh: <... completed>
+refresh_incremental
+-------------------
+                  0
+(1 row)
+
+step state: SELECT fresh FROM vexec_matview.status; EXECUTE report; SELECT sum(s) FROM totals;
+fresh
+-----
+t    
+(1 row)
+
+  sum
+-----
+10000
+(1 row)
+
+  sum
+-----
+10000
+(1 row)
+
+
+starting permutation: prepare snapshot write publish refresh state finish state
+step prepare: PREPARE report AS SELECT sum(amount) FROM events; EXECUTE report;
+  sum
+-----
+10000
+(1 row)
+
+step snapshot: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT sum(s) FROM totals;
+  sum
+-----
+10000
+(1 row)
+
+step write: BEGIN; INSERT INTO events VALUES (1,10),(2,5);
+step publish: COMMIT;
+step refresh: SELECT vexec_matview.refresh_incremental('totals');
+refresh_incremental
+-------------------
+                  2
+(1 row)
+
+step state: SELECT fresh FROM vexec_matview.status; EXECUTE report; SELECT sum(s) FROM totals;
+fresh
+-----
+t    
+(1 row)
+
+  sum
+-----
+10000
+(1 row)
+
+  sum
+-----
+10000
+(1 row)
+
+step finish: COMMIT;
+step state: SELECT fresh FROM vexec_matview.status; EXECUTE report; SELECT sum(s) FROM totals;
+fresh
+-----
+t    
+(1 row)
+
+  sum
+-----
+10015
+(1 row)
+
+  sum
+-----
+10015
+(1 row)
+
+
+starting permutation: prepare write publish hold write release publish state refresh state
+step prepare: PREPARE report AS SELECT sum(amount) FROM events; EXECUTE report;
+  sum
+-----
+10000
+(1 row)
+
+step write: BEGIN; INSERT INTO events VALUES (1,10),(2,5);
+step publish: COMMIT;
+step hold: BEGIN; SELECT vexec_matview.refresh_incremental('totals');
+refresh_incremental
+-------------------
+                  2
+(1 row)
+
+step write: BEGIN; INSERT INTO events VALUES (1,10),(2,5); <waiting ...>
+step release: COMMIT;
+step write: <... completed>
+step publish: COMMIT;
+step state: SELECT fresh FROM vexec_matview.status; EXECUTE report; SELECT sum(s) FROM totals;
+fresh
+-----
+f    
+(1 row)
+
+  sum
+-----
+10030
+(1 row)
+
+  sum
+-----
+10015
+(1 row)
+
+step refresh: SELECT vexec_matview.refresh_incremental('totals');
+refresh_incremental
+-------------------
+                  2
+(1 row)
+
+step state: SELECT fresh FROM vexec_matview.status; EXECUTE report; SELECT sum(s) FROM totals;
+fresh
+-----
+t    
+(1 row)
+
+  sum
+-----
+10030
+(1 row)
+
+  sum
+-----
+10030
+(1 row)
+

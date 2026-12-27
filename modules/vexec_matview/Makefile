@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 MODULE_big = vexec_matview
-OBJS = matview.o catalog.o match.o variance.o
+OBJS = matview.o catalog.o match.o variance.o incremental.o
 EXTENSION = vexec_matview
-DATA = vexec_matview--1.0.sql vexec_matview--1.0--1.1.sql vexec_matview--1.1--1.2.sql
+DATA = vexec_matview--1.0.sql vexec_matview--1.0--1.1.sql vexec_matview--1.1--1.2.sql \
+       vexec_matview--1.2--1.3.sql
 PGFILEDESC = "vexec_matview - cost-based materialized view substitution"
 REGRESS = matview
-ISOLATION = matview_concurrent
+ISOLATION = matview_concurrent matview_incremental
 
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)

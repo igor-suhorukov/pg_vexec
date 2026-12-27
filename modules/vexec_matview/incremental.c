@@ -1,0 +1,364 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Deferred keyed maintenance. Re-evaluate the stored definition for every
+ * changed input key, including deleted keys. Other rows keep their TIDs.
+ */
+#include "postgres.h"
+
+#include "access/table.h"
+#include "access/tableam.h"
+#include "access/xact.h"
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_type_d.h"
+#include "commands/tablecmds.h"
+#include "executor/executor.h"
+#include "executor/spi.h"
+#include "miscadmin.h"
+#include "nodes/makefuncs.h"
+#include "optimizer/optimizer.h"
+#include "parser/parse_oper.h"
+#include "rewrite/rewriteHandler.h"
+#include "tcop/tcopprot.h"
+#include "utils/array.h"
+#include "utils/builtins.h"
+#include "utils/guc.h"
+#include "utils/lsyscache.h"
+#include "utils/snapmgr.h"
+
+#include "matview.h"
+
+PG_FUNCTION_INFO_V1(vexec_matview_refresh_incremental);
+
+typedef struct ChangedKeys
+{
+	int64	   *values;
+	int			count;
+	bool		has_null;
+} ChangedKeys;
+
+typedef struct InsertReceiver
+{
+	DestReceiver dest;
+	ResultRelInfo result;
+	EState	   *estate;
+	TupleTableSlot *slot;
+	int64		inserted;
+} InsertReceiver;
+
+int64
+vexec_matview_key(Datum value, Oid type)
+{
+	switch (type)
+	{
+		case INT2OID:
+			return DatumGetInt16(value);
+		case INT4OID:
+		case DATEOID:
+			return DatumGetInt32(value);
+		case INT8OID:
+			return DatumGetInt64(value);
+		default:
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("incremental key must be a smallint, integer, bigint or date")));
+	}
+}
+
+/* A key must partition the result. For a grouped definition this is
+ * guaranteed by requiring a directly projected grouping column. */
+AttrNumber
+vexec_matview_key_column(Query *query, Oid source, const char *key, AttrNumber *output)
+{
+	AttrNumber	att = get_attnum(source, key);
+	List	   *columns = query->targetList;
+
+	if (query->hasGroupRTE)
+		columns = (List *) flatten_group_exprs(NULL, query, (Node *) columns);
+	foreach_ptr(TargetEntry, tle, columns)
+	{
+		Var		   *v;
+
+		if (tle->resjunk || !IsA(tle->expr, Var))
+			continue;
+		v = (Var *) tle->expr;
+		if (v->varno != 1 || v->varattno != att)
+			continue;
+		if (query->hasGroupRTE &&
+			!list_member(llast_node(RangeTblEntry, query->rtable)->groupexprs, v))
+			continue;
+		if (v->vartype != INT2OID && v->vartype != INT4OID &&
+			v->vartype != INT8OID && v->vartype != DATEOID)
+			break;
+		*output = tle->resno;
+		return att;
+	}
+	ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("incremental key must be a projected integer or date column"),
+					errhint("For grouped views, choose a grouping key.")));
+}
+
+/* SQL orders the distinct non-null values for binary search. */
+static bool
+read_keys(Oid watch, ChangedKeys *keys)
+{
+	Oid			type = OIDOID;
+	Datum		arg = ObjectIdGetDatum(watch);
+
+	if (SPI_execute_with_args("SELECT DISTINCT kind,bucket FROM vexec_matview.changes "
+							  "WHERE watch=$1 AND kind<>0 ORDER BY kind,bucket LIMIT 10001",
+							  1, &type, &arg, NULL, true, 0) != SPI_OK_SELECT)
+		elog(ERROR, "could not read incremental keys");
+	if (SPI_processed > 10000)
+		return false;
+	keys->values = palloc_array(int64, SPI_processed);
+	for (uint64 i = 0; i < SPI_processed; ++i)
+	{
+		HeapTuple	row = SPI_tuptable->vals[i];
+		TupleDesc	desc = SPI_tuptable->tupdesc;
+		bool		isnull;
+		Datum		value;
+
+		if (DatumGetInt16(SPI_getbinval(row, desc, 1, &isnull)) != MV_KEY)
+			return false;
+		value = SPI_getbinval(row, desc, 2, &isnull);
+		if (isnull)
+			keys->has_null = true;
+		else
+			keys->values[keys->count++] = DatumGetInt64(value);
+	}
+	return true;
+}
+
+static int
+compare_key(const void *left, const void *right)
+{
+	int64		a = *(const int64 *) left;
+	int64		b = *(const int64 *) right;
+
+	return (a > b) - (a < b);
+}
+
+static void
+remove_old_rows(Relation view, AttrNumber output, ChangedKeys *keys)
+{
+	Snapshot	snapshot = GetActiveSnapshot();
+	TableScanDesc scan = table_beginscan(view, snapshot, 0, NULL, 0);
+	TupleTableSlot *slot = table_slot_create(view, NULL);
+	Oid			type = TupleDescAttr(RelationGetDescr(view), output - 1)->atttypid;
+
+	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		bool		isnull;
+		Datum		value = slot_getattr(slot, output, &isnull);
+		int64		key = isnull ? 0 : vexec_matview_key(value, type);
+
+		CHECK_FOR_INTERRUPTS();
+		if (isnull ? keys->has_null :
+			bsearch(&key, keys->values, keys->count, sizeof(int64), compare_key) != NULL)
+			simple_table_tuple_delete(view, &slot->tts_tid, snapshot);
+		ExecClearTuple(slot);
+	}
+	ExecDropSingleTupleTableSlot(slot);
+	table_endscan(scan);
+}
+
+/* Keep the key's native type so PostgreSQL can use a source index. */
+static Expr *
+key_predicate(Relation base, AttrNumber att, ChangedKeys *keys)
+{
+	Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(base), att - 1);
+	Oid			type = attr->atttypid;
+	Var		   *key = makeVar(1, att, type, attr->atttypmod, InvalidOid, 0);
+	Expr	   *test = NULL;
+
+	if (keys->count)
+	{
+		Datum	   *values = palloc_array(Datum, keys->count);
+		ArrayType  *array;
+		Const	   *constant;
+
+		for (int i = 0; i < keys->count; ++i)
+		{
+			int64		v = keys->values[i];
+
+			values[i] = type == INT8OID ? Int64GetDatum(v) :
+				type == INT2OID ? Int16GetDatum(v) : Int32GetDatum(v);
+		}
+		array = construct_array(values, keys->count, type, attr->attlen,
+								attr->attbyval, attr->attalign);
+		constant = makeConst(get_array_type(type), -1, InvalidOid, -1,
+							 PointerGetDatum(array), false, false);
+		test = make_scalar_array_op(NULL, list_make2(makeString("pg_catalog"), makeString("=")),
+									true, (Node *) key, (Node *) constant, -1);
+	}
+	if (keys->has_null)
+	{
+		NullTest   *nullkey = makeNode(NullTest);
+
+		nullkey->arg = (Expr *) copyObject(key);
+		nullkey->nulltesttype = IS_NULL;
+		nullkey->location = -1;
+		test = test ? makeBoolExpr(OR_EXPR, list_make2(test, nullkey), -1) : (Expr *) nullkey;
+	}
+	return test;
+}
+
+static bool
+insert_row(TupleTableSlot *input, DestReceiver *dest)
+{
+	InsertReceiver *out = (InsertReceiver *) dest;
+	MemoryContext old;
+
+	ResetPerTupleExprContext(out->estate);
+	old = MemoryContextSwitchTo(GetPerTupleMemoryContext(out->estate));
+	ExecCopySlot(out->slot, input);
+	simple_table_tuple_insert(out->result.ri_RelationDesc, out->slot);
+	if (out->result.ri_NumIndices > 0 &&
+		ExecInsertIndexTuples(&out->result, out->estate, 0, out->slot, NIL, NULL) != NIL)
+		elog(ERROR, "unexpected deferred index check on materialized view");
+	ExecClearTuple(out->slot);
+	MemoryContextSwitchTo(old);
+	out->inserted++;
+	return true;
+}
+
+static int64
+replace_rows(Query *query, Relation base, Relation view, AttrNumber att,
+			 AttrNumber output, ChangedKeys *keys)
+{
+	Oid			userid;
+	int			context;
+	int			level;
+	List	   *rewritten;
+	PlannedStmt *plan;
+	QueryDesc  *qd;
+	InsertReceiver out = {0};
+	const char *sql = "vexec_matview.refresh_incremental";
+
+	/* Run the stored definition and index expressions as the owner. This
+	 * also prevents substituting a view during its own maintenance. */
+	GetUserIdAndSecContext(&userid, &context);
+	SetUserIdAndSecContext(view->rd_rel->relowner, context | SECURITY_RESTRICTED_OPERATION);
+	level = NewGUCNestLevel();
+	RestrictSearchPath();
+	query->jointree->quals = make_and_qual(query->jointree->quals,
+										  (Node *) key_predicate(base, att, keys));
+	AcquireRewriteLocks(query, true, false);
+	rewritten = QueryRewrite(query);
+	if (list_length(rewritten) != 1)
+		elog(ERROR, "unexpected rewrite during incremental refresh");
+	plan = pg_plan_query(linitial_node(Query, rewritten), sql, 0, NULL, NULL);
+
+	remove_old_rows(view, output, keys);
+	CommandCounterIncrement();
+	UpdateActiveSnapshotCommandId();
+	out.dest = *None_Receiver;
+	out.dest.receiveSlot = insert_row;
+	out.dest.mydest = DestTransientRel;
+	out.estate = CreateExecutorState();
+	out.slot = table_slot_create(view, NULL);
+	InitResultRelInfo(&out.result, view, 1, NULL, 0);
+	ExecOpenIndices(&out.result, false);
+	qd = CreateQueryDesc(plan, sql, GetActiveSnapshot(), InvalidSnapshot,
+						 &out.dest, NULL, NULL, 0);
+	ExecutorStart(qd, 0);
+	ExecutorRun(qd, ForwardScanDirection, 0);
+	ExecutorFinish(qd);
+	ExecutorEnd(qd);
+	FreeQueryDesc(qd);
+	ExecCloseIndices(&out.result);
+	ExecDropSingleTupleTableSlot(out.slot);
+	FreeExecutorState(out.estate);
+	AtEOXact_GUC(false, level);
+	SetUserIdAndSecContext(userid, context);
+	return out.inserted;
+}
+
+Datum
+vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
+{
+	Oid			mv = PG_GETARG_OID(0);
+	Relation	view;
+	Relation	base;
+	Query	   *query;
+	List	   *sources;
+	Oid			oidtype = OIDOID;
+	Datum		arg = ObjectIdGetDatum(mv);
+	HeapTuple	row;
+	TupleDesc	desc;
+	bool		isnull;
+	bool		safe;
+	Oid			watch;
+	AttrNumber	key;
+	AttrNumber	output;
+	ChangedKeys keys = {0};
+	int64		inserted = 0;
+
+	if (!superuser())
+		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						errmsg("only a superuser can refresh incrementally")));
+	if (IsolationUsesXactSnapshot() || InSecurityRestrictedOperation())
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("refresh incrementally at READ COMMITTED isolation outside restricted operations")));
+
+	/* Drain writers before choosing the snapshot. Ordinary readers can
+	 * continue to see the previous generation through MVCC. */
+	view = table_open(mv, ExclusiveLock);
+	query = vexec_matview_definition(view);
+	sources = query ? vexec_matview_sources(query) : NIL;
+	if (list_length(sources) != 1 || view->rd_rel->relam != HEAP_TABLE_AM_OID)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("expected an incremental materialized view")));
+	base = table_open(linitial_oid(sources), ShareRowExclusiveLock);
+	CheckTableNotInUse(view, "refresh incrementally");
+	CheckTableNotInUse(base, "refresh incrementally");
+	if (!vexec_matview_supported_source(base))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("unsupported incremental source")));
+
+	SPI_connect();
+	PushCopiedSnapshot(GetTransactionSnapshot());
+	if (SPI_execute_with_args(
+			"SELECT r.watch,r.key_attnum,r.output_attnum,"
+			" r.source_file=pg_relation_filenode(r.source) AND r.mv_file=pg_relation_filenode(r.mv)"
+			" AND t.tgenabled='A' AND t.xmin=r.watch_xmin AND t.ctid=r.watch_tid"
+			" AND c.tgenabled='A' AND c.xmin=r.capture_xmin AND c.ctid=r.capture_tid"
+			" FROM vexec_matview.registry r JOIN pg_trigger t ON t.oid=r.watch"
+			" JOIN pg_trigger c ON c.oid=r.capture WHERE r.mv=$1 AND pg_trigger_depth()=0",
+			1, &oidtype, &arg, NULL, true, 0) != SPI_OK_SELECT || SPI_processed != 1)
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("expected an incremental registration outside a trigger")));
+	row = SPI_tuptable->vals[0];
+	desc = SPI_tuptable->tupdesc;
+	watch = DatumGetObjectId(SPI_getbinval(row, desc, 1, &isnull));
+	key = DatumGetInt16(SPI_getbinval(row, desc, 2, &isnull));
+	output = DatumGetInt16(SPI_getbinval(row, desc, 3, &isnull));
+	safe = DatumGetBool(SPI_getbinval(row, desc, 4, &isnull));
+	if (safe && RelationIsPopulated(view) && read_keys(watch, &keys))
+	{
+		/* Clear the log transactionally before evaluating the definition.
+		 * A failure anywhere below rolls back the deletion too. */
+		arg = ObjectIdGetDatum(watch);
+		if (SPI_execute_with_args("DELETE FROM vexec_matview.changes WHERE watch=$1",
+								  1, &oidtype, &arg, NULL, false, 0) != SPI_OK_DELETE)
+			elog(ERROR, "could not remove incremental changes");
+		if (keys.count || keys.has_null)
+			inserted = replace_rows(query, base, view, key, output, &keys);
+		table_close(base, NoLock);
+		table_close(view, NoLock);
+	}
+	else
+	{
+		char	   *name = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(view)),
+													RelationGetRelationName(view));
+
+		/* Native refresh also resets the statement barrier via the DDL hook. */
+		table_close(base, NoLock);
+		table_close(view, NoLock);
+		if (SPI_execute(psprintf("REFRESH MATERIALIZED VIEW %s", name), false, 0) != SPI_OK_UTILITY)
+			elog(ERROR, "could not perform full refresh");
+		inserted = -1;
+	}
+	PopActiveSnapshot();
+	SPI_finish();
+	PG_RETURN_INT64(inserted);
+}
