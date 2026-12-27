@@ -39,6 +39,9 @@ for config in standalone vector parquet; do
 	make -s -C "$module" PG_CONFIG="$BINDIR/pg_config" installcheck \
 		REGRESS_OPTS="$opts" ISOLATION_OPTS="$opts"
 	"${psql[@]}" -v am="$am" -f "$here/matview_compare.sql"
+	if [ "$config" = parquet ]; then
+		bash "$here/matview_external.sh"
+	fi
 	server_stop "$dir"
 	trap - EXIT
 done

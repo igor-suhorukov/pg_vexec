@@ -277,3 +277,15 @@ The version read shares postgres_fdw's transaction and user mapping with
 the data. Missing or duplicate rows disable substitution. Remote errors
 propagate. See `sql/remote_version.sql` for a loopback test with a prepared
 query, out-of-band writes and a verified refresh.
+
+### Local and S3 Parquet files
+
+For read-only `USING vexec_parquet WITH (location=...)` tables, preload
+vexec_parquet built with the provider header. Register with `'manifest'`
+for a digest of the bound schema, ordered listing and every file's bytes.
+Validation includes a full input read, so use this for expensive reports.
+Choose `'immutable_manifest'` to skip content reads only when the publisher
+guarantees immutable file names. Publish new files at new paths. Both modes
+require files to remain stable throughout an individual statement, including
+refresh. Changes between statements cause fallback. The Parquet test leg
+exercises a local glob and a loopback S3 service.

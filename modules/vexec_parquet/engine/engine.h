@@ -278,6 +278,9 @@ extern int	vpq_iceberg_init(const char *root, const char *path, const char *uuid
 extern int	vpq_generic_list(const vpq_catalog *catalog, const char *table, vpq_grant *grant,
 							 vpq_entry **entries, int64_t *n);
 extern int	vpq_list(const char *location, vpq_entry **entries, int64_t *n);
+/* The consumer may return false to stop. It must not throw or longjmp. */
+typedef bool (*vpq_consume_bytes)(void *, const uint8_t *, size_t);
+extern int vpq_stream_bytes(const char *path, int64_t size, void *context, vpq_consume_bytes consume);
 extern void vpq_list_free(vpq_entry *entries, int64_t n);
 extern int	vpq_stat(const char *path, vpq_entry *entry);	/* VPQ_NOT_FOUND */
 extern int	vpq_make_dir(const char *path); /* a local directory and its parents */

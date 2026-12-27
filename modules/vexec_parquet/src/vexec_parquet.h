@@ -153,6 +153,7 @@ typedef struct VpqSlot
 /* The handler's routine, the key of the source and the sink */
 extern const TableAmRoutine *vpq_routine(void);
 extern void vpq_register_vexec(void);
+extern void vpq_register_matview(void);
 extern void vpq_register_otel(void);
 extern void vpq_slot_set_xmin(TupleTableSlot *slot, TransactionId xmin);
 extern void vpq_slot_set_xmax(TupleTableSlot *slot, TransactionId xmax);

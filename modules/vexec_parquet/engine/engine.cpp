@@ -6592,3 +6592,27 @@ vpq_write_file(const char *path, int ncols, const vpq_column_spec *specs,
 	}
 	ENGINE_CATCH
 }
+
+extern "C" int
+vpq_stream_bytes(const char *path, int64_t size, void *context, vpq_consume_bytes consume)
+{
+	ENGINE_TRY
+	{
+		ASSIGN_OR_FAIL(Located loc, locate(path));
+		ASSIGN_OR_FAIL(auto input, loc.fs->OpenInputStream(loc.path));
+		std::vector<uint8_t> buffer(1024 * 1024);
+		int64_t seen = 0;
+		while (true)
+		{
+			ASSIGN_OR_FAIL(auto n, input->Read(buffer.size(), buffer.data()));
+			if (!n)
+				break;
+			if (n > size - seen || !consume(context, buffer.data(), n))
+				return fail("cannot validate Parquet object");
+			seen += n;
+		}
+		CHECK_OK(input->Close());
+		return seen == size ? VPQ_OK : fail("Parquet object size changed during validation");
+	}
+	ENGINE_CATCH
+}

@@ -40,6 +40,7 @@ OBJS = \
 	src/lakefs.o \
 	src/lineage.o \
 	src/listing.o \
+	src/matview.o \
 	src/module.o \
 	src/nested.o \
 	src/options.o \
