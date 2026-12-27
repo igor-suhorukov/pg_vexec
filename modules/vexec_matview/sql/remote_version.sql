@@ -23,6 +23,10 @@ BEGIN
     ASSERT p::text LIKE '%VecForeignScan%' AND p::text LIKE '%FDW slots%',p::text;
     ASSERT p::text LIKE '%Remote SQL%WHERE%',p::text;
     ASSERT (SELECT sum(x) FROM sales_fdw WHERE k=1)=39994000;
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) SELECT x*2 FROM sales_fdw WHERE k=1' INTO p;
+    ASSERT p::text LIKE '%VecForeignScan%' AND p::text LIKE '%FDW slots%',p::text;
+    ASSERT p::text LIKE '%Remote SQL%WHERE%',p::text;
+    ASSERT p::text LIKE '%"Actual Rows": 4000%',p::text;
 END $$;
 \endif
 CREATE MATERIALIZED VIEW fdw_report AS SELECT k,sum(x) FROM sales_fdw GROUP BY k WITH NO DATA;

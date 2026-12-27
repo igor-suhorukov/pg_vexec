@@ -70,6 +70,23 @@ SELECT pg_temp.compare_scan('SELECT tableoid AS source_oid FROM batch_data',NULL
 SET LOCAL vexec.enable_scan=off;
 SELECT pg_temp.compare_scan('SELECT x*2 FROM batch_data',NULL);
 SET LOCAL vexec.enable_scan=on;
+-- Columns used only by a local filter must still be read by the FDW.
+SELECT pg_temp.compare_scan('SELECT label FROM batch_data WHERE k=2 AND x>100',
+                            ARRAY['FDW columns','"Vector Quals": "2 of 2"']);
+SELECT pg_temp.compare_scan('SELECT x*2 AS doubled FROM batch_data WHERE k IN (1,4) OR x IS NULL',
+                            ARRAY['FDW columns','"Vector Quals": "1 of 1"']);
+SELECT pg_temp.compare_scan('SELECT 42 AS v FROM batch_data WHERE k<0',ARRAY['FDW columns']);
+SELECT pg_temp.compare_scan('SELECT x FROM batch_data WHERE x+1>0',NULL);
+SELECT pg_temp.compare_scan('SELECT x FROM batch_data WHERE k=4 LIMIT 12',NULL);
+CREATE EXTENSION IF NOT EXISTS file_fdw;
+CREATE SERVER batch_file FOREIGN DATA WRAPPER file_fdw;
+SELECT current_setting('data_directory')||'/batch-stream-'||pg_backend_pid() AS fn \gset
+SET LOCAL vexec.mode=off;
+COPY (SELECT * FROM batch_data) TO :'fn';
+CREATE FOREIGN TABLE file_data(k int,x int,label text) SERVER batch_file OPTIONS(filename :'fn');
+SET LOCAL vexec.mode=force;
+SELECT pg_temp.compare_scan('SELECT length(label) AS n,x FROM file_data WHERE k=8',
+                            ARRAY['FDW slots','"Vector Quals": "1 of 1"']);
 -- Rescan the same cursor three times with a changing aggregate FILTER.
 DO $$
 DECLARE p json; totals bigint[];

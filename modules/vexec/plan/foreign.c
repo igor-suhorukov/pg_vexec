@@ -168,12 +168,13 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	CustomScan *batch;
 	Plan	   *plan;
 	List	   *targets;
+	List	   *quals;
 	bool		native;
 	double		savings;
 
 	if (!child || !IsA(child, ForeignScan) || query->hasRowSecurity ||
 		query->limitCount || query->limitOffset || query->hasTargetSRFs ||
-		child->initPlan || child->extParam || child->qual)
+		child->initPlan || child->extParam)
 		return;
 	scan = (ForeignScan *) child;
 	ctx.rti = scan->scan.scanrelid;
@@ -195,13 +196,24 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 		vexec_alt_refuse(ps, alt, "a subplan or volatile projection");
 		return;
 	}
+	/* Remote restrictions and recheck quals stay on the ForeignScan.
+	 * A local filter may require columns absent from the SELECT list.
+	 * Keep error-prone conditions in their original evaluation order. */
+	if (child->qual && (vexec_expr_may_raise((Node *) child->qual) ||
+						contain_volatile_functions((Node *) child->qual)))
+	{
+		vexec_alt_refuse(ps, alt, "an unsafe local filter");
+		return;
+	}
+	vexec_oracle_exprs(NULL, child->qual, &steps);
 	vexec_oracle_exprs(NULL, child->targetlist, &steps);
 	if (steps.refusal || steps.lazy)
 	{
-		vexec_alt_refuse(ps, alt, steps.refusal ? steps.refusal : "a row projection");
+		vexec_alt_refuse(ps, alt, steps.refusal ? steps.refusal : "a row filter or projection");
 		return;
 	}
 	targets = (List *) project_column((Node *) child->targetlist, &ctx);
+	quals = (List *) project_column((Node *) child->qual, &ctx);
 	if (ctx.invalid)
 	{
 		vexec_alt_refuse(ps, alt, "a system or whole-row column");
@@ -231,6 +243,8 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	plan->startup_cost = cost.startup;
 	plan->total_cost = cost.total;
 	plan->targetlist = targets;
+	plan->qual = quals;
+	child->qual = NIL;
 	outerPlan(plan) = child;
 	batch->custom_scan_tlist = copyObject(ctx.input);
 	batch->methods = vexec_foreign_methods();

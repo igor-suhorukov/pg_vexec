@@ -132,7 +132,10 @@ for the datasets and settings behind the published results.
 
 A top-level SELECT can compute projections such as `x * 2 + 1` or
 `length(label)` in `VecForeignScan`. The reader requests each input
-column once and shares it across expressions. In auto mode the estimate
+column once and shares it across expressions. Local comparisons, NULL
+tests and Boolean combinations can filter the batch before projection.
+Columns used only in a filter are requested from the wrapper too.
+In auto mode the estimate
 compares local kernel savings with batch setup and row conversion.
 A plain or hashed `VecAgg` can also read foreign batches. The FDW still chooses its
 path, remote restrictions, user mapping and cursor. A pushed-down aggregate
