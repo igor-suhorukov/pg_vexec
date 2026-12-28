@@ -118,14 +118,25 @@ typedef struct WinProbe
 	bool		isnull;
 } WinProbe;
 
+/* Resident vector inputs retain the source columns. A partition
+ * permutes lanes, so neither hashing nor sorting needs a tuple. */
+typedef struct WinLane
+{
+	VexecBatch *batch;
+	int			index;
+} WinLane;
+
 /* A partition: its keys, as its first row had them, and its rows. */
 typedef struct WinPart
 {
 	uint32		hash;
 	Datum	   *keys;
 	bool	   *nulls;
-	MinimalTuple *rows;			/* in the order they came; once given out,
-								 * in the window's order */
+	union
+	{
+		MinimalTuple *rows;		/* tuple input or replay from disk */
+		WinLane    *lanes;		/* resident vector input */
+	};
 	int64		nrows;
 	int64		maxrows;
 	bool		sorted;			/* rows is in the window's order */
@@ -171,6 +182,10 @@ struct VexecWindowState
 	VexecWindowPlan plan;
 	PlanState  *child;
 	TupleDesc	desc;			/* the child's rows */
+	bool		columnar;		/* current partition table contains WinLanes */
+	int64		resident_lanes;
+	AttrNumber *project;		/* output to input, 1-based */
+	WinLane    *gather;
 	bool		child_batches;	/* the child hands batches up */
 	TupleTableSlot *put_slot;	/* a vector child's row */
 	TupleTableSlot *read_slot;	/* a row read back, or a partition's row */
@@ -391,7 +406,7 @@ key_bits(Datum d, int16 typlen)
 
 /* The probe's keys, from a row, and their hash, combined as nodeAgg.c does. */
 static uint32
-probe_row(VexecWindowState *s, TupleTableSlot *slot)
+probe_row(VexecWindowState *s, TupleTableSlot *slot, VexecBatch *b, int row)
 {
 	uint32		h = 0;
 	int			i;
@@ -400,10 +415,16 @@ probe_row(VexecWindowState *s, TupleTableSlot *slot)
 	{
 		WinKey	   *k = &s->keys[i];
 		WinProbe   *p = &s->probe[i];
-		Datum		d = slot->tts_values[k->col];
+		Datum		d;
 
 		h = pg_rotate_left32(h, 1);
-		p->isnull = slot->tts_isnull[k->col];
+		if (b)
+			d = vexec_vec_datum(b, &b->cols[k->col], row, &p->isnull);
+		else
+		{
+			p->isnull = slot->tts_isnull[k->col];
+			d = slot->tts_values[k->col];
+		}
 		if (p->isnull)
 			continue;
 		switch (k->kind)
@@ -510,7 +531,10 @@ part_create(VexecWindowState *s, uint32 hash)
 			part->keys[i] = datumCopy(p->value, k->typbyval, k->typlen);
 	}
 	part->maxrows = VEXEC_WINDOW_INITIAL_ROWS;
-	part->rows = palloc(sizeof(MinimalTuple) * part->maxrows);
+	if (s->columnar)
+		part->lanes = palloc_array(WinLane, part->maxrows);
+	else
+		part->rows = palloc_array(MinimalTuple, part->maxrows);
 	MemoryContextSwitchTo(old);
 	return part;
 }
@@ -585,8 +609,26 @@ spill_begin(VexecWindowState *s)
 		int64		r;
 
 		for (r = 0; r < e->part->nrows; r++)
-			spill_tuple(s, e->part->hash, e->part->rows[r]);
+		{
+			if (s->columnar)
+			{
+				WinLane    *ref = &e->part->lanes[r];
+				MinimalTuple tup;
+				MemoryContext old;
+
+				MemoryContextReset(s->tmpcxt);
+				old = MemoryContextSwitchTo(s->tmpcxt);
+				vexec_batch_store_row(ref->batch, ref->index, s->put_slot);
+				tup = heap_form_minimal_tuple(s->desc, s->put_slot->tts_values, s->put_slot->tts_isnull, 0);
+				spill_tuple(s, e->part->hash, tup);
+				ExecClearTuple(s->put_slot);
+				MemoryContextSwitchTo(old);
+			}
+			else
+				spill_tuple(s, e->part->hash, e->part->rows[r]);
+		}
 	}
+	s->columnar = false;
 	table_reset(s);
 	s->spilling = true;
 	s->ever_spilled = true;
@@ -685,7 +727,7 @@ add_row(VexecWindowState *s, TupleTableSlot *slot)
 	}
 	slot_getallattrs(slot);
 	MemoryContextReset(s->tmpcxt);
-	hash = probe_row(s, slot);
+	hash = probe_row(s, slot, NULL, 0);
 	if (s->spilling)
 	{
 		old = MemoryContextSwitchTo(s->tmpcxt);
@@ -729,6 +771,79 @@ add_row(VexecWindowState *s, TupleTableSlot *slot)
 		else
 			lastsort_begin(s);
 	}
+}
+
+/* Transfer ownership before the child advances. If an exceptional
+ * lane requires PostgreSQL evaluation, preserve row order in one
+ * compact replacement batch. All windows here consume the whole input. */
+static VexecBatch *
+own_columns(VexecWindowState *s, VexecNode *child, VexecBatch *b)
+{
+	VexecBatch *copy;
+
+	if (!(child->redo && vexec_bits_any(child->redo, b->nrows)) &&
+		!(child->child_redo && vexec_bits_any(child->child_redo, b->nrows)))
+		return vexec_batch_selected(b) ? vexec_batch_clone(s->tablecxt, b, NULL) : NULL;
+	copy = vexec_batch_create_compact(s->tablecxt, b->ncols, b->types);
+	vexec_batch_begin_rows_limit(copy, b->nrows);
+	for (int row = 0; row < b->nrows; row++)
+	{
+		TupleTableSlot *slot;
+
+		if ((child->redo && vexec_bit(child->redo, row)) ||
+			(child->child_redo && vexec_bit(child->child_redo, row)))
+		{
+			slot = vexec_resolve_row(child, row);
+			if (!slot)
+				continue;
+		}
+		else if (!b->selection || vexec_bit(b->selection, row))
+		{
+			vexec_batch_store_row(b, row, s->put_slot);
+			slot = s->put_slot;
+		}
+		else
+			continue;
+		vexec_batch_add_slot(copy, slot, NULL);
+	}
+	return copy;
+}
+
+static void
+add_columns(VexecWindowState *s, VexecBatch *b)
+{
+	if (!b)
+		return;
+	for (int row = 0; row < b->nrows; row++)
+	{
+		WinEntry   *e;
+		WinPart    *part;
+		uint32		hash;
+		bool		found;
+
+		if (b->selection && !vexec_bit(b->selection, row))
+			continue;
+		MemoryContextReset(s->tmpcxt);
+		hash = probe_row(s, NULL, b, row);
+		s->probe_part.hash = hash;
+		e = vwin_insert_hash(s->table, &s->probe_part, hash, &found);
+		if (!found)
+			e->part = part_create(s, hash);
+		part = e->part;
+		if (part->nrows == part->maxrows)
+		{
+			part->maxrows *= 2;
+			part->lanes = repalloc_huge(part->lanes, sizeof(WinLane) * part->maxrows);
+		}
+		part->lanes[part->nrows++] = (WinLane) {b, row};
+		s->rows_in++;
+		s->ntable_rows++;
+	}
+	/* The clone is the unit of ownership. Release all retained data
+	 * before pulling another batch when the grant has been exhausted. */
+	s->memlimit = vexec_spill_limit(s->memlimit);
+	if (table_memory(s) > s->memlimit)
+		spill_begin(s);
 }
 
 /* A vector child's batch, its rows in order. */
@@ -801,7 +916,12 @@ fill(VexecWindowState *s)
 		VexecBatch *b;
 
 		while ((b = vexec_next_batch(s->child)) != NULL)
-			add_batch(s, child, b);
+		{
+			if (s->columnar)
+				add_columns(s, own_columns(s, child, b));
+			else
+				add_batch(s, child, b);
+		}
 	}
 	else
 	{
@@ -854,7 +974,11 @@ fill(VexecWindowState *s)
 
 typedef struct WinSortRow
 {
-	MinimalTuple tup;
+	union
+	{
+		MinimalTuple tup;
+		WinLane		lane;
+	};
 	Datum	   *values;
 	bool	   *nulls;
 } WinSortRow;
@@ -895,9 +1019,20 @@ sort_part(VexecWindowState *s, WinPart *part)
 
 	for (r = 0; r < part->nrows; r++)
 	{
-		rows[r].tup = part->rows[r];
 		rows[r].values = &values[r * s->nord];
 		rows[r].nulls = &nulls[r * s->nord];
+		if (s->columnar)
+		{
+			WinLane		lane = part->lanes[r];
+
+			rows[r].lane = lane;
+			for (i = 0; i < s->nord; i++)
+				rows[r].values[i] = vexec_vec_datum(lane.batch,
+													&lane.batch->cols[s->ord[i].ssup_attno - 1],
+													lane.index, &rows[r].nulls[i]);
+			continue;
+		}
+		rows[r].tup = part->rows[r];
 		ExecStoreMinimalTuple(part->rows[r], s->read_slot, false);
 		slot_getsomeattrs(s->read_slot, s->ord_maxcol);
 		for (i = 0; i < s->nord; i++)
@@ -911,7 +1046,12 @@ sort_part(VexecWindowState *s, WinPart *part)
 	}
 	qsort_arg(rows, part->nrows, sizeof(WinSortRow), sort_row_compare, s);
 	for (r = 0; r < part->nrows; r++)
-		part->rows[r] = rows[r].tup;
+	{
+		if (s->columnar)
+			part->lanes[r] = rows[r].lane;
+		else
+			part->rows[r] = rows[r].tup;
+	}
 	part->sorted = true;
 	MemoryContextSwitchTo(old);
 	MemoryContextReset(s->tmpcxt);
@@ -950,7 +1090,16 @@ next_row(VexecWindowState *s)
 			if (s->cur_row == 0 && !part->sorted && s->nord > 0 && part->nrows > 1)
 				sort_part(s, part);
 			if (s->cur_row < part->nrows)
+			{
+				if (s->columnar)
+				{
+					WinLane    *lane = &part->lanes[s->cur_row++];
+
+					vexec_batch_store_row(lane->batch, lane->index, s->put_slot);
+					return ExecCopySlot(s->scan_slot, s->put_slot);
+				}
 				return ExecStoreMinimalTuple(part->rows[s->cur_row++], s->scan_slot, false);
+			}
 			s->cur_part++;
 			s->cur_row = 0;
 			continue;
@@ -968,6 +1117,115 @@ next_row(VexecWindowState *s)
 		table_reset(s);
 		s->filled = false;
 	}
+}
+
+/* A columnar consumer requests a sequence of lane permutations.
+ * Gather by column, once per output batch, even across partition
+ * boundaries. The established external sort remains available when
+ * memory is exhausted. */
+static VexecBatch *
+window_output(VexecNode *node)
+{
+	VexecWindowState *s = (VexecWindowState *) node;
+	VexecBatch *out = node->out;
+
+	if (s->done)
+		return NULL;
+	if (!s->filled)
+	{
+		Assert(!s->reading && !s->depth);
+		s->columnar = s->child_batches;
+		fill(s);
+	}
+	vexec_batch_reset(out);
+	vexec_batch_begin_rows(out);
+	if (s->columnar)
+	{
+		int			n = 0;
+
+		while (n < out->room && s->cur_part < s->nparts)
+		{
+			WinPart    *part = s->parts[s->cur_part];
+			int			count = Min(out->room - n, part->nrows - s->cur_row);
+
+			CHECK_FOR_INTERRUPTS();
+			if (!part->sorted && s->nord && part->nrows > 1)
+				sort_part(s, part);
+			memcpy(&s->gather[n], part->lanes + s->cur_row, count * sizeof(WinLane));
+			n += count;
+			s->cur_row += count;
+			if (s->cur_row == part->nrows)
+			{
+				s->cur_part++;
+				s->cur_row = 0;
+			}
+		}
+		for (int col = 0; col < out->ncols; ++col)
+		{
+			int			input = s->project[col] - 1;
+			VexecVec   *dst = &out->cols[col];
+
+			for (int i = 0; i < n; ++i)
+			{
+				WinLane    *lane = &s->gather[i];
+				bool		isnull;
+				Datum		v = vexec_vec_datum(out, &lane->batch->cols[input], lane->index, &isnull);
+
+				vexec_vec_write_build(out, dst, i, &v, isnull);
+			}
+			dst->nvalues = n;
+		}
+		out->nrows = n;
+		s->resident_lanes += n;
+		s->done = s->cur_part == s->nparts;
+	}
+	else
+	{
+		while (out->nrows < out->room)
+		{
+			TupleTableSlot *slot = next_row(s);
+
+			if (!slot)
+				break;
+			vexec_batch_add_slot(out, slot, s->project);
+		}
+	}
+	if (!out->nrows)
+		return NULL;
+	vexec_batch_apply_config(out, &node->layout);
+	return out;
+}
+
+static void
+window_bind_output(VexecWindowState *s)
+{
+	VexecNode  *node = &s->node;
+	PlanState  *ps = &node->css.ss.ps;
+	TupleDesc	desc = ExecGetResultType(ps);
+	VexecType **types;
+
+	if (ps->qual || !s->child_batches || !desc->natts || desc->natts > MaxTupleAttributeNumber ||
+		desc->natts != list_length(ps->plan->targetlist) || s->desc->natts > MaxTupleAttributeNumber)
+		return;
+	types = palloc_array(VexecType *, desc->natts);
+	s->project = palloc_array(AttrNumber, desc->natts);
+	foreach_node(TargetEntry, te, ps->plan->targetlist)
+	{
+		Var		   *v = (Var *) te->expr;
+		int			i = foreach_current_index(te);
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (!IsA(v, Var) || v->varno != INDEX_VAR || v->varattno < 1 ||
+			v->varattno > s->desc->natts || att->attisdropped ||
+			att->atttypid != v->vartype || att->atttypmod != v->vartypmod ||
+			get_typtype(att->atttypid) == TYPTYPE_PSEUDO)
+			return;
+		s->project[i] = v->varattno;
+		types[i] = vexec_type_make(att->atttypid, att->atttypmod, att->attcollation);
+	}
+	s->gather = palloc_array(WinLane, VEXEC_BATCH_ROWS);
+	node->out = vexec_batch_create(node->mcxt, desc->natts, types);
+	node->next_out = window_output;
 }
 
 static TupleTableSlot *
@@ -1019,6 +1277,7 @@ window_begin(CustomScanState *css, EState *estate, int eflags)
 	s->put_slot = ExecInitExtraTupleSlot(estate, s->desc, &TTSOpsVirtual);
 	s->read_slot = ExecInitExtraTupleSlot(estate, s->desc, &TTSOpsMinimalTuple);
 	s->scan_slot = css->ss.ss_ScanTupleSlot;
+	window_bind_output(s);
 
 	/* the partition's keys */
 	s->nkeys = list_length(s->plan.partcols);
@@ -1138,6 +1397,7 @@ window_rescan(CustomScanState *css)
 	}
 	release_all(s);
 	s->depth = 0;
+	s->columnar = false;
 	s->ever_spilled = false;
 	s->done = false;
 	s->filled = false;
@@ -1248,6 +1508,11 @@ window_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	/* where it ran: on a cluster, not on the coordinator for a segment's */
 	if (es->analyze && s->node.ran)
 	{
+		if (s->node.stats.batches_out)
+		{
+			ExplainPropertyInteger("Window Output Batches", NULL, s->node.stats.batches_out, es);
+			ExplainPropertyInteger("Rows from Columnar Partitions", NULL, s->resident_lanes, es);
+		}
 		/* Tuplesort doesn't report how many partitions its file holds. */
 		ExplainPropertyInteger(s->lastsort_rows ? "Partitions Kept in Hash Tables" : "Partitions",
 							   NULL, s->partitions, es);

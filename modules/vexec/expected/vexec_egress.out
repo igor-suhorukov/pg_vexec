@@ -212,6 +212,7 @@ DECLARE
   layout text;
   e record;
   oracle record;
+  p jsonb;
 BEGIN
   FOREACH layout IN ARRAY ARRAY['postgres','arrow'] LOOP
     PERFORM set_config('vexec.batch_format',layout,true);
@@ -242,6 +243,29 @@ BEGIN
         RAISE EXCEPTION 'window values differ in %', q;
       END IF;
     END LOOP;
+    -- Partitions have no relative SQL order. Check their combined
+    -- multiset and require the declared physical route on each run.
+    PERFORM set_config('work_mem',CASE layout WHEN 'arrow' THEN '64kB' ELSE '64MB' END,true);
+    q := 'SELECT i, row_number() OVER w, sum(n) OVER w, lag(val,1,''start'') OVER w
+          FROM egress_win WHERE i%9<>0
+          WINDOW w AS (PARTITION BY k ORDER BY i ROWS BETWEEN 9 PRECEDING AND CURRENT ROW)';
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) '||q INTO p;
+    IF NOT jsonb_path_exists(p,'$.**."Window Output Batches" ? (@ > 0)') OR
+       (layout='postgres' AND NOT jsonb_path_exists(p,
+           '$.**."Rows from Columnar Partitions" ? (@ == 4981)')) OR
+       (layout='arrow' AND NOT jsonb_path_exists(p,'$.**."Spill Files" ? (@ > 0)')) THEN
+      RAISE EXCEPTION 'unexpected partition storage %',p;
+    END IF;
+    SELECT * INTO e FROM vexec_test.egress(q);
+    PERFORM set_config('vexec.mode','off',true);
+    EXECUTE 'CREATE TEMP TABLE egress_ref(i,a,b,c) AS ' || q;
+    PERFORM set_config('vexec.mode','force',true);
+    SELECT * INTO oracle FROM vexec_test.egress('TABLE egress_ref');
+    DROP TABLE egress_ref;
+    IF e.rows<>4981 OR e.vector_batches<>e.batches OR e.vector_batches<2 OR EXISTS (
+      SELECT "row" FROM vexec_test.egress_params(e.stream,'{int4,int8,int8,text}')
+      EXCEPT ALL SELECT "row" FROM vexec_test.egress_params(oracle.stream,'{int4,int8,int8,text}')
+    ) THEN RAISE EXCEPTION 'partitioned window mismatch for %',layout; END IF;
     SELECT * INTO e FROM vexec_test.egress(
       'SELECT i, row_number() OVER () FROM egress_win WHERE 1000/(i-26)<>0 LIMIT 10');
     IF e.rows <> 10 THEN RAISE EXCEPTION 'window LIMIT lost rows'; END IF;
