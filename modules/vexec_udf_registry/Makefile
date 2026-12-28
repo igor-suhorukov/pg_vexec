@@ -4,7 +4,7 @@ MODULE_big = vexec_udf_registry
 OBJS = registry_ddl.o
 DATA = vexec_udf_registry--1.0.sql vexec_udf_registry--1.0--1.1.sql \
        vexec_udf_registry--1.1--1.2.sql vexec_udf_registry--1.2--1.3.sql \
-       vexec_udf_registry--1.3--1.4.sql
+       vexec_udf_registry--1.3--1.4.sql vexec_udf_registry--1.4--1.5.sql
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)

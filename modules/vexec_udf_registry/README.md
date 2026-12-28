@@ -3,6 +3,9 @@
 Install versioned PostgreSQL functions from an OCI registry, a Nexus Raw
 repository, a Python package index or a Git commit. This module is experimental.
 
+For a complete SQL or PL/pgSQL file, [install directly from a Git link](#direct-git-links).
+For a reviewed CI/CD deployment, use the manifest workflow below.
+
 1. A deployment operator reviews a local JSON manifest and stages the package
    with `vexec-udf-registry`. This Rust program uses `oci-client` for OCI,
    `reqwest` for Raw, gix for Git and embedded uv crates for Python.
@@ -173,6 +176,98 @@ downloads, supply `VEXEC_REGISTRY_USER` and `VEXEC_REGISTRY_PASSWORD` or
 intended registry. Keep secrets out of manifests, receipts and SQL.
 
 ## Git source files
+
+### Direct Git links
+
+Version 1.5 accepts `git+https://HOST/REPO@REVISION#PATH` for a complete
+[function DDL script](#complete-sql-and-plpgsql-scripts). No manifest is needed.
+Quote the link in the shell. Percent-encode literal delimiters in the revision
+or path. Use `HEAD`, a branch, a tag, a full ref or a full commit ID.
+
+```sh
+link='git+https://git.example.org/team/finance.git@v2.0#udfs/finance.sql'
+vexec-udf-registry install "$link"
+```
+
+The CLI fetches once, checks the file and sends the definitions through
+`psql` using the standard libpq environment (`PGHOST`, `PGDATABASE`,
+`PGUSER`, etc.). The client needs `psql` on its PATH and Git access.
+The target database needs the registry extension and a superuser connection.
+Use the [example script](examples/udfs/finance.sql) for the calls below.
+
+| Metadata | Inference |
+| --- | --- |
+| Package name | File stem, e.g. `finance.sql` becomes `finance` |
+| Schema | Package name by default. Override with `--schema` or `target_schema` |
+| Version | Tag name if valid as a package version, otherwise the full commit ID. Branches and HEAD use the commit ID |
+| Provenance | Repository, requested revision, resolved commit, file path and SHA-256 of the exact bytes |
+| Functions | PostgreSQL parses the script and records the installed signatures in declaration order |
+
+Names and versions must start with an ASCII letter or digit and contain up
+to 128 ASCII letters, digits, dots, underscores, plus or minus signs. Choose
+an explicit schema for long names. The schema must be new and the package
+name and version unique. Use a manifest to override package naming.
+
+**Production verification.** Get the digest from an independently
+approved copy of the file. Supply 64 hexadecimal digits. An incorrect
+digest aborts installation before the schema is created. Without this
+option the tool records the fetched digest without verifying prior approval.
+
+```sh
+approved=$(sha256sum approved/finance.sql | cut -d ' ' -f 1)
+vexec-udf-registry install "$link" --schema finance_v2 --expected-sha256 "$approved"
+```
+
+Alternatively, a database superuser can fetch from the server via SQL.
+The following examples are alternative ways to install the same package.
+
+```sql
+SELECT vexec_udf_registry.install_git(
+    'git+https://git.example.org/team/finance.git@v2.0#udfs/finance.sql',
+    target_schema => 'finance_v2'
+);
+
+-- In psql, supply the approved digest with -v approved=...
+SELECT vexec_udf_registry.install_git(
+    repository => 'https://git.example.org/team/finance.git',
+    revision => 'v2.0',
+    path => 'udfs/finance.sql',
+    target_schema => 'finance_v2',
+    expected_sha256 => :'approved'
+);
+
+SELECT finance_v2.calculate_tax(1000);
+SELECT package_name, package_version, source->>'commit', sha256, signatures
+FROM vexec_udf_registry.packages WHERE target_schema = 'finance_v2';
+SELECT caller, callee FROM vexec_udf_registry.function_dependencies
+WHERE target_schema = 'finance_v2';
+```
+
+The SQL fetch uses `COPY FROM PROGRAM` to run the installed Rust CLI from
+the PostgreSQL binary directory. It needs server network access and the
+[Git credentials](#pin-a-revision) of the database service for private
+repositories. Only use trusted hosts with those credentials. Keep secrets
+out of SQL and URLs. Direct installs store a commit-pinned Git link in
+`packages.directory` and require no permanent staging directory. Queries
+and restores use the installed definitions offline. The dependency view
+reports references tracked by PostgreSQL in `pg_depend`. Dynamic SQL and
+references resolved only at execution may be absent.
+
+### From a link to CI/CD
+
+Start from a link or a [handwritten manifest](examples/git-ddl.json).
+Review and retain the pinned output for deployment. The manifest's
+`source.sha256` also accepts the input spelling `source.expected_sha256`.
+
+```sh
+vexec-udf-registry pin "$link" --expected-sha256 "$approved" > pinned.json
+vexec-udf-registry stage pinned.json --root /srv/pg-udfs
+```
+
+`stage` also accepts a link directly with optional `--expected-sha256`.
+Use the printed path with `vexec_udf_registry.install` for offline
+registration. Function bodies, Python modules and binary packages keep
+their existing manifest workflows.
 
 ### Pin a revision
 
@@ -470,7 +565,8 @@ The suite needs Git with `git http-backend` to serve a private fixture.
 It builds the native example, creates Python wheels, runs loopback OCI,
 Raw, Git and Python index fixtures and starts a private PostgreSQL
 cluster. It tests branch movement after pinning, annotated tags, private
-authentication and file hashes. It shuts down the registries before SQL
+authentication and file hashes. It exercises direct CLI and SQL installation
+against a private Git server, then shuts down the registries for offline
 registration. The standalone suite checks scalar execution, batch and
 native fallbacks, privileges, dump and restore and removal. With vexec
 and its headers installed, it also tests enabling acceleration in place.

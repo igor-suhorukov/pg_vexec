@@ -252,7 +252,72 @@ $body$;
     spec.write_text(json.dumps(example))
     spec.write_text(run(*pin, env=token))
     run(*stage, env=basic)
+    direct_git(work, root, cli, token, url + "/source", first, git("rev-parse", "HEAD"))
     print("Authenticated Git pins, moved branch, annotated tag, blob checks and wheel resolution passed")
+
+
+def direct_git(work, root, cli, token, repository, first, latest):
+    path = "udfs/finance.sql"
+    link = f"git+{repository}@v1#{path}"
+    digest = sha((EXAMPLES / path).read_bytes())
+    bad = "0" * 64
+    pinned = json.loads(run(*cli, "pin", link, "--expected-sha256", digest, env=token))
+    assert (pinned["name"], pinned["version"]) == ("finance", "v1"), pinned
+    assert pinned["source"]["commit"] == first and pinned["source"]["sha256"] == digest
+    for revision, version in [("refs/tags/v1", "v1"), (first, first), ("main", latest),
+                              ("refs/heads/main", latest), ("HEAD", latest)]:
+        spec = json.loads(run(*cli, "pin", link.replace("@v1", "@" + revision), env=token))
+        assert spec["version"] == version, spec
+    run(*cli, "stage", link, "--root", root, "--expected-sha256", bad,
+        env=token, error="SHA-256 mismatch")
+    assert not (root / "finance/v1").exists()
+    directory = run(*cli, "stage", link, "--root", root, env=token)
+    assert json.loads((Path(directory) / "receipt.json").read_text())["package"] == pinned
+    # A generated lock can be used exactly like an authored CI manifest.
+    spec = work / "direct.json"
+    pinned["source"]["expected_sha256"] = pinned["source"].pop("sha256")
+    spec.write_text(json.dumps(pinned))
+    run(*cli, "stage", spec, "--root", work / "ci", env=token)
+    assert (work / "ci/finance/v1/functions.sql").read_bytes() == (EXAMPLES / path).read_bytes()
+
+    def query(sql, error=None):
+        return run(PG_BIN / "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", work, "-d", "postgres",
+                   sql="SET vexec_udf_registry.loopback_http = on; " + sql, error=error)
+
+    data = work / "online"
+    run(PG_BIN / "initdb", "-D", data, "-A", "trust", "--no-locale", "-E", "UTF8", "--no-sync")
+    ctl = [PG_BIN / "pg_ctl", "-D", data, "-l", work / "online.log"]
+    server_env = {k: v for k, v in os.environ.items() if not k.startswith("VEXEC_GIT_")}
+    server_env.update(VEXEC_GIT_TOKEN="git-test-token")
+    run(*ctl, "-o", f"-k {work} -c listen_addresses=", "start", env=server_env)
+    try:
+        query("CREATE EXTENSION vexec_udf_registry VERSION '1.4'; ALTER EXTENSION vexec_udf_registry UPDATE;")
+        client = dict(token, PATH=str(PG_BIN), PGHOST=str(work), PGDATABASE="postgres")
+        run(*cli, "install", link, "--expected-sha256", bad, env=client, error="SHA-256 mismatch")
+        assert run(*cli, "install", link, "--expected-sha256", digest, env=client) == "2"
+        assert query("SELECT finance.calculate_tax(1000);") == "200.00"
+        assert query("SELECT package_name, package_version, sha256, source->>'commit' "
+                     "FROM vexec_udf_registry.packages;") == f"finance|v1|{digest}|{first}"
+        query("SELECT vexec_udf_registry.uninstall('finance');")
+        query("CREATE ROLE guest; GRANT USAGE ON SCHEMA vexec_udf_registry TO guest; "
+              "GRANT EXECUTE ON FUNCTION vexec_udf_registry.install_git(text,text,text) TO guest;")
+        query(f"SET ROLE guest; SELECT vexec_udf_registry.install_git('{link}');", "requires superuser")
+        query(f"SELECT vexec_udf_registry.install_git('{link}', 'wrong', '{bad}');", "SHA-256 mismatch")
+        assert query("SELECT to_regnamespace('wrong') IS NULL;") == "t"
+        assert query(f"SELECT vexec_udf_registry.install_git(repository => '{repository}', "
+                     f"revision => 'v1', path => '{path}', target_schema => 'from_sql', "
+                     f"expected_sha256 => '{digest.upper()}');") == "2"
+        assert query("SELECT from_sql.customer_label(NULL);") == "Guest"
+        assert query(f"SELECT vexec_udf_registry.install_git('git+{repository}@main#functions.sql');") == "4"
+        assert query("SELECT functions.increment_twice(2);") == "4"
+        assert query("SELECT callee = 'functions.plus_one(int4)'::regprocedure "
+                     "FROM vexec_udf_registry.function_dependencies "
+                     "WHERE caller='functions.increment_twice(integer)';") == "t"
+        assert query("SELECT package_version FROM vexec_udf_registry.packages "
+                     "WHERE target_schema='functions';") == latest
+        print("Direct Git pin, stage, CLI and SQL installation, automatic metadata and expected SHA-256 passed")
+    finally:
+        run(*ctl, "-m", "fast", "stop")
 
 
 def stage(work, server):

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Stage one administrator-approved package per process. PostgreSQL only reads
-//! completed trees. Neither registry credentials nor uv enter the backend.
+//! Stage one administrator-approved package or install verified Git DDL.
+mod direct;
 mod git;
 mod native;
 mod python;
@@ -30,12 +30,31 @@ struct Options {
 #[derive(Subcommand)]
 enum Action {
     /// Resolve a Git revision and emit the pinned manifest on stdout.
-    Pin { manifest: PathBuf },
+    Pin {
+        #[arg(value_name = "MANIFEST_OR_GIT_LINK")]
+        manifest: PathBuf,
+        #[arg(long, alias = "expected_sha256")]
+        expected_sha256: Option<String>,
+    },
+    /// Install Git DDL through psql using PGHOST, PGDATABASE and other libpq settings.
+    Install {
+        link: String,
+        #[arg(long, alias = "target-schema")]
+        schema: Option<String>,
+        #[arg(long, alias = "expected_sha256")]
+        expected_sha256: Option<String>,
+    },
+    /// Internal protocol for PostgreSQL's install_git.
+    #[command(hide = true)]
+    FetchDdl { link_hex: String },
     /// Resolve Python dependencies to hashed wheel requirements on stdout.
     Lock { manifest: PathBuf },
     /// Publish ROOT/NAME/VERSION atomically and print its absolute path.
     Stage {
+        #[arg(value_name = "MANIFEST_OR_GIT_LINK")]
         manifest: PathBuf,
+        #[arg(long, alias = "expected_sha256")]
+        expected_sha256: Option<String>,
         #[arg(long)]
         root: PathBuf,
         /// Reviewed output from lock. Required for pip and Git dependencies.
@@ -146,6 +165,13 @@ fn identifier(value: &str) -> bool {
         && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn package_component(s: &str) -> bool {
+    s.len() <= 128
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+}
+
 impl Manifest {
     fn is_ddl(&self) -> bool {
         matches!(&self.source, Source::Git(source) if source.is_ddl())
@@ -154,13 +180,7 @@ impl Manifest {
     fn read(path: &Path) -> Result<Self> {
         let spec: Self = serde_json::from_slice(&fs::read(path)?)?;
         for s in [&spec.name, &spec.version] {
-            ensure!(
-                s.len() <= 128
-                    && s.starts_with(|c: char| c.is_ascii_alphanumeric())
-                    && s.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c)),
-                "invalid package name or version"
-            );
+            ensure!(package_component(s), "invalid package name or version");
         }
         ensure!(
             spec.is_ddl() || !spec.functions.is_empty(),
@@ -213,13 +233,30 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 async fn execute(options: Options) -> Result<()> {
-    let (manifest, root, lock) = match &options.action {
-        Action::Pin { manifest } => {
-            let mut spec = Manifest::read(manifest)?;
-            let Source::Git(source) = &mut spec.source else {
-                bail!("pin requires a Git source");
-            };
-            source.fetch(&options, true).await?;
+    let (mut spec, root, lock, resolved) = match &options.action {
+        Action::Install {
+            link,
+            schema,
+            expected_sha256,
+        } => {
+            let (spec, files) = direct::resolve(link, expected_sha256.as_deref(), &options).await?;
+            return direct::install(&spec, files, schema.as_deref().unwrap_or(&spec.name));
+        }
+        Action::FetchDdl { link_hex } => {
+            return direct::serve(link_hex, &options).await;
+        }
+        Action::Pin {
+            manifest,
+            expected_sha256,
+        } => {
+            let (mut spec, files) =
+                direct::input(manifest, expected_sha256.as_deref(), &options).await?;
+            if files.is_none() {
+                let Source::Git(source) = &mut spec.source else {
+                    bail!("pin requires a Git source");
+                };
+                source.fetch(&options, true).await?;
+            }
             println!("{}", serde_json::to_string_pretty(&spec)?);
             return Ok(());
         }
@@ -240,11 +277,15 @@ async fn execute(options: Options) -> Result<()> {
         }
         Action::Stage {
             manifest,
+            expected_sha256,
             root,
             lock,
-        } => (manifest, root, lock),
+        } => {
+            let (spec, files) =
+                direct::input(manifest, expected_sha256.as_deref(), &options).await?;
+            (spec, root, lock, files)
+        }
     };
-    let mut spec = Manifest::read(manifest)?;
     fs::create_dir_all(root)?;
     let parent = root.canonicalize()?.join(&spec.name);
     fs::create_dir_all(&parent)?;
@@ -274,7 +315,11 @@ async fn execute(options: Options) -> Result<()> {
             )
             .await?
         }
-        Source::Git(source) => source.stage(&options, lock.as_deref(), tmp.path()).await?,
+        Source::Git(source) => {
+            source
+                .stage(&options, lock.as_deref(), tmp.path(), resolved)
+                .await?
+        }
         _ => {
             if lock.is_some() {
                 bail!("--lock requires Python dependencies");

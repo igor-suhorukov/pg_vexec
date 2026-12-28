@@ -32,7 +32,7 @@ pub struct Source {
     format: Option<Format>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "expected_sha256", skip_serializing_if = "Option::is_none")]
     sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requirements: Option<String>,
@@ -45,8 +45,9 @@ pub struct Source {
 }
 
 pub struct Files {
-    body: Vec<u8>,
+    pub body: Vec<u8>,
     pub requirements: Vec<Requirement>,
+    pub version: String,
 }
 
 fn full_id(id: &str) -> bool {
@@ -139,6 +140,61 @@ fn dependencies(path: &str, data: &[u8]) -> Result<Vec<Requirement>> {
 }
 
 impl Source {
+    pub fn direct(link: &str, expected: Option<&str>, loopback: bool) -> Result<(String, Self)> {
+        use percent_encoding::percent_decode_str;
+
+        let (remote, file) = link
+            .strip_prefix("git+")
+            .and_then(|s| s.split_once('#'))
+            .context("expected git+https://HOST/REPO@REVISION#PATH")?;
+        let (repository, revision) = remote.rsplit_once('@').context("missing Git revision")?;
+        ensure!(
+            !repository.contains('@') && !file.contains('#'),
+            "invalid Git link"
+        );
+        let remote = url(repository, loopback)?;
+        ensure!(remote.path() != "/", "missing Git repository path");
+        let path = percent_decode_str(file).decode_utf8()?.into_owned();
+        let revision = percent_decode_str(revision).decode_utf8()?.into_owned();
+        ensure!(
+            !revision.chars().any(char::is_control),
+            "invalid Git revision"
+        );
+        ensure!(
+            path.ends_with(".sql") || path.ends_with(".plpgsql"),
+            "direct Git links require SQL or PL/pgSQL DDL"
+        );
+        let name = Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("missing file name")?
+            .to_owned();
+        ensure!(
+            crate::package_component(&name),
+            "invalid package name from Git file stem"
+        );
+        if let Some(hash) = expected {
+            ensure!(
+                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "expected_sha256 must contain 64 hex digits"
+            );
+        }
+        let source = Self {
+            repository: repository.to_owned(),
+            revision,
+            path,
+            format: Some(Format::Ddl),
+            commit: None,
+            sha256: expected.map(str::to_ascii_lowercase),
+            requirements: None,
+            requirements_sha256: None,
+            lock_sha256: None,
+            index: pypi(),
+        };
+        source.validate(&[])?;
+        Ok((name, source))
+    }
+
     pub fn is_ddl(&self) -> bool {
         self.format == Some(Format::Ddl)
     }
@@ -250,6 +306,20 @@ impl Source {
             !full_id(requested) || id.eq_ignore_ascii_case(requested),
             "Git commit mismatch"
         );
+        // gix leaves short branch names attached and detaches HEAD for tags.
+        // Full refs, explicit commits and HEAD use with_revision, always detached.
+        let tag = self.revision.strip_prefix("refs/tags/").or_else(|| {
+            (!self.revision.starts_with("refs/")
+                && self.revision != "HEAD"
+                && !full_id(&self.revision)
+                && self.commit.is_none()
+                && repo.head_name().is_ok_and(|v| v.is_none()))
+            .then_some(self.revision.as_str())
+        });
+        let version = tag
+            .filter(|s| crate::package_component(s))
+            .unwrap_or(&id)
+            .to_owned();
         self.commit = Some(id);
         let tree = commit.tree()?;
         let body = read_blob(&tree, &self.path)?;
@@ -273,7 +343,14 @@ impl Source {
         } else {
             Vec::new()
         };
-        Ok((self, Files { body, requirements }))
+        Ok((
+            self,
+            Files {
+                body,
+                requirements,
+                version,
+            },
+        ))
     }
 
     pub async fn fetch(&mut self, options: &Options, pin: bool) -> Result<Files> {
@@ -299,8 +376,12 @@ impl Source {
         options: &Options,
         lock: Option<&Path>,
         dir: &Path,
+        resolved: Option<Files>,
     ) -> Result<String> {
-        let files = self.fetch(options, false).await?;
+        let files = match resolved {
+            Some(files) => files,
+            None => self.fetch(options, false).await?,
+        };
         self.lock_sha256 = match (files.requirements.is_empty(), lock) {
             (false, Some(path)) => Some(
                 python::install(
