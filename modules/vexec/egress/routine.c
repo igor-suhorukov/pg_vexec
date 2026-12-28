@@ -89,6 +89,16 @@ egress_arrays(const struct ArrowSchema *schema, const struct ArrowArray *array,
 	PG_END_TRY();
 }
 
+static void
+egress_read_arrays(const char *schema, size_t schema_len, const char *metadata,
+				   size_t len, const char *body, size_t body_len,
+				   struct ArrowSchema *fields, struct ArrowArray *array)
+{
+	vexec_egress_check_active();
+	vexec_ipc_read_schema(schema, schema_len, fields);
+	vexec_ipc_read_batch(fields, metadata, len, body, body_len, array);
+}
+
 static int
 egress_message_kind(const char *metadata, size_t len)
 {
@@ -133,6 +143,7 @@ static const VexecEgressRoutine egress_routine = {
 	.ingest_finished = vexec_egress_ingest_finished,
 	.ingest_end = vexec_egress_ingest_end,
 	.bind_formats = vexec_egress_bind_formats,
+	.read_arrays = egress_read_arrays,
 };
 
 /*

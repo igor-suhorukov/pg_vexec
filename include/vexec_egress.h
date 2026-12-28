@@ -117,7 +117,7 @@
 
 #define VEXEC_EGRESS_RENDEZVOUS	"vexec/egress_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_EGRESS_MINOR		2	/* 1: ingest; 2: bind formats */
+#define VEXEC_EGRESS_MINOR		3	/* 1: ingest; 2: bind formats; 3: IPC input */
 #define VEXEC_EGRESS_MAGIC		0x56584531	/* "VXE1" */
 
 /* The Arrow C Data Interface's structures: a caller defines them itself. */
@@ -266,6 +266,14 @@ typedef struct VexecEgressRoutine
 	 * result formats or a different input representation. The fields and
 	 * strings (allocated in the current context) can be kept with a plan. */
 	void		(*bind_formats) (TupleDesc desc, VexecEgressField *fields, bool parameters);
+
+	/* Minor 3. Validate a self-contained IPC pair and expose the Arrow
+	 * buffers without visiting rows. Keep metadata, body and the current
+	 * memory context alive until both output structures are released. */
+	void		(*read_arrays) (const char *schema, size_t schema_len,
+							   const char *metadata, size_t len,
+							   const char *body, size_t body_len,
+							   struct ArrowSchema *fields, struct ArrowArray *array);
 } VexecEgressRoutine;
 
 /* The routine vexec published in this process, or NULL. */
