@@ -61,7 +61,7 @@ typedef struct Ticket
 	int			pool;
 	uint64		limit;
 	uint64		bytes;
-	bool		shared_slot;
+	struct QueryBudget *query;
 } Ticket;
 
 typedef struct QueryBudget
@@ -69,10 +69,11 @@ typedef struct QueryBudget
 	dlist_node	node;
 	EState	   *estate;
 	MemoryContextCallback cleanup;
-	int			refs;			/* executor and outstanding buffer contexts */
+	int			refs;			/* executor, exchange tickets and buffer contexts */
 	int			pool;
 	bool		admitted;
 	bool		owns_slot;
+	bool		failed;
 	bool		auto_spill;
 	int64		spill_threshold;
 	int64		limit;
@@ -102,7 +103,6 @@ static int	queue_timeout_ms;
 static Pool *pools;
 static uint32 wait_event;
 static int	owned[NPOOLS];
-static int	calls[NPOOLS];
 static int64 held[NPOOLS];
 static int64 pending[NPOOLS];
 static bool exiting;
@@ -247,10 +247,12 @@ take_slot(int id, bool queue)
 			 errmsg("no free slot in vexec resource pool \"%s\"", pool_names[id].name)));
 }
 
+static QueryBudget *query_budget(EState *estate, bool queue);
+
 static void *
 acquire_ticket(const VexecResourceRequest *request)
 {
-	int			id = pool_id;
+	int			id = current_budget ? current_budget->pool : pool_id;
 	Ticket	   *ticket = palloc0_object(Ticket);
 	Pool	   *p;
 
@@ -268,18 +270,25 @@ acquire_ticket(const VexecResourceRequest *request)
 				 errmsg("vexec resource shard limit exceeded (%d requested, %d allowed)",
 						request->shards, max_shards)));
 	}
-	ticket->shared_slot = current_budget && current_budget->owns_slot &&
-		current_budget->pool == id;
-	if (groups[id].mask)
+	/* A FETCH may return with a ticket still held. Share admission only
+	 * with its own executor, never another portal in this backend. The
+	 * first instrumented operation may itself be a publisher or gather. */
+	if (managed_query && managed_query->estate && !IsParallelWorker())
 	{
-		if (!managed_query)
-			ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-							errmsg("vexec cgroup placement requires an executor scope")));
-		vexec_cgroup_enter(&groups[id]);
+		ticket->query = query_budget(managed_query->estate, request->kind == VEXEC_RESOURCE_GATHER);
+		ticket->query->refs++;
 	}
-	if (!ticket->shared_slot)
+	else
+	{
+		if (groups[id].mask)
+		{
+			if (!managed_query)
+				ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+								errmsg("vexec cgroup placement requires an executor scope")));
+			vexec_cgroup_enter(&groups[id]);
+		}
 		take_slot(id, request->kind == VEXEC_RESOURCE_GATHER);
-	calls[id]++;
+	}
 	return ticket;
 }
 
@@ -325,9 +334,18 @@ static void
 release_ticket(void *reservation, bool success)
 {
 	Ticket	   *ticket = reservation;
+	QueryBudget *q = ticket->query;
 
-	calls[ticket->pool]--;
-	return_slot(ticket->pool, success, ticket->shared_slot, ticket->bytes);
+	if (!exiting)
+		return_slot(ticket->pool, success, q != NULL, ticket->bytes);
+	if (q)
+	{
+		/* A PL/pgSQL exception block can catch an exchange failure
+		 * and still finish the outer executor successfully. */
+		q->failed |= !success;
+		if (--q->refs == 0)
+			pfree(q);
+	}
 }
 
 static QueryBudget *
@@ -384,14 +402,14 @@ forget_query(void *arg)
 		current_budget = NULL;
 	dlist_delete(&q->node);
 	if (q->owns_slot && !exiting)
-		return_slot(q->pool, q->estate->es_finished, false, 0);
+		return_slot(q->pool, q->estate->es_finished && !q->failed, false, 0);
 	q->estate = NULL;
 	if (--q->refs == 0)
 		pfree(q);
 }
 
 static QueryBudget *
-query_budget(EState *estate)
+query_budget(EState *estate, bool queue)
 {
 	QueryBudget *q = current_budget;
 
@@ -419,9 +437,9 @@ query_budget(EState *estate)
 			vexec_cgroup_enter(&groups[q->pool]);
 		/* A parallel worker runs under the leader's admission. Its
 		 * allocations still compete for the shared pool byte limit. */
-		if (!IsParallelWorker() && !calls[q->pool])
+		if (!IsParallelWorker())
 		{
-			take_slot(q->pool, true);
+			take_slot(q->pool, queue);
 			q->owns_slot = true;
 		}
 		q->admitted = true;
@@ -493,7 +511,7 @@ allocate_buffer(MemoryContext context, Size size, Size alignment, int flags,
 			MemoryContextAllocExtended(context, size, flags);
 	if (size > MaxAllocHugeSize || (unsigned) kind >= VEXEC_BUFFER_KINDS)
 		elog(ERROR, "invalid vexec buffer request");
-	q = query_budget(estate);
+	q = query_budget(estate, true);
 	id = q->pool;
 	p = &pools[id];
 	limit = pool_kb[id] ? (int64) pool_kb[id] * 1024 : PG_INT64_MAX;
@@ -561,7 +579,7 @@ spill_limit(Size normal)
 
 	if (!estate || (estate->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY))
 		return normal;
-	q = query_budget(estate);
+	q = query_budget(estate, true);
 	if (!q->auto_spill)
 		return normal;
 	id = q->pool;
@@ -592,7 +610,7 @@ record_spill(VexecSpillKind kind)
 	if (!estate || (estate->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY) ||
 		(unsigned) kind >= VEXEC_SPILL_KINDS)
 		return;
-	q = query_budget(estate);
+	q = query_budget(estate, true);
 	p = &pools[q->pool];
 	SpinLockAcquire(&p->mutex);
 	if (p->spills[kind] < PG_INT64_MAX)

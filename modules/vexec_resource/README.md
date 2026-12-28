@@ -82,10 +82,11 @@ pool raises `insufficient_resources` after the configured wait. A memory
 denial raises `configuration_limit_exceeded` before allocating that buffer.
 
 The [executor hooks](../vexec/egress/run.c) establish the outer SQL
-statement during start, run and finish. The first allocation or spill policy request
+statement during start, run and finish. The first instrumented allocation, exchange ticket or spill policy request
 takes a slot and pins its pool and executor allowance. Subsequent operators,
 nested SPI and repeated fetches share the admission. A suspended cursor
-retains it until executor teardown. Plain EXPLAIN and statements using
+retains it until executor teardown. Other portals in the same session
+need their own admission, even while a gather holds an open ticket. Plain EXPLAIN and statements using
 only ordinary PostgreSQL allocations take no slots. Instrumented ML
 functions can consume memory even with `vexec.mode = off`.
 

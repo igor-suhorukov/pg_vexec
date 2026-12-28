@@ -115,6 +115,19 @@ CLOSE held;
 COMMIT;
 SELECT pg_temp.idle();
 
+-- A suspended exchange cannot lend its admission to a different EState.
+CREATE FUNCTION public.resource_ticket() RETURNS integer
+    AS :'library','resource_ticket' LANGUAGE C VOLATILE;
+BEGIN;
+DECLARE exchanged NO SCROLL CURSOR FOR
+    SELECT resource_probe(32),resource_ticket() FROM generate_series(1,3);
+FETCH 1 FROM exchanged;
+SELECT pg_temp.expect_limit('SELECT resource_probe(1)', 'no free slot');
+FETCH 1 FROM exchanged;
+CLOSE exchanged;
+COMMIT;
+SELECT pg_temp.idle();
+
 -- The nested executor shares its caller's memory limit and admission.
 CREATE FUNCTION pg_temp.nested() RETURNS int LANGUAGE plpgsql AS $$
 BEGIN

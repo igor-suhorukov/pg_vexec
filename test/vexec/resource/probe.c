@@ -30,6 +30,45 @@ resource_probe(PG_FUNCTION_ARGS)
 	PG_RETURN_INT32(n);
 }
 
+/* Retain an exchange ticket until its portal is closed, just like a
+ * distributed gather suspended below a cursor FETCH. */
+typedef struct HeldTicket
+{
+	MemoryContextCallback cleanup;
+	const VexecResourceProvider *provider;
+	void	   *ticket;
+} HeldTicket;
+
+static void
+release_probe(void *arg)
+{
+	HeldTicket *h = arg;
+
+	h->provider->release(h->ticket, true);
+}
+
+PG_FUNCTION_INFO_V1(resource_ticket);
+Datum
+resource_ticket(PG_FUNCTION_ARGS)
+{
+	const VexecResourceProvider *p = *vexec_resource_slot();
+	VexecResourceRequest request = {VEXEC_RESOURCE_GATHER, "probe", 1};
+	MemoryContext context = fcinfo->flinfo->fn_mcxt;
+	MemoryContext old = MemoryContextSwitchTo(context);
+	HeldTicket *h = palloc0_object(HeldTicket);
+
+	if (!p)
+		elog(ERROR, "missing test resource provider");
+	h->provider = p;
+	h->ticket = p->acquire(&request);
+	h->cleanup.func = release_probe;
+	h->cleanup.arg = h;
+	MemoryContextRegisterResetCallback(context, &h->cleanup);
+	MemoryContextSwitchTo(old);
+	p->charge(h->ticket, 64);
+	PG_RETURN_INT32(64);
+}
+
 /* A standalone replacement needs only the local API. */
 PG_FUNCTION_INFO_V1(resource_probe_install);
 static bool active;
