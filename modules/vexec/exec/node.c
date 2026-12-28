@@ -1431,7 +1431,7 @@ vexec_node_batchable(VexecNode *node)
 	if (node->next_out != NULL)
 		return true;
 	return node->kind != VEXEC_NODE_AGG && node->kind != VEXEC_NODE_WINDOW &&
-		node->kind != VEXEC_NODE_MOTION_SEND &&
+		node->kind != VEXEC_NODE_STREAM_WINDOW && node->kind != VEXEC_NODE_MOTION_SEND &&
 		node->first_lazy == node->nquals && !node->any_lazy_target &&
 		!node->row_input;
 }

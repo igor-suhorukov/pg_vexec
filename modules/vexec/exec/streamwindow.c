@@ -36,6 +36,10 @@ typedef struct StreamAggregate
 	Oid			function;
 	AttrNumber	argument;
 	ExprState  *filter;
+	FmgrInfo	filter_fn;
+	Oid			filter_collation;
+	AttrNumber	filter_left;
+	AttrNumber	filter_right;
 	Const	   *lag_default;
 	Datum		previous;
 	Datum		retired;		/* previous result lives until the next call */
@@ -52,7 +56,8 @@ typedef struct StreamAggregate
 
 typedef struct StreamState
 {
-	CustomScanState css;
+	VexecNode	node;
+	int		   *projection;		/* result column -> scan tuple column */
 	int64		position;
 	bool		ranks;			/* a computed output needs peer ranks */
 	int64		rank;
@@ -391,6 +396,42 @@ vexec_stream_window_path(PlannerInfo *root, WindowAggPath *wp, bool packed_only)
 	return &p->path;
 }
 
+static VexecBatch *stream_output(VexecNode *node);
+
+/* setrefs has numbered the window's actual outputs in custom_scan_tlist.
+ * A plain reorder, including repeated columns, can borrow child vectors.
+ * Leave arbitrary target expressions and quals to PostgreSQL. */
+static void
+bind_output(StreamState *s)
+{
+	VexecNode  *node = &s->node;
+	PlanState  *ps = &node->css.ss.ps;
+	TupleDesc	desc = ExecGetResultType(ps);
+	VexecType **types;
+
+	if (!s->vector || ps->qual || !desc->natts || desc->natts > MaxTupleAttributeNumber ||
+		desc->natts != list_length(ps->plan->targetlist))
+		return;
+	types = palloc_array(VexecType *, desc->natts);
+	s->projection = palloc_array(int, desc->natts);
+	foreach_node(TargetEntry, te, ps->plan->targetlist)
+	{
+		int			i = foreach_current_index(te);
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+		Var		   *v = (Var *) te->expr;
+
+		if (!IsA(v, Var) || v->varno != INDEX_VAR || v->varattno <= 0 ||
+			v->varattno > list_length(s->outputs) || att->attisdropped ||
+			att->atttypid != v->vartype || att->atttypmod != v->vartypmod ||
+			get_typtype(att->atttypid) == TYPTYPE_PSEUDO)
+			return;
+		s->projection[i] = v->varattno - 1;
+		types[i] = vexec_type_make(att->atttypid, att->atttypmod, att->attcollation);
+	}
+	node->out = vexec_batch_create(node->mcxt, desc->natts, types);
+	node->next_out = stream_output;
+}
+
 static void
 stream_begin(CustomScanState *css, EState *estate, int flags)
 {
@@ -399,20 +440,11 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 	List	   *keys = linitial(priv);
 	List	   *spec = list_nth(priv, 4);
 
+	vexec_node_begin(&s->node, estate);
 	outerPlanState(css) = ExecInitNode(outerPlan(css->ss.ps.plan), estate, flags);
-	/* Foreign inputs may arrive ordered by the wrapper or by our local
-	 * VecSort. Borrow their columns through the full partition scan. */
 	if (vexec_is_vector_state(outerPlanState(css)) &&
 		vexec_node_batchable((VexecNode *) outerPlanState(css)))
-	{
-		Plan	   *input = outerPlan(css->ss.ps.plan);
-
-		if (castNode(CustomScan, input)->methods == vexec_sort_methods())
-			input = outerPlan(input);
-		if (input && IsA(input, CustomScan) &&
-			((CustomScan *) input)->methods == vexec_foreign_methods())
-			s->vector = (VexecNode *) outerPlanState(css);
-	}
+		s->vector = (VexecNode *) outerPlanState(css);
 	s->nkeys = list_length(keys);
 	s->npartkeys = list_length(spec) > 3 ? intVal(lfourth(spec)) : s->nkeys;
 	s->outputs = lfourth(priv);
@@ -434,8 +466,15 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 		}
 		if (option)
 		{
+			OpExpr	   *op = castNode(OpExpr, option);
+
+			/* streamable checked two text columns and = or <>. Let
+			 * ExecInitQual check function permissions for both modes. */
 			a->filter = ExecInitQual(list_make1(option), &css->ss.ps);
-			s->vector = NULL;
+			fmgr_info(op->opfuncid, &a->filter_fn);
+			a->filter_collation = op->inputcollid;
+			a->filter_left = linitial_node(Var, op->args)->varattno;
+			a->filter_right = lsecond_node(Var, op->args)->varattno;
 		}
 		if (a->function == F_MIN_INT4 || a->function == F_MAX_INT4)
 			a->deque = palloc_array(ExtremumEntry, s->width);
@@ -463,6 +502,7 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 		s->collations[i] = list_nth_oid(lthird(priv), i);
 		fmgr_info(eqfn, &s->equal[i]);
 	}
+	bind_output(s);
 }
 
 /* Entries are ordered by value, best first. Each is inserted and removed once. */
@@ -507,7 +547,7 @@ stream_value(StreamState *s, TupleTableSlot *slot, int row, int att, bool *isnul
 static inline Datum
 save_text(StreamState *s, Datum value)
 {
-	MemoryContext old = MemoryContextSwitchTo(s->css.ss.ps.state->es_query_cxt);
+	MemoryContext old = MemoryContextSwitchTo(s->node.css.ss.ps.state->es_query_cxt);
 	Datum		copy = datumCopy(value, false, -1);
 
 	MemoryContextSwitchTo(old);
@@ -596,12 +636,26 @@ advance_window(StreamState *s, TupleTableSlot *slot, int row, TupleTableSlot *sc
 		}
 		if (a->filter)
 		{
-			ExprContext *ec = s->css.ss.ps.ps_ExprContext;
-
-			ec->ecxt_outertuple = slot;
 			if (!same)
 				a->count = 0;
-			a->count += ExecQual(a->filter, ec);
+			if (slot)
+			{
+				ExprContext *ec = s->node.css.ss.ps.ps_ExprContext;
+
+				ec->ecxt_outertuple = slot;
+				a->count += ExecQual(a->filter, ec);
+			}
+			else
+			{
+				bool		nl,
+							nr;
+				Datum		left = stream_value(s, NULL, row, a->filter_left, &nl);
+				Datum		right = stream_value(s, NULL, row, a->filter_right, &nr);
+
+				if (!nl && !nr)
+					a->count += DatumGetBool(FunctionCall2Coll(&a->filter_fn, a->filter_collation,
+															 left, right));
+			}
 			result = a->count;
 		}
 		else if (a->argument)
@@ -655,13 +709,15 @@ static bool
 read_window_batch(StreamState *s)
 {
 	VexecNode  *child = s->vector;
-	VexecBatch *b = vexec_next_batch(outerPlanState(&s->css));
+	VexecBatch *b = vexec_next_batch(outerPlanState(&s->node.css));
 	ListCell   *lc;
 
 	s->batch = b;
 	if (!b)
 		return false;
 	s->batches++;
+	s->node.stats.batches++;
+	s->node.stats.rows_in += b->nrows;
 	s->next = 0;
 	s->precomputed = !(child->redo && vexec_bits_any(child->redo, b->nrows)) &&
 		!(child->child_redo && vexec_bits_any(child->child_redo, b->nrows));
@@ -710,6 +766,7 @@ stream_exec(CustomScanState *css)
 	int			row = 0;
 	ListCell   *lc;
 
+	s->node.ran = true;
 	if (!s->vector)
 	{
 		slot = ExecProcNode(outerPlanState(css));
@@ -759,11 +816,74 @@ stream_exec(CustomScanState *css)
 		ExecCopySlot(css->ss.ps.ps_ResultTupleSlot, scan);
 }
 
+/* Hand a complete batch to vector parents, including Arrow egress.
+ * Child columns are borrowed through the next pull. Publish selected
+ * lanes in order and materialize only the computed window columns. */
+static VexecBatch *
+stream_output(VexecNode *node)
+{
+	StreamState *s = (StreamState *) node;
+	VexecBatch *out = node->out;
+
+	for (;;)
+	{
+		VexecBatch *b;
+
+		vexec_batch_reset(out);
+		if ((!s->batch || s->next == s->batch->nrows) && !read_window_batch(s))
+			return NULL;
+		b = s->batch;
+		if (!s->precomputed || s->next)
+		{
+			/* A kernel deferred a row to PostgreSQL. Resolve one
+			 * visible result at a time so a parent LIMIT still stops
+			 * before a subsequent error. */
+			TupleTableSlot *slot = stream_exec(&node->css);
+
+			if (TupIsNull(slot))
+				return NULL;
+			vexec_batch_begin_rows_limit(out, 1);
+			vexec_batch_add_slot(out, slot, NULL);
+			vexec_batch_apply_config(out, &node->layout);
+			return out;
+		}
+		s->next = b->nrows;
+		if (!vexec_batch_selected(b))
+			continue;
+		out->nrows = b->nrows;
+		out->selection = b->selection;
+		for (int i = 0; i < out->ncols; i++)
+		{
+			int			index = s->projection[i];
+			int			att = list_nth_int(s->outputs, index);
+			VexecVec   *v = &out->cols[i];
+			StreamAggregate *a = &s->aggs[index];
+
+			if (att)
+				*v = b->cols[att - 1];
+			else
+			{
+				VexecShape	shape;
+
+				vexec_type_build_shape(v->type, &shape);
+				vexec_vec_init(out, v, &shape, b->nrows);
+				for (int j = 0; j < b->nrows; ++j)
+					if (!b->selection || vexec_bit(b->selection, j))
+						vexec_vec_write_build(out, v, j, &a->results[j], a->nulls[j]);
+			}
+		}
+		vexec_batch_compact(out);
+		vexec_batch_apply_config_keep_bytes(out, &node->layout);
+		return out;
+	}
+}
+
 static void
 stream_rescan(CustomScanState *css)
 {
 	StreamState *s = (StreamState *) css;
 
+	vexec_node_rescan(&s->node);
 	s->position = 0;
 	s->batch = NULL;
 	s->next = 0;
@@ -776,6 +896,7 @@ static void
 stream_end(CustomScanState *css)
 {
 	ExecEndNode(outerPlanState(css));
+	vexec_node_end((VexecNode *) css);
 }
 
 static void
@@ -788,6 +909,8 @@ stream_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		if (es->analyze)
 			ExplainPropertyInteger("Window Batches", NULL, s->batches, es);
 	}
+	if (es->analyze && s->node.stats.batches_out)
+		ExplainPropertyInteger("Window Output Batches", NULL, s->node.stats.batches_out, es);
 	if (s->ranks)
 		ExplainPropertyInteger("Rank Peer Keys", NULL, s->nkeys - s->npartkeys, es);
 	if (s->width)
@@ -836,7 +959,8 @@ stream_create(CustomScan *scan)
 	StreamState *s = palloc0(sizeof(*s));
 
 	NodeSetTag(s, T_CustomScanState);
-	s->css.methods = &stream_exec_methods;
+	s->node.css.methods = &stream_exec_methods;
+	s->node.kind = VEXEC_NODE_STREAM_WINDOW;
 	return (Node *) s;
 }
 

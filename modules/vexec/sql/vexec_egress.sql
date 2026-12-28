@@ -84,6 +84,58 @@ BEGIN
   END IF;
 END $$;
 
+-- A streaming window can deliver its own columns to the Arrow receiver.
+-- Compare every lane (including boundaries of sparse and partial batches)
+-- with the same statement materialized by PostgreSQL.
+CREATE TEMP TABLE egress_win AS
+SELECT g AS i, (g / 1379) AS k, nullif(g % 31, 0) AS n,
+       CASE WHEN g%7<>0 THEN repeat((g%13)::text,20) END AS val,
+       CASE WHEN g%11<>0 THEN repeat((g%17)::text,20) END AS other
+FROM generate_series(1,5603) g;
+ANALYZE egress_win;
+DO $$
+DECLARE
+  q text;
+  layout text;
+  e record;
+  oracle record;
+BEGIN
+  FOREACH layout IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',layout,true);
+    FOREACH q IN ARRAY ARRAY[
+      'SELECT i, row_number() OVER w, sum(n) OVER w, lag(val,1,''start'') OVER w
+       FROM egress_win WHERE i%9<>0
+       WINDOW w AS (ROWS BETWEEN 9 PRECEDING AND CURRENT ROW)
+       OFFSET 1019 LIMIT 3701',
+      'SELECT i, count(*) FILTER (WHERE val<>other) OVER w,
+              count(*) FILTER (WHERE other=val) OVER w, lag(val) OVER w
+       FROM egress_win WINDOW w AS (ROWS UNBOUNDED PRECEDING)',
+      'SELECT i, rank() OVER w, dense_rank() OVER w, lag(val) OVER w
+       FROM egress_win WINDOW w AS ()'
+    ] LOOP
+      SELECT * INTO e FROM vexec_test.egress(q);
+      IF e.vector_batches < 2 OR e.vector_batches <> e.batches THEN
+        RAISE EXCEPTION 'expected streaming batches for % in %', q, layout;
+      END IF;
+      PERFORM set_config('vexec.mode','off',true);
+      EXECUTE 'CREATE TEMP TABLE egress_ref(i,a,b,c) AS ' || q;
+      PERFORM set_config('vexec.mode','force',true);
+      SELECT * INTO oracle FROM vexec_test.egress('TABLE egress_ref');
+      DROP TABLE egress_ref;
+      IF e.rows <> oracle.rows OR EXISTS (
+        SELECT FROM vexec_test.egress_params(e.stream,'{int4,int8,int8,text}') WITH ORDINALITY a
+        FULL JOIN vexec_test.egress_params(oracle.stream,'{int4,int8,int8,text}') WITH ORDINALITY b
+        USING(ordinality) WHERE a."row" IS DISTINCT FROM b."row") THEN
+        RAISE EXCEPTION 'window values differ in %', q;
+      END IF;
+    END LOOP;
+    SELECT * INTO e FROM vexec_test.egress(
+      'SELECT i, row_number() OVER () FROM egress_win WHERE 1000/(i-26)<>0 LIMIT 10');
+    IF e.rows <> 10 THEN RAISE EXCEPTION 'window LIMIT lost rows'; END IF;
+  END LOOP;
+END $$;
+DROP TABLE egress_win;
+
 -- every column's Arrow type: "name format", an extension's name after it
 SELECT unnest(fields) AS field FROM vexec_test.egress('SELECT * FROM egress_corpus');
 
