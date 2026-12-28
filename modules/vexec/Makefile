@@ -204,6 +204,10 @@ include $(PGXS)
 batch/batch.o egress/run.o exec/vecagg.o exec/vechashjoin.o exec/vecsort.o \
 	exec/vecwindow.o exec/foreignwindow.o: $(srcdir)/../../include/vexec_resource.h
 
+# These callers allocate or decode VexecSortPlan across object files.
+exec/vecsort.o plan/sort.o plan/check.o plan/join.o \
+	exec/vecsort.bc plan/sort.bc plan/check.bc plan/join.bc: $(srcdir)/exec/exec.h
+
 # Let the compiler vectorize reductions and integer series fills, using
 # the same optional flags as PostgreSQL's numeric.o.
 exec/aggtrans.o exec/series.o: CFLAGS += $(CFLAGS_VECTORIZE)
