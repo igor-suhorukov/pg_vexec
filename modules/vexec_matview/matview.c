@@ -22,7 +22,7 @@
 
 #include "matview.h"
 
-PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.7");
+PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.8");
 
 static bool enabled;
 static double iceberg_file_cost;

@@ -8,7 +8,9 @@
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/xact.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_type_d.h"
+#include "funcapi.h"
 #include "commands/tablecmds.h"
 #include "commands/matview.h"
 #include "executor/executor.h"
@@ -474,4 +476,165 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 	PopActiveSnapshot();
 	SPI_finish();
 	PG_RETURN_INT64(inserted);
+}
+
+/* A change provider supplies complete new groups as a relation, never
+ * executable SQL. Select the same hash buckets on both sides. A collision
+ * replaces more rows, without changing grouping or duplicate semantics. */
+static char *
+group_scan(Relation rel, bool old, Datum *columns, int count)
+{
+	StringInfoData sql;
+	char	   *name = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(rel)),
+											   RelationGetRelationName(rel));
+
+	initStringInfo(&sql);
+	appendStringInfo(&sql, "SELECT %s FROM %s WHERE ", old ? "ctid" : "*", name);
+	if (count)
+	{
+		appendStringInfoString(&sql, "pg_catalog.hash_record_extended(ROW(");
+		for (int i = 0; i < count; i++)
+		{
+			const char *key = TextDatumGetCString(columns[i]);
+
+			if (strlen(key) >= NAMEDATALEN || get_attnum(RelationGetRelid(rel), key) <= 0)
+				elog(ERROR, "invalid materialized grouping column");
+			appendStringInfo(&sql, "%s%s", i ? "," : "", quote_identifier(key));
+		}
+		appendStringInfoString(&sql, "),0)");
+	}
+	else
+		appendStringInfoString(&sql, "0::bigint");
+	appendStringInfoString(&sql, " = ANY ($1)");
+	return sql.data;
+}
+
+static int64
+apply_groups(Relation mv, InsertReceiver *out, const char *scan, Datum dirty)
+{
+	Oid			type = INT8ARRAYOID;
+	Portal		p = SPI_cursor_open_with_args(NULL, scan, 1, &type, &dirty, NULL, false, CURSOR_OPT_NO_SCROLL);
+	TupleTableSlot *input = out ? MakeSingleTupleTableSlot(RelationGetDescr(mv), &TTSOpsHeapTuple) : NULL;
+	int64		rows = 0;
+
+	/* Never keep a relation-sized array of old TIDs or new tuples. */
+	for (;;)
+	{
+		SPITupleTable *batch;
+		uint64		n;
+
+		CHECK_FOR_INTERRUPTS();
+		SPI_cursor_fetch(p, true, 256);
+		n = SPI_processed;
+		batch = SPI_tuptable;
+		for (uint64 i = 0; i < n; i++)
+		{
+			HeapTuple	row = batch->vals[i];
+
+			if (out)
+			{
+				ExecStoreHeapTuple(row, input, false);
+				insert_row(input, &out->dest);
+				ExecClearTuple(input);
+			}
+			else
+			{
+				bool		isnull;
+				Datum		tid = SPI_getbinval(row, batch->tupdesc, 1, &isnull);
+
+				if (isnull || TupleDescAttr(batch->tupdesc, 0)->atttypid != TIDOID)
+					elog(ERROR, "missing materialized row identity");
+				simple_table_tuple_delete(mv, (ItemPointer) DatumGetPointer(tid), GetActiveSnapshot());
+			}
+			rows++;
+		}
+		SPI_freetuptable(batch);
+		if (!n)
+			break;
+	}
+	SPI_cursor_close(p);
+	if (input)
+		ExecDropSingleTupleTableSlot(input);
+	return rows;
+}
+
+PG_FUNCTION_INFO_V1(vexec_matview_replace_groups);
+Datum
+vexec_matview_replace_groups(PG_FUNCTION_ARGS)
+{
+	Oid			dest = PG_GETARG_OID(0);
+	Oid			src = PG_GETARG_OID(1);
+	ArrayType  *keys = PG_GETARG_ARRAYTYPE_P(2);
+	ArrayType  *dirty = PG_GETARG_ARRAYTYPE_P(3);
+	Relation	mv,
+				replacement;
+	Datum	   *columns;
+	int			n;
+	InsertReceiver out = {0};
+	char	   *old,
+			   *fresh;
+	TupleDesc	desc;
+	Datum		counts[2];
+	bool		nulls[2] = {false, false};
+	Oid			userid;
+	int			context;
+	int			level;
+
+	if (!superuser() || InSecurityRestrictedOperation())
+		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						errmsg("materialized group replacement requires a trusted administrator")));
+	if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE ||
+		ARR_NDIM(keys) > 1 || ARR_NDIM(dirty) > 1 ||
+		array_contains_nulls(keys) || array_contains_nulls(dirty) || dest == src)
+		elog(ERROR, "invalid materialized group replacement");
+	mv = table_open(dest, ShareRowExclusiveLock);
+	replacement = table_open(src, AccessShareLock);
+	if (mv->rd_rel->relkind != RELKIND_MATVIEW || mv->rd_rel->relam != HEAP_TABLE_AM_OID ||
+		!RelationIsPopulated(mv) || mv->rd_rel->relowner != GetUserId() ||
+		replacement->rd_rel->relowner != GetUserId() ||
+		(replacement->rd_rel->relkind != RELKIND_VIEW && replacement->rd_rel->relkind != RELKIND_RELATION) ||
+		RelationGetDescr(mv)->natts != RelationGetDescr(replacement)->natts)
+		elog(ERROR, "expected an owned, populated heap materialized view and a compatible source");
+	for (int i = 0; i < RelationGetDescr(mv)->natts; i++)
+	{
+		Form_pg_attribute a = TupleDescAttr(RelationGetDescr(mv), i);
+		Form_pg_attribute b = TupleDescAttr(RelationGetDescr(replacement), i);
+
+		if (a->attisdropped || b->attisdropped || a->atttypid != b->atttypid ||
+			a->atttypmod != b->atttypmod || a->attcollation != b->attcollation ||
+			strcmp(NameStr(a->attname), NameStr(b->attname)))
+			elog(ERROR, "materialized replacement column %d does not match", i + 1);
+	}
+	deconstruct_array(keys, TEXTOID, -1, false, TYPALIGN_INT, &columns, NULL, &n);
+	old = group_scan(mv, true, columns, n);
+	fresh = group_scan(replacement, false, columns, n);
+
+	GetUserIdAndSecContext(&userid, &context);
+	SetUserIdAndSecContext(userid, context | SECURITY_RESTRICTED_OPERATION);
+	level = NewGUCNestLevel();
+	RestrictSearchPath();
+	/* A trigger or SPI caller can have a registered active snapshot.
+	 * Never advance that caller's command ID in place. */
+	PushCopiedSnapshot(GetTransactionSnapshot());
+	SPI_connect();
+	counts[0] = Int64GetDatum(apply_groups(mv, NULL, old, PointerGetDatum(dirty)));
+	CommandCounterIncrement();
+	UpdateActiveSnapshotCommandId();
+	out.estate = CreateExecutorState();
+	out.slot = table_slot_create(mv, NULL);
+	InitResultRelInfo(&out.result, mv, 1, NULL, 0);
+	ExecOpenIndices(&out.result, false);
+	counts[1] = Int64GetDatum(apply_groups(mv, &out, fresh, PointerGetDatum(dirty)));
+	table_finish_bulk_insert(mv, 0);
+	ExecCloseIndices(&out.result);
+	ExecDropSingleTupleTableSlot(out.slot);
+	FreeExecutorState(out.estate);
+	SPI_finish();
+	CommandCounterIncrement();
+	PopActiveSnapshot();
+	AtEOXact_GUC(false, level);
+	SetUserIdAndSecContext(userid, context);
+	table_close(replacement, NoLock);
+	table_close(mv, NoLock);
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(desc, counts, nulls)));
 }

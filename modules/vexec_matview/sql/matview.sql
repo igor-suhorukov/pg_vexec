@@ -437,6 +437,47 @@ SELECT vexec_matview.register('total');
 ANALYZE total;
 SELECT reads('SELECT sum(x) FROM sales', 'total') AS scalar,
        reads('SELECT sum(x) FROM sales GROUP BY r', 'sales') AS different_groups;
+-- Immediate providers replace complete buckets through ordinary indexes.
+CREATE TABLE updated_groups("g key" int, id int, payload text);
+INSERT INTO updated_groups SELECT i%3,i,repeat(md5(i::text),9) FROM generate_series(1,2400) i;
+INSERT INTO updated_groups VALUES (NULL,0,'empty');
+CREATE MATERIALIZED VIEW immediate_mv AS TABLE updated_groups;
+CREATE UNIQUE INDEX ON immediate_mv(id);
+DO $$
+DECLARE
+    untouched tid;
+    result record;
+    changes bigint[] := ARRAY[hash_record_extended(ROW(2),0),hash_record_extended(ROW(NULL::int),0)];
+BEGIN
+    SELECT ctid INTO untouched FROM immediate_mv WHERE id=1;
+    UPDATE updated_groups SET payload='changed' WHERE "g key"=2;
+    DELETE FROM updated_groups WHERE id=0;
+    SELECT * INTO result FROM vexec_matview.replace_groups('immediate_mv','updated_groups',ARRAY['g key'],changes);
+    ASSERT result.removed=801 AND result.added=800;
+    ASSERT NOT EXISTS ((TABLE updated_groups EXCEPT ALL TABLE immediate_mv)
+                       UNION ALL (TABLE immediate_mv EXCEPT ALL TABLE updated_groups));
+    ASSERT (SELECT ctid=untouched FROM immediate_mv WHERE id=1);
+    INSERT INTO updated_groups VALUES(2,2,'duplicate');
+    BEGIN
+        PERFORM vexec_matview.replace_groups('immediate_mv','updated_groups',ARRAY['g key'],changes);
+        RAISE EXCEPTION 'expected unique violation';
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+    ASSERT (SELECT count(*)=2400 FROM immediate_mv);
+    ASSERT (SELECT payload='changed' FROM immediate_mv WHERE id=2);
+    DELETE FROM updated_groups WHERE payload='duplicate';
+    BEGIN
+        PERFORM vexec_matview.replace_groups('immediate_mv','updated_groups',ARRAY['bad'],changes);
+        RAISE EXCEPTION 'expected invalid column';
+    EXCEPTION WHEN OTHERS THEN ASSERT SQLERRM='invalid materialized grouping column';
+    END;
+    TRUNCATE updated_groups;
+    SELECT * INTO result FROM vexec_matview.replace_groups('immediate_mv','updated_groups','{}',ARRAY[0::bigint]);
+    ASSERT result.removed=2400 AND result.added=0;
+    ASSERT NOT EXISTS(TABLE immediate_mv);
+END $$;
+DROP MATERIALIZED VIEW immediate_mv;
+DROP TABLE updated_groups;
 DROP EXTENSION vexec_matview;
 SELECT count(*) FROM pg_trigger WHERE tgrelid='sales'::regclass AND tgname LIKE 'vexec_matview_%';
 DROP MATERIALIZED VIEW total;

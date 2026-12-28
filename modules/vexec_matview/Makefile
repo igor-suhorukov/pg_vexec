@@ -5,7 +5,7 @@ HEADERS = vexec_matview_source.h vexec_matview_destination.h
 EXTENSION = vexec_matview
 DATA = vexec_matview--1.0.sql vexec_matview--1.0--1.1.sql vexec_matview--1.1--1.2.sql \
        vexec_matview--1.2--1.3.sql vexec_matview--1.3--1.4.sql vexec_matview--1.4--1.5.sql \
-       vexec_matview--1.5--1.6.sql vexec_matview--1.6--1.7.sql
+       vexec_matview--1.5--1.6.sql vexec_matview--1.6--1.7.sql vexec_matview--1.7--1.8.sql
 PGFILEDESC = "vexec_matview - cost-based materialized view substitution"
 REGRESS = matview
 ISOLATION = matview_concurrent matview_incremental
