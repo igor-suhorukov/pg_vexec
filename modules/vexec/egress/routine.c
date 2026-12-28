@@ -22,6 +22,7 @@
 
 #include "vexec.h"
 #include "egress/egress.h"
+#include "batch/batch.h"
 #include "ipc/ipc.h"
 
 /* The two descriptions of a piece are one layout. */
@@ -145,6 +146,7 @@ static const VexecEgressRoutine egress_routine = {
 	.bind_formats = vexec_egress_bind_formats,
 	.read_arrays = egress_read_arrays,
 	.pull = vexec_egress_pull,
+	.decimal_hash = vexec_decimal128_hash,
 };
 
 /*

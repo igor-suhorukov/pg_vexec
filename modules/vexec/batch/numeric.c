@@ -529,6 +529,52 @@ vexec_scaled_hash_numeric(int64 value, int scale)
 }
 
 /*
+ * Produce hash_numeric directly from a decimal128. Align the least
+ * significant group to the decimal point before peeling off the base
+ * 10000 digits. Padding only this group avoids overflowing a 128-bit
+ * coefficient. A 39 digit coefficient and 3 zeros fit in 11 groups.
+ */
+uint32
+vexec_decimal128_hash(const void *value, int scale)
+{
+	int128		v;
+	uint128		magnitude;
+	int16		digits[11];
+	int			first = lengthof(digits);
+	int			last = first;
+	int			weight;
+	int			rem;
+
+	if (scale < 0 || scale > 38)
+		elog(ERROR, "invalid decimal128 hash scale");
+	memcpy(&v, value, sizeof(v));
+	if (v == 0)
+		return (uint32) -1;
+	if (scale <= 18 && v >= PG_INT64_MIN && v <= PG_INT64_MAX)
+		return vexec_scaled_hash_numeric((int64) v, scale);
+
+	magnitude = v < 0 ? -((uint128) v) : (uint128) v;
+	rem = scale % DEC_DIGITS;
+	if (rem)
+	{
+		uint32		factor = (uint32) pow10_128[rem];
+
+		digits[--first] = (int16) ((magnitude % factor) * (NBASE / factor));
+		magnitude /= factor;
+	}
+	while (magnitude)
+	{
+		digits[--first] = (int16) (magnitude % NBASE);
+		magnitude /= NBASE;
+	}
+	weight = last - first - 1 - (scale + DEC_DIGITS - 1) / DEC_DIGITS;
+	while (digits[last - 1] == 0)
+		last--;
+	return hash_bytes((const unsigned char *) &digits[first],
+					  (last - first) * (int) sizeof(int16)) ^ (uint32) weight;
+}
+
+/*
  * F10: whether a numeric Datum equals an int64 at a scale as numeric_eq()
  * judges -- by their values, whatever their display scales: their digits
  * stripped of zeros, their weights and signs the same; NaN and the

@@ -117,7 +117,7 @@
 
 #define VEXEC_EGRESS_RENDEZVOUS	"vexec/egress_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_EGRESS_MINOR		4	/* 1: ingest, 2: bind formats, 3: IPC input, 4: pull */
+#define VEXEC_EGRESS_MINOR		5	/* 1: ingest, 2: bind formats, 3: IPC input, 4: pull, 5: decimal hash */
 #define VEXEC_EGRESS_MAGIC		0x56584531	/* "VXE1" */
 
 /* The Arrow C Data Interface's structures: a caller defines them itself. */
@@ -284,6 +284,9 @@ typedef struct VexecEgressRoutine
 	 * the receiver, outer executor, interrupts, shutdown and tuple resets. */
 	int64		(*pull) (void **cursor, struct PlanState *child, TupleDesc desc,
 						 DestReceiver *dest);
+	/* Minor 5. PostgreSQL hash_numeric on one native-endian, possibly
+	 * unaligned, Arrow decimal128. Supported scales are 0 through 38. */
+	uint32		(*decimal_hash) (const void *value, int scale);
 } VexecEgressRoutine;
 
 /* The routine vexec published in this process, or NULL. */

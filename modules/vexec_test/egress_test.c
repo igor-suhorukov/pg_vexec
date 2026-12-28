@@ -47,6 +47,7 @@
 
 #include "vexec.h"
 #include "batch/arrow_abi.h"
+#include "batch/batch.h"
 #include "egress/egress.h"
 #include "ipc/ipc.h"
 
@@ -63,6 +64,24 @@ egress(void)
 	if (eg == NULL)
 		elog(ERROR, "vexec's egress API is not published");
 	return eg;
+}
+
+/* Include an unaligned coefficient. Consumers can point anywhere within
+ * their Arrow message. SQL checks the result against pg_catalog. */
+PG_FUNCTION_INFO_V1(vexec_test_decimal_hash);
+Datum
+vexec_test_decimal_hash(PG_FUNCTION_ARGS)
+{
+	const VexecEgressRoutine *eg = egress();
+	int			scale = PG_GETARG_INT32(1);
+	int128		value;
+	char		wire[sizeof(value) + 1];
+
+	if (!VEXEC_EGRESS_HAS(eg, decimal_hash) || scale < 0 || scale > 38 ||
+		!vexec_numeric_to_scaled(PG_GETARG_DATUM(0), scale, 38, 16, &value))
+		elog(ERROR, "expected a decimal128 coefficient");
+	memcpy(wire + 1, &value, sizeof(value));
+	PG_RETURN_INT32((int32) eg->decimal_hash(wire + 1, scale));
 }
 
 /* A message, appended to the stream: prefix, metadata, body. */

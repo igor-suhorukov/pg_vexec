@@ -391,6 +391,7 @@ extern VEXEC_API bool vexec_numeric_to_scaled(Datum num, int scale, int digits,
 												   int width, int128 *result);
 extern VEXEC_API Datum vexec_scaled_to_numeric(VexecBatch *batch, int128 value, int scale);
 extern VEXEC_API int vexec_numeric_dscale(Datum num);
+extern VEXEC_API uint32 vexec_decimal128_hash(const void *value, int scale);
 extern VEXEC_API uint32 vexec_scaled_hash_numeric(int64 value, int scale);
 extern VEXEC_API bool vexec_scaled_numeric_eq(int64 value, int scale, Datum num);
 

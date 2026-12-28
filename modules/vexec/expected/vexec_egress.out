@@ -136,6 +136,20 @@ SET vexec.batch_rows = 1024;
 CREATE TEMP VIEW egress_corpus AS
   SELECT * FROM corpus WHERE id % 50 NOT IN (15, 16, 19, 20, 21, 23, 24, 26, 27, 28, 36);
 SET vexec.mode = force;
+-- Arrow decimal routing must agree with PostgreSQL for every scale.
+CREATE FUNCTION pg_temp.decimal_hash(numeric, integer) RETURNS integer
+  AS '$libdir/vexec_test', 'vexec_test_decimal_hash' LANGUAGE C STRICT;
+DO $$
+BEGIN
+  IF EXISTS (
+      SELECT FROM generate_series(0,38) s
+      CROSS JOIN (VALUES (0), (1), (-1000000), (-9223372036854775808),
+                         (9223372036854775809), (99999999999999999999999999999999999999)) x(n)
+      CROSS JOIN LATERAL (SELECT (n::text || 'e-' || s::text)::numeric AS v) vals
+      WHERE pg_temp.decimal_hash(v,s) <> pg_catalog.hash_numeric(v)) THEN
+    RAISE EXCEPTION 'decimal128 hash mismatch';
+  END IF;
+END $$;
 -- OFFSET crosses a child boundary. Filtered rows do not count towards
 -- the offset and a zero limit must not fetch a batch.
 DO $$
