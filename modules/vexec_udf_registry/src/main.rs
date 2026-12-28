@@ -50,6 +50,7 @@ struct Manifest {
     name: String,
     version: String,
     source: Source,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     functions: Vec<Function>,
 }
 
@@ -146,6 +147,10 @@ fn identifier(value: &str) -> bool {
 }
 
 impl Manifest {
+    fn is_ddl(&self) -> bool {
+        matches!(&self.source, Source::Git(source) if source.is_ddl())
+    }
+
     fn read(path: &Path) -> Result<Self> {
         let spec: Self = serde_json::from_slice(&fs::read(path)?)?;
         for s in [&spec.name, &spec.version] {
@@ -157,7 +162,10 @@ impl Manifest {
                 "invalid package name or version"
             );
         }
-        ensure!(!spec.functions.is_empty(), "no functions declared");
+        ensure!(
+            spec.is_ddl() || !spec.functions.is_empty(),
+            "no functions declared"
+        );
         if let Source::Git(source) = &spec.source {
             source.validate(&spec.functions)?;
         }
@@ -275,7 +283,9 @@ async fn execute(options: Options) -> Result<()> {
         }
     };
     // Older servers must never silently discard a declared function contract.
-    let format = if spec.functions.iter().any(Function::has_attributes) {
+    let format = if spec.is_ddl() {
+        3
+    } else if spec.functions.iter().any(Function::has_attributes) {
         2
     } else {
         1
@@ -316,6 +326,32 @@ mod tests {
         assert!(url("https://example.org/simple/", false).is_ok());
         assert!(url("http://127.0.0.1:8000", false).is_err());
         assert!(url("http://127.0.0.1:8000", true).is_ok());
+    }
+
+    #[test]
+    fn git_ddl_supplies_its_own_signatures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("manifest.json");
+        let mut spec = serde_json::json!({
+            "name":"demo", "version":"1", "source":{"type":"git","format":"ddl",
+              "path":"demo.sql","repository":"https://git.example.org/demo","revision":"main"}
+        });
+        let read = |spec: &serde_json::Value| {
+            fs::write(&path, spec.to_string()).unwrap();
+            Manifest::read(&path)
+        };
+        assert!(read(&spec).unwrap().is_ddl());
+        for (field, value) in [
+            ("path", "demo.py"),
+            ("format", "body"),
+            ("format", "script"),
+        ] {
+            let mut bad = spec.clone();
+            bad["source"][field] = value.into();
+            assert!(read(&bad).is_err());
+        }
+        spec["functions"] = serde_json::json!([{"name":"f", "mode":"scalar", "arguments":["int4"], "returns":"int4"}]);
+        assert!(read(&spec).is_err());
     }
 
     #[test]

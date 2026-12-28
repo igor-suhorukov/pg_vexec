@@ -34,6 +34,10 @@ make EXTENSIONS=vexec_udf_registry install
 export PATH="$("$PG_CONFIG" --bindir):$PATH"
 ```
 
+Version 1.4 includes a small PostgreSQL shared library for parsing function
+DDL. Build and install it with the target server's `pg_config`. Use a clean
+build directory when switching PostgreSQL major versions.
+
 In each target database run
 
 ```sql
@@ -253,13 +257,54 @@ Registration verifies the staged module and, if present, the wheel
 lock. The same [Python execution and import rules](#python-wheels)
 apply to Git modules and wheels.
 
+### Complete SQL and PL/pgSQL scripts
+
+With version 1.4, set `source.format` to `ddl` and omit the manifest's
+`functions` list. The Git file supplies the complete definitions, including
+names, argument types, defaults, return types and execution attributes.
+PostgreSQL applies its own defaults for omitted DDL attributes.
+
+Use the [DDL manifest](examples/git-ddl.json) with the
+[example script](examples/udfs/finance.sql). Put the script in the Git
+repository at `udfs/finance.sql` and point the manifest to that repository
+and revision.
+
+```sh
+vexec-udf-registry pin git-ddl.json > pinned.json
+# Review the commit, file contents and SHA-256 before staging.
+vexec-udf-registry stage pinned.json --root /srv/pg-udfs
+```
+
+```sql
+SELECT vexec_udf_registry.install('/srv/pg-udfs/finance/2.0', 'finance_v2'); -- 2
+SELECT finance_v2.calculate_tax(1000);  -- 200.00
+SELECT finance_v2.customer_label(NULL); -- Guest
+```
+
+The server checks the staged file's digest and parses the entire script
+with PostgreSQL's parser. Both `.sql` and `.plpgsql` files can contain
+multiple `CREATE FUNCTION` or `CREATE OR REPLACE FUNCTION` statements in
+SQL or PL/pgSQL. Unqualified names go into the new package schema. Explicit
+qualifiers must match it. Overloads are supported. Repeated definitions of
+the same signature fail, including with `OR REPLACE`.
+
+Declare dependencies before their callers. SQL-standard bodies can bind to
+earlier definitions during registration. Qualify references in string
+bodies that will be resolved at call time. Removal drops functions in
+reverse declaration order. A failed script rolls back the entire package.
+
+Only install reviewed code. The registry rejects other top-level statements,
+procedures, other languages, `SECURITY DEFINER`, `LEAKPROOF` and `SUPPORT`.
+Apply grants after installation. For a generated batch wrapper, use body
+mode below.
+
 ### SQL and PL/pgSQL bodies
 
 For a function body such as `SELECT $1 + 3` in `udfs/plus.sql`, use a
 single declaration without `entry`. A `.plpgsql` file contains a body
 such as `BEGIN RETURN $1 + 3; END;`. The registry supplies the
-`CREATE FUNCTION` statement and quotes the entire body. Full DDL scripts
-are outside this interface.
+`CREATE FUNCTION` statement and quotes the entire body. This is the default
+when `source.format` is omitted. You can also specify `"format": "body"`.
 
 ```json
 {

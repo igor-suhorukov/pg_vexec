@@ -15,12 +15,21 @@ use uv_pep508::{Requirement, VersionOrUrl};
 
 use crate::{Function, Options, identifier, pypi, python, sha256, url};
 
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Format {
+    Body,
+    Ddl,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     repository: String,
     revision: String,
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<Format>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,6 +139,10 @@ fn dependencies(path: &str, data: &[u8]) -> Result<Vec<Requirement>> {
 }
 
 impl Source {
+    pub fn is_ddl(&self) -> bool {
+        self.format == Some(Format::Ddl)
+    }
+
     pub fn is_python(&self) -> bool {
         self.path.ends_with(".py")
     }
@@ -146,6 +159,7 @@ impl Source {
     pub fn validate(&self, functions: &[Function]) -> Result<()> {
         validate_path(&self.path)?;
         if self.is_python() {
+            ensure!(self.format.is_none(), "format is only for SQL or PL/pgSQL");
             ensure!(
                 identifier(self.module())
                     && functions.iter().all(|f| f
@@ -159,10 +173,17 @@ impl Source {
                 self.path.ends_with(".sql") || self.path.ends_with(".plpgsql"),
                 "expected a .py, .sql or .plpgsql file"
             );
-            ensure!(
-                functions.len() == 1 && functions[0].entry.is_empty(),
-                "a SQL or PL/pgSQL body declares one function without entry"
-            );
+            if self.is_ddl() {
+                ensure!(
+                    functions.is_empty(),
+                    "DDL scripts declare their own functions. Omit functions from the manifest"
+                );
+            } else {
+                ensure!(
+                    functions.len() == 1 && functions[0].entry.is_empty(),
+                    "a SQL or PL/pgSQL body declares one function without entry"
+                );
+            }
         }
         if let Some(path) = &self.requirements {
             ensure!(
@@ -300,6 +321,8 @@ impl Source {
             let site = dir.join("site");
             fs::create_dir_all(&site)?;
             site.join(format!("{}.py", self.module()))
+        } else if self.is_ddl() {
+            dir.join("functions.sql")
         } else {
             dir.join("body.sql")
         };

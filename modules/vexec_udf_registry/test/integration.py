@@ -21,6 +21,7 @@ PG_BIN = Path(subprocess.check_output([PG_CONFIG, "--bindir"], text=True).strip(
 HEADERS = Path(subprocess.check_output([PG_CONFIG, "--includedir-server"], text=True).strip())
 VECTOR_HEADER = (HEADERS / "extension/vexec/vexec_vector.h").is_file()
 NATIVE = Path(__file__).resolve().parents[3] / "examples/batch_udf/native"
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 def sha(data):
@@ -144,6 +145,30 @@ def score(xs):
     (repo / "plus.sql").write_text("SELECT coalesce($1, 0) + 3\n")
     (repo / "plus.plpgsql").write_text(
         "BEGIN RETURN ARRAY(SELECT x + 4 FROM unnest($1) AS t(x)); END;\n")
+    (repo / "functions.sql").write_text("""
+-- This is one reviewed script. Dollar quotes, comments and bodies can contain ';'.
+CREATE OR REPLACE FUNCTION plus_one(x int DEFAULT 1) RETURNS int
+  LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE RETURN x + 1;
+CREATE FUNCTION plus_one(x bigint) RETURNS bigint
+  LANGUAGE sql AS $$ SELECT $1 + 1; $$;
+CREATE FUNCTION increment_twice(x int) RETURNS int
+  LANGUAGE sql BEGIN ATOMIC SELECT plus_one(plus_one(x)); END;
+CREATE FUNCTION "Quoted name"() RETURNS TABLE (s text)
+  LANGUAGE sql AS $body$ SELECT 'x;y'::text; $body$;
+""")
+    (repo / "functions.plpgsql").write_text("""
+CREATE FUNCTION named.describe_it(x text) RETURNS text
+LANGUAGE plpgsql STABLE CALLED ON NULL INPUT SECURITY INVOKER AS $body$
+BEGIN
+    IF x IS NULL THEN RETURN 'missing'; END IF;
+    RETURN 'value;' || x;
+END;
+$body$;
+""")
+    example = json.loads((EXAMPLES / "git-ddl.json").read_text())
+    path = example["source"]["path"]
+    (repo / path).parent.mkdir()
+    shutil.copy(EXAMPLES / path, repo / path)
     deps = b"git-offset>=1,<2\n"
     (repo / "requirements.txt").write_bytes(deps)
     git("add", ".")
@@ -214,6 +239,19 @@ def score(xs):
     manifest["functions"][0]["entry"] = "link:score"
     spec.write_text(json.dumps(manifest))
     run(*pin, env=basic, error="regular file")
+    for name, path in [("ddl", "functions.sql"), ("named", "functions.plpgsql")]:
+        src = {"type": "git", "repository": url + "/source", "revision": first,
+               "path": path, "format": "ddl"}
+        spec.write_text(json.dumps({"name": name, "version": "1.0", "source": src}))
+        pinned = json.loads(run(*pin, env=basic))
+        assert "functions" not in pinned
+        spec.write_text(json.dumps(pinned))
+        run(*stage, env=token)
+        assert (root / name / "1.0/functions.sql").read_bytes() == (repo / path).read_bytes()
+    example["source"].update(repository=url + "/source", revision=first)
+    spec.write_text(json.dumps(example))
+    spec.write_text(run(*pin, env=token))
+    run(*stage, env=basic)
     print("Authenticated Git pins, moved branch, annotated tag, blob checks and wheel resolution passed")
 
 
@@ -305,6 +343,45 @@ def batch(xs, ys):
     git_packages(work, server, cli, root, env)
 
 
+def ddl_scripts(work, stock, install):
+    directory = work / "packages/ddl/1.0"
+    file = directory / "functions.sql"
+    receipt = directory / "receipt.json"
+    original = file.read_bytes()
+    metadata = receipt.read_text()
+    file.write_bytes(b"SELECT 1")
+    stock(install("ddl", "ddl"), "Git DDL SHA-256 mismatch")
+    first = "CREATE FUNCTION one() RETURNS int LANGUAGE sql RETURN 1;"
+    for script, expected in [
+        ("-- no functions", "empty Git DDL"),
+        (first + " DROP SCHEMA public CASCADE;", "only CREATE FUNCTION"),
+        ("CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1';", "only CREATE FUNCTION"),
+        ("CREATE FUNCTION public.other() RETURNS int LANGUAGE sql RETURN 1;", "package schema"),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE C AS 'library';", "LANGUAGE SQL"),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER RETURN 1;", "SECURITY DEFINER"),
+        (first + first.replace("CREATE", "CREATE OR REPLACE"), "already exists"),
+    ]:
+        file.write_text(script)
+        edited = json.loads(metadata)
+        edited["package"]["source"]["sha256"] = edited["sha256"] = sha(file.read_bytes())
+        receipt.write_text(json.dumps(edited))
+        stock(install("ddl", "ddl"), expected)
+        assert stock("SELECT to_regnamespace('ddl') IS NULL AND to_regnamespace('public') IS NOT NULL;") == "t"
+    file.write_bytes(original)
+    receipt.write_text(metadata)
+    assert stock(install("ddl", "ddl")) == "4"
+    assert stock(install("named", "named")) == "1"
+    assert stock('SELECT ddl.plus_one(), ddl.plus_one(4::bigint), ddl.increment_twice(5), '
+                 's FROM ddl."Quoted name"();') == "2|5|7|x;y"
+    assert stock("SELECT named.describe_it(NULL), named.describe_it('abc');") == "missing|value;abc"
+    assert stock("SELECT provolatile, proisstrict, proparallel FROM pg_proc "
+                 "WHERE oid='ddl.plus_one(integer)'::regprocedure;") == "i|t|s"
+    stock("SET ROLE client; SELECT ddl.plus_one(2);", "permission denied")
+    stock("GRANT USAGE ON SCHEMA ddl TO client;")
+    stock("SET ROLE client; SELECT ddl.plus_one(2);", "permission denied")
+    print("Verified complete Git SQL and PL/pgSQL scripts, signature tracking and DDL restrictions")
+
+
 def database(work):
     def query(statement, error=None, db="postgres"):
         return run(PG_BIN / "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", work,
@@ -323,9 +400,23 @@ def database(work):
         def stock(statement, error=None):
             return query(statement, error, db="standalone")
 
+        # A newer receipt must never silently lose its attributes on an older server.
+        query("CREATE EXTENSION vexec_udf_registry VERSION '1.2';")
+        query(install("gitsql", "gitsql"), "invalid registry receipt")
+        query("ALTER EXTENSION vexec_udf_registry UPDATE TO '1.3';")
+        assert query(install("gitsql", "gitsql")) == "1"
+        finance = f"SELECT vexec_udf_registry.install('{work}/packages/finance/2.0', 'finance_v2');"
+        query(finance, "invalid registry receipt")
+        query("ALTER EXTENSION vexec_udf_registry UPDATE;")
+        assert query("SELECT gitsql.f(NULL);") == "3"
+        assert query(finance) == "2"
+        assert query("SELECT finance_v2.calculate_tax(1000), finance_v2.customer_label(NULL);") == "200.00|Guest"
+        query("SELECT vexec_udf_registry.uninstall('finance_v2');"
+              "SELECT vexec_udf_registry.uninstall('gitsql'); DROP EXTENSION vexec_udf_registry;")
         stock("CREATE EXTENSION vexec_udf_registry;")
         assert stock("SHOW shared_preload_libraries;") == ""
         assert stock("SELECT count(*) FROM pg_extension WHERE extname='vexec';") == "0"
+        ddl_scripts(work, stock, install)
         assert stock(install("gitsql", "gitsql")) == "1"
         assert stock(install("gitpl", "gitpl")) == "1"
         assert stock(install("bits", "bits")) == "1"
@@ -373,6 +464,10 @@ def database(work):
         dump = run(PG_BIN / "pg_dump", "-h", work, "-d", "standalone")
         query("CREATE DATABASE copy;")
         query(dump, db="copy")
+        assert query("SELECT ddl.increment_twice(4), named.describe_it(NULL);", db="copy") == "6|missing"
+        query("SELECT vexec_udf_registry.uninstall('ddl'); SELECT vexec_udf_registry.uninstall('named');",
+              db="copy")
+        assert query("SELECT to_regnamespace('ddl') IS NULL;", db="copy") == "t"
         assert query("SELECT gitsql.f(1), gitpl.f(2);", db="copy") == "4|6"
         assert query("SELECT count(*) FROM vexec_udf_registry.packages WHERE pending_vexec <> '{}';",
                      db="copy") == ("4" if "plpython3u" in available else "2")

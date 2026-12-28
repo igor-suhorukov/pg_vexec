@@ -1,0 +1,11 @@
+{
+  "name": "finance",
+  "version": "2.0",
+  "source": {
+    "type": "git",
+    "repository": "https://git.example.org/team/finance.git",
+    "revision": "refs/tags/v2.0",
+    "path": "udfs/finance.sql",
+    "format": "ddl"
+  }
+}
