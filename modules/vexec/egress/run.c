@@ -206,7 +206,7 @@ runs_batches(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 }
 
 static void
-send_tree(QueryDesc *query, PlanState *ps, int *colmap, VexecSlice *slice, void *sink)
+send_tree(QueryDesc *query, PlanState *ps, int *colmap, VexecSlice *slice, void **sink)
 {
 	EState	   *estate = query->estate;
 	DestReceiver *dest = query->dest;
@@ -239,7 +239,7 @@ send_tree(QueryDesc *query, PlanState *ps, int *colmap, VexecSlice *slice, void 
 			if (batch == NULL)
 				break;
 			estate->es_processed += sink ?
-				vexec_ctas_send(sink, dest, (VexecNode *) ps, batch, colmap) :
+				vexec_ctas_send(*sink, dest, (VexecNode *) ps, batch, colmap) :
 				vexec_egress_send_batch(dest, (VexecNode *) ps, batch, colmap, slice);
 		}
 	}
@@ -287,7 +287,9 @@ run_query(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 	if (parallel)
 		EnterParallelMode();
 
-	send_tree(queryDesc, ps, colmap, NULL, sink);
+	/* A CTAS destination can decline direct heap inserts. It still
+	 * needs the CTAS receiver's slot fallback when its sink is NULL. */
+	send_tree(queryDesc, ps, colmap, NULL, ctas ? &sink : NULL);
 
 	if (!(estate->es_top_eflags & EXEC_FLAG_BACKWARD))
 		ExecShutdownNode(ps);
