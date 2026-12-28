@@ -1068,6 +1068,19 @@ SELECT agg_check('SELECT id % 100, count(DISTINCT k), count(DISTINCT k) + 1 FROM
 -- Separate pair sets with mixed aggregates and empty input.
 SELECT agg_check('SELECT k, count(DISTINCT s), count(DISTINCT t), sum(n), count(*) FROM at GROUP BY k');
 SELECT agg_check('SELECT count(DISTINCT s), count(DISTINCT t), count(*) FROM ae');
+-- A sibling DISTINCT branch has no combine function. Its transition
+-- must never be costed as part of the count branch.
+CREATE AGGREGATE pg_temp.local_avg(int4) (
+  SFUNC = int4_avg_accum, STYPE = int8[], FINALFUNC = int8_avg, INITCOND = '{0,0}');
+CREATE AGGREGATE pg_temp.local_count(int4) (
+  SFUNC = int8inc_any, STYPE = bigint, INITCOND = '3');
+DO $$
+BEGIN
+  IF agg_check('SELECT count(DISTINCT k), pg_temp.local_avg(DISTINCT k) FROM ae') NOT LIKE 'same%'
+     OR agg_check('SELECT pg_temp.local_count(DISTINCT k) FROM at') NOT LIKE 'same%' THEN
+    RAISE EXCEPTION 'DISTINCT with a non-combinable aggregate';
+  END IF;
+END $$;
 -- left to PostgreSQL's Agg: any other DISTINCT aggregate, one beside a
 -- float's sum, which a second stage would add in another order, ORDER BY in
 -- an aggregate, ordered-set aggregates, grouping sets

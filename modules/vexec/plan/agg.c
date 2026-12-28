@@ -1728,20 +1728,6 @@ agg_split_refusal(Aggref *aggref)
 	return refusal;
 }
 
-/* The transition function of an aggregate. */
-static Oid
-agg_transfn(Oid aggfnoid)
-{
-	HeapTuple	tup = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(aggfnoid));
-	Oid			fn;
-
-	if (!HeapTupleIsValid(tup))
-		elog(ERROR, "cache lookup failed for aggregate %u", aggfnoid);
-	fn = ((Form_pg_aggregate) GETSTRUCT(tup))->aggtransfn;
-	ReleaseSysCache(tup);
-	return fn;
-}
-
 /*
  * Why a grouping with a DISTINCT aggregate does not take H3's two stages,
  * or NULL where it does: one count(DISTINCT x) over a column the input
@@ -1766,7 +1752,9 @@ distinct_refusal(AggScan *as, PathTarget *input_target, Aggref **dp)
 	if (d->aggorder != NIL || d->aggfilter != NULL || list_length(d->args) != 1 ||
 		list_length(d->aggdistinct) != 1)
 		return "a DISTINCT aggregate with ORDER BY, FILTER or more than one argument";
-	if (agg_transfn(d->aggfnoid) != F_INT8INC_ANY)
+	/* A user aggregate can use int8inc_any with different initial,
+	 * combine or final functions. Only count has the required semantics. */
+	if (d->aggfnoid != F_COUNT_ANY)
 		return "a DISTINCT aggregate other than count";
 	x = linitial_node(TargetEntry, d->args)->expr;
 	if (!list_member(input_target->exprs, x))
@@ -2968,8 +2956,9 @@ consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *out
 	if (single)
 		input = vexec_branch_scan(root, input, lt);
 	stage_costs(root, others, AGGSPLIT_INITIAL_SERIAL, &pcosts);
-	MemSet(&fcosts, 0, sizeof(AggClauseCosts));
-	get_agg_clause_costs(root, AGGSPLIT_FINAL_DESERIAL, &fcosts);
+	/* multi_distinct considers one branch at a time. An aggregate
+	 * outside this branch may have no combine function at all. */
+	stage_costs(root, as->aggrefs, AGGSPLIT_FINAL_DESERIAL, &fcosts);
 	lrow = create_agg_path(root, output_rel, input, lt, AGG_HASHED, AGGSPLIT_INITIAL_SERIAL,
 						   lgroupclause, NIL, &pcosts, lgroups);
 	vexec_cost_agg(root, &lrow->path, input, vexec_is_vector_path(input),
