@@ -5,6 +5,7 @@
 #
 #   vexec            the vectorized planner and executor
 #   vexec_resource   optional single-node admission and buffer budgets
+#   vexec_udf_registry  optional Rust installer and SQL bindings for packaged UDFs
 #   vexec_matview    standalone materialized view substitution (also builds alone)
 #   vexec_duckdb     optional DuckDB storage (modules/vexec_duckdb/README.md)
 #   vexec_pgvector   its kernel pack for pgvector (VK)

@@ -158,6 +158,7 @@ for the datasets and settings behind the published results.
 | Run SQL over Parquet, CSV or JSON from the shell | [pgvexec CLI](../../cli/pgvexec/README.md) |
 | Give an AI agent access to local files or a PostgreSQL server | [CLI skill](../../cli/pgvexec/README.md#agent-skill) or [read-only DBHub MCP configuration](../../mcp/README.md) |
 | Run custom functions and aggregates in batches | [Batch UDFs](../../examples/batch_udf/README.md) (experimental) |
+| Install functions from Git, OCI, Nexus Raw or a Python index | [UDF registry](../vexec_udf_registry/README.md) (experimental, separate build) |
 | Run a model inside PostgreSQL | [scikit-learn](../../examples/batch_udf/README.md#scikit-learn), [PyTorch](../../examples/batch_udf/README.md#in-database-ml-inference) or [inference from files](../../cli/pgvexec/README.md#ml-inference-from-files) |
 | Run a model outside PostgreSQL | [Stream embeddings with Arrow Flight SQL](../vexec_flight/README.md#stream-embeddings-to-ml-frameworks) |
 | Query moving objects with MobilityDB | [MobilityDB image](../../README.md#build-and-run-the-mobilitydb-image) |

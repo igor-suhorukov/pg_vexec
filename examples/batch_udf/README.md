@@ -12,6 +12,9 @@ run `ALTER EXTENSION vexec UPDATE;`.
 
 - For SQL or PL/Python, start with the scalar example below or
   [score rows with scikit-learn](#scikit-learn).
+- For Git source, a published native library or a Python wheel, use the
+  [UDF registry](../../modules/vexec_udf_registry/README.md). It also works
+  on standard PostgreSQL without vexec.
 - For C or CUDA, see [native bit counting](#native-cpu-and-cuda) and
   [direct vector functions](#direct-vector-functions) that read PostgreSQL
   or Arrow buffers without packing columns into SQL arrays.

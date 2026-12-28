@@ -1,0 +1,14 @@
+{
+  "name": "packaging",
+  "version": "25.0",
+  "source": {"type": "pip"},
+  "functions": [
+    {
+      "name": "canonicalize_name",
+      "entry": "packaging.utils:canonicalize_name",
+      "mode": "scalar",
+      "arguments": ["text"],
+      "returns": "text"
+    }
+  ]
+}

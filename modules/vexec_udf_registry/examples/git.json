@@ -1,0 +1,20 @@
+{
+  "name": "finance-analytics",
+  "version": "2.3.1",
+  "source": {
+    "type": "git",
+    "repository": "https://git.example.org/team/analytics.git",
+    "revision": "refs/tags/v2.3.1",
+    "path": "udfs/risk.py",
+    "requirements": "udfs/requirements.txt"
+  },
+  "functions": [
+    {
+      "name": "score",
+      "arguments": ["float8", "float8"],
+      "returns": "float8",
+      "entry": "risk:score_batch",
+      "mode": "batch"
+    }
+  ]
+}
