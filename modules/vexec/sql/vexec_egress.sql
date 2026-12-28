@@ -51,6 +51,18 @@ BEGIN
                              ELSE 1000008+ordinality END) THEN
     RAISE EXCEPTION 'unexpected nested limit output';
   END IF;
+  SELECT * INTO e FROM vexec_test.egress(
+    'SELECT b,a,b FROM (SELECT id a,id+100 b FROM corpus OFFSET 6 LIMIT 12) q LIMIT 3');
+  IF e.rows <> 3 OR e.vector_batches <> e.batches OR e.vector_batches = 0 OR EXISTS (
+    SELECT FROM vexec_test.egress_params(e.stream,'{int4,int4,int4}') WITH ORDINALITY
+    WHERE "row" <> format('%s | %s | %s',106+ordinality,6+ordinality,106+ordinality)) THEN
+    RAISE EXCEPTION 'unexpected projected vector output';
+  END IF;
+  SELECT * INTO e FROM vexec_test.egress(
+    'SELECT a FROM (SELECT id a FROM corpus LIMIT 5) q WHERE a = 2');
+  IF e.rows <> 1 THEN
+    RAISE EXCEPTION 'subquery filter was bypassed';
+  END IF;
   SELECT * INTO e FROM vexec_test.egress('SELECT id FROM corpus LIMIT 0');
   IF e.rows <> 0 OR e.batches <> 0 THEN
     RAISE EXCEPTION 'limit zero fetched rows';

@@ -156,10 +156,57 @@ constant_bound(Node *expr, int64 *value)
 	return *value >= 0;
 }
 
+/* Reorder and repeat output columns by composing slot indexes. A
+ * SubqueryScan uses its own scanrelid, a Result uses OUTER_VAR. Never
+ * bypass an expression, a filter or a one-time qualification. */
+static PlanState *
+projection_input(PlanState *ps)
+{
+	PlanState  *child;
+	int			source;
+	TupleDesc	desc;
+
+	if (ps->instrument || ps->plan->qual || ps->plan->initPlan)
+		return NULL;
+	if (IsA(ps, ResultState) && !((Result *) ps->plan)->resconstantqual)
+	{
+		child = outerPlanState(ps);
+		source = OUTER_VAR;
+	}
+	else if (IsA(ps, SubqueryScanState))
+	{
+		child = ((SubqueryScanState *) ps)->subplan;
+		source = ((SubqueryScan *) ps->plan)->scan.scanrelid;
+	}
+	else
+		return NULL;
+	if (!child)
+		return NULL;
+	desc = ExecGetResultType(child);
+	foreach_ptr(TargetEntry, tle, ps->plan->targetlist)
+	{
+		Var		   *v = (Var *) tle->expr;
+		Form_pg_attribute attr;
+
+		if (!IsA(v, Var) || v->varno != source || v->varlevelsup ||
+			v->varattno < 1 || v->varattno > desc->natts)
+			return NULL;
+		attr = TupleDescAttr(desc, v->varattno - 1);
+		if (attr->attisdropped || attr->atttypid != v->vartype || attr->atttypmod != v->vartypmod)
+			return NULL;
+	}
+	return child;
+}
+
 static bool
 batch_inputs(PlanState *ps)
 {
+	PlanState  *input;
+
 	check_stack_depth();
+	input = projection_input(ps);
+	if (input)
+		return batch_inputs(input);
 	if (IsA(ps, LimitState))
 	{
 		Limit	   *limit = (Limit *) ps->plan;
@@ -210,9 +257,25 @@ send_tree(QueryDesc *query, PlanState *ps, int *colmap, VexecSlice *slice, void 
 {
 	EState	   *estate = query->estate;
 	DestReceiver *dest = query->dest;
+	PlanState  *input;
 
 	check_stack_depth();
-	if (IsA(ps, LimitState))
+	input = projection_input(ps);
+	if (input)
+	{
+		int			n = query->tupDesc->natts;
+		int		   *map = palloc_array(int, Max(n, 1));
+
+		for (int i = 0; i < n; i++)
+		{
+			TargetEntry *tle = list_nth_node(TargetEntry, ps->plan->targetlist, colmap[i]);
+
+			map[i] = ((Var *) tle->expr)->varattno - 1;
+		}
+		send_tree(query, input, map, slice, sink);
+		pfree(map);
+	}
+	else if (IsA(ps, LimitState))
 	{
 		Limit	   *limit = (Limit *) ps->plan;
 		VexecSlice local = {0, PG_INT64_MAX, slice};
