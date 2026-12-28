@@ -175,6 +175,7 @@ QUERIES=(
 	# DISTINCT aggregates: the planner's H3 in two VecAggs, and ORCA's own,
 	# which keeps one Agg on a single node and VecAgg never takes
 	"SELECT count(DISTINCT i4), sum(i4), count(DISTINCT t), max(d) FROM %t"
+	"SELECT id % 5, count(DISTINCT i4), count(DISTINCT t) FROM %t WHERE id < 2500 GROUP BY 1 ORDER BY 1"
 	"SELECT i2 % 7, count(DISTINCT i8), sum(n), count(*) FROM %t GROUP BY 1"
 	"SELECT b, count(DISTINCT n), avg(i2) FROM %t GROUP BY b"
 	# H7 and H8: length, date_trunc, SUM(x + k) over an int2
