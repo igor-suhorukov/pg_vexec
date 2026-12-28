@@ -24,7 +24,7 @@ source = "pgvexec"
 [[tools]]
 name = "vexec_status"
 source = "pgvexec"
-description = "Check the PostgreSQL session, pg_vexec planner settings and available extensions. Each extension maps to its installed version or null if only available."
+description = "Check the PostgreSQL session, pg_vexec planner settings and available search tools and extensions. Each extension maps to its installed version or null if only available."
 readonly = true
 max_rows = 1
 statement = """
@@ -34,9 +34,16 @@ SELECT current_database() AS database_name, current_user AS role_name,
        current_setting('statement_timeout') AS statement_timeout,
        (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'vexec.mode') AS vexec_mode,
        (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'vexec.min_rows') AS vexec_min_rows,
+       ARRAY(SELECT DISTINCT CASE n.nspname WHEN 'vexec_dist' THEN 'distributed_hybrid_search'
+                                            ELSE 'hybrid_search' END
+               FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname IN ('vexec_dist', 'vexec_mcp') AND p.proname = 'hybrid_search'
+                AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+                AND pg_catalog.has_function_privilege(p.oid, 'EXECUTE')
+              ORDER BY 1) AS search_tools,
        (SELECT jsonb_object_agg(name, installed_version)
           FROM pg_catalog.pg_available_extensions
-         WHERE name IN ('vexec', 'vexec_parquet', 'vexec_pgvector', 'vexec_cluster',
+         WHERE name IN ('vexec', 'vexec_dist', 'vexec_parquet', 'vexec_pgvector', 'vexec_cluster',
                         'vexec_postgis', 'vexec_flight', 'vexec_duckdb', 'vector',
                         'postgis', 'mobilitydb', 'plpython3u', 'lance_tam',
                         'pg_knowledge_base')) AS extensions
@@ -74,3 +81,177 @@ description = "Schema name, for example public"
 name = "relation_name"
 type = "string"
 description = "Exact table or view name within that schema"
+
+[[tools]]
+name = "hybrid_search"
+source = "pgvexec"
+description = "Search a local table or view using vector and full-text Top-K with reciprocal rank fusion (vexec_mcp). Returns tenant, id as a string, score, vector_rank and text_rank. Pass an existing query embedding and apply any tenant filter here before ranking."
+readonly = true
+max_rows = 100
+statement = """
+SELECT h.tenant, h.id::text AS id, h.score,
+       h.vector_rank::integer AS vector_rank, h.text_rank::integer AS text_rank
+  FROM vexec_mcp.hybrid_search(
+       pg_catalog.format('%I.%I', $1::text, $2::text)::regclass,
+       $3::float8[], $4::text, $5::integer, $6::integer, $7::integer,
+       $8::integer[], $9::name, $10::name, $11::text, $12::regconfig
+  ) AS h
+ ORDER BY h.score DESC, h.tenant, h.id
+"""
+
+[[tools.parameters]]
+name = "schema_name"
+type = "string"
+description = "Exact schema name without SQL quoting. Defaults to public."
+default = "public"
+
+[[tools.parameters]]
+name = "relation_name"
+type = "string"
+description = "Exact name of the local table or view within the schema, without SQL quoting."
+
+[[tools.parameters]]
+name = "query_vector"
+type = "array"
+description = "Nonempty array of numbers in the column's embedding space and dimension."
+
+[[tools.parameters]]
+name = "query_text"
+type = "string"
+description = "Full-text query in PostgreSQL websearch_to_tsquery syntax."
+
+[[tools.parameters]]
+name = "k"
+type = "integer"
+description = "Number of fused hits. Defaults to 10. DBHub returns at most 100."
+default = 10
+
+[[tools.parameters]]
+name = "candidates"
+type = "integer"
+description = "Global candidate count per branch before fusion, from k to 100000. Defaults to 100."
+default = 100
+
+[[tools.parameters]]
+name = "rrf_k"
+type = "integer"
+description = "Nonnegative reciprocal rank offset. Each matching branch contributes 1 / (rrf_k + rank). Defaults to 60."
+default = 60
+
+[[tools.parameters]]
+name = "tenants"
+type = "array"
+description = "Optional integer tenant IDs for both branches. Omit for all visible tenants. An empty list matches none."
+required = false
+
+[[tools.parameters]]
+name = "vector_column"
+type = "string"
+description = "Exact vector, halfvec, real[] or float8[] column name. Defaults to embedding."
+default = "embedding"
+
+[[tools.parameters]]
+name = "text_column"
+type = "string"
+description = "Exact text or tsvector column name. Defaults to body."
+default = "body"
+
+[[tools.parameters]]
+name = "metric"
+type = "string"
+description = "Vector distance. Use l2 for real[] and float8[] columns. Defaults to l2."
+allowed_values = ["l2", "cosine", "inner"]
+default = "l2"
+
+[[tools.parameters]]
+name = "config"
+type = "string"
+description = "PostgreSQL text search configuration. Use pg_catalog.simple for text or match the stored tsvector configuration."
+default = "pg_catalog.simple"
+
+[[tools]]
+name = "distributed_hybrid_search"
+source = "pgvexec"
+description = "Search a distributed foreign table using vector and full-text Top-K with global reciprocal rank fusion (vexec_dist 0.9). Returns tenant, id as a string, score, vector_rank and text_rank. Pass an existing query embedding and apply any tenant filter here before ranking."
+readonly = true
+max_rows = 100
+statement = """
+SELECT h.tenant, h.id::text AS id, h.score,
+       h.vector_rank::integer AS vector_rank, h.text_rank::integer AS text_rank
+  FROM vexec_dist.hybrid_search(
+       pg_catalog.format('%I.%I', $1::text, $2::text)::regclass,
+       $3::float8[], $4::text, $5::integer, $6::integer, $7::integer,
+       $8::integer[], $9::name, $10::name, $11::text, $12::regconfig
+  ) AS h
+ ORDER BY h.score DESC, h.tenant, h.id
+"""
+
+[[tools.parameters]]
+name = "schema_name"
+type = "string"
+description = "Exact schema name without SQL quoting. Defaults to public."
+default = "public"
+
+[[tools.parameters]]
+name = "relation_name"
+type = "string"
+description = "Exact name of the vexec_cluster foreign table within the schema, without SQL quoting."
+
+[[tools.parameters]]
+name = "query_vector"
+type = "array"
+description = "Nonempty array of numbers in the column's embedding space and dimension."
+
+[[tools.parameters]]
+name = "query_text"
+type = "string"
+description = "Full-text query in PostgreSQL websearch_to_tsquery syntax."
+
+[[tools.parameters]]
+name = "k"
+type = "integer"
+description = "Number of fused hits. Defaults to 10. DBHub returns at most 100."
+default = 10
+
+[[tools.parameters]]
+name = "candidates"
+type = "integer"
+description = "Global candidate count per branch before fusion, from k to 100000. Defaults to 100."
+default = 100
+
+[[tools.parameters]]
+name = "rrf_k"
+type = "integer"
+description = "Nonnegative reciprocal rank offset. Each matching branch contributes 1 / (rrf_k + rank). Defaults to 60."
+default = 60
+
+[[tools.parameters]]
+name = "tenants"
+type = "array"
+description = "Optional integer tenant IDs for both branches. Omit for all visible tenants. An empty list matches none."
+required = false
+
+[[tools.parameters]]
+name = "vector_column"
+type = "string"
+description = "Exact vector, halfvec or float8[] column name. Defaults to embedding."
+default = "embedding"
+
+[[tools.parameters]]
+name = "text_column"
+type = "string"
+description = "Exact text or tsvector column name. Defaults to body."
+default = "body"
+
+[[tools.parameters]]
+name = "metric"
+type = "string"
+description = "Vector distance. Use l2 for float8[] columns. Defaults to l2."
+allowed_values = ["l2", "cosine", "inner"]
+default = "l2"
+
+[[tools.parameters]]
+name = "config"
+type = "string"
+description = "PostgreSQL text search configuration. Use pg_catalog.simple for text or match the stored tsvector configuration."
+default = "pg_catalog.simple"

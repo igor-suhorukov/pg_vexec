@@ -87,7 +87,8 @@ docker run --rm -i --network container:vexec -e PGVEXEC_MCP_DSN \
 ## Check the connection
 
 Ask the agent to call `vexec_status`, then inspect an approved table before
-querying it. No sample schema or additional SQL functions are required.
+querying it. The first five tools work without installing the optional
+search functions.
 
 | Tool | Example arguments | What to check |
 | --- | --- | --- |
@@ -96,6 +97,8 @@ querying it. No sample schema or additional SQL functions are required.
 | `describe_dataset` | `{"schema_name":"reports","relation_name":"sales"}` | Readable columns in order, exact types, access method and column comments. Pass names without SQL quotes. |
 | `execute_sql` | `{"sql":"SELECT count(*) FROM reports.sales"}` | Run read-only SQL, including aggregates and permitted extension functions. |
 | `explain_sql` | `{"sql":"SELECT count(*) FROM reports.sales"}` | Get the standard estimated plan. |
+| `hybrid_search` | `{"relation_name":"articles","query_vector":[1,2],"query_text":"query latency"}` | Local collection with the optional SQL helper below. |
+| `distributed_hybrid_search` | `{"relation_name":"tickets","query_vector":[1,2],"query_text":"query latency"}` | Distributed foreign table on a vexec_dist 0.9 gateway. |
 
 The status tool reports planner settings independently of the SQL extension.
 A preloaded `vexec` can plan queries before `CREATE EXTENSION vexec`.
@@ -113,21 +116,113 @@ For pg_vexec's reasons for rejecting a batch plan, pass an explicit
 
 The connection pool allows three connections, with a 10-second connection
 timeout and a 30-second query timeout. `execute_sql` and `describe_dataset`
-cap results at 100 rows. Check `truncated` before interpreting the output.
+and both search tools cap results at 100 rows. Check `truncated` before interpreting the output.
 Use SQL aggregates for totals and project only the fields you need. A row
 cap does not bound the size of an individual value or the work of a scan.
 Keep related steps in one query when they require a consistent snapshot.
 
+## Hybrid search with reciprocal rank fusion
+
+DBHub advertises both tools from the same static configuration. First check
+`vexec_status.search_tools` to see which SQL functions the connected role
+can call. The list can be empty. Table permissions and worker mappings
+are checked when you search. Each tool runs one parameterized read-only
+statement. The agent supplies an embedding from the same model used for
+the documents.
+
+### Single PostgreSQL server
+
+Use **`hybrid_search`** for a table, partitioned table, view or materialized
+view. As the database administrator, install the [local helper](hybrid_search.sql)
+once in a trusted schema owned by your deployment role. For an existing
+reader and dataset, run from the repository root with psql.
+
+```sql
+\i mcp/hybrid_search.sql
+GRANT USAGE ON SCHEMA vexec_mcp, reports TO pgvexec_reader;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA vexec_mcp TO pgvexec_reader;
+GRANT SELECT ON reports.articles TO pgvexec_reader;
+```
+
+The helper runs with the caller's privileges. Arrays work without pgvector
+or vexec_dist. Local full-text search uses `@@` so PostgreSQL can consider
+a matching GIN index. For example, for a view with `id bigint`,
+`features real[]` and `title text`, call `hybrid_search` with
+
+```json
+{
+  "schema_name": "reports", "relation_name": "articles",
+  "vector_column": "features", "text_column": "title",
+  "query_vector": [0.2, 0.8], "query_text": "query latency", "k": 5
+}
+```
+
+### Distributed PostgreSQL gateway
+
+Use **`distributed_hybrid_search`** for a registered `vexec_cluster`
+foreign table, including a shared Lance dataset. Connect DBHub to the
+gateway. Install vexec_dist 0.9 on the gateway and workers, configure
+reader mappings and grant the reader the normal distributed SELECT
+privileges. The local helper is optional and independent.
+
+DBHub calls `vexec_dist.hybrid_search` directly. Eligible plans run text
+and vector Top-K on owners and merge each list globally before fusion.
+The extension can fall back to gateway evaluation. For a table with
+`tenant integer, id bigint, embedding vector(2), body text`, call
+`distributed_hybrid_search` with
+
+```json
+{
+  "relation_name": "tickets", "query_vector": [0.2, 0.8],
+  "query_text": "query latency", "metric": "cosine",
+  "tenants": [12, 15], "k": 10, "candidates": 100, "rrf_k": 60
+}
+```
+
+### Shared arguments and results
+
+* Supply exact names without SQL quoting. Defaults are `public`,
+  `embedding` and `body`. Use unique non-null integer or bigint `id`
+  values, or unique `(tenant,id)` pairs with an integer tenant.
+* Both tools accept `float8[]` for L2 and pgvector `vector` or `halfvec`
+  for `l2` (default), `cosine` and `inner`. Local arrays may also be `real[]`.
+* `query_text` uses `websearch_to_tsquery`. For raw text use the default
+  `pg_catalog.simple` configuration. For a stored `tsvector`, pass its
+  original configuration in `config`.
+* `tenants` filters both branches **before** ranking. Omit the parameter
+  for all visible tenants or a source without a tenant column. An empty
+  array matches none. Enforce access rights separately in PostgreSQL.
+* Each branch keeps `candidates` hits (default 100), with
+  `1 <= k <= candidates <= 100000`. The final list contains up to `k`
+  hits (default 10). Each branch contributes `1 / (rrf_k + rank)` to
+  `score`, with one-based ranks and a nonnegative offset (default 60).
+  Missing ranks contribute zero. Ties use tenant then numeric ID.
+* Results include `tenant`, `id`, `score`, `vector_rank` and `text_rank`.
+  IDs are decimal strings to preserve all 64 bits. Missing ranks and
+  absent tenants are JSON null. The tools return no document bodies.
+
 ## Test in isolation
 
 From the repository root, use a local pg_vexec image and Python 3.
-The [integration test](../test/mcp/test_dbhub.py) starts two disposable
-containers without external networking. It creates its own login and
-fixtures and exercises all five tools, including column permissions,
-result truncation, the pg_vexec plan and rejection of a write.
+The [integration test](../test/mcp/test_dbhub.py) starts disposable
+containers without external networking. It checks the baseline tools,
+column permissions, result truncation, the pg_vexec plan, rejection
+of writes and local hybrid ranking.
 
 ```sh
 docker pull bytebase/dbhub:2.3.0
 docker pull ghcr.io/igor-suhorukov/pg_vexec:19
 PGVEXEC_IMAGE=ghcr.io/igor-suhorukov/pg_vexec:19 python3 test/mcp/test_dbhub.py
+```
+
+The optional distributed test uses a relocatable PostgreSQL 19 installation
+with PGXS, postgres_fdw, vexec and vexec_dist 0.9. It mounts the prefix
+read-only in two PostgreSQL containers. It exercises the same MCP inputs,
+rankings, tenant filters and error cases on disjoint shards. With
+`auto_explain` installed it also checks the nested plans for text and
+vector Top-K on both owners.
+
+```sh
+docker pull postgres:19-trixie
+PGVEXEC_DIST_PREFIX=/path/to/pgsql python3 test/mcp/test_dbhub.py DBHubTest.test_distributed_search
 ```
