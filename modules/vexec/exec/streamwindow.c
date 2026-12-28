@@ -15,6 +15,7 @@
 #include "optimizer/optimizer.h"
 #include "optimizer/tlist.h"
 #include "parser/parsetree.h"
+#include "utils/datum.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 
@@ -34,6 +35,10 @@ typedef struct StreamAggregate
 {
 	Oid			function;
 	AttrNumber	argument;
+	ExprState  *filter;
+	Const	   *lag_default;
+	Datum		previous;
+	Datum		retired;		/* previous result lives until the next call */
 	int64		sum;
 	int64		count;
 	int32	   *values;
@@ -59,6 +64,7 @@ typedef struct StreamState
 	Oid		   *collations;
 	Datum	   *previous;
 	bool	   *nulls;
+	bool	   *text_keys;
 	List	   *outputs;
 	int			width;
 	StreamAggregate *aggs;
@@ -69,6 +75,13 @@ typedef struct StreamState
 	bool		precomputed;
 } StreamState;
 
+static bool
+lag_one(Oid function)
+{
+	return function == F_LAG_ANYELEMENT || function == F_LAG_ANYELEMENT_INT4 ||
+		function == F_LAG_ANYCOMPATIBLE_INT4_ANYCOMPATIBLE;
+}
+
 static Plan *
 stream_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *tlist,
 			List *clauses, List *children)
@@ -77,6 +90,7 @@ stream_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *tlist,
 	Plan	   *child = linitial(children);
 	List	   *outputs = NIL;
 	List	   *functions = NIL;
+	List	   *options = NIL;
 	List	   *arguments = NIL;
 	List	   *keys = NIL;
 	List	   *equal = NIL;
@@ -98,10 +112,34 @@ stream_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *tlist,
 	{
 		Expr	   *e = lfirst(lc);
 		TargetEntry *input = tlist_member(e, child->targetlist);
+		WindowFunc *w;
+		TargetEntry *arg;
+		Node	   *option = NULL;
 
-		WindowFunc *w = input ? NULL : (WindowFunc *) e;
-		TargetEntry *arg = w && w->args ? tlist_member(linitial(w->args), child->targetlist) : NULL;
+		/* Leave constants (including pruned subquery outputs) to the
+		 * projection instead of treating them as input columns. */
+		if (IsA(e, Const))
+			continue;
+		w = input ? NULL : (WindowFunc *) e;
+		arg = w && w->args ? tlist_member(linitial(w->args), child->targetlist) : NULL;
+		if (w && w->aggfilter)
+		{
+			OpExpr	   *op = copyObject((OpExpr *) w->aggfilter);
+			ListCell   *ac;
 
+			foreach(ac, op->args)
+			{
+				TargetEntry *tle = tlist_member(lfirst(ac), child->targetlist);
+
+				if (!tle)
+					elog(ERROR, "streaming window filter missing from input");
+				lfirst(ac) = makeVarFromTargetEntry(OUTER_VAR, tle);
+			}
+			option = (Node *) op;
+		}
+		else if (w && lag_one(w->winfnoid) && list_length(w->args) == 3)
+			option = copyObject(lthird(w->args));
+		options = lappend(options, option);
 		if (w && w->args && !arg)
 			elog(ERROR, "streaming window argument missing from input");
 		functions = lappend_oid(functions, w ? w->winfnoid : InvalidOid);
@@ -113,7 +151,7 @@ stream_plan(PlannerInfo *root, RelOptInfo *rel, CustomPath *path, List *tlist,
 	scan->scan.plan.targetlist = tlist;
 	scan->scan.plan.lefttree = child;
 	scan->custom_private = list_make5(keys, equal, collations, outputs,
-		list_make4(functions, arguments, lsecond(path->custom_private), makeInteger(list_length(partkeys))));
+		list_make5(functions, arguments, lsecond(path->custom_private), makeInteger(list_length(partkeys)), options));
 	scan->methods = vexec_stream_window_methods();
 	return &scan->scan.plan;
 }
@@ -132,6 +170,7 @@ void
 vexec_stream_window_finish(CustomScan *scan)
 {
 	List	   *outputs = lfourth(scan->custom_private);
+	List	   *spec = list_nth(scan->custom_private, 4);
 	ListCell   *lc;
 
 	foreach(lc, scan->custom_scan_tlist)
@@ -143,14 +182,26 @@ vexec_stream_window_finish(CustomScan *scan)
 			tle->expr = (Expr *) makeVarFromTargetEntry(OUTER_VAR,
 				get_tle_by_resno(scan->scan.plan.lefttree->targetlist, attno));
 		else if (!((WindowFunc *) tle->expr)->winagg)
-			tle->expr = (Expr *) makeFuncExpr(((WindowFunc *) tle->expr)->winfnoid, INT8OID, NIL, InvalidOid,
-											 InvalidOid, COERCE_EXPLICIT_CALL);
+		{
+			WindowFunc *w = (WindowFunc *) tle->expr;
+			List	   *args = copyObject(w->args);
+
+			if (args)
+			{
+				int arg = list_nth_int(lsecond(spec), foreach_current_index(lc));
+
+				linitial(args) = makeVarFromTargetEntry(OUTER_VAR,
+					get_tle_by_resno(outerPlan(scan)->targetlist, arg));
+			}
+			tle->expr = (Expr *) makeFuncExpr(w->winfnoid, w->wintype, args, w->wincollid,
+											 w->inputcollid, COERCE_EXPLICIT_CALL);
+		}
 		else
 		{
 			Aggref	   *count = makeNode(Aggref);
 
 			WindowFunc *w = (WindowFunc *) tle->expr;
-			int arg = list_nth_int(lsecond((List *) list_nth(scan->custom_private, 4)), foreach_current_index(lc));
+			int arg = list_nth_int(lsecond(spec), foreach_current_index(lc));
 
 			count->aggfnoid = w->winfnoid;
 			if (arg)
@@ -159,6 +210,8 @@ vexec_stream_window_finish(CustomScan *scan)
 				count->args = list_make1(makeTargetEntry((Expr *) v, 1, NULL, false));
 				count->aggargtypes = list_make1_oid(v->vartype);
 			}
+			if (w->aggfilter)
+				count->aggfilter = list_nth((List *) list_nth(spec, 4), foreach_current_index(lc));
 			count->aggtype = w->wintype;
 			count->aggstar = w->winstar;
 			count->aggkind = AGGKIND_NORMAL;
@@ -178,6 +231,7 @@ streamable(WindowAggPath *wp, int *width, List **peer_keys)
 	int			frame = FRAMEOPTION_ROWS | FRAMEOPTION_END_CURRENT_ROW;
 	int64		frame_bytes = 0;
 	bool		found = false;
+	bool		text_window = false;
 	ListCell   *lc;
 
 	*peer_keys = NIL;
@@ -202,12 +256,41 @@ streamable(WindowAggPath *wp, int *width, List **peer_keys)
 	{
 		WindowFunc *f = (WindowFunc *) lfirst(lc);
 
-		if (list_member(wp->subpath->pathtarget->exprs, f))
+		if (IsA(f, Const) || list_member(wp->subpath->pathtarget->exprs, f))
 			continue;
-		if (!IsA(f, WindowFunc) || f->winref != win->winref || f->aggfilter ||
+		if (!IsA(f, WindowFunc) || f->winref != win->winref ||
 			f->ignore_nulls != NO_NULLTREATMENT)
 			return false;
-		if (peer_rank(f->winfnoid))
+		if (f->aggfilter)
+		{
+			OpExpr *op = (OpExpr *) f->aggfilter;
+
+			text_window = true;
+
+			if (f->winfnoid != F_COUNT_ || !f->winstar || *width ||
+				!IsA(op, OpExpr) || op->opno >= FirstNormalObjectId ||
+				(op->opfuncid != F_TEXTNE && op->opfuncid != F_TEXTEQ) ||
+				!vexec_kernel_permitted(F_COUNT_))
+				return false;
+			foreach_ptr(Expr, arg, op->args)
+				if (!IsA(arg, Var) || !list_member(wp->subpath->pathtarget->exprs, arg))
+					return false;
+		}
+		if (lag_one(f->winfnoid))
+		{
+			Const *offset = list_length(f->args) > 1 ? (Const *) lsecond(f->args) : NULL;
+
+			text_window = true;
+			if (f->wintype != TEXTOID || !IsA(linitial(f->args), Var) ||
+				exprType(linitial(f->args)) != TEXTOID ||
+				!list_member(wp->subpath->pathtarget->exprs, linitial(f->args)) ||
+				(offset && (!IsA(offset, Const) || offset->constisnull ||
+							offset->consttype != INT4OID || DatumGetInt32(offset->constvalue) != 1)) ||
+				(list_length(f->args) == 3 && !IsA(lthird(f->args), Const)) ||
+				!vexec_kernel_permitted(f->winfnoid))
+				return false;
+		}
+		else if (peer_rank(f->winfnoid))
 		{
 			if (!vexec_kernel_permitted(f->winfnoid))
 				return false;
@@ -263,7 +346,13 @@ streamable(WindowAggPath *wp, int *width, List **peer_keys)
 				break;
 			}
 
-		if (!e || g->eqop >= FirstNormalObjectId || !get_typbyval(exprType((Node *) e)) ||
+		/* Limit by-reference partition keys to text navigation and
+		 * filtered counts. Peer keys must still be passed by value. */
+		if (!e || g->eqop >= FirstNormalObjectId ||
+			(!get_typbyval(exprType((Node *) e)) &&
+			 (!text_window || foreach_current_index(lc) >= list_length(win->partitionClause) ||
+			  exprType((Node *) e) != TEXTOID || get_opcode(g->eqop) != F_TEXTEQ ||
+			  !vexec_kernel_permitted(F_TEXTEQ))) ||
 			(foreach_current_index(lc) >= list_length(win->partitionClause) &&
 			 exprType((Node *) e) >= FirstNormalObjectId))
 			return false;
@@ -332,10 +421,25 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 	for (int i = 0; i < list_length(s->outputs); i++)
 	{
 		StreamAggregate *a = &s->aggs[i];
+		Node	   *option = list_nth((List *) list_nth(spec, 4), i);
+
 		a->function = list_nth_oid(linitial(spec), i);
 		a->argument = list_nth_int(lsecond(spec), i);
 		vexec_check_execute(a->function, GetUserId());
 		s->ranks |= peer_rank(a->function);
+		/* Lag needs the previous value to survive the next input call.
+		 * FILTER reads the child slot. Keep both on the row interface. */
+		if (lag_one(a->function))
+		{
+			a->lag_default = (Const *) option;
+			s->vector = NULL;
+			continue;
+		}
+		if (option)
+		{
+			a->filter = ExecInitQual(list_make1(option), &css->ss.ps);
+			s->vector = NULL;
+		}
 		if (a->function == F_MIN_INT4 || a->function == F_MAX_INT4)
 			a->deque = palloc_array(ExtremumEntry, s->width);
 		else if (s->width && a->argument)
@@ -348,6 +452,7 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 	s->keys = palloc(sizeof(AttrNumber) * Max(s->nkeys, 1));
 	s->equal = palloc(sizeof(FmgrInfo) * Max(s->nkeys, 1));
 	s->collations = palloc(sizeof(Oid) * Max(s->nkeys, 1));
+	s->text_keys = palloc0_array(bool, Max(s->nkeys, 1));
 	s->previous = palloc0(sizeof(Datum) * Max(s->nkeys, 1));
 	s->nulls = palloc0(sizeof(bool) * Max(s->nkeys, 1));
 	for (int i = 0; i < s->nkeys; i++)
@@ -356,6 +461,8 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 
 		vexec_check_execute(eqfn, GetUserId());
 		s->keys[i] = list_nth_int(keys, i);
+		s->text_keys[i] = TupleDescAttr(ExecGetResultType(outerPlanState(css)),
+										  s->keys[i] - 1)->atttypid == TEXTOID;
 		s->collations[i] = list_nth_oid(lthird(priv), i);
 		fmgr_info(eqfn, &s->equal[i]);
 	}
@@ -399,8 +506,19 @@ stream_value(StreamState *s, TupleTableSlot *slot, int row, int att, bool *isnul
 	return vexec_vec_datum(s->batch, &s->batch->cols[att - 1], row, isnull);
 }
 
-/* The child is already ordered. Save each by-value key even after the
- * first mismatch, so the next comparison sees the complete preceding row. */
+/* A parent can change or reset its working context between calls. */
+static inline Datum
+save_text(StreamState *s, Datum value)
+{
+	MemoryContext old = MemoryContextSwitchTo(s->css.ss.ps.state->es_query_cxt);
+	Datum		copy = datumCopy(value, false, -1);
+
+	MemoryContextSwitchTo(old);
+	return copy;
+}
+
+/* Own by-reference keys across child calls, including batch boundaries.
+ * Once a key differs, replace the remaining keys as well. */
 static inline bool
 same_keys(StreamState *s, TupleTableSlot *slot, int row, int first, int end, bool same)
 {
@@ -412,8 +530,17 @@ same_keys(StreamState *s, TupleTableSlot *slot, int row, int first, int end, boo
 		if (same)
 			same = isnull == s->nulls[k] &&
 				(isnull || DatumGetBool(FunctionCall2Coll(&s->equal[k], s->collations[k], v, s->previous[k])));
-		s->previous[k] = v;
-		s->nulls[k] = isnull;
+		if (!same)
+		{
+			if (s->text_keys[k])
+			{
+				if (s->previous[k])
+					pfree(DatumGetPointer(s->previous[k]));
+				v = isnull ? (Datum) 0 : save_text(s, v);
+			}
+			s->previous[k] = v;
+			s->nulls[k] = isnull;
+		}
 	}
 	return same;
 }
@@ -446,7 +573,38 @@ advance_window(StreamState *s, TupleTableSlot *slot, int row, TupleTableSlot *sc
 		null = scan ? &scan->tts_isnull[i] : &a->nulls[row];
 		out = scan ? &scan->tts_values[i] : &a->results[row];
 		*null = false;
-		if (a->argument)
+		if (lag_one(a->function))
+		{
+			bool		isnull;
+			Datum		v = stream_value(s, slot, row, a->argument, &isnull);
+
+			if (a->retired)
+				pfree(DatumGetPointer(a->retired));
+			a->retired = a->previous;
+			if (same)
+			{
+				*out = a->previous;
+				*null = !a->previous;
+			}
+			else
+			{
+				*null = !a->lag_default || a->lag_default->constisnull;
+				*out = *null ? (Datum) 0 : a->lag_default->constvalue;
+			}
+			a->previous = isnull ? (Datum) 0 : save_text(s, v);
+			continue;
+		}
+		if (a->filter)
+		{
+			ExprContext *ec = s->css.ss.ps.ps_ExprContext;
+
+			ec->ecxt_outertuple = slot;
+			if (!same)
+				a->count = 0;
+			a->count += ExecQual(a->filter, ec);
+			result = a->count;
+		}
+		else if (a->argument)
 		{
 			bool		isnull;
 			Datum		v = stream_value(s, slot, row, a->argument, &isnull);
