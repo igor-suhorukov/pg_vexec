@@ -364,6 +364,10 @@ vexec_type_shapes(const VexecType *type, VexecShape *shapes, int max)
 		case VEXEC_TC_NUMERIC:
 			if (type->scaled_width > 0)
 				ADD(VEXEC_SCALED, false, type->scaled_width, type->scaled_width, type->scale);
+			/* Arrow decimal128 uses the full physical width even for a
+			 * short typmod. Keep the native 8-byte shape as first choice. */
+			if (type->scaled_width == 8)
+				ADD(VEXEC_SCALED, false, 16, 16, type->scale);
 			pg_fallthrough;
 		case VEXEC_TC_VARLENA:
 		case VEXEC_TC_CSTRING:
