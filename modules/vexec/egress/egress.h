@@ -46,9 +46,25 @@ extern void vexec_egress_receiver_counts(DestReceiver *dest, int64 *rows,
 										 int64 *batches, int64 *bytes);
 extern void vexec_egress_schema(TupleDesc desc, const VexecEgressField *fields,
 								int nfields, VexecEgressWriteFn write, void *arg);
+typedef struct VexecSlice
+{
+	int64		skip;
+	int64		take;
+	struct VexecSlice *parent;
+} VexecSlice;
+
+static inline bool
+vexec_slice_done(const VexecSlice *s)
+{
+	for (; s; s = s->parent)
+		if (!s->take)
+			return true;
+	return false;
+}
+
 extern int64 vexec_egress_send_batch(DestReceiver *dest, VexecNode *node,
 									 VexecBatch *batch, const int *colmap,
-									 int64 *skip, int64 *take);
+									 VexecSlice *slice);
 extern VEXEC_API int64 vexec_egress_vector_batches(DestReceiver *dest);
 
 /* remote.c */

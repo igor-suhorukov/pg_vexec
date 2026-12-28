@@ -156,6 +156,16 @@ BEGIN
   IF e.rows <> 10 OR e.vector_batches = 0 THEN
     RAISE EXCEPTION 'unexpected filtered output';
   END IF;
+  SELECT * INTO e FROM vexec_test.egress(
+    '(SELECT id FROM corpus WHERE id % 2 = 0 OFFSET 1292 LIMIT 6)
+     UNION ALL (SELECT id+1000000 FROM corpus OFFSET 10 LIMIT 20)
+     OFFSET 4 LIMIT 7');
+  IF e.rows <> 7 OR e.vector_batches < 2 OR EXISTS (
+    SELECT FROM vexec_test.egress_params(e.stream,'{int4}') WITH ORDINALITY
+    WHERE "row"::int <> CASE WHEN ordinality <= 2 THEN 2592+2*ordinality
+                             ELSE 1000008+ordinality END) THEN
+    RAISE EXCEPTION 'unexpected nested limit output';
+  END IF;
   SELECT * INTO e FROM vexec_test.egress('SELECT id FROM corpus LIMIT 0');
   IF e.rows <> 0 OR e.batches <> 0 THEN
     RAISE EXCEPTION 'limit zero fetched rows';

@@ -19,9 +19,8 @@
  * and EXPLAIN ANALYZE see the statement as they see any other.
  *
  * For Arrow receivers this includes synchronous Append over eligible
- * children and a constant Limit with optional OFFSET. Each child uses
- * the same result slots. The receiver applies a single slice across
- * their visible rows. Runtime pruning and asynchronous or parallel
+ * children and nested constant Limits with optional OFFSET. The receiver
+ * applies each slice to the visible rows of its own subtree. Runtime pruning and asynchronous or parallel
  * append scheduling remain with PostgreSQL.
  *
  * Everything else goes to the hook it took the place of, or to
@@ -158,16 +157,18 @@ constant_bound(Node *expr, int64 *value)
 }
 
 static bool
-batch_inputs(PlanState *ps, int64 *skip, int64 *take)
+batch_inputs(PlanState *ps)
 {
+	check_stack_depth();
 	if (IsA(ps, LimitState))
 	{
 		Limit	   *limit = (Limit *) ps->plan;
+		int64		bound = 0;
 
 		if (ps->instrument || limit->limitOption != LIMIT_OPTION_COUNT ||
-			!constant_bound(limit->limitOffset, skip) || !constant_bound(limit->limitCount, take))
+			!constant_bound(limit->limitOffset, &bound) || !constant_bound(limit->limitCount, &bound))
 			return false;
-		ps = outerPlanState(ps);
+		return batch_inputs(outerPlanState(ps));
 	}
 	if (IsA(ps, AppendState))
 	{
@@ -180,7 +181,7 @@ batch_inputs(PlanState *ps, int64 *skip, int64 *take)
 		{
 			PlanState  *child = a->appendplans[i];
 
-			if (!vexec_is_vector_state(child) || !vexec_node_batchable((VexecNode *) child) ||
+			if (!batch_inputs(child) ||
 				list_length(child->plan->targetlist) != list_length(ps->plan->targetlist))
 				return false;
 		}
@@ -191,7 +192,7 @@ batch_inputs(PlanState *ps, int64 *skip, int64 *take)
 
 /* Whether this run goes a batch at a time. */
 static bool
-runs_batches(QueryDesc *queryDesc, ScanDirection direction, uint64 count, int64 *skip, int64 *take)
+runs_batches(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
 	PlanState  *ps = queryDesc->planstate;
 
@@ -201,7 +202,47 @@ runs_batches(QueryDesc *queryDesc, ScanDirection direction, uint64 count, int64 
 		!queryDesc->already_executed &&
 		(vexec_is_vector_state(ps) ? vexec_node_batchable((VexecNode *) ps) :
 		 (vexec_egress_is_receiver(queryDesc->dest) && !queryDesc->plannedstmt->parallelModeNeeded &&
-		  batch_inputs(ps, skip, take)));
+		  batch_inputs(ps)));
+}
+
+static void
+send_tree(QueryDesc *query, PlanState *ps, int *colmap, VexecSlice *slice, void *sink)
+{
+	EState	   *estate = query->estate;
+	DestReceiver *dest = query->dest;
+
+	check_stack_depth();
+	if (IsA(ps, LimitState))
+	{
+		Limit	   *limit = (Limit *) ps->plan;
+		VexecSlice local = {0, PG_INT64_MAX, slice};
+
+		constant_bound(limit->limitOffset, &local.skip);
+		constant_bound(limit->limitCount, &local.take);
+		send_tree(query, outerPlanState(ps), colmap, &local, sink);
+	}
+	else if (IsA(ps, AppendState))
+	{
+		AppendState *a = (AppendState *) ps;
+
+		for (int i = 0; i < a->as_nplans && !vexec_slice_done(slice); i++)
+			send_tree(query, a->appendplans[i], colmap, slice, sink);
+	}
+	else
+	{
+		while (!vexec_slice_done(slice))
+		{
+			VexecBatch *batch;
+
+			ResetPerTupleExprContext(estate);
+			batch = vexec_next_batch(ps);
+			if (batch == NULL)
+				break;
+			estate->es_processed += sink ?
+				vexec_ctas_send(sink, dest, (VexecNode *) ps, batch, colmap) :
+				vexec_egress_send_batch(dest, (VexecNode *) ps, batch, colmap, slice);
+		}
+	}
 }
 
 static void
@@ -213,16 +254,10 @@ run_query(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 	MemoryContext old;
 	bool		parallel;
 	int		   *colmap;
-	VexecBatch *batch;
 	bool ctas;
 	void *sink = NULL;
 
-	int64		skip = 0;
-	int64		take = PG_INT64_MAX;
-	PlanState  *input;
-	AppendState *append;
-
-	if (!runs_batches(queryDesc, direction, count, &skip, &take))
+	if (!runs_batches(queryDesc, direction, count))
 	{
 		if (prev_executor_run)
 			prev_executor_run(queryDesc, direction, count);
@@ -252,23 +287,7 @@ run_query(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 	if (parallel)
 		EnterParallelMode();
 
-	input = IsA(ps, LimitState) ? outerPlanState(ps) : ps;
-	append = IsA(input, AppendState) ? (AppendState *) input : NULL;
-	for (int i = 0; take && i < (append ? append->as_nplans : 1); i++)
-	{
-		PlanState  *child = append ? append->appendplans[i] : input;
-
-		while (take)
-		{
-			ResetPerTupleExprContext(estate);
-			batch = vexec_next_batch(child);
-			if (batch == NULL)
-				break;
-			estate->es_processed += ctas ?
-				vexec_ctas_send(sink, dest, (VexecNode *) child, batch, colmap) :
-				vexec_egress_send_batch(dest, (VexecNode *) child, batch, colmap, &skip, &take);
-		}
-	}
+	send_tree(queryDesc, ps, colmap, NULL, sink);
 
 	if (!(estate->es_top_eflags & EXEC_FLAG_BACKWARD))
 		ExecShutdownNode(ps);

@@ -1189,7 +1189,7 @@ column_in_place(EgressReceiver *r, EgressColumn *c, VexecBatch *batch, VexecVec 
  */
 int64
 vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, const int *colmap,
-						int64 *skip, int64 *take)
+						VexecSlice *slice)
 {
 	EgressReceiver *r = (EgressReceiver *) dest;
 	int			n = batch->nrows;
@@ -1209,8 +1209,10 @@ vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, 
 		bool	   *isnull = palloc(sizeof(bool) * Max(r->ncols, 1));
 		int			row;
 
-		for (row = 0; row < n && *take; row++)
+		for (row = 0; row < n && !vexec_slice_done(slice); row++)
 		{
+			VexecSlice *s;
+
 			if (batch->selection == NULL || vexec_bit(batch->selection, row))
 			{
 				for (i = 0; i < r->ncols; i++)
@@ -1232,13 +1234,18 @@ vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, 
 			}
 			else
 				continue;
-			if (*skip)
+			for (s = slice; s; s = s->parent)
 			{
-				(*skip)--;
-				continue;
+				if (s->skip)
+				{
+					s->skip--;
+					break;
+				}
+				s->take--;
 			}
+			if (s)
+				continue;
 			append_row(r, values, isnull);
-			(*take)--;
 			sent++;
 		}
 		pfree(values);
@@ -1248,9 +1255,12 @@ vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, 
 
 	/* Apply OFFSET and LIMIT to visible rows, across batch and append
 	 * boundaries. Compact only once, after adjusting the selection. */
-	if (*skip || *take < n)
+	for (VexecSlice *s = slice; s; s = s->parent)
 	{
 		int64		kept = 0;
+
+		if (s->skip == 0 && s->take == PG_INT64_MAX)
+			continue;
 
 		if (!batch->selection)
 			batch->selection = vexec_bitmap_alloc(batch, n, true);
@@ -1258,22 +1268,22 @@ vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, 
 		{
 			if (!vexec_bit(batch->selection, i))
 				continue;
-			if (*skip || kept == *take)
+			if (s->skip || kept == s->take)
 			{
 				vexec_bit_clear(batch->selection, i);
-				if (*skip)
-					(*skip)--;
+				if (s->skip)
+					s->skip--;
 			}
 			else
 				kept++;
 		}
+		s->take -= kept;
 	}
 
 	/* the rows built so far go first, in order */
 	flush_rows(r);
 	vexec_batch_compact(batch);
 	n = batch->nrows;
-	*take -= n;
 	if (n == 0)
 		return 0;
 	for (i = 0; i < r->ncols; i++)
