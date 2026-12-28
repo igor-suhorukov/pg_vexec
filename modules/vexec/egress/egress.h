@@ -47,7 +47,8 @@ extern void vexec_egress_receiver_counts(DestReceiver *dest, int64 *rows,
 extern void vexec_egress_schema(TupleDesc desc, const VexecEgressField *fields,
 								int nfields, VexecEgressWriteFn write, void *arg);
 extern int64 vexec_egress_send_batch(DestReceiver *dest, VexecNode *node,
-									 VexecBatch *batch, const int *colmap);
+									 VexecBatch *batch, const int *colmap,
+									 int64 *skip, int64 *take);
 extern VEXEC_API int64 vexec_egress_vector_batches(DestReceiver *dest);
 
 /* remote.c */

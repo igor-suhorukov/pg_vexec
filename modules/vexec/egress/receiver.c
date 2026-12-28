@@ -1188,7 +1188,8 @@ column_in_place(EgressReceiver *r, EgressColumn *c, VexecBatch *batch, VexecVec 
  * the node, in row order.  The number of rows sent.
  */
 int64
-vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, const int *colmap)
+vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, const int *colmap,
+						int64 *skip, int64 *take)
 {
 	EgressReceiver *r = (EgressReceiver *) dest;
 	int			n = batch->nrows;
@@ -1208,7 +1209,7 @@ vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, 
 		bool	   *isnull = palloc(sizeof(bool) * Max(r->ncols, 1));
 		int			row;
 
-		for (row = 0; row < n; row++)
+		for (row = 0; row < n && *take; row++)
 		{
 			if (batch->selection == NULL || vexec_bit(batch->selection, row))
 			{
@@ -1231,7 +1232,13 @@ vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, 
 			}
 			else
 				continue;
+			if (*skip)
+			{
+				(*skip)--;
+				continue;
+			}
 			append_row(r, values, isnull);
+			(*take)--;
 			sent++;
 		}
 		pfree(values);
@@ -1239,10 +1246,34 @@ vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, 
 		return sent;
 	}
 
+	/* Apply OFFSET and LIMIT to visible rows, across batch and append
+	 * boundaries. Compact only once, after adjusting the selection. */
+	if (*skip || *take < n)
+	{
+		int64		kept = 0;
+
+		if (!batch->selection)
+			batch->selection = vexec_bitmap_alloc(batch, n, true);
+		for (i = 0; i < n; i++)
+		{
+			if (!vexec_bit(batch->selection, i))
+				continue;
+			if (*skip || kept == *take)
+			{
+				vexec_bit_clear(batch->selection, i);
+				if (*skip)
+					(*skip)--;
+			}
+			else
+				kept++;
+		}
+	}
+
 	/* the rows built so far go first, in order */
 	flush_rows(r);
 	vexec_batch_compact(batch);
 	n = batch->nrows;
+	*take -= n;
 	if (n == 0)
 		return 0;
 	for (i = 0; i < r->ncols; i++)

@@ -21,6 +21,28 @@ CREATE TEMP VIEW egress_corpus AS
 
 SET vexec.mode = force;
 
+-- OFFSET crosses a child boundary. Filtered rows do not count towards
+-- the offset and a zero limit must not fetch a batch.
+DO $$
+DECLARE
+  e record;
+BEGIN
+  SELECT * INTO e FROM vexec_test.egress(
+    'SELECT id FROM corpus UNION ALL SELECT id FROM corpus OFFSET 2590 LIMIT 35');
+  IF e.rows <> 35 OR e.batches <> e.vector_batches OR e.vector_batches < 2 THEN
+    RAISE EXCEPTION 'unexpected append output';
+  END IF;
+  SELECT * INTO e FROM vexec_test.egress(
+    'SELECT id FROM corpus WHERE id % 2 = 0 OFFSET 1290 LIMIT 100');
+  IF e.rows <> 10 OR e.vector_batches = 0 THEN
+    RAISE EXCEPTION 'unexpected filtered output';
+  END IF;
+  SELECT * INTO e FROM vexec_test.egress('SELECT id FROM corpus LIMIT 0');
+  IF e.rows <> 0 OR e.batches <> 0 THEN
+    RAISE EXCEPTION 'limit zero fetched rows';
+  END IF;
+END $$;
+
 -- every column's Arrow type: "name format", an extension's name after it
 SELECT unnest(fields) AS field FROM vexec_test.egress('SELECT * FROM egress_corpus');
 
