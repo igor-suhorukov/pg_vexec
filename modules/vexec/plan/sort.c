@@ -110,6 +110,7 @@
 #include "utils/fmgroids.h"
 #include "utils/selfuncs.h"
 #include "utils/spccache.h"
+#include "utils/pg_locale.h"
 
 #include "vexec.h"
 #include "exec/device.h"
@@ -296,6 +297,95 @@ sort_key_exprs(List *pathkeys, PathTarget *target)
 	return keys;
 }
 
+/*
+ * Include the private int8 in the cost of sorting and spilling. Packing
+ * text reads two datums and only abbreviates them. Reserve a quarter of
+ * the comparison cost for ties resolved using the original keys.
+ */
+static Path *
+packed_window_sort(PlannerInfo *root, SortPath *row, VexecSortPacking kind)
+{
+	Path	   *path = &row->path;
+	Path	   *input = row->subpath;
+	SortPath	priced = *row;
+	VexecCost	cost;
+	CustomPath *packed;
+	double		rows = Max(input->rows, 2.0);
+	Cost		comparison = 2 * cpu_operator_cost * rows * log2(rows);
+	Cost		encoding = cpu_operator_cost * rows;
+	Cost		delta;
+
+	if (kind == VEXEC_PACK_TEXT)
+	{
+		comparison *= 0.75;
+		encoding *= 2;
+	}
+	cost_sort(&priced.path, root, path->pathkeys, input->disabled_nodes,
+			  input->total_cost, input->rows, input->pathtarget->width + sizeof(int64),
+			  0, work_mem, -1);
+	delta = comparison * (vexec_cpu_operator_factor - 1) + encoding;
+	priced.path.startup_cost += delta;
+	priced.path.total_cost += delta;
+	vexec_cost_sort(root, &priced.path, input, vexec_is_vector_path(input), &cost);
+	packed = (CustomPath *) vecsort_path(path->parent, path->pathtarget, row, &cost, 0, false);
+	packed->custom_private = lappend(packed->custom_private, makeInteger(kind));
+	return &packed->path;
+}
+
+/*
+ * With a repeated leading text key, abbreviation of that key alone cannot
+ * distinguish most rows. Offer a prefix of the first two keys, retaining
+ * the complete original order even when another WindowAgg consumes it.
+ */
+Path *
+vexec_text_window_sort(PlannerInfo *root, WindowAggPath *wp)
+{
+	Path	   *path = wp->subpath;
+	SortPath   *row;
+	Path	   *input;
+	List	   *keys;
+
+	if (!vexec_enable_sort || vexec_gpu != VEXEC_GPU_OFF || !IsA(path, SortPath) ||
+		list_length(wp->winclause->partitionClause) < 2 ||
+		list_length(path->pathkeys) < 3 || path->rows < Max(vexec_min_rows, 16384) ||
+		!vexec_kernel_permitted(F_BTTEXTCMP) || !vexec_kernel_permitted(F_BTTEXTSORTSUPPORT) ||
+		!vexec_kernel_permitted(F_BTINT8CMP) || !vexec_kernel_permitted(F_BTINT8SORTSUPPORT))
+		return NULL;
+	row = (SortPath *) path;
+	input = row->subpath;
+	if (PATH_REQ_OUTER(input) || input->parent->fdwroutine ||
+		list_length(input->pathtarget->exprs) >= MaxTupleAttributeNumber)
+		return NULL;
+	keys = sort_key_exprs(path->pathkeys, input->pathtarget);
+	if (list_length(keys) < 2)
+		return NULL;
+	for (int i = 0; i < 2; i++)
+	{
+		PathKey    *pk = list_nth(path->pathkeys, i);
+		Oid			coll = pk->pk_eclass->ec_collation;
+		VariableStatData stats;
+		bool		unknown;
+		double		distinct;
+
+		if (exprType(list_nth(keys, i)) != TEXTOID || pk->pk_opfamily != TEXT_BTREE_FAM_OID ||
+			pk->pk_cmptype != COMPARE_LT || pk->pk_nulls_first ||
+			!OidIsValid(coll) || !pg_newlocale_from_collation(coll)->collate_is_c)
+			return NULL;
+		/* A high-cardinality first column already abbreviates well on
+		 * its own. Few distinct second keys rarely repay packing either.
+		 * Derived columns often have no statistics: in that case limit
+		 * the alternative to wide, multi-key window orders. */
+		examine_variable(root, list_nth(keys, i), 0, &stats);
+		distinct = get_variable_numdistinct(&stats, &unknown);
+		ReleaseVariableStats(stats);
+		if (unknown ? list_length(wp->winclause->partitionClause) < 3 :
+			(i == 0 ? distinct > 16 : distinct < 64))
+			return NULL;
+	}
+
+	return packed_window_sort(root, row, VEXEC_PACK_TEXT);
+}
+
 /* A normalized pair avoids repeatedly deforming secondary integer keys.
  * First scope: a heap scan's validated NOT NULL int4 columns under an
  * unbounded window sort. NULL/different operator semantics retain tuplesort's
@@ -304,15 +394,10 @@ Path *
 vexec_packed_sort_path(PlannerInfo *root, Path *path)
 {
 	SortPath *row;
-	SortPath priced;
 	Path *input;
 	Path *scan;
 	List *keys;
 	ListCell *lc;
-	VexecCost cost;
-	CustomPath *packed;
-	double rows;
-	Cost comparison;
 
 	if (!vexec_enable_sort || vexec_gpu != VEXEC_GPU_OFF || !IsA(path, SortPath) ||
 		list_length(path->pathkeys) != 2 || path->rows < Max(vexec_min_rows, 1024) ||
@@ -360,21 +445,7 @@ vexec_packed_sort_path(PlannerInfo *root, Path *path)
 			return NULL;
 	}
 
-	/* Price the extra key's width (including external sorting) and one
-	 * encoding operation per row. Comparisons use the configured direct
-	 * operator factor, as other typed kernels do. Keep all original pathkeys. */
-	priced = *row;
-	cost_sort(&priced.path, root, path->pathkeys, input->disabled_nodes,
-			  input->total_cost, input->rows, input->pathtarget->width + sizeof(int64),
-			  0, work_mem, -1);
-	rows = Max(input->rows, 2.0);
-	comparison = 2 * cpu_operator_cost * rows * log2(rows);
-	priced.path.startup_cost += comparison * (vexec_cpu_operator_factor - 1) + cpu_operator_cost * rows;
-	priced.path.total_cost += comparison * (vexec_cpu_operator_factor - 1) + cpu_operator_cost * rows;
-	vexec_cost_sort(root, &priced.path, input, vexec_is_vector_path(input), &cost);
-	packed = (CustomPath *) vecsort_path(path->parent, path->pathtarget, row, &cost, 0, false);
-	packed->custom_private = lappend(packed->custom_private, makeInteger(1));
-	return &packed->path;
+	return packed_window_sort(root, row, VEXEC_PACK_INT4);
 }
 
 /*
@@ -1400,7 +1471,8 @@ plan_vecsort(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 		plan.nullsfirst = lappend_int(plan.nullsfirst, sort->nullsFirst[i] ? 1 : 0);
 	}
 	plan.bound = intVal(linitial(best_path->custom_private));
-	plan.packed = list_length(best_path->custom_private) > 2 && intVal(lthird(best_path->custom_private));
+	plan.packed = list_length(best_path->custom_private) > 2 ?
+		intVal(lthird(best_path->custom_private)) : VEXEC_PACK_NONE;
 	plan.device = !plan.packed && sort_device(root, sort, plan.bound);
 
 	/* the scan tuple: the child's row, column by column */

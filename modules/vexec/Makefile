@@ -162,6 +162,7 @@ REGRESS += vexec_fused_agg
 REGRESS += vexec_agg_memory
 REGRESS += vexec_packed_sort
 REGRESS += vexec_hash_window
+REGRESS += vexec_text_sort
 REGRESS += vexec_operator_parallelism
 REGRESS += vexec_agg_input
 REGRESS += vexec_length_reverse

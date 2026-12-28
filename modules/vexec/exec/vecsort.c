@@ -90,6 +90,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
+#include "port/pg_bswap.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"
 #include "utils/lsyscache.h"
@@ -100,6 +101,7 @@
 #include "utils/tuplesort.h"
 #include "utils/typcache.h"
 #include "utils/wait_event.h"
+#include "varatt.h"
 
 #include "cb_explain.h"
 
@@ -115,6 +117,16 @@
 /* Bound the number of additional AM slots holding wide rows at once. */
 #define LATE_FETCH_BATCH 32
 
+/* 31 internal nodes, 32 gaps and a final code reserved for NULL. */
+#define TEXT_PIVOTS 32
+
+typedef struct TextPivot
+{
+	bool		used;
+	uint8		len;
+	char		bytes[64];
+} TextPivot;
+
 typedef struct VexecSortState
 {
 	VexecNode	node;			/* first */
@@ -126,6 +138,7 @@ typedef struct VexecSortState
 	TupleTableSlot *put_slot;	/* a vector child's row, into the sort */
 	TupleTableSlot *get_slot;	/* a sorted row */
 	bool		packed;
+	TextPivot  *pivots;
 	uint64		packed_mask;	/* descending components have their bits inverted */
 	TupleDesc	packed_desc;
 	TupleTableSlot *packed_put;
@@ -255,7 +268,7 @@ vexec_sort_plan_encode(const VexecSortPlan *plan)
 						 makeInteger(plan->bound_before_quals ? 1 : 0));
 	figures = lappend(figures, makeInteger(plan->device ? 1 : 0));
 	figures = lappend(figures, makeInteger(plan->bound_second_attno));
-	figures = lappend(figures, makeInteger(plan->packed ? 1 : 0));
+	figures = lappend(figures, makeInteger(plan->packed));
 	return list_make5(list_copy(plan->keycols), list_copy(plan->operators),
 					  list_copy(plan->collations), nullsfirst, figures);
 }
@@ -282,7 +295,7 @@ vexec_sort_plan_decode(CustomScan *cscan, VexecSortPlan *plan)
 	plan->bound_before_quals = intVal(list_nth(figures, 4)) != 0;
 	plan->device = intVal(list_nth(figures, 5)) != 0;
 	plan->bound_second_attno = list_length(figures) >= 7 ? intVal(list_nth(figures, 6)) : 0;
-	plan->packed = list_length(figures) >= 8 && intVal(list_nth(figures, 7)) != 0;
+	plan->packed = list_length(figures) >= 8 ? intVal(list_nth(figures, 7)) : VEXEC_PACK_NONE;
 	if (list_length(plan->keycols) == 0 ||
 		list_length(plan->operators) != list_length(plan->keycols) ||
 		list_length(plan->collations) != list_length(plan->keycols) ||
@@ -416,22 +429,44 @@ sort_begin(CustomScanState *css, EState *estate, int eflags)
 	s->child_batches = vexec_is_vector_state(s->child) &&
 		vexec_node_batchable((VexecNode *) s->child);
 	s->put_slot = ExecInitExtraTupleSlot(estate, s->desc, &TTSOpsVirtual);
-	/* Recheck hooks when executing a cached plan. The ordinary two-key
+	/* Recheck hooks when executing a cached plan. The ordinary
 	 * tuplesort remains available when normalized comparison is disallowed. */
 	s->packed = s->plan.packed && s->plan.bound == 0 && s->plan.late_tidcol == 0 &&
 		vexec_gpu == VEXEC_GPU_OFF &&
-		vexec_kernel_permitted(F_BTINT4CMP) && vexec_kernel_permitted(F_BTINT4SORTSUPPORT) &&
 		vexec_kernel_permitted(F_BTINT8CMP) && vexec_kernel_permitted(F_BTINT8SORTSUPPORT);
+	if (s->packed && s->plan.packed == VEXEC_PACK_INT4)
+		s->packed = vexec_kernel_permitted(F_BTINT4CMP) && vexec_kernel_permitted(F_BTINT4SORTSUPPORT);
+	if (s->packed && s->plan.packed == VEXEC_PACK_TEXT)
+	{
+		s->packed = list_length(s->plan.keycols) >= 2 &&
+			s->desc->natts < MaxTupleAttributeNumber &&
+			vexec_kernel_permitted(F_BTTEXTCMP) && vexec_kernel_permitted(F_BTTEXTSORTSUPPORT);
+		for (i = 0; i < 2 && s->packed; i++)
+		{
+			Oid coll = list_nth_oid(s->plan.collations, i);
+			int col = list_nth_int(s->plan.keycols, i) - 1;
+
+			s->packed = TupleDescAttr(s->desc, col)->atttypid == TEXTOID &&
+				list_nth_oid(s->plan.operators, i) == TextLessOperator &&
+				!list_nth_int(s->plan.nullsfirst, i) &&
+				OidIsValid(coll) && pg_newlocale_from_collation(coll)->collate_is_c;
+		}
+		if (s->packed)
+			s->pivots = palloc0_array(TextPivot, TEXT_PIVOTS);
+	}
 	s->get_slot = ExecInitExtraTupleSlot(estate, s->desc,
 									   s->packed ? &TTSOpsVirtual : &TTSOpsMinimalTuple);
 	if (s->packed)
 	{
-		if (list_length(s->plan.keycols) != 2)
-			elog(ERROR, "vexec: a packed sort without two keys");
-		if (get_opcode(linitial_oid(s->plan.operators)) == F_INT4GT)
-			s->packed_mask |= UINT64CONST(0xffffffff00000000);
-		if (get_opcode(lsecond_oid(s->plan.operators)) == F_INT4GT)
-			s->packed_mask |= UINT64CONST(0x00000000ffffffff);
+		if (!s->pivots)
+		{
+			if (list_length(s->plan.keycols) != 2)
+				elog(ERROR, "vexec: a packed sort without two keys");
+			if (get_opcode(linitial_oid(s->plan.operators)) == F_INT4GT)
+				s->packed_mask |= UINT64CONST(0xffffffff00000000);
+			if (get_opcode(lsecond_oid(s->plan.operators)) == F_INT4GT)
+				s->packed_mask |= UINT64CONST(0x00000000ffffffff);
+		}
 		s->packed_desc = CreateTemplateTupleDesc(s->desc->natts + 1);
 		TupleDescInitEntry(s->packed_desc, 1, "__vexec_sort_key", INT8OID, -1, 0);
 		for (i = 0; i < s->desc->natts; i++)
@@ -1635,9 +1670,83 @@ vexec_sort_figures(VexecNode *node, VexecNodeFigures *f, bool on_error)
 	}
 }
 
+/*
+ * A tiny binary search tree assigns stable even codes to leading keys.
+ * The midpoint of a vacant interval is its next pivot. The odd leaves
+ * are permanent buckets, so an already emitted code never changes.
+ * Truncating the first key to 64 bytes preserves order but not equality:
+ * only a short, exact pivot permits using the second column. Unresolved
+ * comparisons still have all the original sort keys in tuplesort.
+ */
+static uint64
+text_prefix(VexecSortState *s, TupleTableSlot *slot, int first, int second)
+{
+	uint64		code = 2 * TEXT_PIVOTS;		/* first NULL sorts last */
+	uint64		tail = 0;
+	int			column = second;
+
+	if (!slot->tts_isnull[first])
+	{
+		Datum		value = slot->tts_values[first];
+		text	   *t = DatumGetTextPP(value);
+		const char *bytes = VARDATA_ANY(t);
+		int			len = Min(VARSIZE_ANY_EXHDR(t), sizeof(s->pivots[0].bytes));
+		int			lo = 0;
+		int			hi = 2 * TEXT_PIVOTS;
+
+		for (;;)
+		{
+			TextPivot  *p;
+			int			cmp;
+
+			code = (lo + hi) / 2;
+			if (code & 1)
+			{
+				column = first;
+				break;
+			}
+			p = &s->pivots[code / 2];
+			if (!p->used)
+			{
+				memcpy(p->bytes, bytes, len);
+				p->len = len;
+				p->used = true;
+			}
+			cmp = memcmp(bytes, p->bytes, Min(len, p->len));
+			if (cmp == 0)
+				cmp = len - p->len;
+			if (cmp == 0)
+			{
+				if (len == sizeof(p->bytes))
+					column = first;
+				break;
+			}
+			if (cmp < 0)
+				hi = code;
+			else
+				lo = code;
+		}
+		if ((Pointer) t != DatumGetPointer(value))
+			pfree(t);
+	}
+	if (slot->tts_isnull[column])
+		tail = PG_UINT64_MAX;
+	else
+	{
+		Datum		value = slot->tts_values[column];
+		text	   *t = DatumGetTextPP(value);
+
+		memcpy(&tail, VARDATA_ANY(t), Min(VARSIZE_ANY_EXHDR(t), 7));
+		tail = pg_ntoh64(tail);
+		if ((Pointer) t != DatumGetPointer(value))
+			pfree(t);
+	}
+	return (code << 56) | (tail >> 8);
+}
+
 /* The encoded key is an internal leading datum, never part of a SQL target.
- * Its high signed word orders the first int4; the sign-flipped low word
- * orders the second as unsigned. Original columns remain the output row. */
+ * For int4, the high signed word orders the first key and the sign-flipped
+ * low word orders the second as unsigned. The output row is unchanged. */
 static void
 sort_put_slot(VexecSortState *s, TupleTableSlot *slot)
 {
@@ -1649,10 +1758,15 @@ sort_put_slot(VexecSortState *s, TupleTableSlot *slot)
 		TupleTableSlot *packed = s->packed_put;
 
 		slot_getallattrs(slot);
-		if (slot->tts_isnull[first] || slot->tts_isnull[second])
-			elog(ERROR, "vexec: NULL in a validated packed sort key");
-		key = ((uint64) (uint32) DatumGetInt32(slot->tts_values[first]) << 32) |
-			((uint32) DatumGetInt32(slot->tts_values[second]) ^ (uint32) 0x80000000);
+		if (s->pivots)
+			key = text_prefix(s, slot, first, second);
+		else
+		{
+			if (slot->tts_isnull[first] || slot->tts_isnull[second])
+				elog(ERROR, "vexec: NULL in a validated packed sort key");
+			key = ((uint64) (uint32) DatumGetInt32(slot->tts_values[first]) << 32) |
+				((uint32) DatumGetInt32(slot->tts_values[second]) ^ (uint32) 0x80000000);
+		}
 		ExecClearTuple(packed);
 		packed->tts_values[0] = Int64GetDatum((int64) (key ^ s->packed_mask));
 		packed->tts_isnull[0] = false;
@@ -1720,7 +1834,8 @@ do_sort(VexecSortState *s)
 {
 	EState	   *estate = s->node.css.ss.ps.state;
 	ScanDirection dir = estate->es_direction;
-	int			nkeys = list_length(s->plan.keycols);
+	int			extra = s->pivots ? 1 : 0;
+	int			nkeys = list_length(s->plan.keycols) + extra;
 	AttrNumber *cols = palloc(sizeof(AttrNumber) * nkeys);
 	Oid		   *ops = palloc(sizeof(Oid) * nkeys);
 	Oid		   *colls = palloc(sizeof(Oid) * nkeys);
@@ -1728,16 +1843,17 @@ do_sort(VexecSortState *s)
 	int			opts = TUPLESORT_NONE;
 	int			i;
 
-	for (i = 0; i < nkeys; i++)
+	for (i = 0; i < nkeys - extra; i++)
 	{
-		cols[i] = (AttrNumber) list_nth_int(s->plan.keycols, i);
-		ops[i] = list_nth_oid(s->plan.operators, i);
-		colls[i] = list_nth_oid(s->plan.collations, i);
-		nulls[i] = list_nth_int(s->plan.nullsfirst, i) != 0;
+		cols[i + extra] = list_nth_int(s->plan.keycols, i) + extra;
+		ops[i + extra] = list_nth_oid(s->plan.operators, i);
+		colls[i + extra] = list_nth_oid(s->plan.collations, i);
+		nulls[i + extra] = list_nth_int(s->plan.nullsfirst, i) != 0;
 	}
 	if (s->packed)
 	{
-		nkeys = 1;
+		if (!extra)
+			nkeys = 1;
 		cols[0] = 1;
 		ops[0] = Int8LessOperator;
 		colls[0] = InvalidOid;
@@ -2185,7 +2301,24 @@ sort_fetch(VexecNode *node)
 static TupleTableSlot *
 sort_exec(CustomScanState *css)
 {
-	return vexec_node_exec(&((VexecSortState *) css)->node);
+	VexecSortState *s = (VexecSortState *) css;
+
+	/* The row WindowAgg consumes the unpacked slot directly. A vector
+	 * consumer still obtains batches through sort_fetch(). */
+	if (s->pivots && css->ss.ps.qual == NULL)
+	{
+		ExprContext *ec = css->ss.ps.ps_ExprContext;
+
+		ResetExprContext(ec);
+		if (!s->sorted)
+			do_sort(s);
+		if (!sort_get_slot(s))
+			return ExecClearTuple(css->ss.ps.ps_ResultTupleSlot);
+		s->rows_out++;
+		ec->ecxt_scantuple = s->get_slot;
+		return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo) : s->get_slot;
+	}
+	return vexec_node_exec(&s->node);
 }
 
 /* As ExecReScanSort(). */
@@ -2300,7 +2433,7 @@ sort_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	}
 	ExplainPropertyList("Sort Key", keys, es);
 	if (s->packed)
-		ExplainPropertyText("Key Representation", "packed int4 pair", es);
+		ExplainPropertyText("Key Representation", s->pivots ? "text pair prefix" : "packed int4 pair", es);
 	if (s->plan.bound > 0)
 		ExplainPropertyInteger("Bound", NULL, s->plan.bound, es);
 	if (s->late_rel != NULL)

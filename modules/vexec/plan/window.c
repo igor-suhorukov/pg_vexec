@@ -268,6 +268,22 @@ vexec_consider_windows(PlannerInfo *root, RelOptInfo *rel, VexecPlanState *ps)
 			stream = vexec_stream_window_path(root, wp, hashed && ps->mode == VEXEC_MODE_FORCE);
 		if (stream)
 			paths = lappend(paths, stream);
+		if (vexec_enable_window &&
+			(ps->mode == VEXEC_MODE_AUTO || (ps->mode == VEXEC_MODE_FORCE && !hashed)))
+		{
+			Path *sort = vexec_text_window_sort(root, wp);
+
+			if (sort)
+			{
+				WindowAggPath *copy = makeNode(WindowAggPath);
+
+				*copy = *wp;
+				copy->subpath = sort;
+				copy->path.startup_cost += sort->startup_cost - wp->subpath->startup_cost;
+				copy->path.total_cost += sort->total_cost - wp->subpath->total_cost;
+				paths = lappend(paths, copy);
+			}
+		}
 		if (!hashed)
 			continue;
 		paths = lappend(paths, hashed);

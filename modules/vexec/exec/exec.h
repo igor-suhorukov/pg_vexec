@@ -160,6 +160,13 @@ typedef struct VexecJoinPlan
  * none.  Its scan tuple, which custom_scan_tlist describes, is the child's
  * row, which its target list reads as INDEX_VAR.
  */
+typedef enum VexecSortPacking
+{
+	VEXEC_PACK_NONE,
+	VEXEC_PACK_INT4,
+	VEXEC_PACK_TEXT
+} VexecSortPacking;
+
 typedef struct VexecSortPlan
 {
 	List	   *keycols;
@@ -189,7 +196,7 @@ typedef struct VexecSortPlan
 	bool		bound_before_quals;
 	bool		device;			/* V8d: the device's order, planned;
 								 * decided again as the node begins */
-	bool		packed;			/* two proved NOT NULL int4 keys, one private int8 */
+	VexecSortPacking packed;	/* private leading int8 */
 } VexecSortPlan;
 
 /*

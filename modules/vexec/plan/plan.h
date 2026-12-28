@@ -284,6 +284,7 @@ extern void vexec_consider_udf_window(PlannerInfo *, RelOptInfo *, VexecPlanStat
 extern void vexec_udf_window_finish(CustomScan *);
 extern void vexec_stream_window_finish(CustomScan *scan);
 extern Path *vexec_stream_window_path(PlannerInfo *root, WindowAggPath *wp, bool packed_only);
+extern Path *vexec_text_window_sort(PlannerInfo *root, WindowAggPath *wp);
 extern Path *vexec_packed_sort_path(PlannerInfo *root, Path *path);
 extern void vexec_consider_spatial_count(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output,
 										 GroupPathExtraData *extra);
