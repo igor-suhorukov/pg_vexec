@@ -138,7 +138,7 @@ add_vector(FunctionCallInfo fcinfo, bool score)
 		if (config)
 			group->config = datumCopy(config, false, -1);
 	}
-	append_point(&group->data, PG_ARGISNULL(1) ? -1 : PG_GETARG_INT64(1), dim, point);
+	append_point(&group->data, 0, PG_ARGISNULL(1) ? -1 : PG_GETARG_INT64(1), dim, point);
 	MemoryContextSwitchTo(old);
 	PG_RETURN_POINTER(group);
 }

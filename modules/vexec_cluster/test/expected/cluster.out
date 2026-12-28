@@ -78,7 +78,8 @@ ERROR:  k and max_iterations must be positive and tolerance finite and nonnegati
 SELECT * FROM vexec_cluster.kmeans('bad','id','v',1,tolerance => 'NaN');
 ERROR:  k and max_iterations must be positive and tolerance finite and nonnegative
 SELECT * FROM vexec_cluster.kmeans('bad','id','v',1,distributed => true);
-ERROR:  distributed K-means requires a Cloudberry coordinator
+ERROR:  no distributed K-means provider is loaded
+HINT:  Load a provider such as vexec_dist on the gateway.
 SELECT * FROM vexec_cluster.hdbscan('bad','id','v',1);
 ERROR:  min_cluster_size must be at least 2 and min_samples positive or -1
 SELECT * FROM vexec_cluster.hdbscan('bad','id','v',2,0);
@@ -135,6 +136,13 @@ count
 SELECT count(*) FROM vexec_cluster.hdbscan('arrays','id','d');
 ERROR:  permission denied for table arrays
 CONTEXT:  SQL statement "SELECT id::pg_catalog.int8, d::pg_catalog.float8[] FROM public.arrays ORDER BY 1"
+SELECT point_count FROM vexec_cluster.kmeans_step('arrays','id','a','update','{{0,0}}');
+point_count
+300
+(1 row)
+SELECT count(*) FROM vexec_cluster.kmeans_step('arrays','id','d','seed');
+ERROR:  permission denied for table arrays
+CONTEXT:  SQL statement "SELECT id::pg_catalog.int8, d::pg_catalog.float8[] FROM public.arrays"
 RESET ROLE;
 DROP OWNED BY vxc_reader;
 DROP ROLE vxc_reader;
@@ -260,3 +268,155 @@ EXCEPTION WHEN OTHERS THEN
     IF SQLERRM NOT LIKE 'K-means Vulkan failed:%' THEN RAISE; END IF;
 END
 $$;
+-- Standalone workers support invoker rights, deterministic seeds and empty groups.
+CREATE TABLE shards(tenant integer, id bigint, v real[]);
+INSERT INTO shards VALUES (2,1,'{0,0}'),(-1,1,'{10,0}'),(1,2,'{12,2}'),(3,3,NULL);
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','seed', partition_column=>'tenant');
+partition_id|cluster_id|row_id|point_count|coordinates|distance
+-1||1||{10,0}|0
+(1 row)
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','seed','{{10,0}}');
+partition_id|cluster_id|row_id|point_count|coordinates|distance
+0||1||{0,0}|100
+(1 row)
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','update','{{0,0},{10,0},{100,0}}')
+ORDER BY cluster_id;
+partition_id|cluster_id|row_id|point_count|coordinates|distance
+|0||1|{0,0}|
+|1||2|{22,2}|
+|2||0|{0,0}|
+(3 rows)
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','assign','{{0,0},{11,1}}',
+    partition_column=>'tenant', bucket=>1, buckets=>2) ORDER BY row_id;
+partition_id|cluster_id|row_id|point_count|coordinates|distance
+-1|1|1|||1.4142135623730951
+1|1|2|||1.4142135623730951
+(2 rows)
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','seed',partition_column=>'tenant',
+    bucket=>0,buckets=>5);
+partition_id|cluster_id|row_id|point_count|coordinates|distance
+(0 rows)
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','update','{{0,0}}',
+    partition_column=>'tenant',bucket=>0,buckets=>5);
+partition_id|cluster_id|row_id|point_count|coordinates|distance
+|0||0|{0,0}|
+(1 row)
+SELECT count(*), bool_and(cluster_id=id_mod AND distance=abs(row_id%5-2)) AS correct
+FROM (SELECT *, row_id%2 id_mod FROM vexec_cluster.kmeans_step('arrays','id','d','assign',
+      '{{0,2},{100,2}}', backend=>'auto', device=>'no such device', compute_precision=>'fp64')) s;
+count|correct
+600|t
+(1 row)
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','oops');
+ERROR:  unknown K-means phase
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','assign');
+ERROR:  expected a matrix of K-means centers without NULLs
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','update','{{1,NULL}}');
+ERROR:  expected a matrix of K-means centers without NULLs
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','seed','{{NaN,1}}');
+ERROR:  K-means centers must be finite
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','assign','{{1}}');
+ERROR:  inconsistent vector dimensions
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','seed',bucket=>1);
+ERROR:  invalid K-means bucket or missing partition column
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','seed',partition_column=>'id');
+ERROR:  expected an integer partition column
+-- Typed worker inputs, self exclusion and deterministic local numbering.
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v');
+ERROR:  no distributed HDBSCAN provider is loaded
+HINT:  Load a provider such as vexec_dist on the gateway.
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',mode=>'x');
+ERROR:  distributed HDBSCAN mode must be global or local
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',k=>0);
+ERROR:  k and max_iterations must be positive and tolerance finite and nonnegative
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',max_workers=>2);
+ERROR:  max_workers and workers require local HDBSCAN mode
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',mode=>'local',max_workers=>-1);
+ERROR:  max_workers must be nonnegative
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',mode=>'local',workers=>ARRAY['w','w']);
+ERROR:  duplicate HDBSCAN worker w
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',mode=>'local',workers=>ARRAY['w',NULL]);
+ERROR:  workers must be a one-dimensional array without NULLs
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',mode=>'local',workers=>ARRAY['']);
+ERROR:  invalid HDBSCAN worker name
+SELECT * FROM vexec_cluster.hdbscan_distributed_last_profile();
+n_rows|dimensions|mode|cells|owners|tasks|skipped_tasks|distance_evaluations|spooled_bytes|point_chunks|max_chunk_bytes
+(0 rows)
+SELECT * FROM vexec_cluster.hdbscan_distributed_last_workers();
+kmeans_id|worker|n_rows|distance_evaluations
+(0 rows)
+BEGIN;
+DECLARE bad_shape CURSOR FOR SELECT 1, '{1}'::real[], 0;
+SAVEPOINT before_bad_shape;
+SELECT * FROM vexec_cluster._kmeans_cursor('bad_shape','seed','{}','cpu','','fp32',false);
+ERROR:  expected an open cursor returning bigint, float8[], integer
+ROLLBACK TO before_bad_shape;
+DECLARE valid_input CURSOR FOR SELECT id,v::float8[],tenant FROM shards;
+SELECT * FROM vexec_cluster._kmeans_cursor('valid_input','seed','{}','cpu','','fp32',false);
+partition_id|cluster_id|row_id|point_count|coordinates|distance
+-1||1||{10,0}|0
+(1 row)
+COMMIT;
+SELECT weights FROM vexec_cluster._hdbscan_block('{0,1,2}','{{0},{3},{10}}','{}',
+    0,'neighbors',2,1,'euclidean',1,0,'eom',false,0,0);
+weights
+{3,3,7}
+(1 row)
+SELECT weights FROM vexec_cluster._hdbscan_block('{0,1,2}','{{0},{3},{10}}','{}',
+    1,'neighbors',2,1,'euclidean',1,0,'eom',false,0,0);
+weights
+{3,3,10}
+(1 row)
+SELECT edges, weights FROM vexec_cluster._hdbscan_block('{0,1,2}','{{0},{3},{10}}','{3,3,7}',
+    0,'tree',2,1,'euclidean',1,0,'eom',false,0,0);
+edges|weights
+{0,1,1,2}|{3,7}
+(1 row)
+SELECT edges, weights FROM vexec_cluster._hdbscan_block('{0,1,2,3}','{{0},{1},{10},{11}}','{}',
+    0,'local',2,1,'euclidean',1,0,'eom',false,0,0);
+edges|weights
+{0,0,1,1}|{1,1,1,1}
+(1 row)
+SELECT * FROM vexec_cluster._hdbscan_block('{0,1,2}','{{0},{3},{10}}','{}',
+    0,'tree',2,1,'euclidean',1,0,'eom',false,0,0);
+ERROR:  invalid HDBSCAN block array
+SELECT * FROM vexec_cluster._hdbscan_block('{0,1,2}','{{0},{3},{10}}','{}',
+    3,'local',2,1,'euclidean',1,0,'eom',false,0,0);
+ERROR:  invalid HDBSCAN block split or row count
+SELECT * FROM vexec_cluster._hdbscan_block('{0,1,2}','{{0},{NULL},{10}}','{}',
+    0,'local',2,1,'euclidean',1,0,'eom',false,0,0);
+ERROR:  expected a dense HDBSCAN matrix without NULLs
+-- A worker consumes exactly one ordered stream in the current transaction.
+BEGIN;
+SELECT vexec_cluster._hdbscan_append('{{0},{1}}', 4, 0);
+_hdbscan_append
+2
+(1 row)
+SELECT vexec_cluster._hdbscan_append('{{10}}', 4, 2);
+_hdbscan_append
+3
+(1 row)
+SELECT edges, weights FROM vexec_cluster._hdbscan_block('{0,1,2,3}','{{11}}','{}',
+    0,'local',2,1,'euclidean',1,0,'eom',false,0,0);
+edges|weights
+{0,0,1,1}|{1,1,1,1}
+(1 row)
+SAVEPOINT partial;
+SELECT vexec_cluster._hdbscan_append('{{0}}', 4, 0);
+_hdbscan_append
+1
+(1 row)
+SELECT vexec_cluster._hdbscan_append('{{2}}', 4, 2);
+ERROR:  missing or out-of-order HDBSCAN point chunk
+ROLLBACK TO partial;
+SELECT vexec_cluster._hdbscan_append('{{2}}', 4, 1);
+ERROR:  missing or out-of-order HDBSCAN point chunk
+ROLLBACK;
+BEGIN;
+SELECT vexec_cluster._hdbscan_append('{{0}}', 4, 0);
+_hdbscan_append
+1
+(1 row)
+COMMIT;
+SELECT vexec_cluster._hdbscan_append('{{2}}', 4, 1);
+ERROR:  missing or out-of-order HDBSCAN point chunk

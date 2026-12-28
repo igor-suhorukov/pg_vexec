@@ -11,7 +11,7 @@ static const uint32_t kmeans_cm[] = {
 #include "kmeans_cm.spv.inc"
 };
 
-// A local fit that fits in one batch uploads its input once. Segment
+// A local fit that fits in one batch uploads its input once. Remote
 // workers see new rows on each pass and never retain a batch.
 struct KmeansBuffers
 {

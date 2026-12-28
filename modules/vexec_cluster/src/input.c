@@ -92,15 +92,16 @@ vector_source(Oid relid, const char *id, const char *embedding)
 											  RelationGetRelationName(rel));
 	src.id = id;
 	src.embedding = embedding;
+	src.cast = embedding_cast(type);
 	src.sql = psprintf("SELECT %s::pg_catalog.int8, %s%s FROM %s",
 					   quote_identifier(id), quote_identifier(embedding),
-					   embedding_cast(type), src.qualified);
+					   src.cast, src.qualified);
 	table_close(rel, NoLock);
 	return src;
 }
 
 /* Invoke the visitor in the caller's context. All input tuples and detoasted
- * values are released in batches, including during a segment-local pass. */
+ * values are released in batches, including during a worker pass. */
 void
 scan_vectors(const Source *source, bool ordered, VisitPoint visit, void *state)
 {
@@ -110,7 +111,20 @@ scan_vectors(const Source *source, bool ordered, VisitPoint visit, void *state)
 	int			dim = 0;
 
 	SPI_connect();
-	portal = SPI_cursor_open_with_args(NULL, sql, 0, NULL, NULL, NULL, true, 0);
+	if (source->cursor)
+	{
+		/* The provider opens a fresh cursor under the mapped user's
+		 * privileges. Validate even when invoked directly from SQL. */
+		portal = SPI_cursor_find(source->cursor);
+		if (!portal || !portal->visible || portal->status != PORTAL_READY ||
+			!portal->tupDesc || portal->tupDesc->natts != 3 ||
+			TupleDescAttr(portal->tupDesc, 0)->atttypid != INT8OID ||
+			TupleDescAttr(portal->tupDesc, 1)->atttypid != FLOAT8ARRAYOID ||
+			TupleDescAttr(portal->tupDesc, 2)->atttypid != INT4OID)
+			ereport(ERROR, (errmsg("expected an open cursor returning bigint, float8[], integer")));
+	}
+	else
+		portal = SPI_cursor_open_with_args(NULL, sql, 0, NULL, NULL, NULL, true, 0);
 	for (;;)
 	{
 		SPI_cursor_fetch(portal, true, 256);
@@ -120,15 +134,19 @@ scan_vectors(const Source *source, bool ordered, VisitPoint visit, void *state)
 		{
 			HeapTuple	t = SPI_tuptable->vals[i];
 			TupleDesc	desc = SPI_tuptable->tupdesc;
-			bool		idnull, vecnull;
+			bool		idnull, vecnull, keynull = false;
 			Datum		id = SPI_getbinval(t, desc, 1, &idnull);
 			Datum		vec = SPI_getbinval(t, desc, 2, &vecnull);
+			int32		partition = desc->natts == 3 ?
+				DatumGetInt32(SPI_getbinval(t, desc, 3, &keynull)) : 0;
 			ArrayType  *array;
 			double	   *point;
 			MemoryContext old;
 
 			if (vecnull)
 				continue;
+			if (keynull)
+				ereport(ERROR, (errmsg("NULL partition key for a non-NULL embedding")));
 			if (idnull && !source->null_id_is_noise)
 				ereport(ERROR, (errmsg("NULL id for a non-NULL embedding")));
 			array = DatumGetArrayTypeP(vec);
@@ -143,7 +161,7 @@ scan_vectors(const Source *source, bool ordered, VisitPoint visit, void *state)
 				if (!isfinite(point[j]))
 					ereport(ERROR, (errmsg("vector coordinates must be finite")));
 			old = MemoryContextSwitchTo(caller);
-			visit(state, idnull ? -1 : DatumGetInt64(id), dim, point);
+			visit(state, partition, idnull ? -1 : DatumGetInt64(id), dim, point);
 			MemoryContextSwitchTo(old);
 			if (array != (ArrayType *) DatumGetPointer(vec))
 				pfree(array);

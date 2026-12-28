@@ -71,16 +71,64 @@ CREATE FUNCTION kmeans(source regclass, id_column name, embedding_column name,
 RETURNS TABLE(id bigint, cluster_id integer, distance double precision)
 AS 'MODULE_PATHNAME', 'vxc_kmeans' LANGUAGE C STABLE STRICT PARALLEL UNSAFE;
 
-DO $install$
-BEGIN
-    IF EXISTS (SELECT FROM pg_catalog.pg_extension WHERE extname = 'gp_core') THEN
-        CREATE FUNCTION _kmeans_step(source text, id_column name, embedding_column name,
-                                      phase text, centers double precision[], backend text, device text, compute_precision text, coopmat boolean)
-        RETURNS TABLE(segment_id integer, cluster_id integer, row_id bigint,
-                      point_count bigint, coordinates double precision[], distance double precision)
-        AS 'MODULE_PATHNAME', 'vxc_kmeans_step' LANGUAGE C STABLE STRICT PARALLEL UNSAFE;
-        SECURITY LABEL FOR gp ON FUNCTION _kmeans_step(text, name, name, text, double precision[], text, text, text, boolean)
-            IS 'execute_on=all_segments';
-    END IF;
-END
-$install$;
+-- Single pass on a worker. A partition key is optional for standalone use.
+CREATE FUNCTION kmeans_step(source regclass, id_column name, embedding_column name,
+                            phase text, centers double precision[] DEFAULT '{}',
+                            backend text DEFAULT 'cpu', device text DEFAULT '',
+                            compute_precision text DEFAULT 'fp32', coopmat boolean DEFAULT false,
+                            partition_column name DEFAULT '', bucket integer DEFAULT 0,
+                            buckets integer DEFAULT 1)
+RETURNS TABLE(partition_id integer, cluster_id integer, row_id bigint,
+              point_count bigint, coordinates double precision[], distance double precision)
+AS 'MODULE_PATHNAME', 'vxc_kmeans_worker' LANGUAGE C STABLE STRICT PARALLEL UNSAFE;
+
+CREATE FUNCTION kmeans_distributed(source regclass, id_column name, embedding_column name,
+                                  k integer, max_iterations integer DEFAULT 100,
+                                  tolerance double precision DEFAULT 0.0001,
+                                  backend text DEFAULT 'cpu', device text DEFAULT '',
+                                  compute_precision text DEFAULT 'fp32')
+RETURNS TABLE(partition_id integer, id bigint, cluster_id integer, distance double precision)
+AS 'MODULE_PATHNAME', 'vxc_kmeans' LANGUAGE C STABLE STRICT PARALLEL UNSAFE;
+
+-- Consume and close one owner cursor over approved source projections.
+CREATE FUNCTION _kmeans_cursor(input refcursor, phase text, centers double precision[],
+                              backend text, device text, compute_precision text, coopmat boolean)
+RETURNS TABLE(partition_id integer, cluster_id integer, row_id bigint,
+              point_count bigint, coordinates double precision[], distance double precision)
+AS 'MODULE_PATHNAME', 'vxc_kmeans_worker' LANGUAGE C VOLATILE STRICT PARALLEL UNSAFE;
+
+-- Large task matrices arrive in bounded chunks on a pinned worker session.
+CREATE FUNCTION _hdbscan_append(points real[], total_rows integer, start_row integer)
+RETURNS integer AS 'MODULE_PATHNAME', 'vxc_hdbscan_append'
+LANGUAGE C VOLATILE STRICT PARALLEL UNSAFE;
+
+CREATE FUNCTION _hdbscan_block(vertices integer[], points real[], core real[],
+                               split integer, phase text, min_cluster_size integer, min_samples integer,
+                               metric text, alpha double precision, cluster_selection_epsilon double precision,
+                               cluster_selection_method text, allow_single_cluster boolean,
+                               max_cluster_size integer, max_cluster_size_fraction double precision)
+RETURNS TABLE(edges integer[], weights real[], distance_evaluations bigint)
+AS 'MODULE_PATHNAME', 'vxc_hdbscan_block' LANGUAGE C STRICT PARALLEL UNSAFE ROWS 1;
+
+CREATE FUNCTION hdbscan_distributed(source regclass, id_column name, embedding_column name,
+    min_cluster_size integer DEFAULT 5, min_samples integer DEFAULT -1,
+    k integer DEFAULT 4, mode text DEFAULT 'global',
+    metric text DEFAULT 'euclidean', alpha double precision DEFAULT 1,
+    cluster_selection_epsilon double precision DEFAULT 0,
+    cluster_selection_method text DEFAULT 'eom', allow_single_cluster boolean DEFAULT false,
+    max_cluster_size integer DEFAULT 0, max_cluster_size_fraction double precision DEFAULT 0,
+    max_iterations integer DEFAULT 20, tolerance double precision DEFAULT 0.0001,
+    backend text DEFAULT 'cpu', device text DEFAULT '', compute_precision text DEFAULT 'fp32',
+    max_workers integer DEFAULT 0, workers text[] DEFAULT '{}')
+RETURNS TABLE(partition_id integer, id bigint, cluster_id integer, probability real, kmeans_id integer)
+AS 'MODULE_PATHNAME', 'vxc_hdbscan_distributed' LANGUAGE C STRICT PARALLEL UNSAFE;
+
+CREATE FUNCTION hdbscan_distributed_last_profile()
+RETURNS TABLE(n_rows integer, dimensions integer, mode text, cells integer, owners integer,
+              tasks bigint, skipped_tasks bigint, distance_evaluations bigint,
+              spooled_bytes bigint, point_chunks bigint, max_chunk_bytes bigint)
+AS 'MODULE_PATHNAME', 'vxc_density_profile' LANGUAGE C VOLATILE PARALLEL UNSAFE;
+
+CREATE FUNCTION hdbscan_distributed_last_workers()
+RETURNS TABLE(kmeans_id integer, worker name, n_rows integer, distance_evaluations bigint)
+AS 'MODULE_PATHNAME', 'vxc_density_workers' LANGUAGE C VOLATILE PARALLEL UNSAFE;

@@ -7,10 +7,12 @@
 [Analyze support tickets](#analyze-support-tickets-with-lance-and-sparql)
 
 This optional [pg_vexec](../../README.md) extension clusters a column of
-vectors on PostgreSQL 19 and the Cloudberry port. It reads the source with
+vectors on PostgreSQL 19. It reads the source with
 the caller's privileges through PostgreSQL's executor. HDBSCAN supports CPU
 and Vulkan execution, medoids and cluster quality scores. K-means supports
-local and distributed execution with CPU or Vulkan assignments.
+local and [distributed execution](#distributed-k-means) with CPU or Vulkan assignments.
+[Distributed HDBSCAN](#distributed-hdbscan) can compute one global hierarchy
+or fit each K-means cell independently.
 
 ## Build and install
 
@@ -55,11 +57,10 @@ repository, set the Actions secret `HDBSCAN_TOKEN` in pg_vexec to a token
 with read access to the contents of duckdb-hdbscan. The build mounts the
 credential only for `fetch-hdbscan`. Public access needs no secret.
 
-Install the same binaries on each Cloudberry node. Follow the
+Install matching binaries on the gateway and all workers. Follow the
 [preload instructions for vexec](../../README.md#use-an-existing-postgresql-19-server)
 to use its vectorized planner. The clustering library loads on demand.
-On the port install `gp_core` before `vexec_cluster` so that the installer
-registers the segment worker.
+Use a fresh database for the new worker API.
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS vexec;
@@ -74,16 +75,6 @@ SELECT * FROM vexec_cluster.hdbscan('samples', 'id', 'embedding',
                                     min_cluster_size => 3, min_samples => 2)
 ORDER BY id;
 ```
-
-### Upgrade from 1.0 or 1.1
-
-Install the new library and SQL files, reconnect and run
-`ALTER EXTENSION vexec_cluster UPDATE TO '1.2';` in each database. Existing
-views retain their original functions, renamed to `_hdbscan_1_0` and
-`_kmeans_1_1`. Recreate their definitions to use the new options. Review
-any custom function grants for the new signatures. **New K-means calls
-default to FP32.** Specify `compute_precision => 'fp64'` for the previous
-double-precision behavior.
 
 ## Cluster vectors in Docker
 
@@ -300,7 +291,8 @@ the input matrix in memory. The query excludes tickets it labels as noise
 
 The first arguments are `source regclass`, `id_column name` and
 `embedding_column name`. Use a unique, non-NULL smallint, integer or bigint
-ID for unambiguous joins and deterministic tie breaking. Uniqueness is the
+ID for unambiguous joins and deterministic tie breaking. For composite keys use
+[`kmeans_distributed`](#distributed-k-means). Uniqueness is the
 caller's responsibility. Rows with NULL embeddings are skipped. Vectors
 must be nonempty, one-dimensional and of equal length, with only finite,
 non-NULL coordinates. Both methods default to Euclidean distance. Result order
@@ -371,36 +363,190 @@ path can change distances and assignments. It falls back to ordinary FP32
 for unsupported devices and coordinates outside the FP16 range. Explicit
 FP64 uses a separate shader.
 
-### Distributed K-means on Cloudberry
+### Distributed K-means
 
-Run on the coordinator over a hash- or randomly distributed table.
+Install `vexec_cluster` on every participant and load a provider on the
+gateway. The `vexec_dist` provider in `disributed_ai_postgres` uses its managed
+foreign tables and returns `tenant` as `partition_id`. For a managed relation
+`docs(tenant int, id bigint, embedding real[])` with unique `(tenant,id)`, run
 
 ```sql
-CREATE TABLE parts (id bigint, embedding real[]) DISTRIBUTED BY (id);
-INSERT INTO parts SELECT * FROM samples;
-SELECT * FROM vexec_cluster.kmeans('parts', 'id', 'embedding', 2,
-                                   distributed => true) ORDER BY id;
+SELECT partition_id AS tenant, id, cluster_id, distance
+FROM vexec_cluster.kmeans_distributed('docs', 'id', 'embedding', 8)
+ORDER BY tenant, id;
 ```
 
-To use Vulkan on every segment, pass `distributed => true, backend => 'vulkan'`
-and make the device available to each segment process. The coordinator
-forwards the same selector, precision and cooperative matrix setting. With
-`backend => 'auto'` each segment decides per batch using its own devices.
-Segments buffer at most 65,536 rows or 16 MiB of coordinates per batch,
-whichever is smaller, with a minimum of one row.
+The fit spans all visible tenants. The partition ID identifies the input
+row and breaks equal-ID seed ties. It does not create separate models.
+Seeds break ties by ascending `(id, partition_id)`. The remaining options
+match `kmeans`, with distributed execution implicit. When IDs are globally
+unique, `kmeans('docs','id','embedding',8,distributed => true)` returns the
+usual three columns. A missing provider raises an error. Local fitting over
+a foreign table reads the vectors into the calling backend.
 
-The port's `EXECUTE ON ALL SEGMENTS` dispatches the worker for each pass.
-Each segment scans its own rows once per seed and returns one candidate.
-During each update the coordinator broadcasts the centers and combines
-per-cluster sums and counts from every segment. Only the final scan sends
-individual assignments to the coordinator. The coordinator holds the
-centers and partial statistics during fitting. Input vectors stay on the
-segments apart from seed candidates. Different floating-point summation
-orders can affect assignments near ties.
+The gateway resolves the input once, sends the current centers on each
+pass and combines sums and counts in FP64. The seed phase requires one
+scan per center. Each Lloyd update needs one more scan. Workers return
+individual assignments only after the last update. Floating-point summation
+order can affect nearly tied assignments. Vulkan workers batch up to 65,536
+rows or 16 MiB of coordinates, whichever is smaller, with at least one row.
 
-Distributed mode rejects replicated tables and requires a Cloudberry
-coordinator. Use the local mode to fit a replicated table or to gather
-distributed rows for a local fit.
+#### Standalone workers
+
+`kmeans_step` runs one pass on a table or view under the caller's permissions.
+Any PostgreSQL client can call it. Keep the input and settings fixed across
+passes. This example uses the [sample table](#build-and-install).
+
+```sql
+SELECT * FROM vexec_cluster.kmeans_step('samples','id','embedding','seed');
+SELECT cluster_id, point_count, coordinates
+FROM vexec_cluster.kmeans_step('samples','id','embedding','update',
+                               '{{0,0},{100,0}}') ORDER BY cluster_id;
+SELECT row_id, cluster_id, distance
+FROM vexec_cluster.kmeans_step('samples','id','embedding','assign',
+                               '{{0,2.5},{100,2.5}}') ORDER BY row_id;
+```
+
+| Phase | Centers (`float8[]`) | Response on each worker |
+| --- | --- | --- |
+| `seed` | Empty for the first seed, then one row per selected center | At most one candidate with ID, partition, coordinates and **squared** distance to its nearest center. Choose the largest distance globally, breaking ties by key. |
+| `update` | Current matrix | One count and coordinate sum per center, including zeros. Add the sums and divide by the total count. Retain empty centers. |
+| `assign` | Final matrix | One ID, partition, cluster and Euclidean distance per usable vector. |
+
+Optional arguments after `centers` are `backend`, `device`, `compute_precision`,
+`coopmat`, `partition_column`, `bucket` and `buckets`. The partition defaults
+to zero. With an integer partition column the worker returns its value
+and scans rows whose nonnegative remainder modulo `buckets` equals `bucket`.
+Use the defaults 0 and 1 to scan the entire relation.
+
+A C transport can register the [provider interface](../../include/vexec_kmeans.h)
+at library load time. Its plan owns routing and snapshot consistency.
+Its dispatch function calls the receiver for every typed worker row in
+deterministic order. The coordinator owns seeding, reductions, convergence
+and result materialization. It frees the dispatch workspace after each pass.
+
+The provider also accepts archived buckets and shared Lance datasets.
+Archive and live reads use disjoint date ranges. Shared scans pin one
+manifest and divide its fragments between owners. With no integer
+`tenant` column the provider returns partition 0.
+
+### Distributed HDBSCAN
+
+Install matching builds of `vexec_cluster` on all nodes and load the
+`vexec_dist` provider on the gateway. Use a fresh installation. The two
+modes share the same SQL interface and distributed K-means routing step.
+
+```sql
+-- One density hierarchy with cross-cell neighborhoods.
+SELECT partition_id, id, kmeans_id, cluster_id, probability
+FROM vexec_cluster.hdbscan_distributed(
+    'docs', 'id', 'embedding',
+    min_cluster_size => 12, min_samples => 5, k => 6, mode => 'global')
+ORDER BY partition_id, id;
+
+-- Independent fits on up to four nodes, including nodes with no docs buckets.
+SELECT kmeans_id, cluster_id, count(*) AS points, avg(probability) AS strength
+FROM vexec_cluster.hdbscan_distributed(
+    'docs', 'id', 'embedding',
+    min_cluster_size => 12, min_samples => 5, k => 8, mode => 'local',
+    max_workers => 4)
+GROUP BY kmeans_id, cluster_id
+ORDER BY kmeans_id, cluster_id;
+
+-- Inspect the completed fit in the same session.
+SELECT worker, count(*) AS cells, sum(n_rows) AS points
+FROM vexec_cluster.hdbscan_distributed_last_workers()
+GROUP BY worker ORDER BY worker;
+
+SELECT * FROM vexec_cluster.hdbscan_distributed_last_profile();
+```
+
+Each non-NULL vector produces one row. The pair `(partition_id, id)` must
+be unique. The gateway sorts by `(id, partition_id)` for deterministic
+ties. `kmeans_id` identifies the routing cell. `cluster_id` identifies a
+density cluster across the whole result, starting at zero. Noise always
+has label `-1`. `probability` is the HDBSCAN membership strength.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `k` | 4 | Maximum K-means cells. Routing stops early when distinct vectors run out. Empty cells are skipped. |
+| `mode` | `global` | `global` computes a single exact fit. `local` runs independent fits and can split a cluster at a cell boundary. |
+| `max_workers` | 0 | Limit concurrent local density fits. Zero uses up to one worker per nonempty cell. |
+| `workers` | `'{}'::text[]` | Restrict local fits to named workers in preference order. The empty array enables automatic selection. |
+| `min_cluster_size`, `min_samples` | 5, -1 | Minimum cluster size and neighbor rank excluding self. -1 uses the minimum cluster size. |
+| `metric`, `alpha` | `euclidean`, 1 | HDBSCAN supports `euclidean`, `sqeuclidean` and `l1`. K-means routing always uses squared L2. |
+| `cluster_selection_method`, `cluster_selection_epsilon` | `eom`, 0 | Select by stability or use `leaf`. A positive epsilon merges fine splits. |
+| `allow_single_cluster`, `max_cluster_size`, `max_cluster_size_fraction` | false, 0, 0 | Apply selection limits per fit. In local mode the fraction refers to the cell size. |
+| `max_iterations`, `tolerance` | 20, 0.0001 | K-means stopping criteria. |
+| `backend`, `device`, `compute_precision` | `cpu`, empty string, `fp32` | K-means assignment settings. Density searches run on the CPU in FP32. |
+
+In **local** mode the gateway combines each K-means cell across all
+source buckets and queues the largest cells first. Each selected worker
+receives one whole cell at a time. It builds a KD-tree, computes core
+distances, builds a mutual reachability tree with Borůvka's algorithm
+and selects clusters independently. As soon as a worker finishes it can
+take another cell. The gateway offsets nonnegative labels in cell order,
+so completion order does not affect the result.
+
+The gateway chooses accepting workers with unexpired leases from
+`vexec_dist.worker` on the authority. It tries source owners first and can
+use additional nodes even when one owner holds every input row. Each
+selected node receives raw coordinates and needs a matching installation,
+server permissions and a user mapping. To confine computation to specific
+nodes, pass e.g. `workers => ARRAY['alpha','beta']`. Unknown or inactive
+names fail the query. An imported MVCC snapshot restricts computation to
+the input owners. The worker limit applies to the density step only.
+The usual resource limits still apply to both steps.
+
+Concurrency is bounded by the number of nonempty cells, eligible nodes
+and any positive `max_workers` limit. One cell occupies one node. Choose
+`k` above the worker count to give faster workers more tasks, keeping in
+mind that changing `k` also changes the boundaries of independent fits.
+
+In **global** mode workers search within cells and across unordered cell
+pairs. Each worker returns its closest distances. The gateway merges the
+lists to find the global core distance of each point. Large neighbor
+ranks can use the shorter list of farthest distances. Workers then build
+partial spanning trees with those global core distances. KD-tree bounds
+and component membership prune candidate subtrees. Cell pairs can be
+skipped when their lower bound cannot improve either neighborhood or the
+current connected tree. The gateway reduces the partial trees with
+Kruskal's algorithm, verifies connectivity and runs hierarchy selection
+once. Equal-weight edges use both endpoint indices as tie-breakers.
+
+The profile describes the last successful distributed fit in this backend.
+It reports input rows and dimensions, nonempty cells, source owners,
+executed and skipped tasks, and point-to-point distance evaluations during
+density search. The counter excludes K-means work and bounding-box tests.
+`owners` counts input owners. `hdbscan_distributed_last_workers()` reports
+`kmeans_id`, `worker`, `n_rows` and `distance_evaluations` per completed
+cell for the same role and session. A global fit or empty input clears
+the worker list.
+
+**Gateway memory and temporary storage.** The final K-means pass streams
+vectors to a PostgreSQL temporary file on the gateway. Allow up to 4 × N × D
+bytes of temporary storage for N vectors of D dimensions, in addition to
+ordinary query spills. The file follows `temp_tablespaces` and
+`temp_file_limit`. PostgreSQL removes it on completion or abort.
+
+The gateway reads the file in chunks for both modes, including `k = 1`.
+Each outgoing FP32 coordinate chunk targets the smaller of `work_mem` and
+1 MiB. The resource provider can lower that target. At least one complete
+vector must fit. Serialization and libpq buffers require additional space.
+The profile reports the logical FP32 input size in `spooled_bytes`, the
+number of coordinate chunks sent in `point_chunks` and the largest FP32
+payload in `max_chunk_bytes`. These counters exclude protocol overhead.
+
+For C populated cells and effective neighbor rank M, the gateway keeps
+O(N) keys, row positions and labels, plus K-means centers and cell bounds.
+Global mode also needs O(N × min(M, N−M)) neighbor storage, O(C²) task
+descriptors and O(N) edges for tree reduction. The gateway holds metadata
+and replies for up to one job per active worker. Each worker builds its KD-tree in
+memory for one cell or, in global mode, a pair of cells. PostgreSQL
+allocation limits still apply to a worker's matrix and result arrays.
+Global mode may exchange O(C × N × D) coordinates. Local mode sends each
+point to one density worker. High dimensions, overlapping cells and ties
+can weaken pruning. There is no general subquadratic runtime guarantee.
 
 ### HDBSCAN
 
@@ -471,8 +617,9 @@ Additional session settings default to `off`.
 | `vexec_cluster.vulkan_coopmat` | Try FP16 cooperative matrices on supported devices for metrics other than `l1`, with FP32 fallback |
 
 The experimental distance modes can change labels and probabilities.
-HDBSCAN runs locally, on the coordinator for Cloudberry. Its distance
-work is quadratic in row count. Both local algorithms retain the input
+The standalone `hdbscan` function computes pairwise distances locally,
+with quadratic work in row count. For distributed KD-tree search use
+[`hdbscan_distributed`](#distributed-hdbscan). Both local algorithms retain the input
 matrix in backend memory under PostgreSQL's single-allocation limit.
 Allow additional memory for IDs, algorithm state and GPU buffers.
 
@@ -541,15 +688,13 @@ postprocessing or scoring. SQL input scans and output conversion are excluded.
 ## Tests
 
 With `HDBSCAN_SRC` exported, the [test harness](../../test/vexec/run.sh)
-includes the module in `test/vexec/run.sh suite vanilla` and
-`test/vexec/run.sh cluster`. To run only the module tests from this directory
+includes the module in `test/vexec/run.sh suite vanilla`. To run only the module tests from this directory
 against installed binaries, use
 
 ```sh
 make PG_CONFIG=/usr/local/pgsql/bin/pg_config installcheck
 psql -X -d fresh_database -f test/optional.sql
 psql -X -d fresh_lance_database -v lance=1 -f test/optional.sql
-psql -X -d cloudberry_database -f test/cloudberry.sql
 ```
 
 Run `psql -X -v device=NVIDIA -f test/vulkan.sql` against a database with
@@ -563,12 +708,7 @@ psql -X -v device=NVIDIA -f test/vulkan_matrix.sql
 psql -X -v device=NVIDIA -v rows=2048 -v dims=64 -v runs=3 -f bench/vulkan.sql
 ```
 
-Set `VEXEC_CLUSTER_DEVICE=NVIDIA` in the environment of the Cloudberry
-test client to require FP32 and FP64 Vulkan assignments on all segments.
-
 The two optional tests each need a fresh database with pgvector available.
 For the Lance test preload `lance_tam` and configure `lance.default_location`
-on the server. The coordinator test uses the port's `gp_core` and `gp_sql`.
-It checks contributions from each segment and compares both planner
-settings. If pgvector is available, it also exercises distributed fitting
-with all three pgvector types.
+on the server. The `disributed_ai_postgres` sandbox runs the two-gateway
+test when `DIST_KMEANS=1` is set.

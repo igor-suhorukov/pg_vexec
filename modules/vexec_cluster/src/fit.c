@@ -24,8 +24,23 @@ vxc_cancel_pending(void)
 	return QueryCancelPending || ProcDiePending;
 }
 
+/* The local fit and the distributed spool use identical FP32 rounding
+ * and leave headroom for squared L2 accumulation in the engine. */
 void
-append_point(void *state, int64 id, int dim, const double *point)
+hdbscan_point(float *dst, const double *point, int dim)
+{
+	double		bound = sqrt(FLT_MAX / (8.0 * dim));
+
+	for (int j = 0; j < dim; j++)
+	{
+		if (!isfinite(point[j]) || fabs(point[j]) > bound)
+			ereport(ERROR, (errmsg("coordinate too large for HDBSCAN float32 distances")));
+		dst[j] = (float) point[j];
+	}
+}
+
+void
+append_point(void *state, int32 partition, int64 id, int dim, const double *point)
 {
 	Dataset    *data = state;
 	bool		single = data->points32 != NULL;
@@ -74,18 +89,7 @@ append_point(void *state, int64 id, int dim, const double *point)
 	}
 	data->ids[data->rows] = id;
 	if (single)
-	{
-		/* Upstream computes squared L2 distances in float32. Keep finite
-		 * inputs from overflowing its distance comparisons. */
-		double		bound = sqrt(FLT_MAX / (8.0 * dim));
-
-		for (int j = 0; j < dim; j++)
-		{
-			if (fabs(point[j]) > bound)
-				ereport(ERROR, (errmsg("coordinate too large for HDBSCAN float32 distances")));
-			data->points32[(Size) data->rows * dim + j] = (float) point[j];
-		}
-	}
+		hdbscan_point(data->points32 + (Size) data->rows * dim, point, dim);
 	else
 		memcpy(data->points64 + (Size) data->rows * dim, point, sizeof(double) * dim);
 	data->rows++;

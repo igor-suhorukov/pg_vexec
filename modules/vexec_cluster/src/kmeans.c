@@ -58,16 +58,17 @@ squared_distance(const double *a, const double *b, int dim, bool fp64)
 	return sum;
 }
 
-/* Farthest-first initialization. Choosing the best of the segment winners
+/* Farthest-first initialization. Choosing the best of the worker winners
  * by the same ordering gives the global winner, independent of arrival order. */
 void
-consider_seed(Step *step, int64 id, int dim, const double *point, double distance)
+consider_seed(Step *step, int32 partition, int64 id, int dim, const double *point, double distance)
 {
 	if (step->dim && step->dim != dim)
 		ereport(ERROR, (errmsg("inconsistent vector dimensions")));
 	step->dim = dim;
 	if (!step->seed || distance > step->seed_distance ||
-		(distance == step->seed_distance && id < step->seed_id))
+		(distance == step->seed_distance &&
+		 (id < step->seed_id || (id == step->seed_id && partition < step->seed_partition))))
 	{
 		if (!step->seed)
 			step->seed = palloc_array(double, dim);
@@ -78,6 +79,7 @@ consider_seed(Step *step, int64 id, int dim, const double *point, double distanc
 				ereport(ERROR, (errmsg("K-means coordinate exceeds FP32 range")));
 		}
 		step->seed_id = id;
+		step->seed_partition = partition;
 		step->seed_distance = distance;
 	}
 }
@@ -99,20 +101,21 @@ add_partial(Step *step, int cluster, int64 count, const double *point)
 }
 
 void
-emit_assignment(Step *step, int64 id, int cluster, double distance)
+emit_assignment(Step *step, int32 partition, int64 id, int cluster, double distance)
 {
 	ReturnSetInfo *rs = step->rs;
-	Datum		row[] = {Int64GetDatum(id), Int32GetDatum(cluster), Float8GetDatum(distance)};
-	bool		nulls[3] = {false};
+	Datum		row[] = {Int32GetDatum(partition), Int64GetDatum(id), Int32GetDatum(cluster),
+						 Float8GetDatum(distance)};
+	bool		nulls[4] = {false};
 
-	tuplestore_putvalues(rs->setResult, rs->setDesc, row, nulls);
+	tuplestore_putvalues(rs->setResult, rs->setDesc, step->keyed ? row : row + 1, nulls);
 }
 
-static void finish_point(Step *step, int64 id, int dim, const double *point, int cluster, double best);
+static void finish_point(Step *step, int32 partition, int64 id, int dim, const double *point, int cluster, double best);
 
-/* Same kernel for a local matrix and a segment's streaming scan. */
-void
-visit_point(void *state, int64 id, int dim, const double *point)
+/* Same kernel for a local matrix and a worker's streaming scan. */
+static void
+visit_point(void *state, int32 partition, int64 id, int dim, const double *point)
 {
 	Step	   *step = state;
 	double		best = get_float8_infinity();
@@ -130,25 +133,34 @@ visit_point(void *state, int64 id, int dim, const double *point)
 			cluster = c;
 		}
 	}
-	finish_point(step, id, dim, point, cluster, best);
+	finish_point(step, partition, id, dim, point, cluster, best);
 }
 
 static void
-finish_point(Step *step, int64 id, int dim, const double *point, int cluster, double best)
+finish_point(Step *step, int32 partition, int64 id, int dim, const double *point, int cluster, double best)
 {
 	if (step->phase == SEED)
-		consider_seed(step, id, dim, point, step->k ? best : 0);
+		consider_seed(step, partition, id, dim, point, step->k ? best : 0);
 	else if (step->phase == UPDATE)
 		add_partial(step, cluster, 1, point);
-	else if (step->segment < 0)
-		emit_assignment(step, id, cluster, sqrt(best));
+	else if (!step->worker)
+		emit_assignment(step, partition, id, cluster, sqrt(best));
 	else
 	{
-		Datum		row[] = {Int32GetDatum(step->segment), Int32GetDatum(cluster),
+		Datum		row[] = {Int32GetDatum(partition), Int32GetDatum(cluster),
 							 Int64GetDatum(id), 0, 0, Float8GetDatum(sqrt(best))};
 		bool		nulls[] = {false, false, false, true, true, false};
+		ArrayType  *coords = NULL;
 
+		if (step->phase == POINTS)
+		{
+			coords = pack_points(point, 1, dim, 1);
+			row[4] = PointerGetDatum(coords);
+			nulls[4] = false;
+		}
 		tuplestore_putvalues(step->rs->setResult, step->rs->setDesc, row, nulls);
+		if (coords)
+			pfree(coords);
 	}
 }
 
@@ -160,7 +172,7 @@ batch_size(int dim)
 }
 
 static void
-run_batch(Step *step, int rows, const int64 *ids, const double *points)
+run_batch(Step *step, int rows, const int32 *partitions, const int64 *ids, const double *points)
 {
 	VxcNearest *nearest = NULL;
 	bool		auto_mode = step->backend == VXC_AUTO;
@@ -192,17 +204,18 @@ run_batch(Step *step, int rows, const int64 *ids, const double *points)
 	for (int i = 0; i < rows; i++)
 	{
 		const double *point = points + (Size) i * step->dim;
+		int32		partition = partitions ? partitions[i] : 0;
 
 		if ((i & 255) == 0)
 			CHECK_FOR_INTERRUPTS();
 		if (!use_gpu)
-			visit_point(step, ids[i], step->dim, point);
+			visit_point(step, partition, ids[i], step->dim, point);
 		else
 		{
 			if (nearest[i].cluster >= (uint32) step->k || !isfinite(nearest[i].squared) ||
 				nearest[i].squared < 0)
 				ereport(ERROR, (errmsg("invalid K-means GPU assignment or squared distance overflow")));
-			finish_point(step, ids[i], step->dim, point, nearest[i].cluster, nearest[i].squared);
+			finish_point(step, partition, ids[i], step->dim, point, nearest[i].cluster, nearest[i].squared);
 		}
 	}
 	if (nearest)
@@ -214,22 +227,24 @@ typedef struct WorkerBatch
 	Step	   *step;
 	int			rows;
 	int			capacity;
+	int32	   *partitions;
 	int64	   *ids;
 	double	   *points;
 } WorkerBatch;
 
 static void
-collect_point(void *state, int64 id, int dim, const double *point)
+collect_point(void *state, int32 partition, int64 id, int dim, const double *point)
 {
 	WorkerBatch *batch = state;
 
 	if (dim != batch->step->dim)
 		ereport(ERROR, (errmsg("inconsistent vector dimensions")));
+	batch->partitions[batch->rows] = partition;
 	batch->ids[batch->rows] = id;
 	memcpy(batch->points + (Size) batch->rows * dim, point, dim * sizeof(double));
 	if (++batch->rows == batch->capacity)
 	{
-		run_batch(batch->step, batch->rows, batch->ids, batch->points);
+		run_batch(batch->step, batch->rows, batch->partitions, batch->ids, batch->points);
 		batch->rows = 0;
 	}
 }
@@ -243,16 +258,17 @@ scan_step(const Source *source, Step *step)
 	{
 		WorkerBatch batch = {.step = step, .capacity = batch_size(step->dim)};
 
+		batch.partitions = palloc_array(int32, batch.capacity);
 		batch.ids = palloc_array(int64, batch.capacity);
 		batch.points = palloc_array(double, (Size) batch.capacity * step->dim);
 		scan_vectors(source, false, collect_point, &batch);
 		if (batch.rows)
-			run_batch(step, batch.rows, batch.ids, batch.points);
+			run_batch(step, batch.rows, batch.partitions, batch.ids, batch.points);
 	}
 }
 
 static void
-run_step(const Source *source, const Dataset *local, Step *step)
+run_step(const Dataset *local, Step *step)
 {
 	if (local)
 	{
@@ -260,11 +276,11 @@ run_step(const Source *source, const Dataset *local, Step *step)
 
 		step->reuse_input = local->rows <= limit;
 		for (int i = 0; i < local->rows; i += limit)
-			run_batch(step, Min(limit, local->rows - i), local->ids + i,
+			run_batch(step, Min(limit, local->rows - i), NULL, local->ids + i,
 					  local->points64 + (Size) i * local->dim);
 	}
 	else
-		dispatch_step(source, step);
+		dispatch_step(step);
 }
 
 /* Local rows keep their distance to the nearest seed. Adding another
@@ -286,49 +302,29 @@ seed_local(const Dataset *data, Step *step, double *nearest)
 			if (step->k == 1 || d < nearest[i])
 				nearest[i] = d;
 		}
-		consider_seed(step, data->ids[i], data->dim, point, step->k ? nearest[i] : 0);
+		consider_seed(step, 0, data->ids[i], data->dim, point, step->k ? nearest[i] : 0);
 	}
 }
 
-static void
-run_kmeans(FunctionCallInfo fcinfo)
+void
+plan_distributed(Step *step, const Source *source)
 {
-	int			k = PG_GETARG_INT32(3);
-	int			iterations = PG_GETARG_INT32(4);
-	double		tolerance = PG_GETARG_FLOAT8(5);
-	bool		distributed = PG_GETARG_BOOL(6);
-	Source		source;
-	Dataset		data;
-	Dataset    *local = NULL;
-	double	   *nearest = NULL;
-	Step		step = {.phase = SEED, .segment = -1};
+	step->provider = *vexec_kmeans_slot();
+	if (!step->provider)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("no distributed %s provider is loaded", step->point ? "HDBSCAN" : "K-means"),
+						errhint("Load a provider such as vexec_dist on the gateway.")));
+	step->plan = step->provider->plan(source->relid, source->id, source->embedding,
+									  source->cast, &step->owners);
+	if (step->owners < 1)
+		elog(ERROR, "empty distributed clustering plan");
+}
 
-	/* Existing views retain version 1.1 double precision and CPU execution. */
-	if (PG_NARGS() == 7)
-	{
-		step.legacy = true;
-		step.backend = VXC_CPU;
-		step.fp64 = true;
-		step.device = "";
-	}
-	else
-		kmeans_options(&step, PG_GETARG_TEXT_PP(7), PG_GETARG_TEXT_PP(8), PG_GETARG_TEXT_PP(9));
-	InitMaterializedSRF(fcinfo, 0);
-	step.rs = (ReturnSetInfo *) fcinfo->resultinfo;
-	if (k < 1 || iterations < 1 || !isfinite(tolerance) || tolerance < 0)
-		ereport(ERROR, (errmsg("k and max_iterations must be positive and tolerance finite and nonnegative")));
-	source = vector_source(PG_GETARG_OID(0), NameStr(*PG_GETARG_NAME(1)), NameStr(*PG_GETARG_NAME(2)));
-	if (distributed)
-		check_distribution(source.relid);
-	else
-	{
-		data = load_vectors(&source, false);
-		local = &data;
-		if (k > data.rows)
-			ereport(ERROR, (errmsg("k exceeds the number of distinct input vectors")));
-		if (k > 1)
-			nearest = palloc_array(double, data.rows);
-	}
+void
+fit_kmeans(Step *fit, const Dataset *local, int k, int iterations, double tolerance)
+{
+	Step		step = *fit;
+	double	   *nearest = local && k > 1 ? palloc_array(double, local->rows) : NULL;
 
 	for (step.k = 0; step.k < k; step.k++)
 	{
@@ -336,9 +332,17 @@ run_kmeans(FunctionCallInfo fcinfo)
 		if (local)
 			seed_local(local, &step, nearest);
 		else
-			dispatch_step(&source, &step);
+			dispatch_step(&step);
 		if (!step.seed || (step.k && step.seed_distance == 0))
-			ereport(ERROR, (errmsg("k exceeds the number of distinct input vectors")));
+		{
+			/* Routing can use fewer cells on small or repeated inputs. */
+			if (!step.point)
+				ereport(ERROR, (errmsg("k exceeds the number of distinct input vectors")));
+			k = step.k;
+			if (!k)
+				return;
+			break;
+		}
 		if (step.k == 0)
 		{
 			if ((Size) k > (MaxAllocSize - ARR_OVERHEAD_NONULLS(2)) / sizeof(double) / step.dim)
@@ -363,7 +367,7 @@ run_kmeans(FunctionCallInfo fcinfo)
 
 		memset(step.sums, 0, sizeof(double) * k * step.dim);
 		memset(step.counts, 0, sizeof(int64) * k);
-		run_step(&source, local, &step);
+		run_step(local, &step);
 		for (int c = 0; c < k; c++)
 		{
 			double	   *center = step.centers + (Size) c * step.dim;
@@ -387,8 +391,52 @@ run_kmeans(FunctionCallInfo fcinfo)
 	}
 
 	/* Assign against the last update, even at the iteration limit. */
-	step.phase = ASSIGN;
-	run_step(&source, local, &step);
+	step.phase = step.point ? POINTS : ASSIGN;
+	run_step(local, &step);
+}
+
+static void
+run_kmeans(FunctionCallInfo fcinfo)
+{
+	int			k = PG_GETARG_INT32(3);
+	int			iterations = PG_GETARG_INT32(4);
+	double		tolerance = PG_GETARG_FLOAT8(5);
+	bool		keyed = PG_NARGS() == 9;
+	bool		distributed = keyed || PG_GETARG_BOOL(6);
+	Source		source;
+	Dataset		data;
+	Dataset    *local = NULL;
+	Step		step = {.phase = SEED, .keyed = keyed};
+
+	/* Existing views retain version 1.1 double precision and CPU execution. */
+	if (PG_NARGS() == 7)
+	{
+		step.backend = VXC_CPU;
+		step.fp64 = true;
+		step.device = "";
+	}
+	else
+	{
+		int			first = keyed ? 6 : 7;
+
+		kmeans_options(&step, PG_GETARG_TEXT_PP(first), PG_GETARG_TEXT_PP(first + 1),
+					   PG_GETARG_TEXT_PP(first + 2));
+	}
+	InitMaterializedSRF(fcinfo, 0);
+	step.rs = (ReturnSetInfo *) fcinfo->resultinfo;
+	if (k < 1 || iterations < 1 || !isfinite(tolerance) || tolerance < 0)
+		ereport(ERROR, (errmsg("k and max_iterations must be positive and tolerance finite and nonnegative")));
+	source = vector_source(PG_GETARG_OID(0), NameStr(*PG_GETARG_NAME(1)), NameStr(*PG_GETARG_NAME(2)));
+	if (distributed)
+		plan_distributed(&step, &source);
+	else
+	{
+		data = load_vectors(&source, false);
+		local = &data;
+		if (k > data.rows)
+			ereport(ERROR, (errmsg("k exceeds the number of distinct input vectors")));
+	}
+	fit_kmeans(&step, local, k, iterations, tolerance);
 }
 
 PG_FUNCTION_INFO_V1(vxc_kmeans);

@@ -70,6 +70,8 @@ GRANT SELECT(id, a) ON arrays TO vxc_reader;
 SET ROLE vxc_reader;
 SELECT count(*) FROM vexec_cluster.kmeans('arrays','id','a',1);
 SELECT count(*) FROM vexec_cluster.hdbscan('arrays','id','d');
+SELECT point_count FROM vexec_cluster.kmeans_step('arrays','id','a','update','{{0,0}}');
+SELECT count(*) FROM vexec_cluster.kmeans_step('arrays','id','d','seed');
 RESET ROLE;
 DROP OWNED BY vxc_reader;
 DROP ROLE vxc_reader;
@@ -144,3 +146,78 @@ EXCEPTION WHEN OTHERS THEN
     IF SQLERRM NOT LIKE 'K-means Vulkan failed:%' THEN RAISE; END IF;
 END
 $$;
+
+-- Standalone workers support invoker rights, deterministic seeds and empty groups.
+CREATE TABLE shards(tenant integer, id bigint, v real[]);
+INSERT INTO shards VALUES (2,1,'{0,0}'),(-1,1,'{10,0}'),(1,2,'{12,2}'),(3,3,NULL);
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','seed', partition_column=>'tenant');
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','seed','{{10,0}}');
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','update','{{0,0},{10,0},{100,0}}')
+ORDER BY cluster_id;
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','assign','{{0,0},{11,1}}',
+    partition_column=>'tenant', bucket=>1, buckets=>2) ORDER BY row_id;
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','seed',partition_column=>'tenant',
+    bucket=>0,buckets=>5);
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','update','{{0,0}}',
+    partition_column=>'tenant',bucket=>0,buckets=>5);
+SELECT count(*), bool_and(cluster_id=id_mod AND distance=abs(row_id%5-2)) AS correct
+FROM (SELECT *, row_id%2 id_mod FROM vexec_cluster.kmeans_step('arrays','id','d','assign',
+      '{{0,2},{100,2}}', backend=>'auto', device=>'no such device', compute_precision=>'fp64')) s;
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','oops');
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','assign');
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','update','{{1,NULL}}');
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','seed','{{NaN,1}}');
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','assign','{{1}}');
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','seed',bucket=>1);
+SELECT * FROM vexec_cluster.kmeans_step('shards','id','v','seed',partition_column=>'id');
+
+-- Typed worker inputs, self exclusion and deterministic local numbering.
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v');
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',mode=>'x');
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',k=>0);
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',max_workers=>2);
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',mode=>'local',max_workers=>-1);
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',mode=>'local',workers=>ARRAY['w','w']);
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',mode=>'local',workers=>ARRAY['w',NULL]);
+SELECT * FROM vexec_cluster.hdbscan_distributed('shards','id','v',mode=>'local',workers=>ARRAY['']);
+SELECT * FROM vexec_cluster.hdbscan_distributed_last_profile();
+SELECT * FROM vexec_cluster.hdbscan_distributed_last_workers();
+BEGIN;
+DECLARE bad_shape CURSOR FOR SELECT 1, '{1}'::real[], 0;
+SAVEPOINT before_bad_shape;
+SELECT * FROM vexec_cluster._kmeans_cursor('bad_shape','seed','{}','cpu','','fp32',false);
+ROLLBACK TO before_bad_shape;
+DECLARE valid_input CURSOR FOR SELECT id,v::float8[],tenant FROM shards;
+SELECT * FROM vexec_cluster._kmeans_cursor('valid_input','seed','{}','cpu','','fp32',false);
+COMMIT;
+SELECT weights FROM vexec_cluster._hdbscan_block('{0,1,2}','{{0},{3},{10}}','{}',
+    0,'neighbors',2,1,'euclidean',1,0,'eom',false,0,0);
+SELECT weights FROM vexec_cluster._hdbscan_block('{0,1,2}','{{0},{3},{10}}','{}',
+    1,'neighbors',2,1,'euclidean',1,0,'eom',false,0,0);
+SELECT edges, weights FROM vexec_cluster._hdbscan_block('{0,1,2}','{{0},{3},{10}}','{3,3,7}',
+    0,'tree',2,1,'euclidean',1,0,'eom',false,0,0);
+SELECT edges, weights FROM vexec_cluster._hdbscan_block('{0,1,2,3}','{{0},{1},{10},{11}}','{}',
+    0,'local',2,1,'euclidean',1,0,'eom',false,0,0);
+SELECT * FROM vexec_cluster._hdbscan_block('{0,1,2}','{{0},{3},{10}}','{}',
+    0,'tree',2,1,'euclidean',1,0,'eom',false,0,0);
+SELECT * FROM vexec_cluster._hdbscan_block('{0,1,2}','{{0},{3},{10}}','{}',
+    3,'local',2,1,'euclidean',1,0,'eom',false,0,0);
+SELECT * FROM vexec_cluster._hdbscan_block('{0,1,2}','{{0},{NULL},{10}}','{}',
+    0,'local',2,1,'euclidean',1,0,'eom',false,0,0);
+
+-- A worker consumes exactly one ordered stream in the current transaction.
+BEGIN;
+SELECT vexec_cluster._hdbscan_append('{{0},{1}}', 4, 0);
+SELECT vexec_cluster._hdbscan_append('{{10}}', 4, 2);
+SELECT edges, weights FROM vexec_cluster._hdbscan_block('{0,1,2,3}','{{11}}','{}',
+    0,'local',2,1,'euclidean',1,0,'eom',false,0,0);
+SAVEPOINT partial;
+SELECT vexec_cluster._hdbscan_append('{{0}}', 4, 0);
+SELECT vexec_cluster._hdbscan_append('{{2}}', 4, 2);
+ROLLBACK TO partial;
+SELECT vexec_cluster._hdbscan_append('{{2}}', 4, 1);
+ROLLBACK;
+BEGIN;
+SELECT vexec_cluster._hdbscan_append('{{0}}', 4, 0);
+COMMIT;
+SELECT vexec_cluster._hdbscan_append('{{2}}', 4, 1);

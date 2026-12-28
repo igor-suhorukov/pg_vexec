@@ -2,7 +2,7 @@
 MODULE_big = vexec_cluster
 EXTENSION = vexec_cluster
 DATA = vexec_cluster--1.0.sql vexec_cluster--1.0--1.1.sql vexec_cluster--1.1--1.2.sql
-OBJS = src/input.o src/aggregate.o src/diagnostics.o src/kmeans.o src/segments.o src/fit.o src/hdbscan.o cpu_fit.o medoids.o distance.o parallel.o
+OBJS = src/input.o src/aggregate.o src/diagnostics.o src/kmeans.o src/distributed.o src/density.o src/spatial.o src/fit.o src/hdbscan.o cpu_fit.o medoids.o distance.o parallel.o
 REGRESS = cluster
 REGRESS_OPTS = --inputdir=test --outputdir=test
 EXTRA_CLEAN = test/results test/regression.diffs test/regression.out cpu_fit.cpp medoids.cpp vk_hdbscan.cpp
@@ -15,7 +15,9 @@ hdbscan_dir := $(if $(strip $(HDBSCAN_SRC)),$(HDBSCAN_SRC),.cache/duckdb-hdbscan
 engine := $(hdbscan_dir)/src
 headers := $(addprefix $(engine)/,cpu_hdbscan.hpp distance.hpp parallel.hpp postprocess.hpp)
 sources := $(addprefix $(engine)/,cpu_hdbscan.cpp distance.cpp parallel.cpp postprocess.cpp)
-VEXEC_INCLUDE ?= $(srcdir)/../../include
+# A standalone module build (including Dockerfile.cluster) can use the
+# headers installed by the matching vexec package.
+VEXEC_INCLUDE ?= $(if $(wildcard $(srcdir)/../../include/vexec_kmeans.h),$(srcdir)/../../include,$(shell $(PG_CONFIG) --includedir-server)/extension/vexec)
 PG_CPPFLAGS = -I$(engine) -I$(VEXEC_INCLUDE)
 PG_CFLAGS = -ffp-contract=off
 PG_CXXFLAGS = -std=c++17 -ffp-contract=off
@@ -48,12 +50,13 @@ PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
-src/fit.o src/kmeans.o: $(VEXEC_INCLUDE)/vexec_resource.h
+src/fit.o src/kmeans.o src/distributed.o src/density.o: $(VEXEC_INCLUDE)/vexec_resource.h
 
 BITCODE_CXXFLAGS += -std=c++17 -ffp-contract=off
 src/hdbscan.o src/hdbscan.bc: src/vulkan_kmeans.inc
-$(addprefix src/,$(foreach m,fit input aggregate diagnostics kmeans segments,$(m).o $(m).bc)): src/cluster.h
-src/kmeans.o src/segments.o src/kmeans.bc src/segments.bc: src/kmeans.h
+$(addprefix src/,$(foreach m,fit input aggregate diagnostics kmeans distributed density,$(m).o $(m).bc)): src/cluster.h
+src/density.o src/density.bc src/kmeans.o src/distributed.o src/kmeans.bc src/distributed.bc: src/kmeans.h $(VEXEC_INCLUDE)/vexec_kmeans.h
+src/spatial.o src/spatial.bc: $(headers)
 bridge := src/hdbscan.o src/hdbscan.bc cpu_fit.o cpu_fit.bc medoids.o medoids.bc
 $(bridge) $(filter src/%.o,$(OBJS)) $(filter src/%.bc,$(OBJS:.o=.bc)): src/hdbscan.h
 

@@ -128,6 +128,86 @@ vxc_release_vulkan(bool shutdown)
 #endif
 }
 
+static engine::HdbscanCpuParams
+fit_params(const VxcOptions &opts)
+{
+	engine::HdbscanCpuParams params;
+	params.min_cluster_size = opts.min_size;
+	params.min_samples = opts.samples;
+	params.metric = opts.metric;
+	params.alpha = opts.alpha;
+	params.cluster_selection_method = opts.method;
+	params.cluster_selection_epsilon = opts.epsilon;
+	params.max_cluster_size = opts.max_size;
+	params.allow_single_cluster = opts.allow_single;
+	params.num_threads = 1;
+	engine::ParseMetric(params.metric);
+	return params;
+}
+
+extern "C" void
+vxc_label_tree(const VxcEdge *edges, int n, const VxcOptions *opts, int64_t *labels,
+			   float *probabilities, char *error, size_t size)
+{
+	error[0] = '\0';
+	try
+	{
+		auto params = fit_params(*opts);
+		if (n == 1)
+		{
+			labels[0] = -1;
+			probabilities[0] = 0;
+			return;
+		}
+		// Prim starts at vertex zero. Direct the same undirected tree
+		// away from zero so the left/right order in condensation (and
+		// therefore the public cluster numbers) also matches the CPU fit.
+		std::vector<engine::Edge> tree;
+		tree.reserve(n - 1);
+		{
+			std::vector<int> head(n, -1), next(2 * (n - 1)), queue{0};
+			std::vector<bool> visited(n);
+			visited[0] = true;
+			for (int i = 0; i < n - 1; ++i)
+			{
+				next[2 * i] = head[edges[i].u];
+				next[2 * i + 1] = head[edges[i].v];
+				head[edges[i].u] = 2 * i;
+				head[edges[i].v] = 2 * i + 1;
+			}
+			for (size_t i = 0; i < queue.size(); ++i)
+			{
+				int u = queue[i];
+				for (int j = head[u]; j >= 0; j = next[j])
+				{
+					const auto &edge = edges[j / 2];
+					int v = j % 2 ? edge.u : edge.v;
+					if (!visited[v])
+					{
+						visited[v] = true;
+						tree.push_back({u, v, edge.weight});
+						queue.push_back(v);
+					}
+				}
+			}
+			if (int(queue.size()) != n)
+				throw std::runtime_error("disconnected HDBSCAN tree");
+		}
+		// The shared engine records the start of hierarchy selection.
+		auto saved = vxc_profile;
+		auto start = stage_start;
+		engine::LabelFromMst(tree, n, params, labels, probabilities);
+		vxc_profile = saved;
+		stage_start = start;
+		if (opts->max_fraction > 0)
+			engine::DropLargeClustersAsNoise(labels, probabilities, n, n, opts->max_fraction);
+	}
+	catch (const std::exception &e)
+	{
+		std::snprintf(error, size, "%s", e.what());
+	}
+}
+
 extern "C" void
 vxc_run_hdbscan(const float *points, int rows, int dim, const VxcOptions *options,
 				int64_t *labels, float *probabilities, char *medoids, double *validity,
@@ -143,17 +223,7 @@ vxc_run_hdbscan(const float *points, int rows, int dim, const VxcOptions *option
 	require_vulkan = opts.backend == VXC_VULKAN;
 	try
 	{
-		engine::HdbscanCpuParams params;
-		params.min_cluster_size = opts.min_size;
-		params.min_samples = opts.samples;
-		params.metric = opts.metric;
-		params.alpha = opts.alpha;
-		params.cluster_selection_method = opts.method;
-		params.cluster_selection_epsilon = opts.epsilon;
-		params.max_cluster_size = opts.max_size;
-		params.allow_single_cluster = opts.allow_single;
-		params.num_threads = 1;
-		engine::ParseMetric(params.metric);
+		auto params = fit_params(opts);
 #ifdef HDBSCAN_HAVE_VULKAN
 		// K3 depends only on cluster membership. K1's limit on k must
 		// not disable it when distances and the MST run on the CPU.

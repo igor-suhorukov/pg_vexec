@@ -32,6 +32,24 @@ typedef struct VxcOptions
 	bool		allow_single;
 } VxcOptions;
 
+typedef struct VxcEdge
+{
+	int			u;
+	int			v;
+	float		weight;
+} VxcEdge;
+
+typedef enum VxcTask
+{
+	VXC_NEIGHBORS, VXC_FARTHEST, VXC_TREE, VXC_LOCAL
+} VxcTask;
+
+void vxc_search_block(VxcTask task, const int *ids, const float *points, const float *core,
+					  int n, int dim, int split, const VxcOptions *opts, int *edges,
+					  float *weights, int64_t *evaluations, char *error, size_t size);
+void vxc_label_tree(const VxcEdge *edges, int n, const VxcOptions *opts, int64_t *labels,
+					float *probabilities, char *error, size_t size);
+
 /* Vulkan property sizes include VK_MAX_PHYSICAL_DEVICE_NAME_SIZE and
  * the two strings from VkPhysicalDeviceDriverProperties. */
 typedef struct VxcDevice
