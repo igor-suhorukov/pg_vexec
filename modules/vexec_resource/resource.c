@@ -292,6 +292,14 @@ acquire_ticket(const VexecResourceRequest *request)
 	return ticket;
 }
 
+static uint64
+remaining_ticket(void *reservation)
+{
+	Ticket	   *ticket = reservation;
+
+	return ticket->limit ? ticket->limit - ticket->bytes : PG_UINT64_MAX;
+}
+
 static void
 charge_ticket(void *reservation, uint64 bytes)
 {
@@ -633,7 +641,8 @@ static const VexecResourceProvider provider = {
 	.name = "vexec_resource",
 	.acquire = acquire_ticket,
 	.charge = charge_ticket,
-	.release = release_ticket
+	.release = release_ticket,
+	.remaining = remaining_ticket
 };
 
 void

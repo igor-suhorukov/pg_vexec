@@ -158,7 +158,15 @@ typedef struct VexecResourceProvider
 	void		(*charge) (void *reservation, uint64 bytes);
 	/* Must never throw or perform blocking I/O, including on error paths. */
 	void		(*release) (void *reservation, bool success);
+	/* Optional. Uncommitted IPC credit on this private ticket. A caller
+	 * may divide it among non-overlapping producers until the next charge.
+	 * PG_UINT64_MAX denotes an unlimited ticket. */
+	uint64		(*remaining) (void *reservation);
 } VexecResourceProvider;
+
+#define VEXEC_RESOURCE_HAS_REMAINING(p) \
+	((p) && (p)->size >= offsetof(VexecResourceProvider, remaining) + sizeof((p)->remaining) && \
+	 (p)->remaining)
 
 static inline const VexecResourceProvider **
 vexec_resource_slot(void)
