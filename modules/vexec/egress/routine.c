@@ -144,6 +144,7 @@ static const VexecEgressRoutine egress_routine = {
 	.ingest_end = vexec_egress_ingest_end,
 	.bind_formats = vexec_egress_bind_formats,
 	.read_arrays = egress_read_arrays,
+	.pull = vexec_egress_pull,
 };
 
 /*

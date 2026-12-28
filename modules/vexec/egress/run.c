@@ -252,60 +252,135 @@ runs_batches(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 		  batch_inputs(ps)));
 }
 
-static void
-send_tree(QueryDesc *query, PlanState *ps, int *colmap, VexecSlice *slice, void **sink)
+/* Keep slice counters and column mappings across pulls. Each branch of
+ * a synchronous Append owns its inner offsets and shares the outer ones.
+ * The parent never holds a batch past the receiver callback. */
+typedef struct EgressLeaf
 {
-	EState	   *estate = query->estate;
-	DestReceiver *dest = query->dest;
+	PlanState  *ps;
+	int		   *colmap;
+	VexecSlice *slice;
+	struct EgressLeaf *next;
+} EgressLeaf;
+
+typedef struct EgressStream
+{
+	PlanState  *root;
+	DestReceiver *dest;
+	EgressLeaf *head;
+	EgressLeaf **tail;
+	int			ncols;
+} EgressStream;
+
+static void
+collect_leaves(EgressStream *stream, PlanState *ps, int *colmap, VexecSlice *slice)
+{
 	PlanState  *input;
 
 	check_stack_depth();
 	input = projection_input(ps);
 	if (input)
 	{
-		int			n = query->tupDesc->natts;
-		int		   *map = palloc_array(int, Max(n, 1));
+		int		   *map = palloc_array(int, Max(stream->ncols, 1));
 
-		for (int i = 0; i < n; i++)
+		for (int i = 0; i < stream->ncols; i++)
 		{
 			TargetEntry *tle = list_nth_node(TargetEntry, ps->plan->targetlist, colmap[i]);
 
 			map[i] = ((Var *) tle->expr)->varattno - 1;
 		}
-		send_tree(query, input, map, slice, sink);
-		pfree(map);
+		collect_leaves(stream, input, map, slice);
 	}
 	else if (IsA(ps, LimitState))
 	{
 		Limit	   *limit = (Limit *) ps->plan;
-		VexecSlice local = {0, PG_INT64_MAX, slice};
+		VexecSlice *local = palloc_object(VexecSlice);
 
-		constant_bound(limit->limitOffset, &local.skip);
-		constant_bound(limit->limitCount, &local.take);
-		send_tree(query, outerPlanState(ps), colmap, &local, sink);
+		*local = (VexecSlice) {0, PG_INT64_MAX, slice};
+		constant_bound(limit->limitOffset, &local->skip);
+		constant_bound(limit->limitCount, &local->take);
+		collect_leaves(stream, outerPlanState(ps), colmap, local);
 	}
 	else if (IsA(ps, AppendState))
 	{
 		AppendState *a = (AppendState *) ps;
 
-		for (int i = 0; i < a->as_nplans && !vexec_slice_done(slice); i++)
-			send_tree(query, a->appendplans[i], colmap, slice, sink);
+		for (int i = 0; i < a->as_nplans; i++)
+			collect_leaves(stream, a->appendplans[i], colmap, slice);
 	}
 	else
 	{
-		while (!vexec_slice_done(slice))
-		{
-			VexecBatch *batch;
+		EgressLeaf *leaf = palloc_object(EgressLeaf);
 
-			ResetPerTupleExprContext(estate);
-			batch = vexec_next_batch(ps);
-			if (batch == NULL)
-				break;
-			estate->es_processed += sink ?
-				vexec_ctas_send(*sink, dest, (VexecNode *) ps, batch, colmap) :
-				vexec_egress_send_batch(dest, (VexecNode *) ps, batch, colmap, slice);
-		}
+		*leaf = (EgressLeaf) {ps, colmap, slice, NULL};
+		*stream->tail = leaf;
+		stream->tail = &leaf->next;
 	}
+}
+
+static EgressStream *
+start_stream(PlanState *root, TupleDesc desc, DestReceiver *dest)
+{
+	EgressStream *stream = palloc0_object(EgressStream);
+
+	stream->root = root;
+	stream->ncols = desc->natts;
+	stream->dest = dest;
+	stream->tail = &stream->head;
+	collect_leaves(stream, root, result_columns(root->plan, desc->natts), NULL);
+	return stream;
+}
+
+static int64
+next_visible(EgressStream *stream, void **sink, bool reset)
+{
+	while (stream->head)
+	{
+		EgressLeaf *leaf = stream->head;
+		PlanState  *ps = leaf->ps;
+		VexecBatch *batch;
+		int64		rows;
+
+		CHECK_FOR_INTERRUPTS();
+		if (reset)
+			ResetPerTupleExprContext(ps->state);
+		if (vexec_slice_done(leaf->slice) || !(batch = vexec_next_batch(ps)))
+		{
+			stream->head = leaf->next;
+			continue;
+		}
+		rows = sink ?
+			vexec_ctas_send(*sink, stream->dest, (VexecNode *) ps, batch, leaf->colmap) :
+			vexec_egress_send_batch(stream->dest, (VexecNode *) ps, batch, leaf->colmap, leaf->slice);
+		if (rows)
+			return rows;
+	}
+	return 0;
+}
+
+int64
+vexec_egress_pull(void **cursor, PlanState *child, TupleDesc desc, DestReceiver *dest)
+{
+	EgressStream *stream = *cursor;
+	MemoryContext old;
+	int64		rows;
+
+	vexec_egress_check_active();
+	if (!vexec_egress_is_receiver(dest))
+		elog(ERROR, "expected an Arrow egress receiver");
+	if (!stream && (!batch_inputs(child) || child->state->es_use_parallel_mode ||
+					!ScanDirectionIsForward(child->state->es_direction)))
+		return -1;
+	old = MemoryContextSwitchTo(child->state->es_query_cxt);
+	if (!stream)
+		*cursor = stream = start_stream(child, desc, dest);
+	else if (stream->root != child || stream->dest != dest || stream->ncols != desc->natts)
+		elog(ERROR, "changed Arrow stream binding");
+	rows = next_visible(stream, NULL, false);
+	/* Redo and wide columns can leave a partially filled IPC message. */
+	dest->rShutdown(dest);
+	MemoryContextSwitchTo(old);
+	return rows;
 }
 
 static void
@@ -316,7 +391,8 @@ run_query(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 	DestReceiver *dest;
 	MemoryContext old;
 	bool		parallel;
-	int		   *colmap;
+	EgressStream *stream;
+	int64		rows;
 	bool ctas;
 	void *sink = NULL;
 
@@ -341,7 +417,7 @@ run_query(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 	estate->es_processed = 0;
 	if (ctas) sink = vexec_ctas_begin(dest, queryDesc->tupDesc);
 	else dest->rStartup(dest, CMD_SELECT, queryDesc->tupDesc);
-	colmap = result_columns(ps->plan, queryDesc->tupDesc->natts);
+	stream = start_stream(ps, queryDesc->tupDesc, dest);
 
 	estate->es_direction = direction;
 	parallel = queryDesc->plannedstmt->parallelModeNeeded;
@@ -352,7 +428,8 @@ run_query(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 
 	/* A CTAS destination can decline direct heap inserts. It still
 	 * needs the CTAS receiver's slot fallback when its sink is NULL. */
-	send_tree(queryDesc, ps, colmap, NULL, ctas ? &sink : NULL);
+	while ((rows = next_visible(stream, ctas ? &sink : NULL, true)) != 0)
+		estate->es_processed += rows;
 
 	if (!(estate->es_top_eflags & EXEC_FLAG_BACKWARD))
 		ExecShutdownNode(ps);

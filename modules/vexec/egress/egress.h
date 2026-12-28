@@ -66,6 +66,7 @@ extern int64 vexec_egress_send_batch(DestReceiver *dest, VexecNode *node,
 									 VexecBatch *batch, const int *colmap,
 									 VexecSlice *slice);
 extern VEXEC_API int64 vexec_egress_vector_batches(DestReceiver *dest);
+extern int64 vexec_egress_pull(void **cursor, PlanState *child, TupleDesc desc, DestReceiver *dest);
 
 /* remote.c */
 extern DestReceiver *vexec_remote_receiver(QueryDesc *query);

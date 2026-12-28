@@ -117,12 +117,13 @@
 
 #define VEXEC_EGRESS_RENDEZVOUS	"vexec/egress_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_EGRESS_MINOR		3	/* 1: ingest; 2: bind formats; 3: IPC input */
+#define VEXEC_EGRESS_MINOR		4	/* 1: ingest, 2: bind formats, 3: IPC input, 4: pull */
 #define VEXEC_EGRESS_MAGIC		0x56584531	/* "VXE1" */
 
 /* The Arrow C Data Interface's structures: a caller defines them itself. */
 struct ArrowSchema;
 struct ArrowArray;
+struct PlanState;
 
 /* A message's kinds: MessageHeader's values (arrow/format/Message.fbs). */
 #define VEXEC_EGRESS_SCHEMA			1
@@ -274,6 +275,15 @@ typedef struct VexecEgressRoutine
 							   const char *metadata, size_t len,
 							   const char *body, size_t body_len,
 							   struct ArrowSchema *fields, struct ArrowArray *array);
+	/* Minor 4. Pull one nonempty vector batch from a forward-only SELECT
+	 * child into a started egress receiver. Initialize *cursor to NULL.
+	 * A negative return declines before consuming input. Otherwise the
+	 * caller exclusively owns the child through this API until EOF (0)
+	 * or executor shutdown. The returned row count includes any rechecks.
+	 * The cursor lives in the child's executor context. The caller owns
+	 * the receiver, outer executor, interrupts, shutdown and tuple resets. */
+	int64		(*pull) (void **cursor, struct PlanState *child, TupleDesc desc,
+						 DestReceiver *dest);
 } VexecEgressRoutine;
 
 /* The routine vexec published in this process, or NULL. */
