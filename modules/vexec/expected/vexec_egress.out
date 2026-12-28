@@ -143,9 +143,13 @@ DECLARE
   e record;
 BEGIN
   SELECT * INTO e FROM vexec_test.egress(
-    'SELECT id FROM corpus UNION ALL SELECT id FROM corpus OFFSET 2590 LIMIT 35');
+    'SELECT id FROM corpus UNION ALL SELECT id+1000000 FROM corpus OFFSET 2590 LIMIT 35');
   IF e.rows <> 35 OR e.batches <> e.vector_batches OR e.vector_batches < 2 THEN
     RAISE EXCEPTION 'unexpected append output';
+  END IF;
+  IF EXISTS (SELECT FROM vexec_test.egress_params(e.stream,'{int4}') WITH ORDINALITY
+             WHERE (ordinality <= 10) IS DISTINCT FROM ("row"::int < 1000000)) THEN
+    RAISE EXCEPTION 'unexpected append order or offset';
   END IF;
   SELECT * INTO e FROM vexec_test.egress(
     'SELECT id FROM corpus WHERE id % 2 = 0 OFFSET 1290 LIMIT 100');

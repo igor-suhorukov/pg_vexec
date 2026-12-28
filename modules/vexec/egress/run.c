@@ -18,6 +18,12 @@
  * (execMain.c:318-398, 1687-1797) -- so that a portal, pg_stat_statements
  * and EXPLAIN ANALYZE see the statement as they see any other.
  *
+ * For Arrow receivers this includes synchronous Append over eligible
+ * children and a constant Limit with optional OFFSET. Each child uses
+ * the same result slots. The receiver applies a single slice across
+ * their visible rows. Runtime pruning and asynchronous or parallel
+ * append scheduling remain with PostgreSQL.
+ *
  * Everything else goes to the hook it took the place of, or to
  * standard_ExecutorRun: another receiver; a top node that hands up rows
  * only (VecAgg, a node with a lazy qual or target); a portal fetched a
