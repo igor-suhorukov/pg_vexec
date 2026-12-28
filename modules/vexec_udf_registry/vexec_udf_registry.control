@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 comment = 'Register staged Git, native and Python packages as PostgreSQL and pg_vexec functions'
-default_version = '1.2'
+default_version = '1.3'
 schema = vexec_udf_registry
 relocatable = false
 superuser = true

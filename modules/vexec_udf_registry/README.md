@@ -40,7 +40,7 @@ In each target database run
 CREATE EXTENSION vexec_udf_registry;
 ```
 
-To upgrade from 1.0 or 1.1, install the new files and run
+To upgrade from an earlier version, install the new files and run
 `ALTER EXTENSION vexec_udf_registry UPDATE;` in each database. Version 1.2
 removes the registry's dependency on vexec and keeps existing registrations.
 
@@ -355,12 +355,42 @@ for conflicting imports on first use. Use fresh connections when switching
 versions or conflicting dependencies. There is no interpreter isolation.
 Python imports and callable lookup occur at first use.
 
+## Scalar function attributes
+
+Version 1.3 adds three optional fields to each `scalar` declaration for
+native code, Python, SQL and PL/pgSQL. Omitted fields retain their previous
+defaults. For example, a SQL body `SELECT coalesce($1, 0) + 3` can handle
+NULL input itself.
+
+```json
+{
+  "name": "plus",
+  "arguments": ["int4"],
+  "returns": "int4",
+  "mode": "scalar",
+  "volatility": "immutable",
+  "strict": false,
+  "parallel": "safe"
+}
+```
+
+| Field | Allowed values | Default |
+| --- | --- | --- |
+| `volatility` | `immutable`, `stable`, `volatile` | `stable` |
+| `strict` | `true` skips calls with NULL input, `false` passes NULL to the function | `true` |
+| `parallel` | `safe`, `restricted`, `unsafe` | `restricted` |
+
+These fields are promises to PostgreSQL. Check that the implementation
+supports the selected behavior, particularly before passing NULL to C
+code or allowing execution in parallel workers. Upgrade the extension before
+using manifests with explicit attributes. Older versions reject those
+receipts. The existing batch and vector contracts stay fixed.
+
 ## Permissions, upgrades and removal
 
-- All public UDFs are `STABLE PARALLEL RESTRICTED` and take 1 to 100
-  built-in scalar arguments. Native, Python, SQL and PL/pgSQL scalar entries are strict.
-  Batch workers must handle NULL elements. Declare only functions that
-  satisfy these contracts.
+- Generated UDFs take 1 to 100 built-in scalar arguments. Vector and batch
+  functions are `STABLE PARALLEL RESTRICTED`. Native vector entries are
+  strict. Batch workers must handle NULL elements.
 - Each package version has a new schema. The installer revokes access from
   `PUBLIC`. Grant schema usage and function execution to application roles.
   Include the generated array workers for batch calls.

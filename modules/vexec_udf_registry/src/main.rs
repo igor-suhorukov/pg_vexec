@@ -84,6 +84,34 @@ struct Function {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     entry: String,
     mode: Mode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volatility: Option<Volatility>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel: Option<Parallel>,
+}
+
+impl Function {
+    fn has_attributes(&self) -> bool {
+        self.volatility.is_some() || self.strict.is_some() || self.parallel.is_some()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Volatility {
+    Immutable,
+    Stable,
+    Volatile,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Parallel {
+    Safe,
+    Restricted,
+    Unsafe,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -134,6 +162,10 @@ impl Manifest {
             source.validate(&spec.functions)?;
         }
         for f in &spec.functions {
+            ensure!(
+                f.mode == Mode::Scalar || !f.has_attributes(),
+                "volatility, strict and parallel require scalar mode"
+            );
             ensure!(
                 identifier(&f.name) && f.name.len() <= 63,
                 "invalid SQL function name"
@@ -242,7 +274,13 @@ async fn execute(options: Options) -> Result<()> {
             native::download(&spec.source, options.loopback_http, tmp.path()).await?
         }
     };
-    let receipt = serde_json::json!({"format": 1, "package": spec, "sha256": digest});
+    // Older servers must never silently discard a declared function contract.
+    let format = if spec.functions.iter().any(Function::has_attributes) {
+        2
+    } else {
+        1
+    };
+    let receipt = serde_json::json!({"format": format, "package": spec, "sha256": digest});
     let bytes = serde_json::to_vec_pretty(&receipt)?;
     ensure!(bytes.len() <= 1024 * 1024, "receipt exceeds 1 MiB");
     fs::write(tmp.path().join("receipt.json"), bytes)?;
@@ -294,6 +332,23 @@ mod tests {
             Manifest::read(&path)
         };
         assert!(read(&spec).is_ok());
+        let mut scalar = spec.clone();
+        let func = &mut scalar["functions"][0];
+        func["mode"] = "scalar".into();
+        func["volatility"] = "volatile".into();
+        func["strict"] = false.into();
+        func["parallel"] = "unsafe".into();
+        assert!(read(&scalar).is_ok());
+        for (field, value) in [
+            ("mode", "batch"),
+            ("volatility", "unknown"),
+            ("parallel", "safe; SELECT 1"),
+            ("strict", "false"),
+        ] {
+            let mut bad = scalar.clone();
+            bad["functions"][0][field] = value.into();
+            assert!(read(&bad).is_err(), "{field}");
+        }
         for field in ["version", "name"] {
             let mut bad = spec.clone();
             bad[field] = "../demo".into();

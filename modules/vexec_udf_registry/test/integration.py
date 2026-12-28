@@ -141,7 +141,7 @@ def score(xs):
     (repo / "src/risk.py").write_bytes(body)
     (repo / "src/link.py").symlink_to("risk.py")
     (repo / "plain.py").write_text("def twice(x): return x*2\n")
-    (repo / "plus.sql").write_text("SELECT $1 + 3\n")
+    (repo / "plus.sql").write_text("SELECT coalesce($1, 0) + 3\n")
     (repo / "plus.plpgsql").write_text(
         "BEGIN RETURN ARRAY(SELECT x + 4 FROM unnest($1) AS t(x)); END;\n")
     deps = b"git-offset>=1,<2\n"
@@ -200,6 +200,9 @@ def score(xs):
         func = {"name": "f", "mode": "scalar", "arguments": ["int4"], "returns": "int4"}
         if name == "plain":
             func["entry"] = "plain:twice"
+            func.update(volatility="volatile", parallel="unsafe")
+        if name == "gitsql":
+            func.update(volatility="immutable", strict=False, parallel="safe")
         if name == "gitpl":
             func["mode"] = "batch"
         spec.write_text(json.dumps(dict(manifest, name=name, source=src, functions=[func])))
@@ -327,6 +330,21 @@ def database(work):
         assert stock(install("gitpl", "gitpl")) == "1"
         assert stock(install("bits", "bits")) == "1"
         assert stock(install("raw", "raw")) == "1"
+        attrs = ("SELECT provolatile, proisstrict, proparallel FROM pg_proc "
+                 "WHERE oid='{}'::regproc;")
+        assert stock(attrs.format("gitsql.f")) == "i|f|s"
+        assert stock("SELECT gitsql.f(NULL);") == "3"
+        assert stock(attrs.format("raw.count_bits")) == "s|t|r"
+        receipt = work / "packages/gitsql/1.0/receipt.json"
+        original_receipt = receipt.read_text()
+        for field, value, error in [("parallel", "safe; SELECT 1", "invalid volatility"),
+                                    ("strict", "false", "invalid scalar function attribute type")]:
+            edited = json.loads(original_receipt)
+            edited["package"]["functions"][0][field] = value
+            receipt.write_text(json.dumps(edited))
+            stock(install("gitsql", "bad_attrs"), error)
+            assert stock("SELECT to_regnamespace('bad_attrs') IS NULL;") == "t"
+        receipt.write_text(original_receipt)
         args = "7" if VECTOR_HEADER else "0, 7"
         assert stock(f"SELECT bits.count_bits({args}), raw.count_bits({args});") == "3|3"
         assert stock("SELECT prosupport::oid FROM pg_proc WHERE oid='bits.count_bits'::regproc;") == "0"
@@ -430,6 +448,7 @@ def database(work):
         assert query("SELECT to_regnamespace('duplicate') IS NULL;") == "t"
         assert query(install("risk", "risk")) == "1"
         assert query(install("plain", "plain")) == "1"
+        assert query(attrs.format("plain.f")) == "v|t|u"
         assert query("SELECT plain.f(12), risk.score(1);") == "24|9"
         assert query("SELECT count(*) FROM vexec_udf_registry.packages "
                      "WHERE source->>'type' = 'git' AND length(source->>'commit') = 40;") == "4"
