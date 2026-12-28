@@ -17,8 +17,8 @@ FROM unnest(ARRAY[
 	'uuid', 'name', 'tid', 'point', 'macaddr', 'macaddr8', 'timetz', 'inet',
 	'int4[]', 'text[]', 'int4range', 'regclass', 'pg_lsn', 'xid8', 'oid8'
 ]) t;
-      type      |    class     |      postgres      |      arrow      |                 layouts                  
-----------------+--------------+--------------------+-----------------+------------------------------------------
+      type      |    class     |      postgres      |      arrow      |                       layouts                       
+----------------+--------------+--------------------+-----------------+-----------------------------------------------------
  bool           | bool         | byte               | bit             | {byte,bit}
  "char"         | by-value     | fixed(1)           | fixed(1)        | {fixed(1)}
  int2           | by-value     | fixed(2)           | fixed(2)        | {fixed(2)}
@@ -34,14 +34,14 @@ FROM unnest(ARRAY[
  timestamptz    | timestamp    | fixed(8,postgres)  | fixed(8,arrow)  | {"fixed(8,postgres)","fixed(8,arrow)"}
  interval       | interval     | fixed(16,postgres) | fixed(16,arrow) | {"fixed(16,postgres)","fixed(16,arrow)"}
  numeric        | numeric      | datum              | view            | {datum,view,offsets}
- numeric(10,2)  | numeric      | scaled(8,2)        | scaled(8,2)     | {"scaled(8,2)",datum,view,offsets}
- numeric(18,0)  | numeric      | scaled(8,0)        | scaled(8,0)     | {"scaled(8,0)",datum,view,offsets}
+ numeric(10,2)  | numeric      | scaled(8,2)        | scaled(8,2)     | {"scaled(8,2)","scaled(16,2)",datum,view,offsets}
+ numeric(18,0)  | numeric      | scaled(8,0)        | scaled(8,0)     | {"scaled(8,0)","scaled(16,0)",datum,view,offsets}
  numeric(19,0)  | numeric      | scaled(16,0)       | scaled(16,0)    | {"scaled(16,0)",datum,view,offsets}
  numeric(38,5)  | numeric      | scaled(16,5)       | scaled(16,5)    | {"scaled(16,5)",datum,view,offsets}
  numeric(39,0)  | numeric      | datum              | view            | {datum,view,offsets}
- numeric(5,-2)  | numeric      | scaled(8,0)        | scaled(8,0)     | {"scaled(8,0)",datum,view,offsets}
+ numeric(5,-2)  | numeric      | scaled(8,0)        | scaled(8,0)     | {"scaled(8,0)","scaled(16,0)",datum,view,offsets}
  numeric(17,-2) | numeric      | scaled(16,0)       | scaled(16,0)    | {"scaled(16,0)",datum,view,offsets}
- numeric(3,10)  | numeric      | scaled(8,10)       | scaled(8,10)    | {"scaled(8,10)",datum,view,offsets}
+ numeric(3,10)  | numeric      | scaled(8,10)       | scaled(8,10)    | {"scaled(8,10)","scaled(16,10)",datum,view,offsets}
  numeric(2,40)  | numeric      | datum              | view            | {datum,view,offsets}
  text           | varlena      | datum              | view            | {datum,view,offsets}
  varchar(20)    | varlena      | datum              | view            | {datum,view,offsets}
@@ -74,9 +74,9 @@ CREATE TYPE vexec_mood AS ENUM ('sad', 'ok', 'happy');
 CREATE TYPE vexec_pair AS (a int4, b text);
 SELECT t AS type, (vexec.type_layouts(t)).*
 FROM unnest(ARRAY['vexec_price', 'vexec_mood', 'vexec_pair', 'vexec_pair[]']) t;
-     type     |  class   |  postgres   |    arrow    |              layouts               
---------------+----------+-------------+-------------+------------------------------------
- vexec_price  | numeric  | scaled(8,2) | scaled(8,2) | {"scaled(8,2)",datum,view,offsets}
+     type     |  class   |  postgres   |    arrow    |                      layouts                      
+--------------+----------+-------------+-------------+---------------------------------------------------
+ vexec_price  | numeric  | scaled(8,2) | scaled(8,2) | {"scaled(8,2)","scaled(16,2)",datum,view,offsets}
  vexec_mood   | by-value | fixed(4)    | fixed(4)    | {fixed(4)}
  vexec_pair   | varlena  | datum       | view        | {datum,view,offsets}
  vexec_pair[] | varlena  | datum       | view        | {datum,view,offsets}

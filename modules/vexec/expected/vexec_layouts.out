@@ -150,11 +150,11 @@ SELECT * FROM vexec_test.roundtrip('SELECT * FROM corpus ORDER BY id');
   15 | interval                    |       2 |     3 |    6 |            3 |         0 | 2600 |       3
   16 | time with time zone         |       2 |    12 |    0 |            6 |         0 | 2600 |       3
   17 | numeric                     |       3 |    27 |    0 |            9 |         0 | 2600 |       3
-  18 | numeric(10,2)               |       4 |    48 |    0 |           12 |         0 | 2600 |       3
-  19 | numeric(18,0)               |       4 |    48 |    0 |           12 |         0 | 2600 |       3
+  18 | numeric(10,2)               |       5 |    75 |    0 |           15 |         0 | 2600 |       3
+  19 | numeric(18,0)               |       5 |    75 |    0 |           15 |         0 | 2600 |       3
   20 | numeric(38,5)               |       4 |    34 |    8 |           10 |         0 | 2600 |       3
-  21 | numeric(5,-2)               |       4 |    48 |    0 |           12 |         0 | 2600 |       3
-  22 | numeric(3,10)               |       4 |    48 |    0 |           12 |         0 | 2600 |       3
+  21 | numeric(5,-2)               |       5 |    75 |    0 |           15 |         0 | 2600 |       3
+  22 | numeric(3,10)               |       5 |    75 |    0 |           15 |         0 | 2600 |       3
   23 | numeric(40,2)               |       3 |    27 |    0 |            9 |         0 | 2600 |       3
   24 | text                        |       3 |    27 |    0 |            9 |         0 | 2600 |       3
   25 | character varying(200)      |       3 |    27 |    0 |            9 |         0 | 2600 |       3
@@ -380,11 +380,11 @@ SELECT * FROM vexec_test.roundtrip('SELECT * FROM corpus WHERE false');
   15 | interval                    |       2 |     0 |    0 |            0 |         0 |    0 |       0
   16 | time with time zone         |       2 |     0 |    0 |            0 |         0 |    0 |       0
   17 | numeric                     |       3 |     0 |    0 |            0 |         0 |    0 |       0
-  18 | numeric(10,2)               |       4 |     0 |    0 |            0 |         0 |    0 |       0
-  19 | numeric(18,0)               |       4 |     0 |    0 |            0 |         0 |    0 |       0
+  18 | numeric(10,2)               |       5 |     0 |    0 |            0 |         0 |    0 |       0
+  19 | numeric(18,0)               |       5 |     0 |    0 |            0 |         0 |    0 |       0
   20 | numeric(38,5)               |       4 |     0 |    0 |            0 |         0 |    0 |       0
-  21 | numeric(5,-2)               |       4 |     0 |    0 |            0 |         0 |    0 |       0
-  22 | numeric(3,10)               |       4 |     0 |    0 |            0 |         0 |    0 |       0
+  21 | numeric(5,-2)               |       5 |     0 |    0 |            0 |         0 |    0 |       0
+  22 | numeric(3,10)               |       5 |     0 |    0 |            0 |         0 |    0 |       0
   23 | numeric(40,2)               |       3 |     0 |    0 |            0 |         0 |    0 |       0
   24 | text                        |       3 |     0 |    0 |            0 |         0 |    0 |       0
   25 | character varying(200)      |       3 |     0 |    0 |            0 |         0 |    0 |       0
@@ -461,7 +461,7 @@ SELECT col, type, layouts, pairs, kept FROM vexec_test.roundtrip(
 	ARRAY[(SELECT atttypmod FROM pg_attribute WHERE attrelid = 'corpus'::regclass AND attname = 'n10_2')]);
  col |     type      | layouts | pairs | kept 
 -----+---------------+---------+-------+------
-   1 | numeric(10,2) |       4 |     9 |    4
+   1 | numeric(10,2) |       5 |     9 |    8
 (1 row)
 
 SELECT col, type, layout, arrow FROM vexec_test.export(
