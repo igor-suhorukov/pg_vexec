@@ -3215,10 +3215,17 @@ multi_distinct(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output,
 	if (list_length(as->distinct) < 2 || as->extras ||
 		input->reloptkind != RELOPT_BASEREL || input->rtekind != RTE_RELATION ||
 		planner_rt_fetch(input->relid, root)->tablesample ||
-		contain_subplans((Node *) input->baserestrictinfo) ||
-		contain_volatile_functions((Node *) input->baserestrictinfo) ||
 		contain_volatile_functions((Node *) input->reltarget->exprs))
 		return false;
+	/* Expression walkers cannot recurse into RestrictInfo. Check each
+	 * clause, including pseudoconstants, before duplicating the scan. */
+	foreach(lc, input->baserestrictinfo)
+	{
+		Node	   *qual = (Node *) lfirst_node(RestrictInfo, lc)->clause;
+
+		if (contain_subplans(qual) || contain_volatile_functions(qual))
+			return false;
+	}
 	foreach(lc, as->aggrefs)
 	{
 		Aggref	   *agg = lfirst(lc);
