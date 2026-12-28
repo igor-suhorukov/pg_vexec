@@ -130,7 +130,11 @@ SELECT pg_temp.compare_scan('SELECT k,x,sum(x) OVER w AS s,count(x) OVER w AS n,
 SELECT pg_temp.compare_scan('SELECT k,label,row_number() OVER () AS n FROM batch_data WHERE k<4',
                             ARRAY['FDW columns','Window Batches','Vector Quals'],true);
 SELECT pg_temp.compare_scan('SELECT x,k,lag(label) OVER (PARTITION BY k ORDER BY x) AS prev FROM batch_data WHERE x IS NOT NULL',
-                            ARRAY['VecForeignWindow','VecSort','FDW columns'],true);
+                            ARRAY['StreamingWindow','VecSort','FDW columns','"Window Input": "batches"',
+                                  'lag with one carry per batch'],true);
+SELECT pg_temp.compare_scan('SELECT x,k,lag(label,1,''first'') OVER w AS prev,lag(label) OVER w AS p2
+         FROM batch_data WHERE k<9 WINDOW w AS (PARTITION BY k ORDER BY x,label)',
+         ARRAY['StreamingWindow','"Window Input": "batches"','Window Batches'],true);
 SELECT pg_temp.compare_scan('SELECT x, sum(x) OVER () AS n FROM batch_data',ARRAY['Window Storage','FDW columns']);
 SELECT pg_temp.compare_scan('SELECT k,x,row_number() OVER () AS n FROM batch_data LIMIT 5',
                             ARRAY['"Foreign Rows Read": 5'],true);

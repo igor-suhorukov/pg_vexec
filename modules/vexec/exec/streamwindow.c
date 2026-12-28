@@ -427,12 +427,9 @@ stream_begin(CustomScanState *css, EState *estate, int flags)
 		a->argument = list_nth_int(lsecond(spec), i);
 		vexec_check_execute(a->function, GetUserId());
 		s->ranks |= peer_rank(a->function);
-		/* Lag needs the previous value to survive the next input call.
-		 * FILTER reads the child slot. Keep both on the row interface. */
 		if (lag_one(a->function))
 		{
 			a->lag_default = (Const *) option;
-			s->vector = NULL;
 			continue;
 		}
 		if (option)
@@ -578,9 +575,12 @@ advance_window(StreamState *s, TupleTableSlot *slot, int row, TupleTableSlot *sc
 			bool		isnull;
 			Datum		v = stream_value(s, slot, row, a->argument, &isnull);
 
-			if (a->retired)
-				pfree(DatumGetPointer(a->retired));
-			a->retired = a->previous;
+			if (scan)
+			{
+				if (a->retired)
+					pfree(DatumGetPointer(a->retired));
+				a->retired = a->previous;
+			}
 			if (same)
 			{
 				*out = a->previous;
@@ -591,7 +591,7 @@ advance_window(StreamState *s, TupleTableSlot *slot, int row, TupleTableSlot *sc
 				*null = !a->lag_default || a->lag_default->constisnull;
 				*out = *null ? (Datum) 0 : a->lag_default->constvalue;
 			}
-			a->previous = isnull ? (Datum) 0 : save_text(s, v);
+			a->previous = isnull ? (Datum) 0 : scan ? save_text(s, v) : v;
 			continue;
 		}
 		if (a->filter)
@@ -675,11 +675,28 @@ read_window_batch(StreamState *s)
 		{
 			a->results = vexec_batch_alloc(b, sizeof(Datum) * b->nrows);
 			a->nulls = vexec_batch_alloc(b, sizeof(bool) * b->nrows);
+			if (lag_one(a->function))
+			{
+				/* The first lane can refer to the previous batch's
+				 * carry until this entire batch has been consumed. */
+				if (a->retired)
+					pfree(DatumGetPointer(a->retired));
+				a->retired = a->previous;
+			}
 		}
 	}
 	for (int row = 0; row < b->nrows; ++row)
 		if (!b->selection || vexec_bit(b->selection, row))
 			advance_window(s, NULL, row, NULL);
+	/* All interior lag results borrow the input batch. Own only the
+	 * last selected value for the next call (also across empty batches). */
+	foreach(lc, s->outputs)
+	{
+		StreamAggregate *a = &s->aggs[foreach_current_index(lc)];
+
+		if (lag_one(a->function) && a->previous)
+			a->previous = save_text(s, a->previous);
+	}
 	return true;
 }
 
@@ -776,7 +793,16 @@ stream_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	if (s->width)
 		ExplainPropertyInteger("Window Frame Rows", NULL, s->width, es);
 	else if (!s->ranks)
-		ExplainPropertyText("Calculation", "running aggregates within each partition", es);
+	{
+		bool		lag = false;
+
+		for (int i = 0; i < list_length(s->outputs); ++i)
+			lag |= lag_one(s->aggs[i].function);
+		if (lag && s->vector)
+			ExplainPropertyText("Window Navigation", "lag with one carry per batch", es);
+		else
+			ExplainPropertyText("Calculation", "running aggregates within each partition", es);
+	}
 }
 
 static const CustomExecMethods stream_exec_methods = {
