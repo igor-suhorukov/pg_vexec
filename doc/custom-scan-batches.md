@@ -18,8 +18,8 @@ readers and keep it read-only.
 For a top-level `FETCH FIRST ... WITH TIES` on a registered scan,
 a vector sort or a streaming window with a simple column projection,
 the Arrow receiver keeps the boundary row's sort keys across batches.
-PostgreSQL's equality
-program for the limit compares the next keys, including hidden sort
+PostgreSQL's equality program for the limit compares the next keys,
+including hidden sort
 columns and NULL groups. Bind-time bounds and nested limits with ties
 use PostgreSQL's regular tuple interface.
 
@@ -43,6 +43,15 @@ successive batches. A `VecWindowHashAgg` below the window consumes the
 complete input and can spill. `Window Input` and `Window Batches` report
 the window's own input, which may differ from the scan's batch count
 after partitioning.
+
+A reader may set `VexecCustomRoutine.whole_frames` when each call can
+return the rest of the first frame without fetching a second frame or
+evaluating more expressions. The adapter still respects the initial
+request for OFFSET and LIMIT. If the parent asks for more peers, the
+adapter can take all remaining lanes of a frame up to the batch size.
+`Peer frame reads` in verbose execution plans counts these extra
+requests, including a possible final end-of-stream check. Older readers
+and readers without that guarantee continue one row at a time.
 
 In `EXPLAIN (ANALYZE, VERBOSE)`, check `Custom Input` for `columns` or
 `slots`. A runtime refusal takes the slot path before consuming any input.

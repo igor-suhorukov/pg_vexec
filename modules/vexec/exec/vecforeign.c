@@ -36,6 +36,7 @@ typedef struct ForeignBatchState
 	int64		initial_demand;
 	int64		calls;
 	int64		ordered_batches;
+	int64		peer_reads;
 	int			max_request;
 	const VexecFdwCapabilities *caps;
 	bool		ordered;
@@ -435,10 +436,18 @@ foreign_fetch(VexecNode *node)
 		return false;
 	if (!s->started)
 		s->remaining = s->initial_demand = fetch_budget(node);
-	/* After reaching the bound, Limit may request one more peer at a time. */
+	/* After reaching a known bound, a Limit can ask for further
+	 * peers. A reader that already fetched a whole frame can hand us
+	 * its remaining lanes without advancing beyond that frame. */
 	room = Min(vexec_batch_rows, Max(INT64CONST(1), s->remaining));
 	if (s->single)
 		room = 1;
+	else if (!s->remaining && s->initial_demand > 0 && s->custom && !s->ordered &&
+			 vexec_custom_whole_frames(s->custom->reader))
+	{
+		s->peer_reads++;
+		room = vexec_batch_rows;
+	}
 	s->calls++;
 	s->max_request = Max(room, s->max_request);
 	if (s->custom)
@@ -617,7 +626,11 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 			ExplainPropertyUInteger("Input Batches", NULL, s->batches, es);
 			ExplainPropertyUInteger("Input Rows Read", NULL, s->rows, es);
 			if (s->custom)
+			{
 				ExplainPropertyUInteger("Borrowed Batches", NULL, s->custom->borrowed, es);
+				if (vexec_custom_whole_frames(s->custom->reader) && es->verbose)
+					ExplainPropertyInteger("Peer frame reads", NULL, s->peer_reads, es);
+			}
 		}
 		return;
 	}

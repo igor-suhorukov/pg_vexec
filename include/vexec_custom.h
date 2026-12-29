@@ -21,6 +21,7 @@
  * with vexec_fdw_borrow(). A partial read must be safe to abandon.
  */
 #define VEXEC_CUSTOM_BATCH_API 1
+#define VEXEC_CUSTOM_FRAME_API 1
 
 typedef struct VexecCustomRoutine
 {
@@ -30,7 +31,22 @@ typedef struct VexecCustomRoutine
 	bool		(*available) (CustomScanState *, int ncols, const VexecFdwRequest *);
 	int			(*next) (CustomScanState *, int room, int ncols,
 						 const VexecFdwRequest *, VexecSourceBatch *);
+	/* Optional. A call requesting one lane already obtains a complete
+	 * frame. A larger request can expose the rest of that frame without
+	 * advancing any source, evaluating more expressions or polling for
+	 * another frame. Safe when LIMIT asks for the next possible peer. */
+	bool		whole_frames;
 } VexecCustomRoutine;
+
+/* Readers compiled before whole_frames stop immediately after next. */
+#define VEXEC_CUSTOM_REQUIRED_SIZE offsetof(VexecCustomRoutine, whole_frames)
+
+static inline bool
+vexec_custom_whole_frames(const VexecCustomRoutine *r)
+{
+	return r->size >= offsetof(VexecCustomRoutine, whole_frames) + sizeof(r->whole_frames) &&
+		r->whole_frames;
+}
 
 static inline const VexecCustomRoutine **
 vexec_custom_slot(const CustomScanMethods *methods)
@@ -46,7 +62,7 @@ vexec_custom_publish(const VexecCustomRoutine *routine)
 {
 	const VexecCustomRoutine **slot;
 
-	if (!routine || routine->size < sizeof(*routine) || !routine->methods ||
+	if (!routine || routine->size < VEXEC_CUSTOM_REQUIRED_SIZE || !routine->methods ||
 		!routine->eligible || !routine->available || !routine->next)
 		elog(ERROR, "invalid custom scan batch reader");
 	slot = vexec_custom_slot(routine->methods);
@@ -65,7 +81,7 @@ vexec_custom_lookup(const Plan *plan)
 		return NULL;
 	scan = (const CustomScan *) plan;
 	r = *vexec_custom_slot(scan->methods);
-	return r && r->size >= sizeof(*r) && r->methods == scan->methods &&
+	return r && r->size >= VEXEC_CUSTOM_REQUIRED_SIZE && r->methods == scan->methods &&
 		r->eligible(scan) ? r : NULL;
 }
 
