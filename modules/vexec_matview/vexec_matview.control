@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 comment = 'Cost-based query substitution using registered materialized views'
-default_version = '1.8'
+default_version = '1.9'
 module_pathname = '$libdir/vexec_matview'
 relocatable = false
 schema = vexec_matview

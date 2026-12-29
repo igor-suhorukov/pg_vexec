@@ -478,6 +478,35 @@ BEGIN
 END $$;
 DROP MATERIALIZED VIEW immediate_mv;
 DROP TABLE updated_groups;
+-- Count and sum have independent signs. In particular, subtracting a
+-- minimum bigint must not negate it before widening the accumulator.
+DO $$
+DECLARE
+    d vexec_matview.int_totals;
+    initial vexec_matview.int_totals;
+BEGIN
+    SELECT (vexec_matview.signed_totals(x,s)).* INTO d
+    FROM (VALUES (NULL::bigint,1),('-9223372036854775808'::bigint,-1),
+                 ('9223372036854775807'::bigint,1)) t(x,s);
+    ASSERT d.n=0 AND d.total=18446744073709551615;
+    initial := ROW(1,-9223372036854775808)::vexec_matview.int_totals;
+    ASSERT vexec_matview.merge_totals(initial,d)=ROW(1::bigint,9223372036854775807::numeric);
+    ASSERT (SELECT (vexec_matview.signed_totals(x,-1)).total=-18446744073709551614
+            FROM (VALUES ('9223372036854775807'::bigint),('9223372036854775807'::bigint)) t(x));
+    ASSERT (SELECT vexec_matview.signed_totals(x,1) FILTER (WHERE false)=ROW(0::bigint,0::numeric)
+            FROM (VALUES (1)) t(x));
+    ASSERT (SELECT vexec_matview.signed_totals(NULL::bigint,1)=ROW(0::bigint,0::numeric));
+    BEGIN
+        PERFORM vexec_matview.signed_totals(1,0);
+        RAISE EXCEPTION 'invalid direction accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+    BEGIN
+        PERFORM vexec_matview.signed_totals(1,NULL);
+        RAISE EXCEPTION 'missing direction accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+END $$;
 DROP EXTENSION vexec_matview;
 SELECT count(*) FROM pg_trigger WHERE tgrelid='sales'::regclass AND tgname LIKE 'vexec_matview_%';
 DROP MATERIALIZED VIEW total;
