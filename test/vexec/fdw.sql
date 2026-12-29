@@ -132,6 +132,13 @@ SELECT pg_temp.compare_scan('SELECT k,label,row_number() OVER () AS n FROM batch
 SELECT pg_temp.compare_scan('SELECT x,k,lag(label) OVER (PARTITION BY k ORDER BY x) AS prev FROM batch_data WHERE x IS NOT NULL',
                             ARRAY['StreamingWindow','VecSort','FDW columns','"Window Input": "batches"',
                                   'lag with one carry per batch'],true);
+-- A worker can wrap its final window in a projection and a local FETCH
+-- before the ordered merge. Only the inner query has window functions.
+SELECT pg_temp.compare_scan('WITH w AS (SELECT x,k,lag(label) OVER (PARTITION BY k ORDER BY x) AS prev
+                                 FROM batch_data WHERE x IS NOT NULL)
+                            SELECT * FROM (SELECT x,k,prev FROM w) t
+                            ORDER BY k,x FETCH FIRST 2300 ROWS ONLY',
+                            ARRAY['StreamingWindow','VecSort','FDW columns','"Window Input": "batches"'],true);
 SELECT pg_temp.compare_scan('SELECT x,k,lag(label,1,''first'') OVER w AS prev,lag(label) OVER w AS p2
          FROM batch_data WHERE k<9 WINDOW w AS (PARTITION BY k ORDER BY x,label)',
          ARRAY['StreamingWindow','"Window Input": "batches"','Window Batches'],true);

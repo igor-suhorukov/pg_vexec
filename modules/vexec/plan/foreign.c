@@ -520,8 +520,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	bool		batch_parent = false;
 	Limit	   *limit = NULL;
 	bool		bounded = query->limitCount || query->limitOffset;
-	bool		window = query->hasWindowFuncs || IsA(stmt->planTree, WindowAgg) ||
-		(IsA(stmt->planTree, SubqueryScan) && IsA(((SubqueryScan *) stmt->planTree)->subplan, WindowAgg));
+	bool		window = false;
 	ForeignScan *scan;
 	RangeTblEntry *rte;
 	ForeignProjection ctx = {0};
@@ -548,15 +547,27 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 
 	if (!vexec_enable_scan || query->hasRowSecurity || query->hasTargetSRFs)
 		return;
-	if (window && vexec_enable_window)
+	if (vexec_enable_window)
 	{
+		Plan	  **candidate;
+
+		/* An inlined worker CTE can own the window, while the
+		 * enclosing SELECT has only ORDER BY and FETCH. Use the
+		 * surviving executor nodes after subquery removal. */
 		if (custom_window(glob, stmt, ps))
 			return;
-		link = window_input(stmt, bounded, &sort_slot, &batch_parent, &limit);
+		candidate = window_input(stmt, bounded, &sort_slot, &batch_parent, &limit);
+		if (candidate)
+		{
+			window = true;
+			link = candidate;
+		}
+		else if (query->hasWindowFuncs)
+			return;
 	}
-	else if (!bounded && IsA(*link, Gather) && !(*link)->qual)
+	if (!window && !bounded && IsA(*link, Gather) && !(*link)->qual)
 		link = &outerPlan(*link);
-	else if (bounded && IsA(*link, Limit))
+	else if (!window && bounded && IsA(*link, Limit))
 	{
 		limit = (Limit *) *link;
 		link = &outerPlan(limit);
