@@ -239,8 +239,8 @@ batch_inputs(PlanState *ps)
 }
 
 /* The keys must already be materialized in the exact slot order expected
- * by Limit's equality program. A sort has resolved all child rechecks,
- * but expressions in the sort's own projection may still need redo. */
+ * by Limit's equality program. Sort and StreamingWindow resolve child
+ * rechecks, including a deferred lane at a window batch boundary. */
 static bool
 peer_input(PlanState *child)
 {
@@ -248,7 +248,8 @@ peer_input(PlanState *child)
 	{
 		VexecNode  *node = (VexecNode *) child;
 
-		if (node->kind != VEXEC_NODE_SORT || child->plan->qual || !vexec_node_batchable(node))
+		if ((node->kind != VEXEC_NODE_SORT && node->kind != VEXEC_NODE_STREAM_WINDOW) ||
+			child->plan->qual || !vexec_node_batchable(node))
 			return false;
 		foreach_node(TargetEntry, te, child->plan->targetlist)
 			if (!IsA(te->expr, Var))

@@ -265,6 +265,29 @@ BEGIN
     RAISE EXCEPTION 'zero peers fetched rows';
   END IF;
 END $$;
+-- The hidden tag is a prefix of the packed window order. The
+-- boundary itself falls in one batch and its peers end in another.
+ALTER TABLE egress_peers ALTER COLUMN id SET NOT NULL, ALTER COLUMN tag SET NOT NULL;
+DO $$
+DECLARE
+  e record;
+  p jsonb;
+  q text := 'SELECT id, row_number() OVER (ORDER BY tag,id)
+             FROM egress_peers ORDER BY tag OFFSET 17 FETCH NEXT 997 ROWS WITH TIES';
+BEGIN
+  SET LOCAL vexec.min_rows = 0;
+  SET LOCAL max_parallel_workers_per_gather = 0;
+  EXECUTE 'EXPLAIN (VERBOSE,FORMAT JSON) '||q INTO p;
+  IF p #>> '{0,Plan,Plans,0,Custom Plan Provider}' IS DISTINCT FROM 'StreamingWindow' THEN
+    RAISE EXCEPTION 'missing streaming window below limit %',p;
+  END IF;
+  SELECT * INTO e FROM vexec_test.egress(q);
+  IF e.rows <> 1823 OR e.batches < 2 OR e.vector_batches <> e.batches OR EXISTS (
+    SELECT FROM vexec_test.egress_params(e.stream,'{int4,int8}') WITH ORDINALITY
+    WHERE "row" IS DISTINCT FROM format('%s | %s',2*(ordinality+17),ordinality+17)) THEN
+    RAISE EXCEPTION 'wrong window peers across batches';
+  END IF;
+END $$;
 DROP TABLE egress_peers;
 -- A streaming window can deliver its own columns to the Arrow receiver.
 -- Compare every lane (including boundaries of sparse and partial batches)

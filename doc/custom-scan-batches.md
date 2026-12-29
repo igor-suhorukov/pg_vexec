@@ -15,9 +15,10 @@ The reader copies the optional visibility bitmap before it trims a
 batch for a limit. The producer can share that bitmap with other
 readers and keep it read-only.
 
-For a top-level `FETCH FIRST ... WITH TIES` on a registered scan or a
-vector sort with a simple column projection, the Arrow receiver keeps
-the boundary row's sort keys across batches. PostgreSQL's equality
+For a top-level `FETCH FIRST ... WITH TIES` on a registered scan,
+a vector sort or a streaming window with a simple column projection,
+the Arrow receiver keeps the boundary row's sort keys across batches.
+PostgreSQL's equality
 program for the limit compares the next keys, including hidden sort
 columns and NULL groups. Bind-time bounds and nested limits with ties
 use PostgreSQL's regular tuple interface.
