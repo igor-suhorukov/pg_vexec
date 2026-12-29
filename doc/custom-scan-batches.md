@@ -47,3 +47,19 @@ that explicitly charged for that work. Inspect `Rows In Cost` in
 The planner checks query shape, parameters, projection and early stopping.
 A missing estimator leaves the full packing cost in place. Execution
 checks the scan methods and actual column layouts independently.
+
+## Pricing a remote vector hash join
+
+An extension planning SQL for another PostgreSQL backend can look up
+`vexec_hash_model()` in [vexec_hashjoin.h](../include/vexec_hashjoin.h).
+Pass the join type, every strict hash equality operator and the actual
+comparison collations to `rates`. Use OIDs from the planning server.
+When either lookup or pricing fails, retain the ordinary cost estimate.
+
+For one worker, charge setup once, the hash rate on both inputs and
+the tuple rate on the build and result rows. Only operators with a
+bound kernel get the vector operator factor. `build_bytes` uses the
+same chunk sizes, keys and bucket array as the executor. Compare the
+estimate with that worker's memory budget and account for spill I/O.
+Transport, additional predicates and conversions are separate charges.
+The worker still chooses its own physical plan and checks eligibility.

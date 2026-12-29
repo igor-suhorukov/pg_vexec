@@ -211,6 +211,7 @@ extern void vexec_cost_scan(PlannerInfo *root, RelOptInfo *rel, Path *rowpath,
 							VexecCost *cost);
 extern void vexec_cost_scan_device(PlannerInfo *root, RelOptInfo *rel, double bytes, double rows,
 								   int ncols_out, double width_out, VexecCost *cost);
+extern void vexec_hash_model_install(void);
 extern void vexec_cost_hashjoin(PlannerInfo *root, Path *rowpath,
 								Path *outer, Path *inner, int nclauses,
 								int nclauses_kernel, bool outer_vector,

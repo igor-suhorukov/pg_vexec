@@ -135,6 +135,7 @@ void
 vexec_planner_install(void)
 {
 	planner_id = GetPlannerExtensionId("vexec");
+	vexec_hash_model_install();
 
 	prev_planner_setup = planner_setup_hook;
 	planner_setup_hook = vexec_planner_setup;

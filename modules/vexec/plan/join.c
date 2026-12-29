@@ -61,6 +61,7 @@
 
 #include "gp_core_api.h"
 #include "vexec.h"
+#include "vexec_hashjoin.h"
 #include "exec/device.h"
 #include "exec/exec.h"
 #include "motion/motion.h"
@@ -140,6 +141,51 @@ join_type_supported(JoinType jointype)
 		default:
 			return false;
 	}
+}
+
+/* An exchange planner has no local HashPath for a join performed on
+ * workers. Expose the same CPU factors, bound kernels and hash-table
+ * layout as the local alternative. This never creates a plan node. */
+static bool
+hash_rates(JoinType type, int nkeys, const VexecHashKey *keys, VexecHashRates *rates)
+{
+	int			kernels = 0;
+
+	if (!enable_hashjoin || !vexec_enable_hashjoin || !join_type_supported(type) ||
+		nkeys <= 0 || !keys || !rates)
+		return false;
+	for (int i = 0; i < nkeys; i++)
+	{
+		Oid			op = keys[i].opno;
+		Oid			left,
+					right;
+
+		if (!OidIsValid(op))
+			return false;
+		op_input_types(op, &left, &right);
+		if (!op_hashjoinable(op, left) || !op_strict(op))
+			return false;
+		if (vexec_kernel_bound(get_opcode(op), left, keys[i].collation))
+			kernels++;
+	}
+	rates->setup = vexec_batch_setup_cost;
+	rates->hash = cpu_operator_cost * (nkeys - kernels + kernels * vexec_cpu_operator_factor);
+	rates->tuple = cpu_tuple_cost * vexec_cpu_tuple_factor;
+	rates->kernels = kernels;
+	return true;
+}
+
+void
+vexec_hash_model_install(void)
+{
+	static const VexecHashModel model = {
+		sizeof(model), hash_rates, vexec_hash_build_bytes
+	};
+	const VexecHashModel **slot = vexec_hash_model_slot();
+
+	if (*slot && *slot != &model)
+		elog(ERROR, "duplicate vector hash join cost model");
+	*slot = &model;
 }
 
 /*
