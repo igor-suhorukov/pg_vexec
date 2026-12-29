@@ -23,12 +23,38 @@ make PG_CONFIG=/usr/local/pgsql/bin/pg_config install
 From the repository root, `make EXTENSIONS=vexec_matview` and
 `make EXTENSIONS=vexec_matview install` build and install the same module.
 
-For a single-session trial, a superuser can run `CREATE EXTENSION vexec_matview`
-and the example below in the same connection. On subsequent connections,
-use `LOAD 'vexec_matview'` as a superuser or preload the library.
-To make the planner available to reporting roles, add the corresponding
-libraries to `shared_preload_libraries` in `postgresql.conf`, preserve other
-entries and restart the server.
+### Standalone on vanilla PostgreSQL 19
+
+`vexec_matview` runs on unmodified PostgreSQL 19 without the pg_vexec
+vectorizer (`vexec`) or any other module from this project. You can copy
+just the `modules/vexec_matview` directory and build it with the commands
+above. PostgreSQL uses its standard planner and row executor for both the
+original query and the materialized view plan.
+
+To try it without a server restart, connect to a scratch database as a
+superuser and run these commands in one session.
+
+```sql
+CREATE EXTENSION vexec_matview;
+SET vexec_matview.enabled = on;
+```
+
+Run the [regional sales report](#try-a-regional-sales-report) as written
+in the same session. Both `sales` and `sales_daily` use the default heap
+storage. After registration, look for a scan of `sales_daily` in `EXPLAIN`
+even though the query names `sales`. A write to `sales` makes the view
+ineligible until refresh. [Incremental maintenance](#incremental-maintenance)
+also works on heap tables.
+
+`CREATE EXTENSION` loads the library for the current session. In a new
+superuser session without preloading, run `LOAD 'vexec_matview';` before
+enabling substitution. For reporting roles, the only library you need
+to preload from this project is `vexec_matview`.
+
+### Preload configurations
+
+Set `shared_preload_libraries` in `postgresql.conf` using the order below.
+Preserve unrelated entries and restart the server after changing the list.
 
 | Configuration | Libraries in preload order | Additional SQL before installing vexec_matview |
 | --- | --- | --- |
@@ -119,6 +145,25 @@ SELECT vexec_matview.unregister('sales_daily');
   the extension leaves user tables and materialized views intact. Register
   the views again after a logical dump and restore because tracking uses local
   object identifiers.
+
+## When to refresh a materialized view
+
+Registration performs the first refresh. After that, triggers on local
+tables mark the view stale when data changes. Queries against the source
+tables skip the stale view until you refresh it. `vexec_matview` has no
+built-in scheduler.
+
+| Refresh method | Support |
+| --- | --- |
+| Manually (ON DEMAND) | ✅ Run the refresh command in a SQL session. |
+| On a schedule with `pg_cron` | ✅ Schedule the SQL command with the separate `pg_cron` extension. |
+| On a schedule with system `cron` | ✅ Run the SQL command through `psql` from a cron job. |
+| From an ETL pipeline after loading data | ✅ Run the refresh step after the load commits. |
+
+For a full refresh, run `REFRESH MATERIALIZED VIEW sales_daily;`.
+If you registered the view for [incremental maintenance](#incremental-maintenance),
+you can run `SELECT vexec_matview.refresh_incremental('sales_daily');`
+as a superuser at READ COMMITTED isolation.
 
 ## Materialization storage
 
