@@ -38,6 +38,13 @@ extern void vexec_egress_send(VexecEgressWriteFn write, void *arg,
 /* embedding.c */
 extern void vexec_egress_bind_formats(TupleDesc desc, VexecEgressField *fields, bool parameters);
 
+/* The storage type alone does not distinguish bytea from these arrays. */
+#define VEXEC_ARRAY_EXTENSION "postgresql.array"
+extern bool vexec_egress_array_field(const struct ArrowSchema *field);
+extern Oid vexec_egress_array_element(Oid type);
+extern Datum vexec_egress_array_recv(FmgrInfo *cache, Oid type, int32 typmod,
+									 const char *data, int len);
+
 /* receiver.c */
 extern DestReceiver *vexec_egress_receiver(VexecEgressWriteFn write, void *arg,
 										   const VexecEgressField *fields, int nfields);

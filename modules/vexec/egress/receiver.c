@@ -39,6 +39,7 @@
 #include "mb/pg_wchar.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/numeric.h"
@@ -86,6 +87,7 @@ typedef enum EgressKind
 	EGRESS_TEXT,				/* text's bytes: text, varchar, bpchar, json */
 	EGRESS_NAME,
 	EGRESS_BYTEA,
+	EGRESS_ARRAY,
 	EGRESS_EMBEDDING,
 	EGRESS_OUTPUT				/* the type's output function */
 } EgressKind;
@@ -117,7 +119,7 @@ typedef struct EgressColumn
 	bool		to_utf8;		/* text of another encoding */
 	bool		check_utf8;		/* SQL_ASCII: bytes checked as UTF-8 */
 	VexecEmbedding *embedding;
-	FmgrInfo	output;			/* EGRESS_OUTPUT */
+	FmgrInfo	output;			/* EGRESS_OUTPUT or EGRESS_ARRAY */
 	char	   *metadata;		/* the field's, C Data Interface encoding */
 
 	/* the batch being built, in the receiver's batch context */
@@ -372,6 +374,15 @@ column_init(EgressColumn *c, Form_pg_attribute att, const VexecEgressField *fiel
 			strcpy(c->format, "z");
 			break;
 		default:
+			if (field && field->format && !strcmp(field->format, "z") &&
+				OidIsValid(vexec_egress_array_element(c->typid)))
+			{
+				c->kind = EGRESS_ARRAY;
+				strcpy(c->format, "z");
+				extension = VEXEC_ARRAY_EXTENSION;
+				fmgr_info(F_ARRAY_SEND, &c->output);
+				break;
+			}
 			if (field && field->format ? strcmp(field->format, "u") != 0 : vexec_arrow_embeddings)
 				c->embedding = vexec_embedding_type(c->type, c->format, sizeof(c->format),
 													&extension, &extension_metadata);
@@ -542,6 +553,7 @@ column_begin(EgressReceiver *r, EgressColumn *c)
 		case EGRESS_TEXT:
 		case EGRESS_NAME:
 		case EGRESS_BYTEA:
+		case EGRESS_ARRAY:
 		case EGRESS_OUTPUT:
 			c->offsets = MemoryContextAllocZero(r->batchcxt, sizeof(int32) * (r->room + 1));
 			break;
@@ -823,6 +835,14 @@ column_append(EgressReceiver *r, EgressColumn *c, int row, Datum d, bool isnull)
 				const char *s = NameStr(*DatumGetName(d));
 
 				append_varlen(r, c, row, s, strlen(s));
+				break;
+			}
+		case EGRESS_ARRAY:
+			{
+				bytea	   *v = SendFunctionCall(&c->output, d);
+
+				append_varlen(r, c, row, VARDATA(v), VARSIZE(v) - VARHDRSZ);
+				pfree(v);
 				break;
 			}
 		case EGRESS_OUTPUT:

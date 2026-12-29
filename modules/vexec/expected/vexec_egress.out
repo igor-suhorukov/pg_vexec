@@ -136,6 +136,36 @@ SET vexec.batch_rows = 1024;
 CREATE TEMP VIEW egress_corpus AS
   SELECT * FROM corpus WHERE id % 50 NOT IN (15, 16, 19, 20, 21, 23, 24, 26, 27, 28, 36);
 SET vexec.mode = force;
+-- Opt in to the PostgreSQL binary array extension, retaining dimensions
+-- and element NULLs. Change the type and size in a valid binary frame.
+CREATE FUNCTION pg_temp.egress_format(query text, fmt text, OUT rows int8, OUT batches int8,
+    OUT vector_batches int8, OUT fields text[], OUT stream bytea)
+  AS '$libdir/vexec_test', 'vexec_test_egress' LANGUAGE C STRICT;
+DO $$
+DECLARE
+  e record;
+  i integer;
+  q text := $q$SELECT x FROM (VALUES ('[-1:0][4:5]={{1,NULL},{3,4}}'::int[]),
+                                    ('{}'),(NULL)) a(x)$q$;
+BEGIN
+  SELECT * INTO e FROM pg_temp.egress_format(q,'z');
+  IF e.fields <> ARRAY['x z postgresql.array'] OR
+     (SELECT array_agg(p.row ORDER BY p.rownum) FROM vexec_test.egress_params(
+          e.stream,ARRAY['int[]'::regtype]) p)
+          IS DISTINCT FROM ARRAY['[-1:0][4:5]={{1,NULL},{3,4}}','{}','NULL'] OR
+     (SELECT fields FROM vexec_test.egress(q)) <> ARRAY['x u'] THEN
+    RAISE EXCEPTION 'wrong array mapping';
+  END IF;
+  i := position(array_send('[-1:0][4:5]={{1,NULL},{3,4}}'::int[]) IN e.stream) - 1;
+  IF i < 0 THEN RAISE EXCEPTION 'missing binary array'; END IF;
+  FOR j IN 8..12 BY 4 LOOP
+    BEGIN
+      PERFORM * FROM vexec_test.egress_params(set_byte(e.stream,i+j,127),ARRAY['int[]'::regtype]);
+      RAISE EXCEPTION 'bad array accepted';
+    EXCEPTION WHEN invalid_binary_representation THEN NULL;
+    END;
+  END LOOP;
+END $$;
 -- Arrow decimal routing must agree with PostgreSQL for every scale.
 CREATE FUNCTION pg_temp.decimal_hash(numeric, integer) RETURNS integer
   AS '$libdir/vexec_test', 'vexec_test_decimal_hash' LANGUAGE C STRICT;

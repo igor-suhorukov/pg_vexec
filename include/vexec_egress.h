@@ -117,7 +117,7 @@
 
 #define VEXEC_EGRESS_RENDEZVOUS	"vexec/egress_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_EGRESS_MINOR		5	/* 1: ingest, 2: bind formats, 3: IPC input, 4: pull, 5: decimal hash */
+#define VEXEC_EGRESS_MINOR		6	/* 4: pull, 5: decimal hash, 6: binary PG arrays */
 #define VEXEC_EGRESS_MAGIC		0x56584531	/* "VXE1" */
 
 /* The Arrow C Data Interface's structures: a caller defines them itself. */
@@ -287,6 +287,15 @@ typedef struct VexecEgressRoutine
 	/* Minor 5. PostgreSQL hash_numeric on one native-endian, possibly
 	 * unaligned, Arrow decimal128. Supported scales are 0 through 38. */
 	uint32		(*decimal_hash) (const void *value, int scale);
+	/* Minor 6. For the built-in array types recognized by array_element,
+	 * field.format = "z" requests pg_catalog.array_send in an Arrow
+	 * Binary field. The default field still uses the regular mapping.
+	 * array_recv checks the embedded type and consumes one value. Pass
+	 * a zeroed FmgrInfo owned by the caller for repeated decodes. */
+	bool		(*array_field) (const struct ArrowSchema *field);
+	Oid			(*array_element) (Oid type);
+	Datum		(*array_recv) (FmgrInfo *cache, Oid type, int32 typmod,
+							   const char *data, int len);
 } VexecEgressRoutine;
 
 /* The routine vexec published in this process, or NULL. */

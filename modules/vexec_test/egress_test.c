@@ -178,7 +178,15 @@ vexec_test_egress(PG_FUNCTION_ARGS)
 	if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "return type must be a row type");
 	initStringInfo(&stream);
-	dest = eg->receiver(collect, &stream, NULL, 0);
+	if (PG_NARGS() == 2)
+	{
+		VexecEgressField *field = palloc0(sizeof(*field));
+
+		field->format = text_to_cstring(PG_GETARG_TEXT_PP(1));
+		dest = eg->receiver(collect, &stream, field, 1);
+	}
+	else
+		dest = eg->receiver(collect, &stream, NULL, 0);
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "SPI_connect failed");
 	memset(&opts, 0, sizeof(opts));

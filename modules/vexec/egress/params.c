@@ -39,7 +39,10 @@
 #include "nodes/makefuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_coerce.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
+#include "libpq/pqformat.h"
 #include "utils/date.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -53,6 +56,81 @@
 #include "batch/batch.h"
 #include "egress/egress.h"
 #include "ipc/ipc.h"
+
+/* PostgreSQL binary arrays retain the shape, lower bounds and NULLs of
+ * a value. Only built-in element OIDs are portable. In particular, never
+ * select a type's receive function based on the contents of a frame.
+ * array_send/recv apply client encoding conversion to string elements. */
+Oid
+vexec_egress_array_element(Oid type)
+{
+	switch (type)
+	{
+		case BOOLARRAYOID: return BOOLOID;
+		case BYTEAARRAYOID: return BYTEAOID;
+		case INT2ARRAYOID: return INT2OID;
+		case INT4ARRAYOID: return INT4OID;
+		case INT8ARRAYOID: return INT8OID;
+		case FLOAT4ARRAYOID: return FLOAT4OID;
+		case FLOAT8ARRAYOID: return FLOAT8OID;
+		case NUMERICARRAYOID: return NUMERICOID;
+		case DATEARRAYOID: return DATEOID;
+		case TIMEARRAYOID: return TIMEOID;
+		case TIMESTAMPARRAYOID: return TIMESTAMPOID;
+		case TIMESTAMPTZARRAYOID: return TIMESTAMPTZOID;
+		case UUIDARRAYOID: return UUIDOID;
+		case TEXTARRAYOID:
+		case VARCHARARRAYOID:
+			if (GetDatabaseEncoding() == PG_UTF8 && pg_get_client_encoding() == PG_UTF8)
+				return type == TEXTARRAYOID ? TEXTOID : VARCHAROID;
+			break;
+		default:
+			break;
+	}
+	return InvalidOid;
+}
+
+Datum
+vexec_egress_array_recv(FmgrInfo *cache, Oid type, int32 typmod, const char *data, int len)
+{
+	Oid			elem = vexec_egress_array_element(type);
+	StringInfoData buf;
+	int			ndim;
+	int			nitems = 1;
+	int			maxitems;
+	Datum		value;
+
+	if (!elem || !data || len < 12)
+		goto invalid;
+	initReadOnlyStringInfo(&buf, (char *) data, len);
+	ndim = pq_getmsgint(&buf, 4);
+	(void) pq_getmsgint(&buf, 4);
+	if (pq_getmsgint(&buf, 4) != elem || ndim < 0 || ndim > MAXDIM ||
+		len < 12 + 8 * ndim)
+		goto invalid;
+	/* Bound array_recv's scratch space before it allocates by dimension.
+	 * Even NULL elements require an int32 length in the message. */
+	maxitems = (len - 12 - 8 * ndim) / 4;
+	for (int i = 0; i < ndim; i++)
+	{
+		int			d = pq_getmsgint(&buf, 4);
+
+		if (d <= 0 || nitems > maxitems / d)
+			goto invalid;
+		nitems *= d;
+		(void) pq_getmsgint(&buf, 4);
+	}
+	buf.cursor = 0;
+	if (!cache->fn_oid)
+		fmgr_info(F_ARRAY_RECV, cache);
+	value = ReceiveFunctionCall(cache, &buf, elem, typmod);
+	if (buf.cursor == len)
+		return value;
+invalid:
+	ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+					errmsg("invalid PostgreSQL array in Arrow binary field")));
+	pg_unreachable();
+}
 
 /* What an Arrow column of parameters holds, as far as reading it goes. */
 typedef enum ArrowParamKind
@@ -96,6 +174,7 @@ typedef struct ParamCol
 	int32		typmod;
 	FmgrInfo	input;			/* utf8: the parameter type's input */
 	Oid			ioparam;
+	bool		binary_array;
 	ExprState  *cast;			/* natural to type, or NULL when they are one */
 	bool		stream;			/* a column of an ingest stream, not a
 								 * parameter: errors name it so */
@@ -141,6 +220,25 @@ metadata_value(const char *metadata, const char *key)
 		p += vl;
 	}
 	return NULL;
+}
+
+bool
+vexec_egress_array_field(const struct ArrowSchema *field)
+{
+	char	   *ext;
+
+	if (strcmp(field->format, "z"))
+		return false;
+	ext = metadata_value(field->metadata, "ARROW:extension:name");
+	if (!ext)
+		return false;
+	if (strcmp(ext, VEXEC_ARRAY_EXTENSION))
+	{
+		pfree(ext);
+		return false;
+	}
+	pfree(ext);
+	return true;
 }
 
 /* The time unit of a temporal format's third letter: µs a unit, 0 for ns. */
@@ -392,7 +490,14 @@ vexec_egress_params_begin(const char *metadata, size_t len, int nparams,
 		col->type = types[i];
 		col->typmod = typmods ? typmods[i] : -1;
 		param_kind(col, i + 1, st->schema.children[i]);
-		if (col->natural == TEXTOID)
+		if (col->kind == PK_BINARY && vexec_egress_array_element(col->type))
+		{
+			if (!vexec_egress_array_field(st->schema.children[i]))
+				not_a_parameter(col, i + 1, "z");
+			col->binary_array = true;
+			fmgr_info(F_ARRAY_RECV, &col->input);
+		}
+		else if (col->natural == TEXTOID)
 		{
 			Oid			typinput;
 
@@ -703,6 +808,8 @@ param_value(ParamCol *col, int param, const struct ArrowArray *a, int64 row, boo
 					ereport(ERROR,
 							(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 							 errmsg("%s holds a value too long for bytea", value_name(col, param))));
+				if (col->binary_array)
+					return vexec_egress_array_recv(&col->input, col->type, col->typmod, p, len);
 				b = palloc(len + VARHDRSZ);
 				SET_VARSIZE(b, len + VARHDRSZ);
 				memcpy(VARDATA(b), p, len);
