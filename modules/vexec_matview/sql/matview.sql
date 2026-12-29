@@ -476,6 +476,45 @@ BEGIN
     ASSERT result.removed=2400 AND result.added=0;
     ASSERT NOT EXISTS(TABLE immediate_mv);
 END $$;
+-- The bucket cursor is consumed once and can spill under a low work_mem.
+SET work_mem = '64kB';
+DO $$
+DECLARE
+    c refcursor := 'odd '' cursor';
+    result record;
+BEGIN
+    INSERT INTO updated_groups SELECT i,i,'old' FROM generate_series(1,20000)i;
+    REFRESH MATERIALIZED VIEW immediate_mv;
+    UPDATE updated_groups SET id=20001-id,payload='new';
+    OPEN c NO SCROLL FOR SELECT hash_record_extended(ROW(i),0) FROM generate_series(1,20000)i
+        UNION ALL SELECT hash_record_extended(ROW(1),0);
+    SELECT * INTO result FROM vexec_matview.replace_group_set('immediate_mv','updated_groups',
+                                                             ARRAY['g key'],c);
+    ASSERT result.removed=20000 AND result.added=20000;
+    ASSERT NOT EXISTS ((TABLE updated_groups EXCEPT ALL TABLE immediate_mv)
+                       UNION ALL (TABLE immediate_mv EXCEPT ALL TABLE updated_groups));
+    CLOSE c;
+    OPEN c FOR SELECT 1::bigint WHERE false;
+    SELECT * INTO result FROM vexec_matview.replace_group_set('immediate_mv','updated_groups',
+                                                             ARRAY['g key'],c);
+    ASSERT result.removed=0 AND result.added=0;
+    CLOSE c;
+    OPEN c FOR SELECT 1::integer;
+    BEGIN
+        PERFORM vexec_matview.replace_group_set('immediate_mv','updated_groups',ARRAY['g key'],c);
+        RAISE EXCEPTION 'expected invalid cursor type';
+    EXCEPTION WHEN invalid_cursor_state THEN NULL;
+    END;
+    CLOSE c;
+    OPEN c FOR SELECT NULL::bigint;
+    BEGIN
+        PERFORM vexec_matview.replace_group_set('immediate_mv','updated_groups',ARRAY['g key'],c);
+        RAISE EXCEPTION 'expected null hash rejection';
+    EXCEPTION WHEN null_value_not_allowed THEN NULL;
+    END;
+    CLOSE c;
+END $$;
+RESET work_mem;
 DROP MATERIALIZED VIEW immediate_mv;
 DROP TABLE updated_groups;
 -- Count and sum have independent signs. In particular, subtracting a

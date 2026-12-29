@@ -25,6 +25,9 @@
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/portal.h"
+#include "utils/queryenvironment.h"
+#include "utils/tuplestore.h"
 #include "utils/snapmgr.h"
 
 #include "matview.h"
@@ -482,7 +485,7 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
  * executable SQL. Select the same hash buckets on both sides. A collision
  * replaces more rows, without changing grouping or duplicate semantics. */
 static char *
-group_scan(Relation rel, bool old, Datum *columns, int count)
+group_scan(Relation rel, bool old, Datum *columns, int count, bool cursor)
 {
 	StringInfoData sql;
 	char	   *name = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(rel)),
@@ -505,15 +508,18 @@ group_scan(Relation rel, bool old, Datum *columns, int count)
 	}
 	else
 		appendStringInfoString(&sql, "0::bigint");
-	appendStringInfoString(&sql, " = ANY ($1)");
+	appendStringInfoString(&sql, cursor ?
+						   " IN (SELECT bucket FROM vx_changed_buckets)" : " = ANY ($1)");
 	return sql.data;
 }
 
 static int64
-apply_groups(Relation mv, InsertReceiver *out, const char *scan, Datum dirty)
+apply_groups(Relation mv, InsertReceiver *out, const char *scan, ArrayType *dirty)
 {
 	Oid			type = INT8ARRAYOID;
-	Portal		p = SPI_cursor_open_with_args(NULL, scan, 1, &type, &dirty, NULL, false, CURSOR_OPT_NO_SCROLL);
+	Datum		arg = PointerGetDatum(dirty);
+	Portal		p = SPI_cursor_open_with_args(NULL, scan, dirty ? 1 : 0, &type, &arg,
+											   NULL, false, CURSOR_OPT_NO_SCROLL);
 	TupleTableSlot *input = out ? MakeSingleTupleTableSlot(RelationGetDescr(mv), &TTSOpsHeapTuple) : NULL;
 	int64		rows = 0;
 
@@ -558,14 +564,63 @@ apply_groups(Relation mv, InsertReceiver *out, const char *scan, Datum dirty)
 	return rows;
 }
 
-PG_FUNCTION_INFO_V1(vexec_matview_replace_groups);
-Datum
-vexec_matview_replace_groups(PG_FUNCTION_ARGS)
+/* Consume the cursor once, including when its query contains volatile
+ * expressions. The two scans must see exactly the same bucket set. An
+ * ephemeral named relation gives the planner the actual row count and
+ * can spill at work_mem without creating a temporary table in a 2PC
+ * transaction. Never interpolate the caller's cursor name into SQL. */
+static Tuplestorestate *
+register_buckets(const char *cursor, EphemeralNamedRelation buckets)
+{
+	Portal		input = SPI_cursor_find(cursor);
+	Tuplestorestate *store;
+
+	if (!PortalIsValid(input) || input->status != PORTAL_READY || !input->tupDesc ||
+		input->tupDesc->natts != 1 || TupleDescAttr(input->tupDesc, 0)->atttypid != INT8OID)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_CURSOR_STATE),
+						errmsg("expected an open cursor with one bigint column")));
+	store = tuplestore_begin_heap(true, false, work_mem);
+	buckets->md.name = "vx_changed_buckets";
+	buckets->md.enrtype = ENR_NAMED_TUPLESTORE;
+	buckets->md.tupdesc = CreateTemplateTupleDesc(1);
+	TupleDescInitEntry(buckets->md.tupdesc, 1, "bucket", INT8OID, -1, 0);
+	TupleDescFinalize(buckets->md.tupdesc);
+	buckets->reldata = store;
+	for (;;)
+	{
+		SPITupleTable *batch;
+		uint64		n;
+
+		CHECK_FOR_INTERRUPTS();
+		SPI_cursor_fetch(input, true, 1024);
+		n = SPI_processed;
+		batch = SPI_tuptable;
+		for (uint64 i = 0; i < n; i++)
+		{
+			if (heap_attisnull(batch->vals[i], 1, batch->tupdesc))
+				ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+								errmsg("materialized group hash cannot be null")));
+			tuplestore_puttuple(store, batch->vals[i]);
+		}
+		SPI_freetuptable(batch);
+		buckets->md.enrtuples += n;
+		if (!n)
+			break;
+	}
+	if (SPI_register_relation(buckets) != SPI_OK_REL_REGISTER)
+		elog(ERROR, "could not register materialized group hashes");
+	return store;
+}
+
+static Datum
+replace_groups(FunctionCallInfo fcinfo, bool cursor)
 {
 	Oid			dest = PG_GETARG_OID(0);
 	Oid			src = PG_GETARG_OID(1);
 	ArrayType  *keys = PG_GETARG_ARRAYTYPE_P(2);
-	ArrayType  *dirty = PG_GETARG_ARRAYTYPE_P(3);
+	ArrayType  *dirty = cursor ? NULL : PG_GETARG_ARRAYTYPE_P(3);
+	EphemeralNamedRelationData buckets = {0};
+	Tuplestorestate *store = NULL;
 	Relation	mv,
 				replacement;
 	Datum	   *columns;
@@ -584,8 +639,8 @@ vexec_matview_replace_groups(PG_FUNCTION_ARGS)
 		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 						errmsg("materialized group replacement requires a trusted administrator")));
 	if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE ||
-		ARR_NDIM(keys) > 1 || ARR_NDIM(dirty) > 1 ||
-		array_contains_nulls(keys) || array_contains_nulls(dirty) || dest == src)
+		ARR_NDIM(keys) > 1 || array_contains_nulls(keys) || dest == src ||
+		(dirty && (ARR_NDIM(dirty) > 1 || array_contains_nulls(dirty))))
 		elog(ERROR, "invalid materialized group replacement");
 	mv = table_open(dest, ShareRowExclusiveLock);
 	replacement = table_open(src, AccessShareLock);
@@ -606,8 +661,8 @@ vexec_matview_replace_groups(PG_FUNCTION_ARGS)
 			elog(ERROR, "materialized replacement column %d does not match", i + 1);
 	}
 	deconstruct_array(keys, TEXTOID, -1, false, TYPALIGN_INT, &columns, NULL, &n);
-	old = group_scan(mv, true, columns, n);
-	fresh = group_scan(replacement, false, columns, n);
+	old = group_scan(mv, true, columns, n, cursor);
+	fresh = group_scan(replacement, false, columns, n, cursor);
 
 	GetUserIdAndSecContext(&userid, &context);
 	SetUserIdAndSecContext(userid, context | SECURITY_RESTRICTED_OPERATION);
@@ -617,18 +672,26 @@ vexec_matview_replace_groups(PG_FUNCTION_ARGS)
 	 * Never advance that caller's command ID in place. */
 	PushCopiedSnapshot(GetTransactionSnapshot());
 	SPI_connect();
-	counts[0] = Int64GetDatum(apply_groups(mv, NULL, old, PointerGetDatum(dirty)));
+	if (cursor)
+		store = register_buckets(TextDatumGetCString(PG_GETARG_DATUM(3)), &buckets);
+	counts[0] = Int64GetDatum(apply_groups(mv, NULL, old, dirty));
 	CommandCounterIncrement();
 	UpdateActiveSnapshotCommandId();
 	out.estate = CreateExecutorState();
 	out.slot = table_slot_create(mv, NULL);
 	InitResultRelInfo(&out.result, mv, 1, NULL, 0);
 	ExecOpenIndices(&out.result, false);
-	counts[1] = Int64GetDatum(apply_groups(mv, &out, fresh, PointerGetDatum(dirty)));
+	counts[1] = Int64GetDatum(apply_groups(mv, &out, fresh, dirty));
 	table_finish_bulk_insert(mv, 0);
 	ExecCloseIndices(&out.result);
 	ExecDropSingleTupleTableSlot(out.slot);
 	FreeExecutorState(out.estate);
+	if (store)
+	{
+		if (SPI_unregister_relation(buckets.md.name) != SPI_OK_REL_UNREGISTER)
+			elog(ERROR, "could not unregister materialized group hashes");
+		tuplestore_end(store);
+	}
 	SPI_finish();
 	CommandCounterIncrement();
 	PopActiveSnapshot();
@@ -637,4 +700,18 @@ vexec_matview_replace_groups(PG_FUNCTION_ARGS)
 	table_close(replacement, NoLock);
 	table_close(mv, NoLock);
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(desc, counts, nulls)));
+}
+
+PG_FUNCTION_INFO_V1(vexec_matview_replace_groups);
+Datum
+vexec_matview_replace_groups(PG_FUNCTION_ARGS)
+{
+	return replace_groups(fcinfo, false);
+}
+
+PG_FUNCTION_INFO_V1(vexec_matview_replace_group_set);
+Datum
+vexec_matview_replace_group_set(PG_FUNCTION_ARGS)
+{
+	return replace_groups(fcinfo, true);
 }

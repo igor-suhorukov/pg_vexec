@@ -34,3 +34,30 @@ the smallest signed bigint. The merge step operates on exact SQL values.
 Apply each batch only once, in the transaction that changes the input.
 For DISTINCT, maintain multiplicities or recompute the affected groups.
 Subtraction alone cannot tell whether a duplicate was the last copy.
+
+## Replacing large sets of groups
+
+Version 1.10 accepts the remaining rows of an open cursor in
+`vexec_matview.replace_group_set(target, replacement, group_columns, dirty)`.
+This superuser adapter has the same ownership and column checks as
+`replace_groups`. Keep using the array API for small changes.
+
+```sql
+BEGIN;
+DECLARE affected NO SCROLL CURSOR FOR
+    SELECT hash_record_extended(ROW(customer_id), 0) FROM changed_customers;
+SELECT * FROM vexec_matview.replace_group_set(
+    'customer_summary', 'current_summary', ARRAY['customer_id'], 'affected');
+CLOSE affected;
+COMMIT;
+```
+
+The cursor must return one non-NULL bigint per row. Generate each hash
+with the same column order and types as the target. Use zero for a
+scalar aggregate. The replacement relation must contain all current
+rows in every affected bucket, including colliding keys. The function
+consumes the cursor once, stores its rows in a PostgreSQL tuplestore
+that can spill at `work_mem`, and applies the same membership test to
+the old and new rows. Duplicates in the cursor have no effect. All old
+rows are deleted before inserting replacements, so unique values may
+move between groups. The caller owns the cursor and should close it.
