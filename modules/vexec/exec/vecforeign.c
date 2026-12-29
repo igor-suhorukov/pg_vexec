@@ -44,6 +44,22 @@ typedef struct ForeignBatchState
 	bool		done;
 } ForeignBatchState;
 
+/* Consumers refine selections in place (e.g. for OFFSET). The producer
+ * may reuse a shared, immutable visibility bitmap for several readers. */
+static void
+import_selection(VexecBatch *in, const uint64 *visible)
+{
+	int			n = in->nrows;
+
+	in->selection = NULL;
+	if (visible && n)
+	{
+		in->selection = vexec_bits_copy(in, visible, n);
+		if (n % 64)
+			in->selection[n / 64] &= (UINT64CONST(1) << (n % 64)) - 1;
+	}
+}
+
 static void
 import_column(VexecBatch *in, VexecVec *v, const VexecColumn *c, int n)
 {
@@ -212,7 +228,7 @@ vexec_custom_next(VexecCustomInput *input, int room)
 	if (batch.owner)
 		input->borrowed++;
 	in->nrows = n;
-	in->selection = (uint64 *) batch.visible;
+	import_selection(in, batch.visible);
 	for (int i = 0; i < in->ncols; i++)
 		import_column(in, &in->cols[i], &batch.columns[i], n);
 	return in;
@@ -293,7 +309,7 @@ read_native(ForeignBatchState *s, VexecBatch *in, int room)
 	if (batch.owner)
 		s->borrowed++;
 	in->nrows = count;
-	in->selection = (uint64 *) batch.visible;
+	import_selection(in, batch.visible);
 	if (count && batch.visible)
 		s->selections++;
 	for (int i = 0; count && i < in->ncols; i++)
