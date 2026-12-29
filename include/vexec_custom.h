@@ -111,4 +111,32 @@ vexec_custom_path_columns(const CustomPath *path)
 
 	return r && r->size >= sizeof(*r) && r->methods == path->methods && r->columns(path);
 }
+
+/* Optional executor-time plan inspection. On success the node's only
+ * relation inputs are scanrelid and the ordinary left/right plans.
+ * The caller must check those inputs, the standard expressions, the
+ * custom scan tlist and custom_exprs, and any extra private expressions
+ * reported here. All returned nodes are borrowed and read-only. */
+#define VEXEC_LOCAL_PLAN_API 1
+
+typedef struct VexecLocalPlan
+{
+	uint32		size;
+	bool		(*inspect) (CustomScan *scan, List **extra);
+} VexecLocalPlan;
+
+static inline const VexecLocalPlan **
+vexec_local_plan_slot(void)
+{
+	return (const VexecLocalPlan **) find_rendezvous_variable("vexec/local_plan_v1");
+}
+
+static inline bool
+vexec_inspect_local_plan(CustomScan *scan, List **extra)
+{
+	const VexecLocalPlan *r = *vexec_local_plan_slot();
+
+	*extra = NIL;
+	return r && r->size >= sizeof(*r) && r->inspect && r->inspect(scan, extra);
+}
 #endif

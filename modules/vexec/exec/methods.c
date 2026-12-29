@@ -16,10 +16,12 @@
  */
 #include "postgres.h"
 
+#include "access/transam.h"
 #include "nodes/extensible.h"
 #include "nodes/plannodes.h"
 
 #include "vexec.h"
+#include "vexec_custom.h"
 #include "exec/exec.h"
 
 static const CustomScanMethods scan_methods = {
@@ -88,9 +90,69 @@ static const CustomScanMethods aggjoin_methods = {
 	.CreateCustomScanState = vexec_create_aggjoin_state,
 };
 
+static bool
+builtin_operators(List *ops)
+{
+	ListCell   *lc;
+
+	foreach(lc, ops)
+		if (!OidIsValid(lfirst_oid(lc)) || lfirst_oid(lc) >= FirstNormalObjectId)
+			return false;
+	return true;
+}
+
+/* Let a snapshot coordinator follow the real plan inputs without
+ * interpreting private encodings or guessing from CustomName. Exclude
+ * hidden fallback plans, late heap accesses and separate device work. */
+static bool
+inspect_local_plan(CustomScan *scan, List **extra)
+{
+	Plan	   *p = &scan->scan.plan;
+
+	if (scan->custom_plans || p->parallel_aware)
+		return false;
+	if (scan->methods == &scan_methods)
+		return scan->scan.scanrelid && !outerPlan(p) && !innerPlan(p);
+	if (scan->scan.scanrelid || !outerPlan(p))
+		return false;
+	if (scan->methods == &hashjoin_methods)
+	{
+		VexecJoinPlan plan;
+
+		vexec_join_plan_decode(scan, &plan);
+		return innerPlan(p) && !plan.slot_probe && !plan.device && builtin_operators(plan.hashoperators);
+	}
+	if (innerPlan(p))
+		return false;
+	if (scan->methods == &agg_methods)
+	{
+		VexecAggPlan plan;
+
+		vexec_agg_plan_decode(scan, &plan);
+		if (plan.split != AGGSPLIT_SIMPLE || plan.whole_cols || plan.device || !builtin_operators(plan.eqops))
+			return false;
+		*extra = plan.aggrefs;
+		return true;
+	}
+	if (scan->methods == &sort_methods)
+	{
+		VexecSortPlan plan;
+
+		vexec_sort_plan_decode(scan, &plan);
+		return !plan.late_tidcol && builtin_operators(plan.operators);
+	}
+	return scan->methods == &result_methods || scan->methods == vexec_batch_input_methods();
+}
+
 void
 vexec_exec_install(void)
 {
+	static const VexecLocalPlan inspector = {sizeof(VexecLocalPlan), inspect_local_plan};
+	const VexecLocalPlan **slot = vexec_local_plan_slot();
+
+	if (*slot && *slot != &inspector)
+		elog(ERROR, "duplicate vector plan inspector");
+	*slot = &inspector;
 	RegisterCustomScanMethods(&scan_methods);
 	RegisterCustomScanMethods(&result_methods);
 	RegisterCustomScanMethods(&agg_methods);

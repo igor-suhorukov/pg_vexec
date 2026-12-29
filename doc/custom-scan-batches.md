@@ -63,3 +63,18 @@ same chunk sizes, keys and bucket array as the executor. Compare the
 estimate with that worker's memory budget and account for spill I/O.
 Transport, additional predicates and conversions are separate charges.
 The worker still chooses its own physical plan and checks eligibility.
+
+## Checking local inputs in a mixed plan
+
+A snapshot coordinator can call `vexec_inspect_local_plan(scan, &extra)`
+from [vexec_custom.h](../include/vexec_custom.h) after planning. A positive
+answer identifies the node's inputs by its scan relation and ordinary
+left and right children. Walk all of them and check the target list,
+qualifications, custom scan target list, custom expressions and the
+additional borrowed expressions returned through `extra`. The latter
+include aggregate arguments and filters stored in private plan data.
+
+The check uses registered method pointers and reads no rows. It declines
+nodes with hidden fallback plans, late heap fetches or unsupported
+operators. Callers still validate the snapshot, relation types, permissions
+and expression semantics themselves. A missing provider returns false.
