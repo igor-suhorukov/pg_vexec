@@ -25,9 +25,10 @@ Table options select how files are managed.
 ## Quick start
 
 Follow the [Docker quick start](../../README.md#quick-start-with-docker)
-with the `v0.7.0-parquet` tag. On an existing server, preload both
-libraries in `postgresql.conf` and restart PostgreSQL. Keep any other
-libraries already listed.
+with the `v0.7.0-parquet` tag or [install just the storage module](#standalone-on-vanilla-postgresql-19)
+on an existing server. For optional vectorized execution, preload `vexec`
+before `vexec_parquet` in `postgresql.conf` and restart PostgreSQL. Keep
+any other libraries already listed.
 
 ```ini
 shared_preload_libraries = 'vexec,vexec_parquet'
@@ -61,6 +62,57 @@ For local files, the [pgvexec CLI](../../cli/pgvexec/README.md) can infer
 the schema and start a temporary server. See the [ClickBench](../../doc/benchmarks/README.md#clickbench-on-parquet)
 and [NYC Taxi](../../doc/benchmarks/README.md#nyc-taxi) measurements for
 examples of querying Parquet directly.
+
+## Standalone on vanilla PostgreSQL 19
+
+`vexec_parquet` can read and write Parquet and Iceberg tables on unmodified
+PostgreSQL 19 without building or installing the `vexec` vectorizer.
+PostgreSQL uses its standard planner and row executor. Iceberg support is
+built into the same table access method. Both formats work on local storage
+and S3.
+
+Build from the repository root with PostgreSQL 19 server headers, PGXS,
+Apache Arrow C++ with Parquet and S3 support, and the libraries listed in
+[Building and testing](#building-and-testing). The build uses the shared
+headers in [`include/`](../../include/). Set `PG_CONFIG` to the path for
+your server.
+
+```sh
+export PG_CONFIG=/usr/local/pgsql/bin/pg_config
+make EXTENSIONS=vexec_parquet
+make EXTENSIONS=vexec_parquet install
+```
+
+Add `vexec_parquet` to `shared_preload_libraries` in `postgresql.conf`,
+preserve any existing entries and restart PostgreSQL. This is the only
+library required from this project.
+
+```ini
+shared_preload_libraries = 'vexec_parquet'
+```
+
+Run this example as a superuser in a UTF8 database. Replace the example
+path with an empty directory writable by the PostgreSQL server.
+PostgreSQL acts as the Iceberg catalog and stores the path to the current
+metadata file in the table's `iceberg_metadata` option.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vexec_parquet;
+CREATE TABLE sales (id bigint, amount integer) USING vexec_parquet;
+INSERT INTO sales VALUES (1, 10), (2, 20);
+
+CREATE TABLE sales_iceberg (id bigint, amount integer) USING vexec_parquet
+    WITH (iceberg_create = '/data/iceberg/sales');
+INSERT INTO sales_iceberg SELECT * FROM sales;
+SELECT sum(amount) FROM sales_iceberg;
+```
+
+The query returns `30`. See [Iceberg snapshots](#iceberg-snapshots) for
+writer privileges and how to connect to an existing REST catalog.
+For [registered Iceberg materialized views](../vexec_matview/Iceberg.md),
+build `vexec_parquet` and `vexec_matview` from the same checkout, install
+both extensions and preload them in that order. The vectorizer remains
+optional.
 
 ## Dictionary-encoded doubles
 
