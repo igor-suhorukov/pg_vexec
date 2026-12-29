@@ -117,7 +117,7 @@
 
 #define VEXEC_EGRESS_RENDEZVOUS	"vexec/egress_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_EGRESS_MINOR		6	/* 4: pull, 5: decimal hash, 6: binary PG arrays */
+#define VEXEC_EGRESS_MINOR		7	/* 7: projected parameter values */
 #define VEXEC_EGRESS_MAGIC		0x56584531	/* "VXE1" */
 
 /* The Arrow C Data Interface's structures: a caller defines them itself. */
@@ -296,6 +296,15 @@ typedef struct VexecEgressRoutine
 	Oid			(*array_element) (Oid type);
 	Datum		(*array_recv) (FmgrInfo *cache, Oid type, int32 typmod,
 							   const char *data, int len);
+	/* Minor 7. Read selected fields of one row for comparisons, without
+	 * converting its payload. Use params_begin on the same Schema given
+	 * to read_arrays and pass its validated root array. Columns are
+	 * one-based. Only their positions in the nparams-wide values and
+	 * nulls are assigned. The returned Datums may borrow array storage
+	 * and are valid until the next call on this state or params_end. */
+	void		(*params_project) (void *state, const struct ArrowArray *array,
+								   int64 row, int ncols, const AttrNumber *columns,
+								   Datum *values, bool *nulls);
 } VexecEgressRoutine;
 
 /* The routine vexec published in this process, or NULL. */

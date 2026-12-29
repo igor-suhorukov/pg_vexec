@@ -1029,3 +1029,33 @@ vexec_egress_stream_row_done(void *state)
 
 	ResetExprContext(st->econtext);
 }
+
+/* One live row per state. A merge can hold a head in each input without
+ * retaining the converted values of all preceding rows. */
+void
+vexec_egress_params_project(void *state, const struct ArrowArray *array,
+							int64 row, int ncols, const AttrNumber *columns,
+							Datum *values, bool *nulls)
+{
+	ParamsState *st = state;
+	MemoryContext old;
+
+	vexec_egress_check_active();
+	if (!array || array->n_children != st->nparams || array->offset != 0 ||
+		row < 0 || row >= array->length || ncols < 0 ||
+		(ncols && (!array->children || !columns || !values || !nulls)))
+		elog(ERROR, "invalid Arrow parameter projection");
+	ResetExprContext(st->econtext);
+	MemoryContextReset(st->rowcxt);
+	old = MemoryContextSwitchTo(st->rowcxt);
+	for (int i = 0; i < ncols; i++)
+	{
+		int			j = columns[i] - 1;
+
+		if (j < 0 || j >= st->nparams || !array->children[j] ||
+			row >= array->children[j]->length)
+			elog(ERROR, "invalid Arrow parameter column %d", j + 1);
+		values[j] = vexec_egress_stream_value(state, j, array->children[j], row, &nulls[j]);
+	}
+	MemoryContextSwitchTo(old);
+}

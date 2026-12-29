@@ -94,6 +94,9 @@ extern int64 vexec_egress_params_batch(void *state, const char *metadata, size_t
 									   const char *body, size_t body_len,
 									   VexecEgressRowFn row, void *arg);
 extern void vexec_egress_params_end(void *state);
+extern void vexec_egress_params_project(void *state, const struct ArrowArray *array,
+										int64 row, int ncols, const AttrNumber *columns,
+										Datum *values, bool *nulls);
 extern void vexec_egress_param_natural(const struct ArrowSchema *field, int column,
 									   Oid *type, int32 *typmod);
 extern void *vexec_egress_stream_columns(const char *metadata, size_t len, int ncols,

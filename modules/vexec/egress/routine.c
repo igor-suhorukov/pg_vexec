@@ -150,6 +150,7 @@ static const VexecEgressRoutine egress_routine = {
 	.array_field = vexec_egress_array_field,
 	.array_element = vexec_egress_array_element,
 	.array_recv = vexec_egress_array_recv,
+	.params_project = vexec_egress_params_project,
 };
 
 /*
