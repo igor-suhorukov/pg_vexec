@@ -4,6 +4,7 @@
  * plan-cache invalidation. A cold sample expires after eight uses. */
 #include "postgres.h"
 
+#include "access/table.h"
 #include "catalog/pg_inherits.h"
 #include "common/hashfn.h"
 #include "executor/executor.h"
@@ -15,6 +16,7 @@
 #include "parser/parsetree.h"
 #include "utils/memutils.h"
 #include "utils/inval.h"
+#include "utils/rel.h"
 
 #include "gp_core_api.h"
 #include "motion/motion.h"
@@ -155,14 +157,55 @@ struct VexecBridgeSample
 };
 
 static BridgeHistory bridges[32];
-static uint64 bridge_epoch;
 
-/* ANALYZE and changes to indexes invalidate decisions. Include the epoch
- * in the key so that a still-running old plan cannot revive stale advice. */
+/* ANALYZE on another table (including autovacuum) must not erase a
+ * measurement. Give each tracked heap and index its own generation.
+ * Reusing a slot also gives it a fresh generation, so an old plan
+ * finishing after invalidation cannot revive an obsolete decision. */
+typedef struct BridgeInput
+{
+	Oid			relid;
+	uint64		generation;
+} BridgeInput;
+
+static BridgeInput bridge_inputs[256];
+static int	bridge_count;
+static uint64 bridge_generation;
+
 static void
 bridge_invalidate(Datum arg, Oid relid)
 {
-	bridge_epoch++;
+	if (!OidIsValid(relid))
+	{
+		bridge_count = 0;
+		return;
+	}
+	for (int i = 0; i < bridge_count; i++)
+		if (bridge_inputs[i].relid == relid)
+		{
+			bridge_inputs[i] = bridge_inputs[--bridge_count];
+			return;
+		}
+}
+
+static uint64
+bridge_version(Oid relid)
+{
+	static int	next;
+	int			slot;
+
+	for (int i = 0; i < bridge_count; i++)
+		if (bridge_inputs[i].relid == relid)
+			return bridge_inputs[i].generation;
+	if (bridge_count < lengthof(bridge_inputs))
+		slot = bridge_count++;
+	else
+	{
+		slot = next;
+		next = (next + 1) % lengthof(bridge_inputs);
+	}
+	bridge_inputs[slot] = (BridgeInput) {relid, ++bridge_generation};
+	return bridge_generation;
 }
 
 bool
@@ -183,7 +226,21 @@ vexec_bridge_plan(Query *q, List *bindings, VexecPlanState *ps, Index leaf)
 	text = nodeToString(list_make2(q, bindings));
 	key = hash_bytes_extended((unsigned char *) text, strlen(text), GetUserId());
 	pfree(text);
-	key = hash_combine64(key, bridge_epoch);
+	foreach_ptr(RangeTblEntry, rte, q->rtable)
+	{
+		Relation	rel;
+		List	   *indexes;
+
+		if (rte->rtekind != RTE_RELATION)
+			continue;
+		rel = table_open(rte->relid, NoLock);
+		indexes = RelationGetIndexList(rel);
+		key = hash_combine64(key, bridge_version(rte->relid));
+		foreach_oid(index, indexes)
+			key = hash_combine64(key, bridge_version(index));
+		list_free(indexes);
+		table_close(rel, NoLock);
+	}
 	key = hash_combine64(key, work_mem);
 	key = hash_combine64(key, get_hash_memory_limit());
 

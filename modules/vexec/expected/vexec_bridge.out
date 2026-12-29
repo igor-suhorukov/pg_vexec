@@ -87,6 +87,8 @@ BEGIN
   SET LOCAL vexec.mode=auto;
   EXECUTE q INTO got;
   IF got IS DISTINCT FROM ref THEN RAISE EXCEPTION 'cold answer'; END IF;
+  -- A relcache invalidation unrelated to this join must keep its sample.
+  ANALYZE names;
   EXECUTE 'EXPLAIN (VEXEC, FORMAT JSON) '||q INTO plan;
   IF (plan->0->'Vexec'->>'Bridge') IS DISTINCT FROM 'reduce keys after 80000 leaf index searches' THEN
     RAISE EXCEPTION 'missing bridge feedback %',plan->0->'Vexec'->>'Bridge';
