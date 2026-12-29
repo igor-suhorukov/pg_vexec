@@ -11,6 +11,16 @@ including junk columns. Each request uses a one-based output position
 and a mask of supported layouts. Keep any borrowed buffers alive through
 `vexec_fdw_borrow`, including when a caller stops at a LIMIT. The scan
 retains responsibility for security checks, snapshots and rescan.
+The reader copies the optional visibility bitmap before it trims a
+batch for a limit. The producer can share that bitmap with other
+readers and keep it read-only.
+
+For a top-level `FETCH FIRST ... WITH TIES` on a registered scan or a
+vector sort with a simple column projection, the Arrow receiver keeps
+the boundary row's sort keys across batches. PostgreSQL's equality
+program for the limit compares the next keys, including hidden sort
+columns and NULL groups. Bind-time bounds and nested limits with ties
+use PostgreSQL's regular tuple interface.
 
 When a vector hash join, blocking aggregate or sort consumes a registered
 scan, the planner can insert `VecBatchInput`. It passes through a simple

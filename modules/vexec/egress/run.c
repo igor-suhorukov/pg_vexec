@@ -143,7 +143,7 @@ result_columns(Plan *plan, int ncols)
 }
 
 /* Only bypass passthrough nodes with no executor-time decisions. Bind
- * parameters, WITH TIES, parallel and pruning-aware appends stay in core. */
+ * parameters, parallel and pruning-aware appends stay in core. */
 static bool
 constant_bound(Node *expr, int64 *value)
 {
@@ -238,6 +238,45 @@ batch_inputs(PlanState *ps)
 		vexec_custom_readable(ps);
 }
 
+/* The keys must already be materialized in the exact slot order expected
+ * by Limit's equality program. A sort has resolved all child rechecks,
+ * but expressions in the sort's own projection may still need redo. */
+static bool
+peer_input(PlanState *child)
+{
+	if (vexec_is_vector_state(child))
+	{
+		VexecNode  *node = (VexecNode *) child;
+
+		if (node->kind != VEXEC_NODE_SORT || child->plan->qual || !vexec_node_batchable(node))
+			return false;
+		foreach_node(TargetEntry, te, child->plan->targetlist)
+			if (!IsA(te->expr, Var))
+				return false;
+		return true;
+	}
+	return vexec_custom_readable(child);
+}
+
+static bool
+root_batches(PlanState *ps)
+{
+	if (IsA(ps, LimitState))
+	{
+		LimitState *state = (LimitState *) ps;
+		Limit	   *plan = (Limit *) ps->plan;
+		int64		bound = 0;
+
+		if (plan->limitOption == LIMIT_OPTION_WITH_TIES)
+			return !ps->instrument && !ps->plan->initPlan && !ps->plan->qual &&
+				state->lstate == LIMIT_INITIAL && state->eqfunction && state->last_slot &&
+				constant_bound(plan->limitOffset, &bound) &&
+				constant_bound(plan->limitCount, &bound) &&
+				peer_input(outerPlanState(ps));
+	}
+	return batch_inputs(ps);
+}
+
 /* Whether this run goes a batch at a time. */
 static bool
 runs_batches(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
@@ -250,7 +289,7 @@ runs_batches(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 		!queryDesc->already_executed &&
 		(vexec_is_vector_state(ps) ? vexec_node_batchable((VexecNode *) ps) :
 		 (vexec_egress_is_receiver(queryDesc->dest) && !queryDesc->plannedstmt->parallelModeNeeded &&
-		  batch_inputs(ps)));
+		  root_batches(ps)));
 }
 
 /* Keep slice counters and column mappings across pulls. Each branch of
@@ -272,6 +311,12 @@ typedef struct EgressStream
 	EgressLeaf *head;
 	EgressLeaf **tail;
 	int			ncols;
+	LimitState *peers;
+	TupleTableSlot *candidate;
+	int64		skip;
+	int64		take;
+	bool		boundary;
+	bool		done;
 } EgressStream;
 
 static void
@@ -335,14 +380,78 @@ start_stream(PlanState *root, TupleDesc desc, DestReceiver *dest)
 	stream->ncols = desc->natts;
 	stream->dest = dest;
 	stream->tail = &stream->head;
-	collect_leaves(stream, root, result_columns(root->plan, desc->natts), NULL);
+	if (IsA(root, LimitState) && ((Limit *) root->plan)->limitOption == LIMIT_OPTION_WITH_TIES)
+	{
+		Limit	   *plan = (Limit *) root->plan;
+		PlanState  *scan = outerPlanState(root);
+
+		stream->peers = (LimitState *) root;
+		stream->candidate = ExecInitExtraTupleSlot(root->state, ExecGetResultType(scan), &TTSOpsVirtual);
+		stream->take = PG_INT64_MAX;
+		constant_bound(plan->limitOffset, &stream->skip);
+		constant_bound(plan->limitCount, &stream->take);
+		stream->done = stream->take == 0;
+		collect_leaves(stream, scan, result_columns(root->plan, desc->natts), NULL);
+	}
+	else
+		collect_leaves(stream, root, result_columns(root->plan, desc->natts), NULL);
 	return stream;
+}
+
+/* Save only the keys of the boundary row. ExecCopySlot owns the Datums
+ * across source batch resets. Use the executor's equality program for
+ * collations, compound keys and grouping semantics of NULLs. */
+static void
+select_peers(EgressStream *stream, VexecBatch *batch)
+{
+	LimitState *state = stream->peers;
+	Limit	   *plan = (Limit *) state->ps.plan;
+	TupleTableSlot *slot = stream->candidate;
+
+	for (int row = 0; row < batch->nrows; row++)
+	{
+		if (batch->selection && !vexec_bit(batch->selection, row))
+			continue;
+		if (!stream->done && !stream->skip)
+		{
+			if (stream->take && --stream->take)
+				continue;
+			ExecStoreAllNullTuple(slot);
+			for (int k = 0; k < plan->uniqNumCols; k++)
+			{
+				int			j = plan->uniqColIdx[k] - 1;
+
+				slot->tts_values[j] = vexec_vec_datum(batch, &batch->cols[j], row, &slot->tts_isnull[j]);
+			}
+			if (!stream->boundary)
+			{
+				ExecCopySlot(state->last_slot, slot);
+				stream->boundary = true;
+			}
+			else
+			{
+				ExprContext *ecxt = state->ps.ps_ExprContext;
+
+				ecxt->ecxt_innertuple = slot;
+				ecxt->ecxt_outertuple = state->last_slot;
+				stream->done = !ExecQualAndReset(state->eqfunction, ecxt);
+			}
+			ExecClearTuple(slot);
+			if (!stream->done)
+				continue;
+		}
+		else if (stream->skip)
+			stream->skip--;
+		if (!batch->selection)
+			batch->selection = vexec_bitmap_alloc(batch, batch->nrows, true);
+		vexec_bit_clear(batch->selection, row);
+	}
 }
 
 static int64
 next_visible(EgressStream *stream, void **sink, bool reset)
 {
-	while (stream->head)
+	while (stream->head && !stream->done)
 	{
 		EgressLeaf *leaf = stream->head;
 		PlanState  *ps = leaf->ps;
@@ -365,6 +474,8 @@ next_visible(EgressStream *stream, void **sink, bool reset)
 			continue;
 		}
 		Assert(!sink || !leaf->custom);
+		if (stream->peers)
+			select_peers(stream, batch);
 		rows = sink ?
 			vexec_ctas_send(*sink, stream->dest, (VexecNode *) ps, batch, leaf->colmap) :
 			vexec_egress_send_batch(stream->dest, leaf->custom ? NULL : (VexecNode *) ps,
@@ -385,7 +496,7 @@ vexec_egress_pull(void **cursor, PlanState *child, TupleDesc desc, DestReceiver 
 	vexec_egress_check_active();
 	if (!vexec_egress_is_receiver(dest))
 		elog(ERROR, "expected an Arrow egress receiver");
-	if (!stream && (!batch_inputs(child) || child->state->es_use_parallel_mode ||
+	if (!stream && (!root_batches(child) || child->state->es_use_parallel_mode ||
 					!ScanDirectionIsForward(child->state->es_direction)))
 		return -1;
 	old = MemoryContextSwitchTo(child->state->es_query_cxt);

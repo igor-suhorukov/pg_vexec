@@ -115,6 +115,46 @@ BEGIN
   END IF;
 END $$;
 
+-- The last requested row is the final lane in one batch. Its hidden
+-- text key must stay valid through the next two batches.
+CREATE TEMP TABLE egress_peers AS
+SELECT i AS id, CASE WHEN i<=2201 THEN 'first' WHEN i<=3575 THEN 'second' END AS k,
+       i%2 AS tag FROM generate_series(1,3681) i;
+ANALYZE egress_peers;
+DO $$
+DECLARE
+  e record;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather = 0;
+  SELECT * INTO e FROM vexec_test.egress(
+    'SELECT id FROM egress_peers ORDER BY k FETCH FIRST 1024 ROWS WITH TIES');
+  IF e.rows <> 2201 OR e.batches < 3 OR e.batches <> e.vector_batches OR
+     (SELECT count(DISTINCT "row"::int) FROM vexec_test.egress_params(e.stream,'{int4}')
+         WHERE "row"::int BETWEEN 1 AND 2201) <> 2201 THEN
+    RAISE EXCEPTION 'lost vector peers across batches';
+  END IF;
+  SELECT * INTO e FROM vexec_test.egress(
+    'SELECT id FROM egress_peers ORDER BY k NULLS FIRST,tag OFFSET 2 FETCH NEXT 12 ROWS WITH TIES');
+  IF e.rows <> 51 OR e.batches <> e.vector_batches OR EXISTS (
+    SELECT FROM vexec_test.egress_params(e.stream,'{int4}')
+    WHERE "row"::int <= 3575 OR "row"::int%2 <> 0) THEN
+    RAISE EXCEPTION 'wrong NULL peers or offset';
+  END IF;
+  SELECT * INTO e FROM vexec_test.egress(
+    'SELECT id FROM egress_peers ORDER BY k OFFSET 2178 FETCH NEXT 30 ROWS WITH TIES');
+  IF e.rows <> 1397 OR e.batches <> e.vector_batches OR EXISTS (
+    SELECT FROM vexec_test.egress_params(e.stream,'{int4}') WITH ORDINALITY
+    WHERE (ordinality <= 23) IS DISTINCT FROM ("row"::int <= 2201) OR "row"::int > 3575) THEN
+    RAISE EXCEPTION 'unexpected next group after offset';
+  END IF;
+  SELECT * INTO e FROM vexec_test.egress(
+    'SELECT id FROM egress_peers ORDER BY k FETCH FIRST 0 ROWS WITH TIES');
+  IF e.rows <> 0 OR e.batches <> 0 THEN
+    RAISE EXCEPTION 'zero peers fetched rows';
+  END IF;
+END $$;
+DROP TABLE egress_peers;
+
 -- A streaming window can deliver its own columns to the Arrow receiver.
 -- Compare every lane (including boundaries of sparse and partial batches)
 -- with the same statement materialized by PostgreSQL.
