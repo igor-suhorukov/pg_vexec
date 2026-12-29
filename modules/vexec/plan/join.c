@@ -1414,8 +1414,7 @@ plan_vechashjoin(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 	if (!plan.slot_probe && !best_path->path.parallel_aware)
 	{
 		inner_plan = vexec_foreign_input(root, inner_plan);
-		if (root->query_level == 1 && !root->parse->limitCount &&
-			!root->parse->limitOffset)
+		if (vexec_batch_probe_allowed(root))
 			outer_plan = vexec_foreign_input(root, outer_plan);
 	}
 

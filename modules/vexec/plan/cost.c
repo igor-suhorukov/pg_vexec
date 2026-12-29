@@ -218,6 +218,21 @@ vexec_cost_rowout(Path *path)
 	return vexec_convert_cost * path_width_cols(path) * path->rows;
 }
 
+/* An external column source pays its own transport and decoding costs.
+ * It needs no slot packing by this consumer, and has no vexec row output
+ * charge to refund. Only our own batch paths carry that charge. */
+static Cost
+input_conversion(PlannerInfo *root, Path *path, bool vector, bool batch_allowed)
+{
+	Cost		packing = vexec_cost_rowout(path);
+
+	if (vector && !vexec_scan_path_row_output(path))
+		return -packing;
+	if (!vector && batch_allowed && vexec_custom_batch_path(root, path))
+		return 0;
+	return packing;
+}
+
 /*
  * final_cost_hashjoin() charges cpu_tuple_cost for tuples passing the hash
  * clauses.  Its estimate can be smaller than the join relation's row
@@ -264,8 +279,8 @@ vexec_cost_hashjoin(PlannerInfo *root, Path *rowpath, Path *outer, Path *inner,
 {
 	double		save_op = (1.0 - vexec_cpu_operator_factor) * cpu_operator_cost * nclauses_kernel;
 	double		save_tuple = (1.0 - vexec_cpu_tuple_factor) * cpu_tuple_cost;
-	double		conv_outer = vexec_convert_cost * path_width_cols(outer) * outer->rows;
-	double		conv_inner = vexec_convert_cost * path_width_cols(inner) * inner->rows;
+	Cost		conv_outer;
+	Cost		conv_inner;
 	Cost		save_startup;
 	Cost		save_run;
 	double		hash_rows;
@@ -288,12 +303,9 @@ vexec_cost_hashjoin(PlannerInfo *root, Path *rowpath, Path *outer, Path *inner,
 	/* A vector scan with a lazy qual/target returns slots, not batches.
 	 * Its row output is already charged in the child; add the parent's
 	 * packing cost instead of subtracting a boundary that still happens. */
-	outer_vector = outer_vector && !vexec_scan_path_row_output(outer);
-	inner_vector = inner_vector && !vexec_scan_path_row_output(inner);
-	if (outer_vector)
-		conv_outer = -conv_outer;
-	if (inner_vector)
-		conv_inner = -conv_inner;
+	conv_outer = input_conversion(root, outer, outer_vector,
+								  !rowpath->parallel_aware && vexec_batch_probe_allowed(root));
+	conv_inner = input_conversion(root, inner, inner_vector, !rowpath->parallel_aware);
 
 	cost->convert_in = conv_outer + conv_inner;
 	cost->rowout = vexec_convert_cost * path_width_cols(rowpath) * rowpath->rows;
@@ -337,8 +349,8 @@ vexec_cost_agg(PlannerInfo *root, Path *rowpath, Path *input, bool input_vector,
 	double		save_trans = (1.0 - vexec_cpu_operator_factor) * cpu_operator_cost *
 		naggs_kernel * input->rows;
 	double		save_groups = (1.0 - vexec_cpu_tuple_factor) * cpu_tuple_cost * numgroups;
+	AggPath    *agg = IsA(rowpath, AggPath) ? (AggPath *) rowpath : NULL;
 
-	(void) root;
 	(void) ngroupcols;
 	memset(cost, 0, sizeof(VexecCost));
 	cost->row_startup = rowpath->startup_cost;
@@ -349,9 +361,9 @@ vexec_cost_agg(PlannerInfo *root, Path *rowpath, Path *input, bool input_vector,
 	 * Rows in are transposed; a vector child's batches are read as they are,
 	 * and the handing out of its rows that its cost carries is saved.
 	 */
-	cost->convert_in = vexec_convert_cost * path_width_cols(input) * input->rows;
-	if (input_vector && !vexec_scan_path_row_output(input))
-		cost->convert_in = -cost->convert_in;
+	cost->convert_in = input_conversion(root, input, input_vector,
+										 agg && agg->aggsplit == AGGSPLIT_SIMPLE &&
+										 (agg->aggstrategy == AGG_PLAIN || agg->aggstrategy == AGG_HASHED));
 	cost->rowout = vexec_convert_cost * path_width_cols(rowpath) * rowpath->rows;
 	cost->startup = rowpath->startup_cost - save_hash - save_trans +
 		vexec_batch_setup_cost + cost->convert_in;
@@ -387,15 +399,12 @@ void
 vexec_cost_sort(PlannerInfo *root, Path *rowpath, Path *input, bool input_vector,
 				VexecCost *cost)
 {
-	(void) root;
 	memset(cost, 0, sizeof(VexecCost));
 	cost->row_startup = rowpath->startup_cost;
 	cost->row_total = rowpath->total_cost;
 	cost->rows = rowpath->rows;
 
-	cost->convert_in = vexec_convert_cost * path_width_cols(input) * input->rows;
-	if (input_vector && !vexec_scan_path_row_output(input))
-		cost->convert_in = -cost->convert_in;
+	cost->convert_in = input_conversion(root, input, input_vector, true);
 	cost->rowout = vexec_convert_cost * path_width_cols(rowpath) * rowpath->rows;
 	cost->startup = rowpath->startup_cost + vexec_batch_setup_cost + cost->convert_in;
 	cost->total = rowpath->total_cost + vexec_batch_setup_cost + cost->convert_in + cost->rowout;

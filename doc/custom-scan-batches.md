@@ -22,3 +22,18 @@ In `EXPLAIN (ANALYZE, VERBOSE)`, check `Custom Input` for `columns` or
 `slots`. A runtime refusal takes the slot path before consuming any input.
 `Input Rows Read` counts physical rows. `Borrowed Batches` counts batches
 with a buffer owner, which can also include a loan from a spill file.
+
+## Estimating a column input
+
+Publish an optional `VexecCustomPathRoutine` with
+`vexec_custom_path_publish` for the corresponding path methods. Return
+true from `columns` for paths whose result the scan normally exposes in
+batches. Keep the transport and decoding charges in the path's cost. On
+an eligible input, the parent omits the cost of packing PostgreSQL slots.
+It gives no credit for emitting rows unless the child is a vector path
+that explicitly charged for that work. Inspect `Rows In Cost` in
+`EXPLAIN (VEXEC, FORMAT JSON)` to see the sum for all inputs.
+
+The planner checks query shape, parameters, projection and early stopping.
+A missing estimator leaves the full packing cost in place. Execution
+checks the scan methods and actual column layouts independently.

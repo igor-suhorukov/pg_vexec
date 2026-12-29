@@ -74,6 +74,33 @@ collect_columns(List *exprs, Index rti, List **input)
 	return true;
 }
 
+static bool
+batch_read_allowed(PlannerInfo *root)
+{
+	return root->parse->commandType == CMD_SELECT && !root->rowMarks &&
+		!root->parse->hasRowSecurity && !root->parse->hasModifyingCTE;
+}
+
+bool
+vexec_custom_batch_path(PlannerInfo *root, Path *path)
+{
+	if (!IsA(path, CustomPath) || !vexec_enable_scan || !batch_read_allowed(root) ||
+		path->parallel_aware || path->param_info)
+		return false;
+	foreach_ptr(Expr, expr, path->pathtarget->exprs)
+		if (!IsA(expr, Var) || ((Var *) expr)->varattno <= 0 || ((Var *) expr)->varlevelsup)
+			return false;
+	return vexec_custom_path_columns((CustomPath *) path);
+}
+
+/* A hash join can stop its probe early when an enclosing query or LIMIT
+ * is satisfied. Apply the same guard in costing and in PlanCustomPath. */
+bool
+vexec_batch_probe_allowed(PlannerInfo *root)
+{
+	return root->query_level == 1 && !root->parse->limitCount && !root->parse->limitOffset;
+}
+
 Plan *
 vexec_foreign_input(PlannerInfo *root, Plan *child)
 {
@@ -85,8 +112,7 @@ vexec_foreign_input(PlannerInfo *root, Plan *child)
 	Index		rti;
 	bool		move_quals = false;
 
-	if (!child || root->parse->commandType != CMD_SELECT ||
-		root->rowMarks || root->parse->hasRowSecurity || root->parse->hasModifyingCTE)
+	if (!child || !batch_read_allowed(root))
 		return child;
 	/* A registered scan already owns the chosen projection and quals.
 	 * Only pass through its output slots. Never rewrite its input or

@@ -68,4 +68,47 @@ vexec_custom_lookup(const Plan *plan)
 	return r && r->size >= sizeof(*r) && r->methods == scan->methods &&
 		r->eligible(scan) ? r : NULL;
 }
+
+/* Optional costing companion. A positive estimate means the associated
+ * scan reader can normally hand this target to a batch parent without
+ * transposing slots. The path still owns its complete transport cost.
+ * Registering a path never licenses bypassing either execution check. */
+#define VEXEC_CUSTOM_PATH_API 1
+
+typedef struct VexecCustomPathRoutine
+{
+	uint32		size;
+	const CustomPathMethods *methods;
+	bool		(*columns) (const CustomPath *);
+} VexecCustomPathRoutine;
+
+static inline const VexecCustomPathRoutine **
+vexec_custom_path_slot(const CustomPathMethods *methods)
+{
+	char		name[64];
+
+	snprintf(name, sizeof(name), "vexec/custom_path_v1/%p", (const void *) methods);
+	return (const VexecCustomPathRoutine **) find_rendezvous_variable(name);
+}
+
+static inline void
+vexec_custom_path_publish(const VexecCustomPathRoutine *routine)
+{
+	const VexecCustomPathRoutine **slot;
+
+	if (!routine || routine->size < sizeof(*routine) || !routine->methods || !routine->columns)
+		elog(ERROR, "invalid custom path batch estimator");
+	slot = vexec_custom_path_slot(routine->methods);
+	if (*slot && *slot != routine)
+		elog(ERROR, "duplicate custom path batch estimator");
+	*slot = routine;
+}
+
+static inline bool
+vexec_custom_path_columns(const CustomPath *path)
+{
+	const VexecCustomPathRoutine *r = *vexec_custom_path_slot(path->methods);
+
+	return r && r->size >= sizeof(*r) && r->methods == path->methods && r->columns(path);
+}
 #endif
