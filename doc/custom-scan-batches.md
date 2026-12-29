@@ -28,6 +28,21 @@ list of columns and leaves the original scan in the plan. It avoids
 prefetching on a hash probe under LIMIT or inside another query level.
 Disabling `vexec.enable_scan` keeps the ordinary child interface.
 
+An ordered subquery can feed `StreamingWindow` through the same reader.
+Only plain references can cross a subquery or result projection. The
+planner checks their positions, types and collations after PostgreSQL
+has pruned unused columns. It retains filters, computed targets and
+security barriers on their normal paths. In auto mode the window's own
+CPU cost bounds the estimated saving. Look for `VecBatchInput` with
+target `window input` in `EXPLAIN (VEXEC, FORMAT JSON)`.
+
+An outer LIMIT can bound the reader's requests, including the offset.
+The window carries peer keys, text for lag and frame state across
+successive batches. A `VecWindowHashAgg` below the window consumes the
+complete input and can spill. `Window Input` and `Window Batches` report
+the window's own input, which may differ from the scan's batch count
+after partitioning.
+
 In `EXPLAIN (ANALYZE, VERBOSE)`, check `Custom Input` for `columns` or
 `slots`. A runtime refusal takes the slot path before consuming any input.
 `Input Rows Read` counts physical rows. `Borrowed Batches` counts batches

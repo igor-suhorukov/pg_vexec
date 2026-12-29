@@ -141,6 +141,26 @@ inspect_local_plan(CustomScan *scan, List **extra)
 		vexec_sort_plan_decode(scan, &plan);
 		return !plan.late_tidcol && builtin_operators(plan.operators);
 	}
+	if (scan->methods == &window_methods)
+	{
+		VexecWindowPlan plan;
+
+		vexec_window_plan_decode(scan, &plan);
+		return builtin_operators(plan.parteqops) && builtin_operators(plan.ordops) &&
+			builtin_operators(plan.sortops);
+	}
+	if (scan->methods == vexec_stream_window_methods())
+	{
+		List	   *spec = list_nth(scan->custom_private, 4);
+
+		/* InvalidOid denotes a pass-through column. The scan tlist
+		 * describes each call. Include hidden filters and defaults. */
+		foreach_oid(fn, (List *) linitial(spec))
+			if (fn >= FirstNormalObjectId)
+				return false;
+		*extra = list_nth(spec, 4);
+		return builtin_operators(lsecond(scan->custom_private));
+	}
 	return scan->methods == &result_methods || scan->methods == vexec_batch_input_methods();
 }
 

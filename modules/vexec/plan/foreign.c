@@ -233,6 +233,204 @@ project_column(Node *node, ForeignProjection *ctx)
 	return expression_tree_mutator(node, project_column, ctx);
 }
 
+/* A sorted subquery retains a SubqueryScan when the consumer drops
+ * or reorders columns. Trace only plain references through projections
+ * left by setrefs. Keep the registered scan's actual result untouched. */
+static Plan *
+window_columns(PlannedStmt *stmt, Plan *p, List **targets)
+{
+	foreach_node(TargetEntry, te, p->targetlist)
+	{
+		TargetEntry *out = flatCopyTargetEntry(te);
+
+		out->expr = (Expr *) makeVarFromTargetEntry(INDEX_VAR, te);
+		*targets = lappend(*targets, out);
+	}
+	while (p)
+	{
+		Plan	   *child;
+		int			varno;
+
+		if (p->qual || p->initPlan || p->extParam || p->parallel_aware ||
+			p->async_capable || innerPlan(p))
+			return NULL;
+		foreach_node(TargetEntry, te, p->targetlist)
+			if (!IsA(te->expr, Var) &&
+				!(IsA(te->expr, Const) && ((Const *) te->expr)->constisnull))
+				return NULL;
+		if (vexec_custom_lookup(p))
+			return p;
+		if (IsA(p, SubqueryScan))
+		{
+			SubqueryScan *sub = (SubqueryScan *) p;
+			RangeTblEntry *rte = rt_fetch(sub->scan.scanrelid, stmt->rtable);
+
+			if (rte->rtekind != RTE_SUBQUERY || rte->security_barrier ||
+				rte->securityQuals || rte->lateral)
+				return NULL;
+			varno = sub->scan.scanrelid;
+			child = sub->subplan;
+		}
+		else if (IsA(p, Result) && !((Result *) p)->resconstantqual)
+		{
+			varno = OUTER_VAR;
+			child = outerPlan(p);
+		}
+		else
+			return NULL;
+		if (!child)
+			return NULL;
+		foreach_node(TargetEntry, out, *targets)
+		{
+			Var		   *v = castNode(Var, out->expr);
+			TargetEntry *te = get_tle_by_resno(p->targetlist, v->varattno);
+			Var		   *src;
+			TargetEntry *input;
+
+			if (!te || !IsA(te->expr, Var))
+				return NULL;
+			src = (Var *) te->expr;
+			if (src->varno != varno || src->varlevelsup || src->varattno <= 0)
+				return NULL;
+			input = get_tle_by_resno(child->targetlist, src->varattno);
+			if (!input || exprType((Node *) input->expr) != v->vartype ||
+				exprTypmod((Node *) input->expr) != v->vartypmod ||
+				exprCollation((Node *) input->expr) != v->varcollid)
+				return NULL;
+			v->varattno = src->varattno;
+			v->varattnosyn = 0;
+			v->varnosyn = 0;
+		}
+		p = child;
+	}
+	return NULL;
+}
+
+/* Limit still owns OFFSET, peers and enforcement. Only borrow its
+ * expression to bound requests that won't re-evaluate user code. */
+static void
+batch_bounds(CustomScan *batch, Limit *limit, bool window)
+{
+	Node	   *bounds[] = {limit->limitCount, limit->limitOffset};
+
+	for (int i = 0; i < 2; i++)
+	{
+		Node	   *b = bounds[i];
+
+		if (b && !IsA(b, Const) && !(IsA(b, Param) && ((Param *) b)->paramkind == PARAM_EXTERN))
+			b = (Node *) makeBoolean(false);
+		batch->custom_private = lappend(batch->custom_private, copyObject(b));
+	}
+	if (window)
+		batch->custom_private = lappend(batch->custom_private, makeBoolean(true));
+}
+
+/* StreamingWindow already has a batch executor. Attach its ordered
+ * input here, after trivial subqueries have been removed by setrefs.
+ * A hash partitioner below the window always reads the complete input. */
+static bool
+custom_window(PlannerGlobal *glob, PlannedStmt *stmt, VexecPlanState *ps)
+{
+	Plan	  **link = &stmt->planTree;
+	Limit	   *limit = NULL;
+	Plan	   *window = NULL;
+	Plan	   *input;
+	Plan	   *child;
+	CustomScan *batch;
+	Plan	   *plan;
+	List	   *targets = NIL;
+	VexecCost	cost = {0};
+	double		fraction = 1;
+	Cost		work;
+	Cost		savings;
+
+	if ((ps->mode != VEXEC_MODE_AUTO && ps->mode != VEXEC_MODE_FORCE) ||
+		stmt->rowMarks || stmt->hasModifyingCTE || stmt->parallelModeNeeded)
+		return false;
+	if (IsA(*link, Limit))
+	{
+		limit = (Limit *) *link;
+		link = &outerPlan(*link);
+	}
+	while (*link)
+	{
+		Plan	   *p = *link;
+		const CustomScanMethods *methods = IsA(p, CustomScan) ? ((CustomScan *) p)->methods : NULL;
+
+		if (methods == vexec_stream_window_methods())
+			window = p;
+		else if (methods == vexec_window_methods() && window)
+		{
+			limit = NULL;
+			link = &outerPlan(p);
+			break;
+		}
+		else if (!window && (IsA(p, Sort) || methods == vexec_sort_methods()))
+			limit = NULL;
+		else
+			break;
+		if (p->qual || p->initPlan || innerPlan(p))
+			return false;
+		link = &outerPlan(p);
+	}
+	input = *link;
+	if (!window || !input || !input->targetlist ||
+		(!IsA(input, Result) && !IsA(input, SubqueryScan) && !vexec_custom_lookup(input)))
+		return false;
+	if (limit && limit->plan.plan_rows > 0 && window->total_cost > window->startup_cost)
+		fraction = Min(1.0, Max(0.0, (limit->plan.total_cost - window->startup_cost) /
+											 (window->total_cost - window->startup_cost)));
+	cost.rows = input->plan_rows * fraction;
+	if (ps->mode != VEXEC_MODE_FORCE && cost.rows < vexec_min_rows)
+		return false;
+	child = window_columns(stmt, input, &targets);
+	if (!child)
+		return false;
+	/* The registered input pays for transport and decoding. Credit
+	 * at most the window's own tuple work. A blocking partitioner
+	 * still needs all rows even for a bounded parent. */
+	cost.row_startup = window->startup_cost;
+	cost.row_total = cost.row_startup + fraction * (window->total_cost - cost.row_startup);
+	work = Max(0, window->total_cost - input->total_cost) * fraction;
+	savings = (1 - vexec_cpu_tuple_factor) * Min(work, cpu_tuple_cost * cost.rows);
+	cost.convert_in = cpu_operator_cost * ceil(cost.rows / vexec_batch_rows);
+	cost.startup = cost.row_startup + vexec_batch_setup_cost;
+	cost.total = Max(cost.startup, cost.row_total + vexec_batch_setup_cost + cost.convert_in - savings);
+	if (ps->record)
+	{
+		VexecAlt   *alt = vexec_alt_record(ps, VEXEC_CUSTOM_INPUT_NAME, "window input", NULL, NULL);
+
+		vexec_alt_costed(ps, alt, &cost, "registered column input");
+	}
+	if (ps->mode != VEXEC_MODE_FORCE && cost.total >= cost.row_total)
+		return false;
+	batch = makeNode(CustomScan);
+	plan = &batch->scan.plan;
+	*plan = *input;
+	plan->type = T_CustomScan;
+	plan->plan_node_id = glob->lastPlanNodeId++;
+	plan->targetlist = targets;
+	plan->startup_cost += vexec_batch_setup_cost;
+	plan->total_cost += vexec_batch_setup_cost + cost.convert_in;
+	outerPlan(plan) = child;
+	foreach_node(TargetEntry, te, child->targetlist)
+		batch->custom_scan_tlist = lappend(batch->custom_scan_tlist,
+			makeTargetEntry((Expr *) makeVarFromTargetEntry(OUTER_VAR, te), te->resno, NULL, false));
+	batch->methods = vexec_batch_input_methods();
+	if (limit)
+		batch_bounds(batch, limit, true);
+	*link = plan;
+	for (Plan *p = stmt->planTree; p != plan; p = outerPlan(p))
+	{
+		p->startup_cost += vexec_batch_setup_cost;
+		p->total_cost = Max(p->startup_cost, p->total_cost + cost.total - cost.row_total);
+		if (p == window)
+			break;
+	}
+	ps->npossible++;
+	return true;
+}
+
 /* Find the input of the innermost local window. A plain Sort below it
  * must still order by the full partition and peer keys. It consumes all
  * rows even under a LIMIT. An ordered, streaming input needs a demand bound. */
@@ -351,7 +549,11 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	if (!vexec_enable_scan || query->hasRowSecurity || query->hasTargetSRFs)
 		return;
 	if (window && vexec_enable_window)
+	{
+		if (custom_window(glob, stmt, ps))
+			return;
 		link = window_input(stmt, bounded, &sort_slot, &batch_parent, &limit);
+	}
 	else if (!bounded && IsA(*link, Gather) && !(*link)->qual)
 		link = &outerPlan(*link);
 	else if (bounded && IsA(*link, Limit))
@@ -474,23 +676,7 @@ vexec_foreign_finish_plan(PlannerGlobal *glob, Query *query, PlannedStmt *stmt,
 	batch->custom_scan_tlist = copyObject(ctx.input);
 	batch->methods = vexec_foreign_methods();
 	if (limit)
-	{
-		/* Leave enforcement, expression evaluation and WITH TIES to Limit.
-		 * A NULL entry represents an absent bound, a boolean an opaque one. */
-		Node	   *bounds[] = {limit->limitCount, limit->limitOffset};
-
-		for (int i = 0; i < 2; i++)
-		{
-			Node	   *b = bounds[i];
-
-			if (b && !IsA(b, Const) && !(IsA(b, Param) &&
-										 ((Param *) b)->paramkind == PARAM_EXTERN))
-				b = (Node *) makeBoolean(false);
-			batch->custom_private = lappend(batch->custom_private, copyObject(b));
-		}
-		if (window)
-			batch->custom_private = lappend(batch->custom_private, makeBoolean(true));
-	}
+		batch_bounds(batch, limit, window);
 	child->targetlist = ctx.input;
 	*link = plan;
 	if (sort_slot)
