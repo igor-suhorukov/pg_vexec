@@ -10,6 +10,7 @@
 #include "plan/plan.h"
 
 #include "vexec.h"
+#include "vexec_custom.h"
 #include "exec/fdw_adapter.h"
 #include "batch/batch.h"
 #include "exec/exec.h"
@@ -106,6 +107,111 @@ import_column(VexecBatch *in, VexecVec *v, const VexecColumn *c, int n)
 	v->buffer_sizes = (int64 *) c->buffer_sizes;
 	v->nbuffers = c->nbuffers;
 	v->datums = (Datum *) c->datums;
+}
+
+/* A registered CustomScan owns its complete result. Keep the same
+ * layout validation, instrumentation and buffer lifetime as FDW v2,
+ * without interpreting its private state as a foreign scan. */
+struct VexecCustomInput
+{
+	PlanState  *child;
+	const VexecCustomRoutine *reader;
+	VexecFdwRequest *request;
+	VexecBatch *batch;
+};
+
+static VexecCustomInput *
+bind_custom_input(PlanState *ps, bool probe)
+{
+	const VexecCustomRoutine *reader = vexec_custom_lookup(ps->plan);
+	TupleDesc	desc;
+	VexecCustomInput *input;
+	VexecType **types;
+
+	if (!reader || !IsA(ps, CustomScanState) || ps->plan->parallel_aware ||
+		ps->plan->async_capable || ps->plan->qual || ps->plan->initPlan)
+		return NULL;
+	desc = ExecGetResultType(ps);
+	input = palloc0_object(VexecCustomInput);
+	input->child = ps;
+	input->reader = reader;
+	input->request = palloc0_array(VexecFdwRequest, Max(desc->natts, 1));
+	types = palloc_array(VexecType *, Max(desc->natts, 1));
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(desc, i);
+		VexecShape	shapes[VEXEC_NUM_LAYOUTS];
+		int			n;
+
+		if (attr->attisdropped)
+			return NULL;
+		types[i] = vexec_type_make(attr->atttypid, attr->atttypmod, attr->attcollation);
+		n = vexec_type_shapes(types[i], shapes, lengthof(shapes));
+		input->request[i].attnum = i + 1;
+		for (int j = 0; j < n; ++j)
+			input->request[i].layouts |= 1U << shapes[j].layout;
+	}
+	if (!reader->available((CustomScanState *) ps, desc->natts, input->request))
+		return NULL;
+	if (!probe)
+		input->batch = vexec_batch_create(CurrentMemoryContext, desc->natts, types);
+	return input;
+}
+
+VexecCustomInput *
+vexec_custom_input(PlanState *ps)
+{
+	return bind_custom_input(ps, false);
+}
+
+/* Preflight all branches of an Append before taking the first row. */
+bool
+vexec_custom_readable(PlanState *ps)
+{
+	MemoryContext tmp;
+	MemoryContext old;
+	bool		ok;
+
+	if (!vexec_custom_lookup(ps->plan))
+		return false;
+	tmp = AllocSetContextCreate(CurrentMemoryContext, "Custom scan batch probe", ALLOCSET_SMALL_SIZES);
+	old = MemoryContextSwitchTo(tmp);
+	ok = bind_custom_input(ps, true) != NULL;
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(tmp);
+	return ok;
+}
+
+VexecBatch *
+vexec_custom_next(VexecCustomInput *input, int room)
+{
+	PlanState  *ps = input->child;
+	VexecBatch *in = input->batch;
+	VexecSourceBatch batch = {0};
+	MemoryContext old;
+	int			n;
+
+	CHECK_FOR_INTERRUPTS();
+	if (ps->chgParam)
+		ExecReScan(ps);
+	vexec_batch_reset(in);
+	if (ps->instrument)
+		InstrStartNode(ps->instrument);
+	old = MemoryContextSwitchTo(in->mcxt);
+	batch.columns = palloc0_array(VexecColumn, Max(in->ncols, 1));
+	n = input->reader->next((CustomScanState *) ps, room, in->ncols, input->request, &batch);
+	MemoryContextSwitchTo(old);
+	if (n < 0 || n > room || !batch.columns)
+		elog(ERROR, "invalid custom scan batch size %d", n);
+	if (ps->instrument)
+		InstrStopNode(ps->instrument, n);
+	if (!n)
+		return NULL;
+	in->nrows = n;
+	in->selection = (uint64 *) batch.visible;
+	for (int i = 0; i < in->ncols; i++)
+		import_column(in, &in->cols[i], &batch.columns[i], n);
+	return in;
 }
 
 static void

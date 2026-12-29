@@ -234,7 +234,8 @@ batch_inputs(PlanState *ps)
 		}
 		return true;
 	}
-	return vexec_is_vector_state(ps) && vexec_node_batchable((VexecNode *) ps);
+	return vexec_is_vector_state(ps) ? vexec_node_batchable((VexecNode *) ps) :
+		vexec_custom_readable(ps);
 }
 
 /* Whether this run goes a batch at a time. */
@@ -260,6 +261,7 @@ typedef struct EgressLeaf
 	PlanState  *ps;
 	int		   *colmap;
 	VexecSlice *slice;
+	VexecCustomInput *custom;
 	struct EgressLeaf *next;
 } EgressLeaf;
 
@@ -312,7 +314,13 @@ collect_leaves(EgressStream *stream, PlanState *ps, int *colmap, VexecSlice *sli
 	{
 		EgressLeaf *leaf = palloc_object(EgressLeaf);
 
-		*leaf = (EgressLeaf) {ps, colmap, slice, NULL};
+		*leaf = (EgressLeaf) {.ps = ps, .colmap = colmap, .slice = slice};
+		if (!vexec_is_vector_state(ps))
+		{
+			leaf->custom = vexec_custom_input(ps);
+			if (!leaf->custom)
+				elog(ERROR, "custom scan batch binding changed after preflight");
+		}
 		*stream->tail = leaf;
 		stream->tail = &leaf->next;
 	}
@@ -344,14 +352,23 @@ next_visible(EgressStream *stream, void **sink, bool reset)
 		CHECK_FOR_INTERRUPTS();
 		if (reset)
 			ResetPerTupleExprContext(ps->state);
-		if (vexec_slice_done(leaf->slice) || !(batch = vexec_next_batch(ps)))
+		if (vexec_slice_done(leaf->slice))
 		{
 			stream->head = leaf->next;
 			continue;
 		}
+		batch = leaf->custom ? vexec_custom_next(leaf->custom, vexec_batch_rows) :
+			vexec_next_batch(ps);
+		if (!batch)
+		{
+			stream->head = leaf->next;
+			continue;
+		}
+		Assert(!sink || !leaf->custom);
 		rows = sink ?
 			vexec_ctas_send(*sink, stream->dest, (VexecNode *) ps, batch, leaf->colmap) :
-			vexec_egress_send_batch(stream->dest, (VexecNode *) ps, batch, leaf->colmap, leaf->slice);
+			vexec_egress_send_batch(stream->dest, leaf->custom ? NULL : (VexecNode *) ps,
+									batch, leaf->colmap, leaf->slice);
 		if (rows)
 			return rows;
 	}

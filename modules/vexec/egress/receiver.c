@@ -1218,8 +1218,10 @@ vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, 
 	int			i;
 
 	Assert(vexec_egress_is_receiver(dest) && r->started);
-	redo = (node->redo != NULL && vexec_bits_any(node->redo, n)) ||
-		(node->child_redo != NULL && vexec_bits_any(node->child_redo, n));
+	/* External CustomScan batches already contain the final values.
+	 * Only vexec nodes can have lanes pending scalar evaluation. */
+	redo = node && ((node->redo != NULL && vexec_bits_any(node->redo, n)) ||
+					(node->child_redo != NULL && vexec_bits_any(node->child_redo, n)));
 
 	/* Wide embeddings may fill the byte budget before the end of a vector
 	 * batch. Flush at row boundaries, while retaining the node's selection. */
@@ -1238,8 +1240,8 @@ vexec_egress_send_batch(DestReceiver *dest, VexecNode *node, VexecBatch *batch, 
 				for (i = 0; i < r->ncols; i++)
 					values[i] = vexec_vec_datum(batch, &batch->cols[colmap[i]], row, &isnull[i]);
 			}
-			else if ((node->redo != NULL && vexec_bit(node->redo, row)) ||
-					 (node->child_redo != NULL && vexec_bit(node->child_redo, row)))
+			else if (redo && ((node->redo != NULL && vexec_bit(node->redo, row)) ||
+							  (node->child_redo != NULL && vexec_bit(node->child_redo, row))))
 			{
 				TupleTableSlot *slot = vexec_resolve_row(node, row);
 
