@@ -10,6 +10,56 @@ The module builds independently with PostgreSQL 19 server headers and PGXS.
 The optional extensions below participate through PostgreSQL's planner hooks
 and table access methods.
 
+## Comparison with native PostgreSQL materialized views
+
+Both approaches use ordinary PostgreSQL materialized views. With native
+PostgreSQL 19, a report must reference the view to read its stored results.
+With `vexec_matview`, you can register the view and enable substitution
+without changing the report's SQL.
+
+| Capability | PostgreSQL 19 alone | With `vexec_matview` |
+| --- | --- | --- |
+| Create a materialized view | ✅ `CREATE MATERIALIZED VIEW` | ✅ Same command |
+| Full refresh | ✅ `REFRESH MATERIALIZED VIEW` | ✅ Same command |
+| `REFRESH MATERIALIZED VIEW CONCURRENTLY` on heap | ✅ Requires a populated view and a qualifying unique index | ✅ Same requirements |
+| Automatically substitute a view for a query on its sources | ❌ | ✅ For matching queries |
+| Compare the original plan with plans using different views | ❌ | ✅ Chooses the lowest estimated total cost |
+| Detect when local writes make a view stale | ❌ | ✅ Triggers track writes to source tables |
+| Fall back to the original plan when a view becomes stale | ❌ | ✅ Includes prepared queries |
+| Refresh only changed keys | ❌ | ✅ [Incremental maintenance](#incremental-maintenance) for eligible single-table views |
+| Automatically roll up finer groups into coarser totals | ❌ | ✅ For supported aggregates |
+| Substitute views in joins, CTEs and subqueries | ❌ | ✅ Subject to [matching limits](#matching-limits) |
+| Check external source freshness before substitution | ❌ | ✅ Through [external freshness providers](#external-freshness-providers) |
+
+In the [regional sales report](#try-a-regional-sales-report), `sales`
+holds 100,000 rows. With substitution enabled, PostgreSQL can apply the
+date filter to at most 210 rows in `sales_daily` and sum the daily totals
+by region. After a write to `sales`, the same query reads `sales` again
+until the view is refreshed.
+
+**A direct query against `sales_daily` still reads its stored rows**, which
+may be stale. If reports already name the view and can use the results
+of the last refresh, native PostgreSQL avoids the extra planning work,
+write triggers and change log that come with registration.
+
+### Recommendations by workload
+
+| Scenario | Recommendation |
+| --- | --- |
+| A few fixed reports can use data as of the last refresh | Use native PostgreSQL materialized views and query them directly. |
+| Many analytical queries share the same aggregates | Use `vexec_matview` so several reports can reuse one detailed summary. |
+| You cannot change the application's SQL | Register a matching view with `vexec_matview` and enable substitution in the application's sessions. |
+| A BI tool generates SQL with different filters and grouping levels | Use `vexec_matview` for [supported queries](#matching-limits). Check which views the reports scan with `EXPLAIN`. |
+| Only a few keys change in a large table between refreshes | Use `vexec_matview` with [incremental maintenance](#incremental-maintenance). An index on the source key can reduce the work. |
+| A critical OLTP workload has frequent writes | Start with native PostgreSQL. Before adopting `vexec_matview`, measure trigger overhead and how long incremental refresh blocks writers. |
+
+The main benefit is **cost-based query rewrite**. Like an index, a
+registered view can speed up a query without the application naming it.
+The planner can choose the view when it is fresh, matches the query and
+lowers the estimated cost.
+This works on [vanilla PostgreSQL 19](#standalone-on-vanilla-postgresql-19)
+without the pg_vexec vectorizer.
+
 ## Install
 
 Point `PG_CONFIG` at your PostgreSQL 19 installation. Run these commands in
