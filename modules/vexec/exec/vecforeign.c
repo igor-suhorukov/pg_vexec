@@ -21,6 +21,7 @@ typedef struct ForeignBatchState
 	PlanState  *child;
 	const VexecFdwRoutine *reader;
 	const VexecFdwRoutineV2 *native;
+	VexecCustomInput *custom;
 	const VexecFdwAdapter *adapter;
 	MemoryContext adapter_context;
 	void	   *adapter_state;
@@ -118,6 +119,7 @@ struct VexecCustomInput
 	const VexecCustomRoutine *reader;
 	VexecFdwRequest *request;
 	VexecBatch *batch;
+	uint64		borrowed;
 };
 
 static VexecCustomInput *
@@ -207,6 +209,8 @@ vexec_custom_next(VexecCustomInput *input, int room)
 		InstrStopNode(ps->instrument, n);
 	if (!n)
 		return NULL;
+	if (batch.owner)
+		input->borrowed++;
 	in->nrows = n;
 	in->selection = (uint64 *) batch.visible;
 	for (int i = 0; i < in->ncols; i++)
@@ -421,6 +425,15 @@ foreign_fetch(VexecNode *node)
 		room = 1;
 	s->calls++;
 	s->max_request = Max(room, s->max_request);
+	if (s->custom)
+	{
+		if (!vexec_custom_next(s->custom, room))
+		{
+			s->done = true;
+			return false;
+		}
+		goto ready;
+	}
 	vexec_batch_reset(in);
 	if ((s->native || s->adapter) && read_native(s, in, room))
 		goto ready;
@@ -465,7 +478,7 @@ ready:
 		s->ordered_batches++;
 	s->rows += in->nrows;
 	s->batches++;
-	if (s->native || s->adapter)
+	if (s->custom || s->native || s->adapter)
 		node->in_kept = vexec_batch_apply_config_keep_bytes(in, &node->layout);
 	else
 		vexec_batch_apply_config(in, &node->layout);
@@ -484,7 +497,9 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 	vexec_node_begin(node, estate);
 	s->child = ExecInitNode(outerPlan(plan), estate, eflags);
 	outerPlanState(css) = s->child;
-	if (!s->child->plan->qual)
+	if (IsA(s->child, CustomScanState))
+		s->custom = vexec_custom_input(s->child);
+	else if (!s->child->plan->qual)
 	{
 		FdwRoutine *fdw = castNode(ForeignScanState, s->child)->fdwroutine;
 
@@ -498,7 +513,7 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 													 ALLOCSET_SMALL_SIZES);
 		s->request = palloc0_array(VexecFdwRequest, Max(1, desc->natts));
 	}
-	node->label = "Vec Foreign Scan";
+	node->label = IsA(s->child, CustomScanState) ? "Vec Batch Input" : "Vec Foreign Scan";
 	node->fetch = foreign_fetch;
 	node->input_varno = INDEX_VAR;
 	node->ninput = desc->natts;
@@ -521,7 +536,7 @@ foreign_begin(CustomScanState *css, EState *estate, int eflags)
 		}
 	}
 	node->input_slot = css->ss.ss_ScanTupleSlot;
-	node->in = vexec_batch_create(node->mcxt, desc->natts, types);
+	node->in = s->custom ? s->custom->batch : vexec_batch_create(node->mcxt, desc->natts, types);
 	vexec_node_compile(node, plan->qual, plan->targetlist);
 	{
 		bool		effects = contain_volatile_functions((Node *) plan->qual) ||
@@ -578,6 +593,18 @@ foreign_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	ForeignBatchState *s = (ForeignBatchState *) css;
 
 	vexec_node_explain(&s->node, ancestors, es);
+	if (IsA(s->child, CustomScanState))
+	{
+		ExplainPropertyText("Custom Input", s->custom ? "columns" : "slots", es);
+		if (es->analyze)
+		{
+			ExplainPropertyUInteger("Input Batches", NULL, s->batches, es);
+			ExplainPropertyUInteger("Input Rows Read", NULL, s->rows, es);
+			if (s->custom)
+				ExplainPropertyUInteger("Borrowed Batches", NULL, s->custom->borrowed, es);
+		}
+		return;
+	}
 	ExplainPropertyText("Foreign Input", s->native || s->adapter || s->reader ? "FDW columns" : "FDW slots", es);
 	if (s->ordered)
 		ExplainPropertyBool("Ordered Foreign Evaluation", true, es);
@@ -631,6 +658,21 @@ vexec_foreign_exec_methods(void)
 	return &methods;
 }
 
+const CustomExecMethods *
+vexec_batch_input_exec_methods(void)
+{
+	static const CustomExecMethods methods = {
+		.CustomName = VEXEC_CUSTOM_INPUT_NAME,
+		.BeginCustomScan = foreign_begin,
+		.ExecCustomScan = foreign_exec,
+		.ReScanCustomScan = foreign_rescan,
+		.EndCustomScan = foreign_end,
+		.ExplainCustomScan = foreign_explain,
+	};
+
+	return &methods;
+}
+
 static Node *
 create_foreign_state(CustomScan *scan)
 {
@@ -638,8 +680,20 @@ create_foreign_state(CustomScan *scan)
 
 	NodeSetTag(s, T_CustomScanState);
 	s->node.kind = VEXEC_NODE_INGEST;
-	s->node.css.methods = vexec_foreign_exec_methods();
+	s->node.css.methods = scan->methods == vexec_batch_input_methods() ?
+		vexec_batch_input_exec_methods() : vexec_foreign_exec_methods();
 	return (Node *) s;
+}
+
+const CustomScanMethods *
+vexec_batch_input_methods(void)
+{
+	static const CustomScanMethods methods = {
+		.CustomName = VEXEC_CUSTOM_INPUT_NAME,
+		.CreateCustomScanState = create_foreign_state,
+	};
+
+	return &methods;
 }
 
 const CustomScanMethods *

@@ -1901,6 +1901,7 @@ vexec_report_install(void)
 		vexec_window_exec_methods,
 		vexec_insert_exec_methods,
 		vexec_foreign_exec_methods,
+		vexec_batch_input_exec_methods,
 		vexec_ingest_exec_methods,
 		vexec_motion_send_exec_methods,
 		vexec_motion_recv_exec_methods,

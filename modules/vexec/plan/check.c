@@ -215,6 +215,15 @@ is_vector_node(CustomScan *cscan)
 			list_length(cscan->custom_scan_tlist) != list_length(child->targetlist))
 			elog(ERROR, "vexec plan check: invalid VecForeignScan input");
 	}
+	else if (cscan->methods == vexec_batch_input_methods())
+	{
+		Plan	   *child = outerPlan(cscan);
+
+		if (!child || !IsA(child, CustomScan) || cscan->scan.scanrelid ||
+			cscan->custom_plans || innerPlan(cscan) || cscan->scan.plan.qual ||
+			list_length(cscan->custom_scan_tlist) != list_length(child->targetlist))
+			elog(ERROR, "vexec plan check: invalid VecBatchInput child");
+	}
 	else if (cscan->methods == vexec_ingest_methods() || cscan->methods == vexec_series_methods())
 	{
 		if (cscan->scan.scanrelid != 0 || cscan->scan.plan.lefttree != NULL ||

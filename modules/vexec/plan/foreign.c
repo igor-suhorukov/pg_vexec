@@ -16,6 +16,7 @@
 #include "utils/lsyscache.h"
 
 #include "vexec.h"
+#include "vexec_custom.h"
 #include "exec/fdw_adapter.h"
 #include "exec/exec.h"
 #include "plan/plan.h"
@@ -84,8 +85,32 @@ vexec_foreign_input(PlannerInfo *root, Plan *child)
 	Index		rti;
 	bool		move_quals = false;
 
-	if (!child || !IsA(child, ForeignScan) || root->parse->commandType != CMD_SELECT ||
+	if (!child || root->parse->commandType != CMD_SELECT ||
 		root->rowMarks || root->parse->hasRowSecurity || root->parse->hasModifyingCTE)
+		return child;
+	/* A registered scan already owns the chosen projection and quals.
+	 * Only pass through its output slots. Never rewrite its input or
+	 * duplicate evaluation of an expression at a different plan level. */
+	if (vexec_enable_scan && vexec_custom_lookup(child) && !child->parallel_aware &&
+		!child->async_capable && !child->qual && !child->initPlan)
+	{
+		foreach_node(TargetEntry, te, child->targetlist)
+			if (!IsA(te->expr, Var) || ((Var *) te->expr)->varattno <= 0)
+				return child;
+		batch = makeNode(CustomScan);
+		plan = &batch->scan.plan;
+		plan->startup_cost = child->startup_cost;
+		plan->total_cost = child->total_cost;
+		plan->plan_rows = child->plan_rows;
+		plan->plan_width = child->plan_width;
+		plan->parallel_safe = child->parallel_safe;
+		plan->targetlist = copyObject(child->targetlist);
+		outerPlan(plan) = child;
+		batch->custom_scan_tlist = copyObject(child->targetlist);
+		batch->methods = vexec_batch_input_methods();
+		return plan;
+	}
+	if (!IsA(child, ForeignScan))
 		return child;
 	scan = (ForeignScan *) child;
 	rti = scan->scan.scanrelid;
