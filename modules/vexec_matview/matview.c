@@ -148,6 +148,7 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 {
 	List	   *blocks = NIL;
 	List	   *sources = NIL;
+	List	   *filters = NIL;
 	PlannedStmt *original = NULL;
 	PlannedStmt *best = NULL;
 	Oid			chosen = InvalidOid;
@@ -170,10 +171,12 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 	{
 		List	   *inputs = vexec_matview_sources(block);
 		List	   *candidates;
+		List	   *clauses;
 
 		if (!inputs)
 			continue;
-		candidates = vexec_matview_candidates(inputs, InvalidOid, GetActiveSnapshot());
+		clauses = make_ands_implicit((Expr *) block->jointree->quals);
+		candidates = vexec_matview_candidates(inputs, InvalidOid, GetActiveSnapshot(), clauses);
 		foreach_oid(mv, candidates)
 		{
 			Relation	view = table_open(mv, NoLock);
@@ -196,6 +199,7 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 					best = alt;
 					chosen = mv;
 					sources = inputs;
+					filters = clauses;
 					continue;
 				}
 			}
@@ -235,7 +239,7 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 		 * its fallback inside the copied cached plan, never in global state.
 		 */
 		guard = makeDefElem("vexec_matview",
-							(Node *) list_make3(sources, list_make1_oid(chosen), original), -1);
+							(Node *) list_make4(sources, list_make1_oid(chosen), original, copyObject(filters)), -1);
 		best->extension_state = lappend(best->extension_state, guard);
 	}
 	return best;
@@ -259,7 +263,7 @@ start_matview(QueryDesc *qd, int flags)
 			mv = linitial_oid((List *) lsecond(state));
 			if (!enabled || InSecurityRestrictedOperation() ||
 				!qd->snapshot || !IsMVCCSnapshot(qd->snapshot) ||
-				!vexec_matview_candidates(sources, mv, qd->snapshot))
+				!vexec_matview_candidates(sources, mv, qd->snapshot, lfourth(state)))
 				qd->plannedstmt = lthird_node(PlannedStmt, state);
 			else
 				UnlockRelationOid(mv, AccessShareLock);

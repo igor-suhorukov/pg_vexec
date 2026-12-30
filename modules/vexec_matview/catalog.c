@@ -17,6 +17,7 @@
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_extension_d.h"
 #include "catalog/pg_inherits.h"
+#include "catalog/pg_type_d.h"
 #include "catalog/pg_trigger.h"
 #include "commands/defrem.h"
 #include "commands/event_trigger.h"
@@ -30,6 +31,8 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
+#include "utils/fmgrprotos.h"
+#include "utils/typcache.h"
 #include "utils/lsyscache.h"
 #include "utils/guc.h"
 #include "utils/snapmgr.h"
@@ -143,13 +146,120 @@ watch_active(Oid source, Oid id, TransactionId registered, ItemPointer tid)
 	return active;
 }
 
+/* Only a conjunct on the actual maintenance column can exclude a dirty
+ * key. Compare normalized integers, never evaluate caller expressions. */
+static bool
+excluded_key(List *filters, AttrNumber att, bool isnull, int64 key)
+{
+	foreach_ptr(Node, n, filters)
+	{
+		OpExpr	   *op;
+		Var		   *var;
+		Const	   *c;
+		int			strategy;
+		int64		value;
+		bool		reverse;
+
+		if (IsA(n, NullTest))
+		{
+			NullTest   *test = (NullTest *) n;
+
+			if (!IsA(test->arg, Var) || test->argisrow)
+				continue;
+			var = (Var *) test->arg;
+			if (var->varno == 1 && var->varattno == att &&
+				(test->nulltesttype == IS_NULL) != isnull)
+				return true;
+			continue;
+		}
+		if (!IsA(n, OpExpr))
+			continue;
+		op = (OpExpr *) n;
+		if (list_length(op->args) != 2 || op->opno >= FirstNormalObjectId)
+			continue;
+		reverse = IsA(linitial(op->args), Const);
+		var = reverse ? lsecond(op->args) : linitial(op->args);
+		c = reverse ? linitial(op->args) : lsecond(op->args);
+		if (!IsA(var, Var) || !IsA(c, Const) || c->constisnull ||
+			var->varno != 1 || var->varattno != att ||
+			(var->vartype == DATEOID ? c->consttype != DATEOID :
+			 (c->consttype != INT2OID && c->consttype != INT4OID && c->consttype != INT8OID)))
+			continue;
+		strategy = get_op_opfamily_strategy(op->opno,
+											lookup_type_cache(var->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf);
+		if (!strategy)
+			continue;
+		if (isnull)
+			return true;
+		value = vexec_matview_key(c->constvalue, c->consttype);
+		if (reverse)
+			strategy = BTMaxStrategyNumber + 1 - strategy;
+		switch (strategy)
+		{
+			case BTLessStrategyNumber: if (key >= value) return true; break;
+			case BTLessEqualStrategyNumber: if (key > value) return true; break;
+			case BTEqualStrategyNumber: if (key != value) return true; break;
+			case BTGreaterEqualStrategyNumber: if (key < value) return true; break;
+			case BTGreaterStrategyNumber: if (key <= value) return true; break;
+		}
+	}
+	return false;
+}
+
+/* The first change was already fetched. A BEFORE barrier alone cannot
+ * establish which keys changed. Require completed captures and stop early
+ * on an overlapping key, truncation, or an excessive planning cost. */
+static bool
+unaffected(SysScanDesc scan, HeapTuple row, Relation changes, Oid source,
+		   Datum *values, bool *nulls, List *filters)
+{
+	int			pending = 0;
+	int			seen = 0;
+	TupleDesc	desc = RelationGetDescr(changes);
+
+	if (!filters || nulls[12] || DatumGetInt32(pg_trigger_depth(NULL)) != 0)
+		return false;
+	for (int i = 0; i < 3; i++)
+	{
+		int			pos = i == 0 ? 7 : (i == 1 ? 12 : 15);
+
+		if (nulls[pos] || !watch_active(source, DatumGetObjectId(values[pos]),
+										DatumGetTransactionId(values[pos + 1]),
+										(ItemPointer) DatumGetPointer(values[pos + 2])))
+			return false;
+	}
+	do
+	{
+		bool		isnull;
+		int16		kind = DatumGetInt16(heap_getattr(row, 3, desc, &isnull));
+
+		if (++seen > 10000)
+			return false;
+		if (kind == MV_STATEMENT)
+			pending++;
+		else if (kind == MV_COMPLETE)
+			pending--;
+		else if (kind == MV_KEY)
+		{
+			Datum		value = heap_getattr(row, 2, desc, &isnull);
+
+			if (!excluded_key(filters, DatumGetInt16(values[10]), isnull,
+							  isnull ? 0 : DatumGetInt64(value)))
+				return false;
+		}
+		else
+			return false;
+	} while (HeapTupleIsValid(row = systable_getnext(scan)));
+	return pending == 0;
+}
+
 /*
  * Both the planner and ExecutorStart use the caller's MVCC snapshot.
  * A refresh replaces the physical heap even for older snapshots. Matching
  * the files as well as the OIDs prevents reading that newer generation.
  */
 static List *
-source_candidates(Oid source, Oid only_mv, Snapshot snapshot)
+source_candidates(Oid source, Oid only_mv, Snapshot snapshot, List *filters)
 {
 	Relation	base = table_open(source, NoLock);
 	Relation	registry;
@@ -199,6 +309,7 @@ source_candidates(Oid source, Oid only_mv, Snapshot snapshot)
 		SysScanDesc dirty;
 		ScanKeyData watchkey;
 		bool		clean;
+		HeapTuple	change;
 
 		heap_deform_tuple(tup, RelationGetDescr(registry), values, nulls);
 		mv = DatumGetObjectId(values[0]);
@@ -210,7 +321,10 @@ source_candidates(Oid source, Oid only_mv, Snapshot snapshot)
 			continue;
 		ScanKeyInit(&watchkey, 1, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(watch));
 		dirty = systable_beginscan(changes, idx, OidIsValid(idx), snapshot, 1, &watchkey);
-		clean = !HeapTupleIsValid(systable_getnext(dirty));
+		change = systable_getnext(dirty);
+		clean = !HeapTupleIsValid(change) ||
+			(RelationGetDescr(registry)->natts == MV_REGISTRY_COLS &&
+			 unaffected(dirty, change, changes, source, values, nulls, filters));
 		systable_endscan(dirty);
 		/* A query should not have to wait for an optional refresh. */
 		if (!clean || !ConditionalLockRelationOid(mv, AccessShareLock))
@@ -236,9 +350,10 @@ source_candidates(Oid source, Oid only_mv, Snapshot snapshot)
 
 /* Keep exactly one lock on each view fresh for every input. */
 List *
-vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot)
+vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot, List *filters)
 {
-	List	   *result = source_candidates(linitial_oid(sources), only_mv, snapshot);
+	List	   *result = source_candidates(linitial_oid(sources), only_mv, snapshot,
+											 list_length(sources) == 1 ? filters : NIL);
 	ListCell   *cell;
 
 	for_each_from(cell, sources, 1)
@@ -249,7 +364,7 @@ vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot)
 		{
 			Oid			mv = lfirst_oid(candidate);
 
-			if (!source_candidates(lfirst_oid(cell), mv, snapshot))
+			if (!source_candidates(lfirst_oid(cell), mv, snapshot, NIL))
 				result = foreach_delete_current(result, candidate);
 			/* Release the extra lock on success, the original on failure. */
 			UnlockRelationOid(mv, AccessShareLock);

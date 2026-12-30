@@ -30,7 +30,7 @@ extern int64 vexec_matview_replace_rows(Query *query, Relation base, Relation vi
 extern List *vexec_matview_sources(Query *q);
 extern Query *vexec_matview_definition(Relation mv);
 extern Query *vexec_matview_rewrite(Query *q, Relation mv);
-extern List *vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot);
+extern List *vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot, List *filters);
 
 /* Kinds of records in the transactional change log. */
 #define MV_STATEMENT 0

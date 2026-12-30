@@ -49,4 +49,40 @@ BEGIN
 END $$;
 DROP MATERIALIZED VIEW mv_days;
 DROP TABLE mv_events;
+CREATE TABLE history(k int, x int);
+INSERT INTO history SELECT i%100,1 FROM generate_series(1,50000) i;
+CREATE MATERIALIZED VIEW daily_history AS SELECT k,sum(x) AS s FROM history GROUP BY k;
+DO $$ BEGIN PERFORM vexec_matview.register_incremental('daily_history','k'); END $$;
+ANALYZE history;
+ANALYZE daily_history;
+SET vexec_matview.enabled=on;
+CREATE FUNCTION uses_history(q text) RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE p json;
+BEGIN
+    EXECUTE 'EXPLAIN (FORMAT JSON, COSTS OFF) '||q INTO p;
+    RETURN p::text LIKE '%"Relation Name": "daily_history"%';
+END $$;
+PREPARE past AS SELECT sum(x) FROM history WHERE k BETWEEN 0 AND 9;
+DO $$
+DECLARE answer bigint;
+BEGIN
+    ASSERT uses_history('EXECUTE past');
+    INSERT INTO history VALUES (10,8),(NULL,9);
+    ASSERT uses_history('EXECUTE past');
+    ASSERT uses_history('SELECT sum(x) FROM history WHERE 9 >= k');
+    ASSERT NOT uses_history('SELECT sum(x) FROM history WHERE k IS NULL');
+    ASSERT NOT uses_history('SELECT sum(x) FROM history WHERE k >= 10');
+    UPDATE history SET k=9 WHERE k=10 AND x=8;
+    ASSERT NOT uses_history('EXECUTE past');
+    EXECUTE 'EXECUTE past' INTO answer;
+    ASSERT answer=5008;
+    PERFORM vexec_matview.refresh_incremental('daily_history');
+    ASSERT uses_history('EXECUTE past');
+    TRUNCATE history;
+    ASSERT NOT uses_history('EXECUTE past');
+END $$;
+DEALLOCATE past;
+DROP FUNCTION uses_history(text);
+DROP MATERIALIZED VIEW daily_history;
+DROP TABLE history;
 DROP EXTENSION vexec_matview;

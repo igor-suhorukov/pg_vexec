@@ -270,7 +270,7 @@ vexec_matview_publish_iceberg(PG_FUNCTION_ARGS)
 	sources = query ? vexec_matview_sources(query) : NIL;
 	foreach_oid(source, sources)
 		LockRelationOid(source, AccessShareLock);
-	if (!sources || !vexec_matview_candidates(sources, mv, GetActiveSnapshot()))
+	if (!sources || !vexec_matview_candidates(sources, mv, GetActiveSnapshot(), NIL))
 		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						errmsg("a fresh registered materialized view is required")));
 	table = table_open(oid, ExclusiveLock);

@@ -27,3 +27,15 @@ writes a barrier and a completion record. The deduplication step can
 spill at `work_mem`. Existing registrations and non-heap inputs retain
 row capture. To switch an existing heap registration, unregister and
 register it again in one transaction. This rebuilds the view.
+
+## Reports on unchanged keys
+
+For statement-tracked heap inputs, the planner and executor can prove
+that a report excludes every changed key. This works for direct integer
+and date comparisons with constants, ranges and NULL tests in WHERE.
+The global status still reports stale. Direct queries on the materialized
+view still see its stored contents.
+
+A prepared query repeats this check under the execution snapshot. An
+overlapping key, incomplete capture, changed trigger, TRUNCATE or more
+than 10,000 log records prevents this optimization.
