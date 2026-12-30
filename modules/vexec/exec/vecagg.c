@@ -507,6 +507,7 @@ struct VexecAggState
 
 	/* spill */
 	bool		spilling;
+	int			int4_spill_size;	/* fixed record bytes, zero for MinimalTuple */
 	VexecAggPartition *parts;	/* the level being written */
 	int			depth;			/* the level of the rows being read */
 	List	   *pending;		/* partitions written, to read */
@@ -2023,6 +2024,27 @@ table_make(VexecAggState *s)
  */
 
 /*
+ * One validity byte and up to three native int4 values fit within even
+ * the header and NULL bitmap of an all-NULL minimal tuple. The input
+ * descriptor stays the same across partitions and recursive spills.
+ */
+#define AGG_INT4_SPILL_COLS 3
+#define AGG_INT4_SPILL_BYTES (1 + AGG_INT4_SPILL_COLS * sizeof(int32))
+
+static int
+int4_spill_size(TupleDesc desc)
+{
+	if (desc->natts == 0 || desc->natts > AGG_INT4_SPILL_COLS)
+		return 0;
+	if (1 + desc->natts * sizeof(int32) > MAXALIGN(SizeofMinimalTupleHeader + 1))
+		return 0;
+	for (int i = 0; i < desc->natts; i++)
+		if (TupleDescAttr(desc, i)->atttypid != INT4OID)
+			return 0;
+	return 1 + desc->natts * sizeof(int32);
+}
+
+/*
  * The partitions, their files and the queue outlive the row context a
  * batch is aggregated in: they are the node's.
  */
@@ -2032,6 +2054,7 @@ spill_begin(VexecAggState *s)
 	int			i;
 
 	s->spilling = true;
+	s->int4_spill_size = int4_spill_size(s->indesc);
 	s->parts = MemoryContextAllocZero(s->node.mcxt,
 									  sizeof(VexecAggPartition) * VEXEC_AGG_PARTITIONS);
 	for (i = 0; i < VEXEC_AGG_PARTITIONS; i++)
@@ -2046,14 +2069,20 @@ spill_row(VexecAggState *s, uint32 hash, TupleTableSlot *slot, int row)
 	int			shift = 32 - VEXEC_AGG_PARTITION_BITS * (s->depth + 1);
 	VexecAggPartition *part;
 	TupleTableSlot *out = s->spillslot;
-	MinimalTuple tup;
-	bool		shouldFree;
 	int			i;
 
 	/* Keep the external partition convention independent of the table's key. */
 	if (s->packed_int4)
 		hash = probes_hash(s->keys, s->probe, 2);
 	part = &s->parts[(hash >> shift) & (VEXEC_AGG_PARTITIONS - 1)];
+	if (part->file == NULL)
+	{
+		MemoryContext old = MemoryContextSwitchTo(s->node.mcxt);
+
+		part->file = BufFileCreateTemp(false);
+		vexec_report_spill(VEXEC_SPILL_AGG_FILE);
+		MemoryContextSwitchTo(old);
+	}
 	ExecClearTuple(out);
 	for (i = 0; i < s->indesc->natts; i++)
 	{
@@ -2071,21 +2100,35 @@ spill_row(VexecAggState *s, uint32 hash, TupleTableSlot *slot, int row)
 			out->tts_values[i] = vexec_vec_datum(s->node.work, &s->node.in->cols[i], row,
 												 &out->tts_isnull[i]);
 	}
-	ExecStoreVirtualTuple(out);
-	tup = ExecFetchSlotMinimalTuple(out, &shouldFree);
-	if (part->file == NULL)
+	if (s->int4_spill_size)
 	{
-		MemoryContext old = MemoryContextSwitchTo(s->node.mcxt);
+		uint8		record[AGG_INT4_SPILL_BYTES] = {0};
 
-		part->file = BufFileCreateTemp(false);
-		vexec_report_spill(VEXEC_SPILL_AGG_FILE);
-		MemoryContextSwitchTo(old);
+		for (i = 0; i < s->indesc->natts; i++)
+		{
+			if (!out->tts_isnull[i])
+			{
+				int32		value = DatumGetInt32(out->tts_values[i]);
+
+				record[0] |= 1U << i;
+				memcpy(record + 1 + i * sizeof(int32), &value, sizeof(value));
+			}
+		}
+		BufFileWrite(part->file, record, s->int4_spill_size);
 	}
-	BufFileWrite(part->file, tup, tup->t_len);
+	else
+	{
+		MinimalTuple tup;
+		bool		shouldFree;
+
+		ExecStoreVirtualTuple(out);
+		tup = ExecFetchSlotMinimalTuple(out, &shouldFree);
+		BufFileWrite(part->file, tup, tup->t_len);
+		if (shouldFree)
+			pfree(tup);
+	}
 	part->rows++;
 	s->spilled_rows++;
-	if (shouldFree)
-		pfree(tup);
 }
 
 /* The level's partitions, queued to be read. */
@@ -2159,6 +2202,28 @@ spill_close_all(VexecAggState *s)
  * ---------------------------------------------------------------------
  */
 
+/* Restore compact records in the same build shape as ordinary input. */
+static void
+read_int4_spills(BufFile *file, VexecBatch *in, int width)
+{
+	uint8		record[AGG_INT4_SPILL_BYTES];
+	Datum		values[AGG_INT4_SPILL_COLS];
+	bool		nulls[AGG_INT4_SPILL_COLS];
+
+	while (in->nrows < in->room && BufFileReadMaybeEOF(file, record, width, true))
+	{
+		for (int i = 0; i < in->ncols; i++)
+		{
+			int32		value;
+
+			memcpy(&value, record + 1 + i * sizeof(int32), sizeof(value));
+			values[i] = Int32GetDatum(value);
+			nulls[i] = (record[0] & (1U << i)) == 0;
+		}
+		vexec_batch_add_values(in, values, nulls);
+	}
+}
+
 /* Rows into the row batch, from the child or from a partition. */
 static bool
 fill_rows(VexecAggState *s)
@@ -2178,7 +2243,14 @@ fill_rows(VexecAggState *s)
 			uint32		len;
 			MinimalTuple tup;
 
-			if (f == NULL || BufFileReadMaybeEOF(f, &len, sizeof(uint32), true) == 0)
+			if (f == NULL)
+				break;
+			if (s->int4_spill_size)
+			{
+				read_int4_spills(f, in, s->int4_spill_size);
+				break;
+			}
+			if (BufFileReadMaybeEOF(f, &len, sizeof(uint32), true) == 0)
 				break;
 			tup = (MinimalTuple) MemoryContextAlloc(in->mcxt, len);
 			tup->t_len = len;
