@@ -1747,6 +1747,34 @@ read_page_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 }
 
 /*
+ * A selective decimal prefix often rejects a whole page. Walk its visible
+ * offsets without dispatching the general tuple checks for each miss.
+ * Leave the first match, short tuple or NULL bitmap and the rest of that
+ * page to the ordinary loop, including TID and page pin handling.
+ */
+static pg_noinline int
+skip_integer_like_misses(const VexecHeapCheck *check, int offset, Page page,
+						 const OffsetNumber *visible, int take)
+{
+	int			i;
+
+	for (i = 0; i < take; i++)
+	{
+		ItemId		lpp = PageGetItemId(page, visible[i]);
+		HeapTupleHeader tup = (HeapTupleHeader) PageGetItem(page, lpp);
+		const char *p;
+
+		Assert(ItemIdIsNormal(lpp));
+		if ((tup->t_infomask & HEAP_HASNULL) || HeapTupleHeaderGetNatts(tup) < check->attnum)
+			break;
+		p = (const char *) tup + tup->t_hoff + offset;
+		if (vexec_integer_like_matches(check->int_like, check_int(check, p)))
+			break;
+	}
+	return i;
+}
+
+/*
  * The scan's next batch into `in`, whose columns are the reader's, in
  * their build shapes: up to vexec.batch_rows visible rows, from as many
  * pages as they take.  False at the end.
@@ -1854,7 +1882,16 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 				continue;
 			}
 			page = BufferGetPage(scan->rs_cbuf);
-			for (i = 0; i < (int) take; i++)
+			i = 0;
+			if (check_offset >= 0 && !bounded && nextra == 0 &&
+				hr->checks->kind == VEXEC_CHECK_INT_LIKE && !hr->checks->int_like->modulus)
+			{
+				i = skip_integer_like_misses(hr->checks, check_offset, page,
+											 scan->rs_vistuples + hr->index, take);
+				hr->prefiltered += i;
+				dropped += i;
+			}
+			for (; i < (int) take; i++)
 			{
 				OffsetNumber lineoff = scan->rs_vistuples[hr->index + i];
 				ItemId		lpp = PageGetItemId(page, lineoff);
