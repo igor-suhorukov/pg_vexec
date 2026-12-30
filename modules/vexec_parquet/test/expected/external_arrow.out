@@ -603,6 +603,39 @@ BEGIN
   END LOOP;
 END $$;
 DROP TABLE byte_widths,empty_ids,required_ids;
+-- A late key in an empty slot and keys beyond the current array range
+-- must retry the batch without duplicating the counts accumulated so far.
+SELECT :'data' || '/key-groups.parquet' AS keys_file \gset
+CREATE TABLE key_groups (i integer, k smallint) USING vexec_parquet WITH (location=:'keys_file');
+DO $$
+DECLARE fmt text; q text; p jsonb;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather = 0;
+  SET LOCAL enable_sort = off;
+  SET LOCAL vexec.batch_rows = 1024;
+  FOREACH fmt IN ARRAY ARRAY['arrow','postgres'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    FOREACH q IN ARRAY ARRAY[
+      'SELECT k,count(*) FROM key_groups GROUP BY k',
+      'SELECT k,count(*) FROM key_groups WHERE i % 3 <> 0 GROUP BY k',
+      'SELECT k,count(*) FILTER (WHERE i % 3 <> 0) FROM key_groups GROUP BY k'
+    ] LOOP
+      SET LOCAL vexec.mode = off;
+      EXECUTE 'CREATE TEMP TABLE key_ref AS ' || q;
+      SET LOCAL vexec.mode = force;
+      EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) ' || q INTO p;
+      IF q LIKE 'SELECT k,count(*) FROM key_groups GROUP%' AND fmt = 'arrow'
+         AND p::text NOT LIKE '%Count Histogram Rows%'
+      THEN RAISE EXCEPTION 'missing count histogram %',p; END IF;
+      EXECUTE 'CREATE TEMP TABLE key_got AS ' || q;
+      SET LOCAL vexec.mode = off;
+      IF EXISTS ((TABLE key_ref EXCEPT ALL TABLE key_got) UNION ALL (TABLE key_got EXCEPT ALL TABLE key_ref))
+      THEN RAISE EXCEPTION 'group counts differ for % %',fmt,q; END IF;
+      DROP TABLE key_ref,key_got;
+    END LOOP;
+  END LOOP;
+END $$;
+DROP TABLE key_groups;
 DROP TABLE spans_ns, spans_ref;
 RESET vexec.mode;
 -- A fresh backend projects scalar fields on opposite sides of nested

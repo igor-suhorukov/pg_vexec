@@ -3502,6 +3502,44 @@ run_key_kind(const VexecAggKeyCol *k, const VexecVec *v)
 }
 
 /*
+ * Count a dense batch of small integer keys in a local histogram. Slot
+ * zero is reserved for NULL. Validate every occupied slot before touching
+ * the groups so a new key can retry the whole batch through row_group().
+ */
+static pg_noinline bool
+array_small_counts(VexecAggState *s, int n)
+{
+	const VexecVec *key = &s->node.in->cols[s->keys[0].col];
+	const int16 *values = key->values;
+	int			counts[256] = {0};
+	int64		lo = s->alo[0];
+	int			span = s->nslots - 1;
+
+	if (key->validity || run_key_kind(s->keys, key) != RUN_KEY_INT ||
+		span > lengthof(counts) || vexec_bits_count(s->node.candidates, n) != n)
+		return false;
+	for (int row = 0; row < n; row++)
+	{
+		uint64		index = (int64) values[row] - lo;
+
+		if (index >= (uint64) span)
+			return false;
+		counts[index]++;
+	}
+	for (int i = 0; i < span; i++)
+		if (counts[i] && !s->slots[i + 1])
+			return false;
+	for (int i = 0; i < span; i++)
+		if (counts[i])
+			vexec_aggtrans_count_run(group_state(s, s->slots[i + 1], s->trans), counts[i]);
+	s->histogram_rows += n;
+	s->rows_batched += n;
+	CHECK_FOR_INTERRUPTS();
+	ResetExprContext(s->tmpcontext);
+	return true;
+}
+
+/*
  * For a dense batch of a single 64-bit integer key, gather existing
  * groups directly. On a miss no state has changed, so the normal path
  * can create the group, grow the array or spill. Preserve row order for
@@ -4615,6 +4653,14 @@ agg_batch(VexecAggState *s)
 		taken = node->candidates;
 		goto batched;
 	}
+
+	if (s->array_mode && s->nkeys == 1 && s->keys[0].typlen == 2 &&
+		s->ntrans == 1 && s->trans[0].kind == VEXEC_AGG_COUNT_STAR &&
+		s->trans[0].filter < 0 && n >= 256 && vexec_enable_vector_keys &&
+		!s->frozen && !s->spilling && !s->reading && !s->bypass && !s->sorted &&
+		!s->join_filter && !s->shared_counts && !s->topk_skip && !s->any_lazy &&
+		!any_redo && array_small_counts(s, n))
+		return;
 
 	/* A constant GROUP BY can leave no physical keys. Keep hashed
 	 * semantics for empty input, but skip listing every row of a full

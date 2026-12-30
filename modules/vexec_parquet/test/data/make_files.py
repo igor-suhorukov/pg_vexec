@@ -405,6 +405,14 @@ for part, (kind, values, stats) in enumerate([
     pq.write_table(pa.table({"id": pa.array(values, kind)}),
                    os.path.join(out, f"byte-width-{part}.parquet"), write_statistics=stats)
 
+# Dense batches followed by new keys in and beyond the first batch's range.
+rows = range(16511)
+pq.write_table(pa.table({
+    "i": pa.array(rows, pa.int32()),
+    "k": pa.array([None if i == 16381 else 32767 if i == 16382 else -32768 if i == 16383
+                   else 0 if i == 8191 else i % 4 * 2 - 3 for i in rows], pa.int16()),
+}), os.path.join(out, "key-groups.parquet"), row_group_size=4096, use_dictionary=False)
+
 # Six row groups. Fractional microseconds straddle the epoch and the
 # fourth group has a NULL among otherwise qualifying rows.
 ns = [(i - 10) * 1000 + 999 for i in range(24)]
