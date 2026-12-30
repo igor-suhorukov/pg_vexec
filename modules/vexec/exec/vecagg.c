@@ -3020,6 +3020,18 @@ bmask_context(VexecAggState *s)
 	return s->sorted ? s->saggcontext[1 - s->sgen] : s->baggcontext;
 }
 
+/* An empty, in-range slot of a table still accepting new groups. */
+static inline char *
+array_insert_group(VexecAggState *s, int64 index, uint32 hash, TupleTableSlot *slot, int row)
+{
+	char	   *g;
+
+	Assert(s->array_mode && !s->spilling && !s->frozen && s->slots[index] == NULL);
+	g = s->slots[index] = group_create(s, hash, slot, row);
+	group_made(s);
+	return g;
+}
+
 /*
  * A row's group: found, made, or NULL when the table is past its memory
  * and the row's group is not in it.
@@ -3083,12 +3095,7 @@ row_group(VexecAggState *s, TupleTableSlot *slot, int row, uint32 hash)
 		{
 			char	   *g = s->slots[si];
 
-			if (g == NULL)
-			{
-				g = s->slots[si] = group_create(s, hash, slot, row);
-				group_made(s);
-			}
-			return g;
+			return g != NULL ? g : array_insert_group(s, si, hash, slot, row);
 		}
 		if (!array_leave(s))
 			return NULL;
@@ -3706,7 +3713,8 @@ array_batch_groups(VexecAggState *s, int nlist, uint64 *taken)
 	for (int j = 0; j < nlist; j++)
 	{
 		int			row = s->rows[j];
-		char	   *g = NULL;
+		int64		slot = -1;
+		char	   *g;
 
 		if (s->array_mode && !s->frozen && int4_values != NULL)
 		{
@@ -3714,12 +3722,11 @@ array_batch_groups(VexecAggState *s, int nlist, uint64 *taken)
 			uint64		offset = (int64) int4_values[row] - s->alo[0];
 
 			if (offset < (uint64) (s->nslots - 1))
-				g = s->slots[offset + 1];
+				slot = offset + 1;
 		}
 		else if (s->array_mode && !s->frozen)
 		{
-			int64		slot = 0;
-
+			slot = 0;
 			for (int k = 0; k < s->nkeys; k++)
 			{
 				const VexecVec *v = &in->cols[s->keys[k].col];
@@ -3733,16 +3740,33 @@ array_batch_groups(VexecAggState *s, int nlist, uint64 *taken)
 				}
 				slot = slot * s->awidth[k] + index;
 			}
-			if (slot >= 0)
-				g = s->slots[slot];
 		}
+		g = slot >= 0 ? s->slots[slot] : NULL;
 		if (g)
 			hits++;
 		else
 		{
-			batch_keys(s, &row, 1);
+			/* The non-null int4 column is already decoded for the slot
+			 * lookup. Build its one-key probe without dispatching a batch
+			 * of one, keeping the child's hash when it provided one. */
+			if (int4_values != NULL)
+			{
+				VexecAggProbe *p = &s->rowkeys[row];
+
+				p->isnull = false;
+				p->scaled = false;
+				p->value = (Datum) (uint32) int4_values[row];
+				s->rowhash[row] = s->batch_hashes ? s->batch_hashes[row] :
+					murmurhash32((uint32) murmurhash64(p->value));
+			}
+			else
+				batch_keys(s, &row, 1);
 			s->probe = &s->rowkeys[row * s->nkeys];
-			g = row_group(s, NULL, row, s->rowhash[row]);
+			/* A miss in range needs neither a second lookup nor a resize. */
+			if (slot >= 0 && !s->spilling)
+				g = array_insert_group(s, slot, s->rowhash[row], NULL, row);
+			else
+				g = row_group(s, NULL, row, s->rowhash[row]);
 			if (g == NULL)
 			{
 				spill_row(s, s->rowhash[row], NULL, row);
