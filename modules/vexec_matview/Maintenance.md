@@ -113,3 +113,20 @@ REFRESH WITH NO DATA suspends publication until a normal full refresh.
 A native refresh whose snapshot predates a committed maintenance operation
 fails with SQLSTATE 40001. Retry in a new transaction. Unregister before
 changing maintenance modes.
+
+## Recreating registrations after a logical restore
+
+From 1.15, save the output of this command before taking the dump.
+
+```sh
+psql -XAt -v ON_ERROR_STOP=1 -d reports -c 'SELECT * FROM vexec_matview.registration_commands()' > register.sql
+```
+
+Restore the tables, views, indexes, extensions and provider configuration
+first. Review the exported SQL, then run it as a superuser with
+`psql -X -v ON_ERROR_STOP=1 -d reports -f register.sql` in the restored
+database. Each command creates a fresh registration and populates its
+view. Do this before reopening writes. The commands carry no local OIDs,
+file identities, change records or credentials. An external registration
+without a usable range key uses the ordinary external API, which also
+supports incremental output comparison.

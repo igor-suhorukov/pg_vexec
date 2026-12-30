@@ -45,6 +45,15 @@ END $$;
 \endif
 CREATE MATERIALIZED VIEW fdw_report AS SELECT k,sum(x) FROM sales_fdw GROUP BY k WITH NO DATA;
 SELECT vexec_matview.register_external('fdw_report','remote_version',version_relation=>'generation_fdw');
+DO $$
+DECLARE cmd text;
+BEGIN
+    SELECT command INTO STRICT cmd FROM vexec_matview.registration_commands() command
+    WHERE command LIKE '%fdw_report%';
+    PERFORM vexec_matview.unregister('fdw_report');
+    EXECUTE cmd;
+    ASSERT (SELECT version_relation='generation_fdw'::regclass FROM vexec_matview.external_sources WHERE mv='fdw_report'::regclass);
+END $$;
 ANALYZE fdw_report;
 SET vexec_matview.enabled=on;
 PREPARE remote_total AS SELECT sum(x) FROM sales_fdw;

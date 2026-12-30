@@ -22,7 +22,7 @@
 
 #include "matview.h"
 
-PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.14");
+PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.15");
 
 static bool enabled;
 static bool hybrid;

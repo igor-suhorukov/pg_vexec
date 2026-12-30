@@ -11,6 +11,7 @@ DATA += vexec_matview--1.10--1.11.sql
 DATA += vexec_matview--1.11--1.12.sql
 DATA += vexec_matview--1.12--1.13.sql
 DATA += vexec_matview--1.13--1.14.sql
+DATA += vexec_matview--1.14--1.15.sql
 PGFILEDESC = "vexec_matview - cost-based materialized view substitution"
 REGRESS = matview maintenance
 ISOLATION = matview_concurrent matview_incremental matview_immediate

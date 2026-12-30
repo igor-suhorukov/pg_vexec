@@ -38,6 +38,15 @@ REFRESH MATERIALIZED VIEW f_groups;
 DO $$ BEGIN ASSERT NOT pg_temp.uses_view(); END $$;
 SELECT vexec_matview.unregister('f_groups');
 SELECT vexec_matview.register_external('f_groups','ttl',interval '2 seconds');
+DO $$
+DECLARE cmd text;
+BEGIN
+    SELECT command INTO STRICT cmd FROM vexec_matview.registration_commands() command
+    WHERE command LIKE '%f_groups%';
+    PERFORM vexec_matview.unregister('f_groups');
+    EXECUTE cmd;
+    ASSERT (SELECT max_age_us=2000000 FROM vexec_matview.external_sources WHERE mv='f_groups'::regclass);
+END $$;
 ANALYZE f_groups;
 DISCARD PLANS;
 DO $$ BEGIN ASSERT pg_temp.uses_view(); END $$;

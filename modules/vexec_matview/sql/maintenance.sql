@@ -200,6 +200,15 @@ BEGIN
     ASSERT (SELECT s=15 FROM regional WHERE day=3 AND region='north');
     ASSERT (SELECT bool_and(fresh) FROM vexec_matview.status);
 END $$;
+DO $$
+DECLARE cmd text;
+BEGIN
+    SELECT * INTO STRICT cmd FROM vexec_matview.registration_commands();
+    ASSERT cmd LIKE 'SELECT vexec_matview.register_incremental(%';
+    PERFORM vexec_matview.unregister('regional');
+    EXECUTE cmd;
+    ASSERT (SELECT count(*) FROM vexec_matview.registry WHERE mv='regional'::regclass)=2;
+END $$;
 DROP MATERIALIZED VIEW regional;
 DROP TABLE orders, dim;
 CREATE TABLE feed(id int PRIMARY KEY,k int,x int);
@@ -239,6 +248,19 @@ BEGIN
     ASSERT (SELECT n=2 AND s=14 FROM live);
     UPDATE feed SET x=x+1;
     ASSERT (SELECT s=16 FROM live);
+END $$;
+DO $$
+DECLARE cmd text;
+BEGIN
+    ALTER MATERIALIZED VIEW live RENAME TO "live's figures";
+    ALTER TABLE feed RENAME k TO "shop's key";
+    SELECT * INTO STRICT cmd FROM vexec_matview.registration_commands();
+    ASSERT cmd LIKE 'SELECT vexec_matview.register_immediate(%';
+    PERFORM vexec_matview.unregister('"live''s figures"');
+    EXECUTE cmd;
+    INSERT INTO feed VALUES (12,2,3);
+    ASSERT (SELECT s=19 FROM "live's figures");
+    ALTER MATERIALIZED VIEW "live's figures" RENAME TO live;
 END $$;
 DROP MATERIALIZED VIEW live;
 DROP TABLE feed;
