@@ -17,3 +17,13 @@ A single day may cover many regions, so the suggestions never assume
 uniqueness. Existing valid, unconditional B-trees with the key first
 suppress the corresponding suggestion. Run ANALYZE after large loads.
 Provider pruning and other storage methods keep their existing scan paths.
+
+## Statement capture
+
+From 1.12, new incremental registrations on heap inputs use separate
+AFTER statement triggers for INSERT, UPDATE and DELETE. One log entry
+per distinct key covers both sides of an update. The statement also
+writes a barrier and a completion record. The deduplication step can
+spill at `work_mem`. Existing registrations and non-heap inputs retain
+row capture. To switch an existing heap registration, unregister and
+register it again in one transaction. This rebuilds the view.

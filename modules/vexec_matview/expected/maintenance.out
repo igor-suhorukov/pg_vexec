@@ -25,6 +25,28 @@ BEGIN
     ASSERT vexec_matview.refresh_incremental('mv_days') = 0;
     ASSERT NOT EXISTS (SELECT FROM mv_days WHERE d IS NULL);
 END $$;
+DO $$
+BEGIN
+    INSERT INTO mv_events SELECT 4, i FROM generate_series(1,10000) i;
+    ASSERT (SELECT count(*) FROM vexec_matview.changes WHERE kind=1) = 1;
+    ASSERT vexec_matview.refresh_incremental('mv_days') = 1;
+    UPDATE mv_events SET "day key"=NULL WHERE "day key"=4;
+    ASSERT (SELECT count(*) FROM vexec_matview.changes WHERE kind=1) = 2;
+    ASSERT vexec_matview.refresh_incremental('mv_days') = 1;
+    ASSERT (SELECT s FROM mv_days WHERE d IS NULL) = 50005001;
+END $$;
+DO $$
+DECLARE
+    trigger_name name;
+BEGIN
+    SELECT t.tgname INTO STRICT trigger_name FROM pg_trigger t
+    JOIN vexec_matview.registry r ON r.capture_insert=t.oid WHERE r.mv='mv_days'::regclass;
+    EXECUTE format('ALTER TABLE mv_events DISABLE TRIGGER %I', trigger_name);
+    INSERT INTO mv_events VALUES (0,42);
+    EXECUTE format('ALTER TABLE mv_events ENABLE ALWAYS TRIGGER %I', trigger_name);
+    ASSERT vexec_matview.refresh_incremental('mv_days') = -1;
+    ASSERT (SELECT s FROM mv_days WHERE d=0) = 42;
+END $$;
 DROP MATERIALIZED VIEW mv_days;
 DROP TABLE mv_events;
 DROP EXTENSION vexec_matview;

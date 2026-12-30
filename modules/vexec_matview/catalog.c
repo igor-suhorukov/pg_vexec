@@ -31,6 +31,7 @@
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/guc.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -181,15 +182,17 @@ source_candidates(Oid source, Oid only_mv, Snapshot snapshot)
 	if (OidIsValid(idx) && IndexGetRelation(idx, true) != changeid)
 		idx = InvalidOid;
 	if (!((RelationGetDescr(registry)->natts == 7 && RelationGetDescr(changes)->natts == 1) ||
-		  (RelationGetDescr(registry)->natts == 12 && RelationGetDescr(changes)->natts == 3)))
+		  ((RelationGetDescr(registry)->natts == 12 ||
+				RelationGetDescr(registry)->natts == MV_REGISTRY_COLS) &&
+			   RelationGetDescr(changes)->natts == 3)))
 		elog(ERROR, "unexpected vexec_matview catalog layout");
 	ScanKeyInit(&key, 2, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(source));
 	scan = systable_beginscan(registry, InvalidOid, false, snapshot, 1, &key);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		/* Column order is defined in vexec_matview--1.0.sql. */
-		Datum		values[12];
-		bool		nulls[12];
+		Datum		values[MV_REGISTRY_COLS];
+		bool		nulls[MV_REGISTRY_COLS];
 		Oid			mv;
 		Oid			watch;
 		Relation	view;
@@ -256,7 +259,7 @@ vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot)
 }
 
 static Oid
-add_watch(Oid source, Oid mv, Oid watch, AttrNumber key)
+add_watch(Oid source, Oid mv, Oid watch, AttrNumber key, int event)
 {
 	CreateTrigStmt *stmt = makeNode(CreateTrigStmt);
 	ObjectAddress trigger;
@@ -267,7 +270,27 @@ add_watch(Oid source, Oid mv, Oid watch, AttrNumber key)
 	stmt->events = TRIGGER_TYPE_INSERT | TRIGGER_TYPE_UPDATE | TRIGGER_TYPE_DELETE;
 	if (OidIsValid(watch))
 	{
-		stmt->row = true;
+		stmt->row = !event;
+		if (event)
+		{
+			stmt->events = event;
+			if (event != TRIGGER_TYPE_INSERT)
+			{
+				TriggerTransition *old = makeNode(TriggerTransition);
+
+				old->name = "vx_old";
+				old->isTable = true;
+				stmt->transitionRels = lappend(stmt->transitionRels, old);
+			}
+			if (event != TRIGGER_TYPE_DELETE)
+			{
+				TriggerTransition *new = makeNode(TriggerTransition);
+
+				new->name = "vx_new";
+				new->isTable = new->isNew = true;
+				stmt->transitionRels = lappend(stmt->transitionRels, new);
+			}
+		}
 		stmt->timing = TRIGGER_TYPE_AFTER;
 		stmt->args = list_make2(makeString(psprintf("%u", watch)),
 								makeString(psprintf("%d", key)));
@@ -300,8 +323,9 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	List	   *watches = NIL;
 	ListCell   *src;
 	ListCell   *trig;
-	Oid			types[] = {OIDOID, OIDOID, OIDOID, OIDOID, INT2OID, INT2OID};
-	Datum		args[6];
+	Oid			types[] = {OIDOID, OIDOID, OIDOID, OIDOID, INT2OID, INT2OID, OIDOID, OIDOID};
+	Datum		args[8];
+	bool		batch = false;
 	Oid			capture = InvalidOid;
 	AttrNumber	key = InvalidAttrNumber;
 	AttrNumber	output = InvalidAttrNumber;
@@ -335,11 +359,18 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 		if (!vexec_matview_supported_source(base))
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("registration requires permanent, non-inherited heap, managed Parquet or managed DuckDB sources without row security")));
-		watches = lappend_oid(watches, add_watch(source, mv, InvalidOid, InvalidAttrNumber));
+		watches = lappend_oid(watches, add_watch(source, mv, InvalidOid, InvalidAttrNumber, 0));
 		if (PG_NARGS() == 2)
 		{
 			key = vexec_matview_key_column(definition, source, NameStr(*PG_GETARG_NAME(1)), &output);
-			capture = add_watch(source, mv, linitial_oid(watches), key);
+			batch = base->rd_rel->relam == HEAP_TABLE_AM_OID &&
+				get_attnum(vexec_matview_catalog("registry"), "capture_insert") != InvalidAttrNumber;
+			capture = add_watch(source, mv, linitial_oid(watches), key, batch ? TRIGGER_TYPE_UPDATE : 0);
+			if (batch)
+			{
+				args[6] = ObjectIdGetDatum(add_watch(source, mv, linitial_oid(watches), key, TRIGGER_TYPE_INSERT));
+				args[7] = ObjectIdGetDatum(add_watch(source, mv, linitial_oid(watches), key, TRIGGER_TYPE_DELETE));
+			}
 		}
 		table_close(base, NoLock);
 	}
@@ -383,6 +414,13 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 								  "WHERE r.mv=$1 AND t.oid=$4",
 								  6, types, args, NULL, false, 0) != SPI_OK_UPDATE || SPI_processed != 1)
 			elog(ERROR, "could not register incremental tracking");
+		if (batch &&
+			(SPI_execute_with_args("UPDATE vexec_matview.registry SET "
+								   "capture_insert=i.oid,insert_xmin=i.xmin,insert_tid=i.ctid,"
+								   "capture_delete=d.oid,delete_xmin=d.xmin,delete_tid=d.ctid "
+								   "FROM pg_trigger i, pg_trigger d WHERE mv=$1 AND i.oid=$7 AND d.oid=$8",
+								   8, types, args, NULL, false, 0) != SPI_OK_UPDATE || SPI_processed != 1))
+			elog(ERROR, "could not register statement tracking");
 	}
 	SPI_finish();
 	PG_RETURN_VOID();
@@ -445,8 +483,53 @@ record_change(Relation changes, Oid watch, int16 kind, TupleTableSlot *slot, Att
 	heap_freetuple(tuple);
 }
 
+/* Each transition relation belongs to the firing statement. Let PostgreSQL
+ * deduplicate under work_mem, then append in bounded batches as for row
+ * capture. No writer needs privileges on the private registry or log. */
+static void
+capture_batch(TriggerData *data, Relation changes, Oid watch, AttrNumber key)
+{
+	const char *column = quote_identifier(get_attname(RelationGetRelid(data->tg_relation), key, false));
+	const char *sql;
+	Portal		cursor;
+	int			level = NewGUCNestLevel();
+	TupleTableSlot *slot;
+
+	RestrictSearchPath();
+	SPI_connect();
+	if (SPI_register_trigger_data(data) != SPI_OK_TD_REGISTER)
+		elog(ERROR, "could not register materialized view transitions");
+	if (data->tg_oldtable && data->tg_newtable)
+		sql = psprintf("SELECT %s FROM vx_old UNION SELECT %s FROM vx_new", column, column);
+	else
+		sql = psprintf("SELECT DISTINCT %s FROM %s", column, data->tg_oldtable ? "vx_old" : "vx_new");
+	cursor = SPI_cursor_open_with_args(NULL, sql, 0, NULL, NULL, NULL, true, CURSOR_OPT_NO_SCROLL);
+	slot = MakeSingleTupleTableSlot(cursor->tupDesc, &TTSOpsHeapTuple);
+	for (;;)
+	{
+		uint64		n;
+
+		SPI_cursor_fetch(cursor, true, 512);
+		n = SPI_processed;
+		for (uint64 i = 0; i < n; i++)
+		{
+			ExecStoreHeapTuple(SPI_tuptable->vals[i], slot, false);
+			record_change(changes, watch, MV_KEY, slot, 1);
+			ExecClearTuple(slot);
+		}
+		SPI_freetuptable(SPI_tuptable);
+		if (!n)
+			break;
+	}
+	ExecDropSingleTupleTableSlot(slot);
+	SPI_cursor_close(cursor);
+	SPI_finish();
+	AtEOXact_GUC(false, level);
+	record_change(changes, watch, MV_COMPLETE, NULL, InvalidAttrNumber);
+}
+
 /*
- * Every watch has a statement barrier. Opt-in row triggers also capture
+ * Every watch has a statement barrier. Opt-in triggers also capture
  * old and new keys, including both sides of a move between groups.
  */
 Datum
@@ -471,6 +554,8 @@ vexec_matview_invalidate(PG_FUNCTION_ARGS)
 		if (TRIGGER_FIRED_BY_UPDATE(data->tg_event))
 			record_change(changes, watch, MV_KEY, data->tg_newslot, key);
 	}
+	else if (TRIGGER_FIRED_AFTER(data->tg_event))
+		capture_batch(data, changes, atooid(trigger->tgargs[0]), pg_strtoint16(trigger->tgargs[1]));
 	else
 		record_change(changes, trigger->tgoid,
 					  TRIGGER_FIRED_BY_TRUNCATE(data->tg_event) ? MV_TRUNCATE : MV_STATEMENT,

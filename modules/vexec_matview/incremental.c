@@ -112,7 +112,7 @@ read_keys(Oid watch, ChangedKeys *keys)
 	Datum		arg = ObjectIdGetDatum(watch);
 
 	if (SPI_execute_with_args("SELECT DISTINCT kind,bucket FROM vexec_matview.changes "
-							  "WHERE watch=$1 AND kind<>0 ORDER BY kind,bucket LIMIT 10001",
+							  "WHERE watch=$1 AND kind NOT IN (0,3) ORDER BY kind,bucket LIMIT 10001",
 							  1, &type, &arg, NULL, true, 0) != SPI_OK_SELECT)
 		elog(ERROR, "could not read incremental keys");
 	if (SPI_processed > 10000)
@@ -446,6 +446,7 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 	AttrNumber	output;
 	ChangedKeys keys = {0};
 	int64		inserted = 0;
+	bool		batch;
 
 	if (!superuser())
 		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
@@ -487,6 +488,19 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 	key = DatumGetInt16(SPI_getbinval(row, desc, 2, &isnull));
 	output = DatumGetInt16(SPI_getbinval(row, desc, 3, &isnull));
 	safe = DatumGetBool(SPI_getbinval(row, desc, 4, &isnull));
+	batch = get_attnum(vexec_matview_catalog("registry"), "capture_insert") != InvalidAttrNumber;
+	if (safe && batch)
+	{
+		if (SPI_execute_with_args(
+				"SELECT r.capture_insert IS NULL OR ("
+				" i.tgenabled='A' AND i.xmin=r.insert_xmin AND i.ctid=r.insert_tid"
+				" AND d.tgenabled='A' AND d.xmin=r.delete_xmin AND d.ctid=r.delete_tid)"
+				" FROM vexec_matview.registry r LEFT JOIN pg_trigger i ON i.oid=r.capture_insert"
+				" LEFT JOIN pg_trigger d ON d.oid=r.capture_delete WHERE r.mv=$1",
+				1, &oidtype, &arg, NULL, true, 0) != SPI_OK_SELECT || SPI_processed != 1)
+			elog(ERROR, "could not check statement tracking");
+		safe = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull)) && !isnull;
+	}
 	if (safe && RelationIsPopulated(view) && vexec_matview_destination_current(view, GetActiveSnapshot()) &&
 		read_keys(watch, &keys))
 	{

@@ -36,6 +36,9 @@ extern List *vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snaps
 #define MV_STATEMENT 0
 #define MV_KEY 1
 #define MV_TRUNCATE 2
+#define MV_COMPLETE 3
+
+#define MV_REGISTRY_COLS 18
 
 extern bool vexec_matview_managed_storage(Relation rel);
 extern bool vexec_matview_supported_source(Relation rel);
