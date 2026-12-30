@@ -249,6 +249,7 @@ typedef struct VexecScanState
 	int			nchecks;
 	int			nchecked_quals;
 	int64		prefiltered_counted;
+	int64		rewind_filtered;	/* rejected rows of a reusable, single input batch */
 
 	/*
 	 * A VecSort's running bound as a source's key (H6; vexec_source.h,
@@ -1880,12 +1881,53 @@ read_projection(VexecScanState *s)
 	return true;
 }
 
-/* Heap's page reader: the next batch, deformed from the scan's pages. */
+/*
+ * A selective constant prefilter can leave a nested loop's entire inner
+ * scan in its first batch. Keep that input in place across rescans. Only
+ * the reader's checks have run at this point: the node still evaluates
+ * its quals and targets afresh, including any outer parameters.
+ *
+ * The page reader fills the batch or reaches EOF. Require a short first
+ * batch, a private scan under the statement snapshot, no changing reader
+ * filters, and values independent of pins and per-batch scratch.
+ */
 static bool
-fetch_heap(VexecScanState *s)
+rewindable_heap_batch(VexecScanState *s)
 {
 	VexecBatch *in = s->node.in;
-	bool		ok = s->cache_hit ? read_projection(s) :
+
+	if (in->nrows >= in->room || s->bitmap || s->need_tid || s->pscan ||
+		s->node.css.ss.ps.plan->parallel_aware ||
+		s->scan->rs_snapshot->snapshot_type != SNAPSHOT_MVCC ||
+		s->node.bound || s->node.jfilter || s->heap_join_filters)
+		return false;
+	for (int i = 0; i < in->ncols; i++)
+		if (in->types[i]->tclass != VEXEC_TC_FIXED)
+			return false;
+	return true;
+}
+
+/* Heap's page reader: the next batch, deformed from the scan's pages. */
+static bool
+fetch_heap(VexecScanState *s, bool first)
+{
+	VexecBatch *in = s->node.in;
+	bool		ok;
+
+	if (s->rewind_filtered > 0)
+	{
+		Assert(first);
+		/* A parent may have installed a filter since the last scan. */
+		if (!s->node.bound && !s->node.jfilter && !s->heap_join_filters)
+		{
+			CHECK_FOR_INTERRUPTS();
+			InstrCountFiltered1(&s->node.css, s->rewind_filtered);
+			s->done = true;
+			return true;
+		}
+		s->rewind_filtered = 0;
+	}
+	ok = s->cache_hit ? read_projection(s) :
 		vexec_heap_reader_next(s->heap, in, s->batch_rows);
 
 	if (s->cache_build)
@@ -1900,9 +1942,15 @@ fetch_heap(VexecScanState *s)
 	if (s->nchecks > 0)
 	{
 		int64		prefiltered = vexec_heap_reader_prefiltered(s->heap);
+		int64		removed = prefiltered - s->prefiltered_counted;
 
-		InstrCountFiltered1(&s->node.css, prefiltered - s->prefiltered_counted);
+		InstrCountFiltered1(&s->node.css, removed);
 		s->prefiltered_counted = prefiltered;
+		if (first && ok && removed > 0 && rewindable_heap_batch(s))
+		{
+			s->rewind_filtered = removed;
+			s->done = true;		/* don't reset the input on the EOF call */
+		}
 	}
 	if (!ok)
 	{
@@ -2328,6 +2376,7 @@ static bool
 scan_fetch(VexecNode *node)
 {
 	VexecScanState *s = (VexecScanState *) node;
+	bool		first = !s->batch_started;
 
 	/* The first output may require many inputs. A small initial demand
 	 * must not turn a rare filter into one-row evaluation forever. Grow
@@ -2362,7 +2411,7 @@ scan_fetch(VexecNode *node)
 	if (s->src != NULL)
 		return fetch_source(s);
 	if (s->heap != NULL)
-		return fetch_heap(s);
+		return fetch_heap(s, first);
 	return s->bitmap ? fetch_bitmap_slots(s) : fetch_slots(s);
 }
 
