@@ -6403,8 +6403,10 @@ setup_direct_probe(HjState *s, List *okeys)
 	if (key->varno != INDEX_VAR || key->varattno <= 0 || key->varattno > s->plan.nouter)
 		return;
 	/* The payload is priced against L2. The build also owns its column
-	 * buffers, normalized keys and lookup directory. */
-	s->memlimit = 4 * Min(s->memlimit / 4, vexec_l2_cache_bytes);
+	 * buffers, normalized keys and lookup directory.  A zero L2 size
+	 * means unknown, so keep the existing hash memory budget. */
+	if (vexec_l2_cache_bytes > 0)
+		s->memlimit = 4 * Min(s->memlimit / 4, vexec_l2_cache_bytes);
 	if (s->memlimit == 0)
 		return;
 	/* Discarding before conversion is valid for built-in integer columns. */

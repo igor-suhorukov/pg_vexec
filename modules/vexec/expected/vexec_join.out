@@ -1752,13 +1752,14 @@ BEGIN
   SET LOCAL vexec.mode=off;
   EXECUTE 'CREATE TEMP TABLE probe_ref AS '||q;
   SET LOCAL vexec.mode=force;
-  EXECUTE 'CREATE TEMP TABLE probe_got AS '||q;
-  IF EXISTS ((TABLE probe_ref EXCEPT ALL TABLE probe_got) UNION ALL
-             (TABLE probe_got EXCEPT ALL TABLE probe_ref)) THEN
-    RAISE EXCEPTION 'on-demand integer probe output differs';
-  END IF;
   FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
     PERFORM set_config('vexec.batch_format',fmt,true);
+    EXECUTE 'CREATE TEMP TABLE probe_got AS '||q;
+    IF EXISTS ((TABLE probe_ref EXCEPT ALL TABLE probe_got) UNION ALL
+               (TABLE probe_got EXCEPT ALL TABLE probe_ref)) THEN
+      RAISE EXCEPTION 'on-demand integer probe output differs in %', fmt;
+    END IF;
+    DROP TABLE probe_got;
     EXECUTE 'EXPLAIN (ANALYZE,FORMAT JSON) '||q INTO plan;
     IF NOT jsonb_path_exists(plan,'$.**."Probe Rows Rejected Before Batching" ? (@ > 0)') THEN
       RAISE EXCEPTION 'on-demand integer probe was not exercised in %', fmt;
