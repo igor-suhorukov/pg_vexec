@@ -2837,6 +2837,25 @@ add_pair(HjState *s, const HjKeyVal *keys)
 	f->pair_words[h & f->pair_mask] |= vexec_pair_bits(h);
 }
 
+/*
+ * Fixed record for a side consisting solely of a plain int4 key. Both
+ * fields are present for every spilled row. Keep the normal on-disk
+ * layout so repartitioning can copy the records unchanged.
+ */
+typedef struct HjInt4Spill
+{
+	bool		isnull[2];
+	char		key[sizeof(int32)];
+	char		hash[sizeof(uint32)];
+} HjInt4Spill;
+
+static inline bool
+int4_spill(const HjSide *side)
+{
+	return side->spill_key_col && side->ncols == 1 &&
+		side->fixed_spill_size == sizeof(HjInt4Spill);
+}
+
 /* A side's row, its keys and its hash, to the level's file its hash picks. */
 static void
 spill_write(HjState *s, HjSide *side, TupleTableSlot *row, const HjKeyVal *kv, uint32 hash)
@@ -2855,6 +2874,20 @@ spill_write(HjState *s, HjSide *side, TupleTableSlot *row, const HjKeyVal *kv, u
 		bloom_insert(f, v);
 		if (f->pair_words)
 			add_pair(s, kv);
+	}
+	/* The normalized key supplies the entire non-NULL int4 row. */
+	if (row == NULL)
+	{
+		HjInt4Spill record;
+		int32		key = (int32) kv->u.i;
+
+		Assert(int4_spill(side));
+		record.isnull[0] = record.isnull[1] = false;
+		memcpy(record.key, &key, sizeof(key));
+		memcpy(record.hash, &hash, sizeof(hash));
+		BufFileWrite(part_file(s, side->sidx, part_of(hash, s->level)), &record, sizeof(record));
+		s->spilled_rows++;
+		return;
 	}
 	slot_getallattrs(row);
 	ExecClearTuple(out);
@@ -2920,6 +2953,14 @@ spill_write(HjState *s, HjSide *side, TupleTableSlot *row, const HjKeyVal *kv, u
 	s->spilled_rows++;
 	if (shouldFree)
 		pfree(tup);
+}
+
+static inline void
+spill_batch_row(HjState *s, HjSide *side, HjBatch *hb, int row)
+{
+	TupleTableSlot *slot = int4_spill(side) ? NULL : batch_row_slot(side, hb, row);
+
+	spill_write(s, side, slot, &hb->keys[row * s->nkeys], hb->hashes[row]);
 }
 
 /*
@@ -3020,18 +3061,6 @@ spill_rewind(BufFile *file)
 				 errmsg("could not rewind a VecHashJoin spill file")));
 }
 
-/*
- * Fixed record for a side consisting solely of a plain int4 key. Both
- * fields are present for every spilled row. Keep the normal on-disk
- * layout so repartitioning can copy the records unchanged.
- */
-typedef struct HjInt4Spill
-{
-	bool		isnull[2];
-	char		key[sizeof(int32)];
-	char		hash[sizeof(uint32)];
-} HjInt4Spill;
-
 /* Read straight into the batch's build shape, skipping the virtual slot. */
 static void
 read_int4_spill(BufFile *file, HjBatch *hb, VexecBatch *b, Size budget)
@@ -3080,8 +3109,7 @@ file_batch(HjState *s, HjSide *side, BufFile *file, HjBatch *hb, VexecBatch *b)
 	vexec_batch_begin_rows(b);
 	hjbatch_begin(side, hb, b, b->room, true);
 	MemoryContextReset(s->readcxt);
-	if (side->spill_key_col && side->ncols == 1 &&
-		side->fixed_spill_size == sizeof(HjInt4Spill) &&
+	if (int4_spill(side) &&
 		b->cols[0].shape.layout == VEXEC_FIXED && b->cols[0].shape.stride == sizeof(int32))
 		read_int4_spill(file, hb, b, budget);
 	else
@@ -3165,6 +3193,11 @@ spill_table(HjState *s)
 
 		for (int r = 0; r < ch->nrows; r++)
 		{
+			if (int4_spill(in))
+			{
+				spill_write(s, in, NULL, &ch->keys[r], ch->hashes[r]);
+				continue;
+			}
 			if (s->key_only)
 			{
 				/* spill_write stores the normalized key separately. */
@@ -3488,8 +3521,7 @@ inner_keep(HjState *s, HjBatch *hb, const int *rows, int n)
 		return;
 	}
 	for (int j = 0; j < n; j++)
-		spill_write(s, in, batch_row_slot(in, hb, rows[j]), &hb->keys[rows[j] * s->nkeys],
-					hb->hashes[rows[j]]);
+		spill_batch_row(s, in, hb, rows[j]);
 }
 
 /*
@@ -3737,8 +3769,7 @@ spill_outer(HjState *s)
 		if (s->jf_spill && s->jfilter &&
 			!vexec_join_filter_has(s->jfilter, ob->keys[row * s->nkeys + s->jf_key].u.i))
 			continue;
-		spill_write(s, out, batch_row_slot(out, ob, row), &ob->keys[row * s->nkeys],
-					ob->hashes[row]);
+		spill_batch_row(s, out, ob, row);
 	}
 	spill_queue(s);
 
