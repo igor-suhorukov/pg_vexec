@@ -27,6 +27,7 @@
  *		decimal64(p,s)				SCALED, 8 bytes			none
  *		string, binary				OFFSETS					none
  *		string_view, binary_view	VIEW					none
+ *		fixed_size_binary as bytea	OFFSETS					offsets only
  *		fixed_size_binary(16) uuid	FIXED, 16				none
  *		an own file's image of		FIXED, its length		none
  *		 another fixed-length type
@@ -1981,9 +1982,34 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 			else
 				generic_column(st, out, vc, rc, a, pos, n);
 			break;
+		case VPQ_RM_FIXED_BINARY:
+			{
+				int			width = a->type.byte_width;
+				int32	   *off;
+
+				/* Fixed binary as bytea. NULL slots still occupy their full
+				 * width, which OFFSETS permits. Keep the bytes with the
+				 * retained Arrow chunk and build only batch-local offsets. */
+				if (width <= 0 || (int64) n * width > PG_INT32_MAX)
+				{
+					generic_column(st, out, vc, rc, a, pos, n);
+					break;
+				}
+				off = source_buffer(out, sizeof(int32) * (n + 1), false);
+				for (int k = 0; k <= n; k++)
+					off[k] = k * width;
+				set_shape(vc, VEXEC_OFFSETS, 0, 0);
+				vc->values = off;
+				vc->buffers = (const void *const *) source_buffer(out, sizeof(void *), false);
+				((const void **) vc->buffers)[0] = a->values + start * width;
+				vc->buffer_sizes = source_buffer(out, sizeof(int64), false);
+				((int64 *) vc->buffer_sizes)[0] = off[n];
+				vc->nbuffers = 1;
+				vc->validity = validity_of(out, a, pos, n);
+				break;
+			}
 		case VPQ_RM_LARGE_STRING:
 		case VPQ_RM_DICT:
-		case VPQ_RM_FIXED_BINARY:
 			if ((col->kind == VPQ_K_BYTEA || (rc->own && text_kind(col->kind)) ||
 				 strings_as_they_lie(st, i, rc, a, pos, upos, n)) && col->kind != VPQ_K_BPCHAR)
 			{

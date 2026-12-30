@@ -336,7 +336,8 @@ DROP TABLE arrow_numbers;
 -- The metadata shortcut for max() must round just like a scan.
 SELECT :'data' || '/spans.parquet' AS spans_file \gset
 CREATE TABLE spans_ns (seq integer, start_time timestamptz, end_time timestamp, clock_time time,
-  span_type smallint, code integer, database_oid bigint)
+  span_type smallint, code integer, database_oid bigint,
+  span_id bytea, parent_span_id bytea)
   USING vexec_parquet WITH (location=:'spans_file');
 SET vexec.mode = off;
 CREATE TEMP TABLE spans_ref AS TABLE spans_ns;
@@ -354,6 +355,8 @@ BEGIN
         OR (SELECT ROW(min(start_time),max(start_time),max(end_time),max(clock_time)) FROM spans_ns)
             IS DISTINCT FROM
            (SELECT ROW(min(start_time),max(start_time),max(end_time),max(clock_time)) FROM spans_ref)
+        OR (SELECT sum(octet_length(parent_span_id)) FROM spans_ns)
+            IS DISTINCT FROM (SELECT sum(octet_length(parent_span_id)) FROM spans_ref)
     $q$ INTO differs;
     IF differs THEN RAISE EXCEPTION 'span columns differ for %',fmt; END IF;
   END LOOP;
