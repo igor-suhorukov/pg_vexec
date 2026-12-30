@@ -39,8 +39,8 @@
  * max, bool_and and bool_or by their transitions, which are their combine
  * functions.  A group a first partial state makes takes it as it is, the
  * state starting empty.  Floats' sums, whose bits follow the order the
- * states come in, and numerics' stay with their combine functions,
- * through fmgr.
+ * states come in, stay with their combine functions through fmgr. Final
+ * numeric sums and averages can combine fixed-scale partials directly.
  *
  * Where a state leaves the node it becomes PostgreSQL's -- the int8, the
  * array, or the internal state that the aggregate's own deserialization
@@ -484,6 +484,16 @@ typedef struct NumericState
 								 * when none */
 } NumericState;
 
+/* A final group stays compact until it needs PostgreSQL's full accumulator. */
+typedef struct NumericCombineState
+{
+	NumericState finite;
+	AggStatePerGroupData pg;
+	bool		fallback;
+} NumericCombineState;
+
+static bytea *numeric_serialized(const NumericState *s);
+
 typedef struct FloatSumState
 {
 	float8		sum;			/* a float4's sum is kept as a float4 */
@@ -861,7 +871,7 @@ set_kind(VexecAggTrans *t, VexecAggKind kind, const char *name, Size size)
 	t->kind = kind;
 	t->kindname = name;
 	t->statesize = size;
-	if (kind == VEXEC_AGG_SUM_NUMERIC)
+	if (kind == VEXEC_AGG_SUM_NUMERIC || kind == VEXEC_AGG_COMBINE_NUMERIC)
 		t->direct_sum = vexec_kernel_permitted(F_NUMERIC_AVG_DESERIALIZE);
 	else if (kind == VEXEC_AGG_SUM_INT128 || kind == VEXEC_AGG_COMBINE_INT128)
 		t->direct_sum = vexec_kernel_permitted(F_INT8_AVG_DESERIALIZE);
@@ -886,7 +896,7 @@ custom_wire(AggSplit split, Oid serial, Oid deserial)
 
 /* A combining stage's kind (C1), by the function that created its states. */
 static void
-choose_combine_kind(VexecAggTrans *t, Oid transfn, Oid combinefn, Oid transtype,
+choose_combine_kind(VexecAggTrans *t, Oid aggfnoid, Oid transfn, Oid combinefn, Oid transtype,
 					Oid collation, AggSplit split, Oid argtype)
 {
 	switch (transfn)
@@ -906,6 +916,17 @@ choose_combine_kind(VexecAggTrans *t, Oid transfn, Oid combinefn, Oid transtype,
 			if (combinefn == F_INT4_AVG_COMBINE && transtype == INT8ARRAYOID &&
 				argtype == INT8ARRAYOID)
 				set_kind(t, VEXEC_AGG_COMBINE_AVG_INT, "combine avg", sizeof(AvgIntState));
+			break;
+		case F_NUMERIC_AVG_ACCUM:
+			if ((aggfnoid == F_SUM_NUMERIC || aggfnoid == F_AVG_NUMERIC) &&
+				combinefn == F_NUMERIC_AVG_COMBINE && transtype == INTERNALOID &&
+				DO_AGGSPLIT_DESERIALIZE(split) && !DO_AGGSPLIT_SKIPFINAL(split) &&
+				argtype == BYTEAOID && vexec_kernel_permitted(F_NUMERIC_AVG_DESERIALIZE))
+			{
+				set_kind(t, VEXEC_AGG_COMBINE_NUMERIC, "combine numeric sum",
+						 sizeof(NumericCombineState));
+				t->may_raise = true;
+			}
 			break;
 		case F_INT8_AVG_ACCUM:
 			if (combinefn == F_INT8_AVG_COMBINE && transtype == INTERNALOID &&
@@ -1108,7 +1129,7 @@ vexec_aggtrans_choose(VexecAggTrans *t, AggSplit split, Oid argtype, int32 argty
 	if (custom_wire(split, t->pertrans->serialfn_oid, t->pertrans->deserialfn_oid))
 		return;
 	if (DO_AGGSPLIT_COMBINE(split))
-		choose_combine_kind(t, aggregate_transfn(t->aggref->aggfnoid),
+		choose_combine_kind(t, t->aggref->aggfnoid, aggregate_transfn(t->aggref->aggfnoid),
 							t->pertrans->transfn_oid, t->pertrans->aggtranstype,
 							t->pertrans->aggCollation, split, argtype);
 	else
@@ -1145,7 +1166,7 @@ vexec_agg_vectorized(Oid aggfnoid, AggSplit split, Oid argtype, const char **nam
 		Oid			statetype = aggform->aggtranstype == INTERNALOID ? BYTEAOID :
 			aggform->aggtranstype;
 
-		choose_combine_kind(&t, aggform->aggtransfn, aggform->aggcombinefn,
+		choose_combine_kind(&t, aggfnoid, aggform->aggtransfn, aggform->aggcombinefn,
 							aggform->aggtranstype, InvalidOid, split, statetype);
 	}
 	else
@@ -1806,12 +1827,112 @@ combine_bytes(VexecAggTrans *t, void *state, const char *p, Size len)
 	}
 }
 
+/*
+ * Read numeric_avg_serialize()'s N, NumericVar and counts (see
+ * numeric_serialized below). Accept only finite states where every input
+ * has the same scale. Four base-10000 digits and up to two extra decimal
+ * zeros fit in int64. Do not modify the group before all checks pass.
+ */
+static bool
+combine_numeric_small(NumericState *s, char *p, Size len)
+{
+	StringInfoData buf;
+	int64		n;
+	int			ndigits;
+	int			weight;
+	int			sign;
+	int			scale;
+	int			exponent;
+	int64		value = 0;
+	int128		sum;
+
+	/* Five int64 counts and five int32 fields surround the digit array. */
+	const Size	fixed = 5 * sizeof(int64) + 5 * sizeof(int32);
+
+	if (len < fixed || len > fixed + 4 * sizeof(int16))
+		return false;
+	initReadOnlyStringInfo(&buf, p, len);
+	n = pq_getmsgint64(&buf);
+	ndigits = pq_getmsgint(&buf, 4);
+	weight = pq_getmsgint(&buf, 4);
+	sign = pq_getmsgint(&buf, 4);
+	scale = pq_getmsgint(&buf, 4);
+	if (n <= 0 || n > PG_INT64_MAX - s->n ||
+		ndigits < 0 || ndigits > 4 || len != fixed + sizeof(int16) * ndigits ||
+		weight < -10 || weight > 4 || (sign != 0 && sign != 0x4000) ||
+		scale < 0 || scale > 38 || (s->called && scale != s->accscale))
+		return false;
+	for (int i = 0; i < ndigits; i++)
+	{
+		int			digit = pq_getmsgint(&buf, 2);
+
+		if (digit >= 10000)
+			return false;
+		value = value * 10000 + digit;
+	}
+	if (pq_getmsgint(&buf, 4) != scale || pq_getmsgint64(&buf) != n ||
+		pq_getmsgint64(&buf) || pq_getmsgint64(&buf) || pq_getmsgint64(&buf))
+		return false;
+	exponent = 4 * (weight - ndigits + 1) + scale;
+	if (value != 0)
+	{
+		if (exponent < -3 || exponent > 2)
+			return false;
+		if (exponent < 0)
+		{
+			int64		divisor = (int64) pow10_tab[-exponent];
+
+			if (value % divisor)
+				return false;
+			value /= divisor;
+		}
+		else
+			value *= (int64) pow10_tab[exponent];
+	}
+	if (__builtin_add_overflow(s->sum, sign ? -value : value, &sum))
+		return false;
+	s->sum = sum;
+	s->accscale = scale;
+	s->called = true;
+	numeric_count(s, scale, n);
+	return true;
+}
+
+/* Hand this group back to the ordinary combine function on a mixed scale,
+ * special value, or large sum. Replay the exact accumulated state once. */
+static void
+combine_numeric(VexecAggTrans *t, AggState *aggstate, NumericCombineState *s, Datum d)
+{
+	bool		isnull = false;
+
+	if (!s->fallback)
+	{
+		bytea	   *b = DatumGetByteaPP(d);
+
+		if (combine_numeric_small(&s->finite, VARDATA_ANY(b), VARSIZE_ANY_EXHDR(b)))
+			return;
+		s->fallback = true;
+		s->pg.transValueIsNull = s->pg.noTransValue = true;
+		if (s->finite.called)
+		{
+			Datum		prior = PointerGetDatum(numeric_serialized(&s->finite));
+
+			fmgr_advance(t, aggstate, &s->pg, &prior, &isnull);
+		}
+	}
+	fmgr_advance(t, aggstate, &s->pg, &d, &isnull);
+}
+
 void
 vexec_aggtrans_advance(VexecAggTrans *t, AggState *aggstate, void *state,
 					   const Datum *args, const bool *nulls)
 {
 	switch (t->kind)
 	{
+		case VEXEC_AGG_COMBINE_NUMERIC:
+			if (!nulls[0])
+				combine_numeric(t, aggstate, state, args[0]);
+			break;
 		case VEXEC_AGG_FMGR:
 			fmgr_advance(t, aggstate, (AggStatePerGroup) state, args, nulls);
 			break;
@@ -2920,6 +3041,11 @@ vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 		return;
 	}
 
+	if (t->kind == VEXEC_AGG_COMBINE_NUMERIC)
+	{
+		batch_by_datum(t, aggstate, work, groups, off, plain, take, nrows, arg);
+		return;
+	}
 	if (t->kind == VEXEC_AGG_COMBINE_AVG_INT || t->kind == VEXEC_AGG_COMBINE_INT128)
 	{
 		if (arg->encoding == VEXEC_FLAT &&
@@ -3322,6 +3448,19 @@ pg_state(VexecAggTrans *t, AggState *aggstate, void *state, bool internal,
 				*isnull = false;
 			}
 			break;
+		case VEXEC_AGG_COMBINE_NUMERIC:
+			{
+				NumericCombineState *s = state;
+
+				if (s->fallback)
+				{
+					*value = s->pg.transValue;
+					*isnull = s->pg.transValueIsNull;
+					break;
+				}
+				state = &s->finite;
+			}
+			pg_fallthrough;
 		case VEXEC_AGG_SUM_NUMERIC:
 			if (((NumericState *) state)->called)
 			{
@@ -3389,9 +3528,21 @@ direct_sum_result(VexecAggTrans *t, AggStatePerAgg peragg, void *state, Datum *v
 {
 	if (peragg->numFinalArgs != 1 || peragg->aggdirectargs != NIL)
 		return false;
-	if (t->kind == VEXEC_AGG_SUM_NUMERIC && peragg->finalfn.fn_addr == numeric_sum)
+	if ((t->kind == VEXEC_AGG_SUM_NUMERIC || t->kind == VEXEC_AGG_COMBINE_NUMERIC) &&
+		peragg->finalfn.fn_addr == numeric_sum)
 	{
-		const NumericState *s = state;
+		const NumericState *s;
+
+		if (t->kind == VEXEC_AGG_COMBINE_NUMERIC)
+		{
+			const NumericCombineState *combined = state;
+
+			if (combined->fallback)
+				return false;
+			s = &combined->finite;
+		}
+		else
+			s = state;
 
 		if (!s->called || s->n == 0 || s->nan || s->pinf || s->ninf ||
 			s->overflow || s->accscale != s->maxscale)

@@ -63,8 +63,8 @@ extern bool vexec_agg_sum_expr_batch(const VexecAggSumExpr *program, const Vexec
  * the combine function (C1, §3.19): counts' and integer sums' int8pl,
  * int4_avg_combine, int8_avg_combine over serialized states, and the
  * transitions of min, max, bool_and and bool_or, which combine as they
- * advance.  The others' combine functions -- floats', whose sums follow
- * the order, numerics' -- run through fmgr.
+ * advance. Final numeric sums combine small fixed-scale partials directly.
+ * The other combine functions run through fmgr.
  */
 typedef enum VexecAggKind
 {
@@ -95,7 +95,8 @@ typedef enum VexecAggKind
 	VEXEC_AGG_COMBINE_INT128,	/* int8_avg_combine over Int128AggStates,
 								 * serialized */
 	VEXEC_AGG_DISTINCT_INT2,		/* exact set of smallint values */
-	VEXEC_AGG_DISTINCT_INT4_RANGE	/* bitmap over proven int4 bounds */
+	VEXEC_AGG_DISTINCT_INT4_RANGE,	/* bitmap over proven int4 bounds */
+	VEXEC_AGG_COMBINE_NUMERIC		/* finite fixed-scale partial sums, else fmgr */
 } VexecAggKind;
 
 /* MINMAX: how the values compare. */
