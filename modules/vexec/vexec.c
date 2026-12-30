@@ -743,11 +743,10 @@ define_settings(void)
 							 &vexec_enable_vector_keys, true,
 							 PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.enable_count_under_quals",
-							 "Lets a source answer a plain count(*) under a scan's one qual, unit by unit.",
-							 "Where the source's estimate says every unit's rows that satisfy the qual are known "
-							 "without reading them -- a mergetree column's <> its default, by its parts' exact "
-							 "figures -- count(*) over the serial scan reads none (pg_vector_executor.md §3.38, "
-							 "F36).",
+							 "Lets a source answer a plain count(*) under a scan's filters, unit by unit.",
+							 "A source may count visible rows from exact statistics when it can prove "
+							 "that every row satisfies all filters. The scan evaluates remaining units "
+							 "normally (pg_vector_executor.md §3.38, F36).",
 							 &vexec_enable_count_under_quals, true,
 							 PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("vexec.bound_fills_condition_cache",

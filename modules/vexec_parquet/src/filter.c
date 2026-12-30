@@ -93,7 +93,7 @@ struct VpqPruner
 	VpqTable   *t;
 	MemoryContext cxt;
 	PNode	   *quals;			/* AND of the quals' prunable parts, or NULL */
-	Atom	   *count_qual;		/* one comparison covers the entire qual */
+	bool		count_quals;	/* every original qual is a supported comparison */
 	unsigned	keysets_present;	/* includes keys the pruner cannot compile */
 	List	   *keysets[NKEYSETS];	/* Atom *: the spec's keys, set_keys()'s, set_join_keys()'s */
 };
@@ -543,18 +543,16 @@ vpq_pruner_make(VpqTable *t, List *quals, int nkeys, const ScanKeyData *keys)
 	p->cxt = cxt;
 	and = palloc0(sizeof(PNode));
 	and->kind = NODE_AND;
+	p->count_quals = quals != NIL;
 	foreach(lc, quals)
 	{
 		PNode	   *n = compile(p, lfirst(lc));
 
+		/* Partial compilation is sufficient for pruning, never for counting. */
+		if (p->count_quals && !count_comparison(t, lfirst(lc), n))
+			p->count_quals = false;
 		if (n)
-		{
 			and->args = lappend(and->args, n);
-			/* A partial AND can reject a group, but cannot prove every row
-			 * qualifies. Accept only a single original, built-in comparison. */
-			if (list_length(quals) == 1 && count_comparison(t, lfirst(lc), n))
-				p->count_qual = n->atom;
-		}
 	}
 	p->quals = and->args != NIL ? and : NULL;
 	MemoryContextSwitchTo(old);
@@ -687,14 +685,13 @@ one_may_match(Atom *a, const VpqStat *s, Datum v)
 bool
 vpq_pruner_can_count(VpqPruner *p)
 {
-	return vpq_enable_pruning && p->count_qual != NULL && p->keysets_present == 0;
+	return vpq_enable_pruning && p->count_quals && p->keysets_present == 0;
 }
 
 /* Every physical row satisfies the comparison, hence every visible row does. */
-bool
-vpq_pruner_all_match(VpqPruner *p, VpqFileEntry *file, int rg)
+static bool
+comparison_covers_group(VpqPruner *p, Atom *a, VpqFileEntry *file, int rg)
 {
-	Atom	   *a = p->count_qual;
 	const VpqStat *s = vpq_unit_stat(p->t, file, rg, a->attnum);
 	Datum		v = a->values[0];
 
@@ -714,6 +711,23 @@ vpq_pruner_all_match(VpqPruner *p, VpqFileEntry *file, int rg)
 			return compare(a, s, s->min, v) > 0;
 	}
 	return false;
+}
+
+bool
+vpq_pruner_all_match(VpqPruner *p, VpqFileEntry *file, int rg)
+{
+	ListCell   *lc;
+
+	if (!vpq_pruner_can_count(p))
+		return false;
+	foreach(lc, p->quals->args)
+	{
+		PNode	   *n = lfirst(lc);
+
+		if (!comparison_covers_group(p, n->atom, file, rg))
+			return false;
+	}
+	return true;
 }
 
 static bool

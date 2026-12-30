@@ -1548,6 +1548,10 @@ begin_scan(VexecScanState *s)
 		spec->flags = s->need_tid ? VEXEC_SRC_TIDS : 0;
 		if (s->want_order)
 			spec->flags |= VEXEC_SRC_ORDERED;
+		/* Pruning can omit a volatile expression, parameter or subplan.
+		 * A source counting rows must receive every scan condition. */
+		if (list_length(spec->quals) != list_length(s->node.css.ss.ps.plan->qual))
+			s->count_quals = false;
 		if (s->count_quals)
 			spec->flags |= VEXEC_SRC_COUNT_QUALS;
 		if (s->nsteps > 0)
@@ -2324,7 +2328,7 @@ scan_fetch(VexecNode *node)
 
 /*
  * Whether the scan's source may answer aggregates from its statistics: it
- * has the contract's aggregate(), and the scan no qual and no TIDs to read.
+ * has aggregate(), needs no TIDs and can check any filters for count(*).
  */
 bool
 vexec_scan_can_aggregate(VexecNode *node)
@@ -2335,8 +2339,7 @@ vexec_scan_can_aggregate(VexecNode *node)
 	Assert(node->kind == VEXEC_NODE_SCAN);
 	return s->src != NULL && VEXEC_SOURCE_HAS(s->src, aggregate) && !s->need_tid &&
 		(plan->qual == NIL ||
-		 (vexec_enable_count_under_quals && list_length(plan->qual) == 1 &&
-		  VEXEC_SOURCE_HAS(s->src, count_under_quals)));
+		 (vexec_enable_count_under_quals && VEXEC_SOURCE_HAS(s->src, count_under_quals)));
 }
 
 /*
@@ -2514,7 +2517,7 @@ vexec_scan_aggregate(VexecNode *node, int nreqs, const VexecSourceAgg *reqs,
 	if (s->done || node->finished)
 		return false;
 	/* F36: under the scan's qual, where the source took it so as it began */
-	if (ps->plan->qual != NIL && !s->src->count_under_quals(s->srcstate))
+	if (ps->plan->qual != NIL && (!s->count_quals || !s->src->count_under_quals(s->srcstate)))
 		return false;
 	CHECK_FOR_INTERRUPTS();
 	if (ps->instrument)

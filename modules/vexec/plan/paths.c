@@ -731,6 +731,9 @@ source_estimate(RelOptInfo *rel, Relation relation, const VexecSourceRoutine *sr
 	else
 		src->estimate(relation, ActiveSnapshotSet() ? GetActiveSnapshot() : NULL, &spec,
 					  &est->rows, &est->bytes);
+	/* Unsent restrictions must still be evaluated by the scan. */
+	if (list_length(quals) != list_length(rel->baserestrictinfo))
+		est->flags &= ~VEXEC_EST_COUNT_QUALS;
 }
 
 /* Estimate group diversity without summing repeated keys across units. */
@@ -1532,9 +1535,9 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 		/* VC13: a scan of no qual whose source's statistics answer its units */
 		if ((est.flags & VEXEC_EST_AGG_EXACT) && rel->baserestrictinfo == NIL && required_outer == NULL)
 			vexec_scan_path_set_answers(path, est.units, false);
-		/* F36 (§3.38): a scan of one qual whose source counts each unit's rows under it */
+		/* F36 (§3.38): the source can count rows satisfying all scan restrictions */
 		else if ((est.flags & VEXEC_EST_COUNT_QUALS) && vexec_enable_count_under_quals &&
-				 list_length(rel->baserestrictinfo) == 1 && required_outer == NULL)
+				 rel->baserestrictinfo != NIL && required_outer == NULL)
 			vexec_scan_path_set_answers(path, est.units, true);
 
 		/*

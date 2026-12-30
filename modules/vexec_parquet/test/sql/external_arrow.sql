@@ -408,6 +408,35 @@ BEGIN
      OR NOT jsonb_path_exists(p, '$.**."Rows From Statistics" ? (@ == 8)')
   THEN RAISE EXCEPTION 'unexpected upper bound %',p; END IF;
 END $$;
+-- Both timestamps and the integer must qualify. Only one group is covered.
+DO $$
+DECLARE p jsonb; n bigint; q text;
+BEGIN
+  q := $q$SELECT count(*) FROM time_groups WHERE started >= timestamptz '1969-12-31 23:59:59.999998+00'
+    AND finished < timestamp '1970-01-01 00:00:00.000009' AND seq >= 8$q$;
+  EXECUTE q INTO n;
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) ' || q INTO p;
+  IF n <> 9 OR NOT jsonb_path_exists(p, '$.**."Rows From Statistics" ? (@ == 4)')
+  THEN RAISE EXCEPTION 'unexpected window count % %',n,p; END IF;
+  SET LOCAL vexec.enable_count_under_quals = off;
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT JSON) ' || q INTO p;
+  IF jsonb_path_exists(p, '$.**."Rows From Statistics"')
+  THEN RAISE EXCEPTION 'count shortcut disabled %',p; END IF;
+END $$;
+-- A parameter excluded from the pruning list still restricts the count.
+SET plan_cache_mode = force_generic_plan;
+PREPARE window_limit(int) AS SELECT count(*) FROM time_groups
+  WHERE started >= timestamptz '1969-12-31 23:59:59.999998+00' AND seq < $1;
+DO $$
+DECLARE n bigint;
+BEGIN
+  EXECUTE 'EXECUTE window_limit(10)' INTO n;
+  IF n <> 2 THEN RAISE EXCEPTION 'missed parameter %',n; END IF;
+  EXECUTE 'EXECUTE window_limit(15)' INTO n;
+  IF n <> 6 THEN RAISE EXCEPTION 'missed new parameter %',n; END IF;
+END $$;
+DEALLOCATE window_limit;
+RESET plan_cache_mode;
 DROP TABLE time_groups;
 RESET max_parallel_workers_per_gather;
 RESET vexec.mode;
