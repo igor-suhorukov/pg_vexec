@@ -1034,8 +1034,9 @@ check_passes(VexecHeapCheck *k, const char *p)
 	}
 	if (k->kind == VEXEC_CHECK_NULL)
 		return (p == NULL) != k->negate;
+	/* Even a NULL column must not suppress a pending InitPlan. */
 	if (p == NULL)
-		return false;
+		return k->kind == VEXEC_CHECK_PARAM_BYTES && k->param->execPlan != NULL;
 	switch (k->kind)
 	{
 		case VEXEC_CHECK_INT_LIKE:
@@ -1068,6 +1069,23 @@ check_passes(VexecHeapCheck *k, const char *p)
 		case VEXEC_CHECK_INT_SET:
 			m = vexec_inset_has_int(k->set, check_int(k, p));
 			break;
+		case VEXEC_CHECK_PARAM_BYTES:
+			{
+				const char *other;
+				Size		len;
+
+				if (k->param->execPlan != NULL)
+					return true;
+				if (k->param->isnull)
+					return false;
+				other = DatumGetPointer(k->param->value);
+				if (VARATT_IS_COMPRESSED(p) || VARATT_IS_EXTERNAL(p) ||
+					VARATT_IS_COMPRESSED(other) || VARATT_IS_EXTERNAL(other))
+					return true;
+				len = VARSIZE_ANY_EXHDR(p);
+				return len == VARSIZE_ANY_EXHDR(other) &&
+					memcmp(VARDATA_ANY(p), VARDATA_ANY(other), len) == 0;
+			}
 		case VEXEC_CHECK_BYTES_SET:
 			if (VARATT_IS_COMPRESSED(p) || VARATT_IS_EXTERNAL(p))
 				return true;	/* the node decides it */

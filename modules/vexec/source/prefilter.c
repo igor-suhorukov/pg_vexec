@@ -42,6 +42,9 @@
  *	column IS [NOT] NULL
  *	int4 column % positive constant = constant, adaptively (heap.c)
  *
+ * A leading text equality to a PARAM_EXEC slot can instead be the sole
+ * check. The reader leaves any pending InitPlan to the node.
+ *
  * None of these can raise, so a tuple one of them rejects is one
  * PostgreSQL rejects -- at that qual, or at an earlier one of the prefix --
  * and no qual PostgreSQL would have evaluated before it can raise; within
@@ -473,6 +476,49 @@ check_from_qual(Node *qual, Index scanrelid, Relation rel, VexecHeapCheck *k)
 	return false;
 }
 
+/*
+ * A correlated equality can reject most rows before the scan reads the
+ * rest of a wide tuple. Keep the parameter slot, never its current Datum.
+ * Use this check alone, at the head of the qual list, so a pending InitPlan
+ * always reaches the normal evaluator in the original order.
+ */
+static bool
+check_param_bytes(Node *qual, Index scanrelid, Relation rel,
+				  ParamExecData *params, VexecHeapCheck *k)
+{
+	OpExpr	   *op;
+	Var		   *var;
+	Node	   *value;
+	Param	   *param;
+	Oid			type;
+
+	if (!IsA(qual, OpExpr))
+		return false;
+	op = (OpExpr *) qual;
+	if (list_length(op->args) != 2 || get_opcode(op->opno) != F_TEXTEQ ||
+		vexec_collation_class(op->inputcollid) == InvalidOid)
+		return false;
+	var = column_of(linitial(op->args), scanrelid, rel);
+	if (!var)
+		return false;
+	type = TupleDescAttr(RelationGetDescr(rel), var->varattno - 1)->atttypid;
+	value = lsecond(op->args);
+	while (IsA(value, RelabelType))
+		value = (Node *) ((RelabelType *) value)->arg;
+	if (!IsA(value, Param) || (type != TEXTOID && type != VARCHAROID))
+		return false;
+	param = (Param *) value;
+	if (param->paramkind != PARAM_EXEC ||
+		(param->paramtype != TEXTOID && param->paramtype != VARCHAROID))
+		return false;
+	memset(k, 0, sizeof(*k));
+	k->kind = VEXEC_CHECK_PARAM_BYTES;
+	k->attnum = var->varattno;
+	k->attlen = -1;
+	k->param = &params[param->paramid];
+	return true;
+}
+
 static int
 check_cmp(const void *a, const void *b)
 {
@@ -486,7 +532,7 @@ check_cmp(const void *a, const void *b)
  */
 VexecHeapCheck *
 vexec_heap_checks(Relation rel, Index scanrelid, List *quals, bool allow_modulo,
-				  int *ncheck, int *nquals)
+				  ParamExecData *params, int *ncheck, int *nquals)
 {
 	VexecHeapCheck *checks = palloc0(sizeof(VexecHeapCheck) * Max(list_length(quals), 1));
 	int			n = 0;
@@ -499,6 +545,9 @@ vexec_heap_checks(Relation rel, Index scanrelid, List *quals, bool allow_modulo,
 			break;
 		n++;
 	}
+	if (n == 0 && params != NULL && quals != NIL &&
+		check_param_bytes(linitial(quals), scanrelid, rel, params, checks))
+		n = 1;
 	*ncheck = n;
 	*nquals = n;
 	if (n == 0)

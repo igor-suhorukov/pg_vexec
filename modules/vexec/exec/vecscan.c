@@ -680,7 +680,8 @@ scan_begin(CustomScanState *css, EState *estate, int eflags)
 		for (i = 0; i < s->nattrs; i++)
 			varlena |= node->in->types[i]->typlen == -1;
 		s->checks = vexec_heap_checks(s->rel, cscan->scan.scanrelid, cscan->scan.plan.qual,
-									  varlena, &s->nchecks, &s->nchecked_quals);
+									  varlena, estate->es_param_exec_vals,
+									  &s->nchecks, &s->nchecked_quals);
 	}
 }
 
@@ -1896,7 +1897,8 @@ rewindable_heap_batch(VexecScanState *s)
 {
 	VexecBatch *in = s->node.in;
 
-	if (in->nrows >= in->room || s->bitmap || s->need_tid || s->pscan ||
+	if (s->checks[0].kind == VEXEC_CHECK_PARAM_BYTES ||
+		in->nrows >= in->room || s->bitmap || s->need_tid || s->pscan ||
 		s->node.css.ss.ps.plan->parallel_aware ||
 		s->scan->rs_snapshot->snapshot_type != SNAPSHOT_MVCC ||
 		s->node.bound || s->node.jfilter || s->heap_join_filters)

@@ -45,6 +45,7 @@ typedef enum VexecHeapCheckKind
 	VEXEC_CHECK_INT,			/* an integer, oid, bool, date or timestamp
 								 * compared with constants */
 	VEXEC_CHECK_BYTES,			/* text or bytea equal to one of constants */
+	VEXEC_CHECK_PARAM_BYTES,	/* text equal to an outer parameter */
 	VEXEC_CHECK_LIKE,			/* text LIKE a literal pattern */
 	VEXEC_CHECK_NULL,			/* IS NULL */
 	VEXEC_CHECK_INT_SET,		/* INT's equal to one of many: in `set` */
@@ -69,6 +70,7 @@ typedef struct VexecHeapCheck
 	struct VexecInSet *set;		/* INT_SET's and BYTES_SET's values, the set of
 								 * them (expr/inset.h), else NULL */
 	const struct VexecIntegerLike *int_like;
+	ParamExecData *param;		/* current value of an executor parameter */
 	int32		mod_divisor;
 	int32		mod_remainder;
 	/* Modulo's scalar check is worth doing only when it discards enough
@@ -81,7 +83,8 @@ typedef struct VexecHeapCheck
 } VexecHeapCheck;
 
 extern VexecHeapCheck *vexec_heap_checks(Relation rel, Index scanrelid, List *quals,
-										 bool allow_modulo, int *ncheck, int *nquals);
+										 bool allow_modulo, ParamExecData *params,
+										 int *ncheck, int *nquals);
 
 extern bool vexec_heap_reader_possible(Relation rel);
 extern VexecHeapReader *vexec_heap_reader_begin(TableScanDesc scan, VexecBatch *batch,
