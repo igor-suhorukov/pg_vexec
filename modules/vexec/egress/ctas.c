@@ -11,6 +11,7 @@
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_class_d.h"
 #include "commands/createas.h"
+#include "executor/executor.h"
 #include "tcop/utility.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
@@ -150,8 +151,11 @@ vexec_ctas_begin(DestReceiver *dest, TupleDesc desc)
 	{ table_close(rel, NoLock); return NULL; }
 	s = palloc0(sizeof(*s)); s->rel = rel;
 	s->cid = GetCurrentCommandId(true); s->bulk = GetBulkInsertState();
+	/* heap_multi_insert materializes each slot. Let the slot own the heap
+	 * tuple until ExecClearTuple, avoiding a separate copy of by-ref values
+	 * and a heap tuple allocated for the lifetime of the query. */
 	for (int i = 0; i < lengthof(s->slots); i++)
-		s->slots[i] = MakeSingleTupleTableSlot(RelationGetDescr(rel), &TTSOpsVirtual);
+		s->slots[i] = MakeSingleTupleTableSlot(RelationGetDescr(rel), &TTSOpsHeapTuple);
 	return s;
 }
 
@@ -175,7 +179,11 @@ vexec_ctas_send(void *state, DestReceiver *dest, VexecNode *node, VexecBatch *b,
 		}
 		if (s)
 		{
+			/* next_visible resets this scratch space before the next batch. */
+			MemoryContext old = MemoryContextSwitchTo(GetPerTupleMemoryContext(node->css.ss.ps.state));
+
 			table_multi_insert(s->rel, s->slots, n, s->cid, TABLE_INSERT_SKIP_FSM, s->bulk);
+			MemoryContextSwitchTo(old);
 			for (int i = 0; i < n; i++) ExecClearTuple(s->slots[i]);
 			node->ctas_batches++;
 		}
