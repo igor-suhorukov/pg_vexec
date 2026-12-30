@@ -82,6 +82,41 @@ BEGIN
     ASSERT NOT uses_history('EXECUTE past');
 END $$;
 DEALLOCATE past;
+CREATE INDEX history_k ON history(k);
+SET vexec_matview.hybrid=on;
+DO $$
+BEGIN
+    PERFORM vexec_matview.refresh_incremental('daily_history');
+    INSERT INTO history SELECT i%100,1 FROM generate_series(1,50000) i;
+    INSERT INTO history VALUES (NULL,7);
+    PERFORM vexec_matview.refresh_incremental('daily_history');
+    ANALYZE history;
+    ANALYZE daily_history;
+    INSERT INTO history VALUES (8,3);
+END $$;
+PREPARE combined AS SELECT sum(x) FROM history;
+DO $$
+DECLARE answer bigint;
+BEGIN
+    ASSERT uses_history('EXECUTE combined');
+    EXECUTE 'EXECUTE combined' INTO answer;
+    ASSERT answer=50010;
+    INSERT INTO history VALUES (8,4);
+    EXECUTE 'EXECUTE combined' INTO answer;
+    ASSERT answer=50014;
+    INSERT INTO history VALUES (NULL,2);
+    ASSERT NOT uses_history('EXECUTE combined');
+    EXECUTE 'EXECUTE combined' INTO answer;
+    ASSERT answer=50016;
+    ASSERT uses_history('SELECT sum(x) FROM history');
+    SELECT sum(x) INTO answer FROM history;
+    ASSERT answer=50016;
+    PERFORM vexec_matview.refresh_incremental('daily_history');
+    EXECUTE 'EXECUTE combined' INTO answer;
+    ASSERT answer=50016;
+END $$;
+DEALLOCATE combined;
+RESET vexec_matview.hybrid;
 DROP FUNCTION uses_history(text);
 DROP MATERIALIZED VIEW daily_history;
 DROP TABLE history;

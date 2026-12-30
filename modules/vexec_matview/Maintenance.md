@@ -39,3 +39,18 @@ view still see its stored contents.
 A prepared query repeats this check under the execution snapshot. An
 overlapping key, incomplete capture, changed trigger, TRUNCATE or more
 than 10,000 log records prevents this optimization.
+
+## Combining a summary with its source
+
+With substitution enabled, `SET vexec_matview.hybrid = on` also costs
+a plan that reads untouched heap rows and computes the other keys from
+the current source. The feature is off by default. It requires table
+SELECT on both relations, statement tracking and at most 128 relevant
+changed keys. A source index makes this especially useful for narrow
+corrections. EXPLAIN shows both inputs under an Append when this plan wins.
+
+The two branches partition the stored definition by its maintenance
+key, including NULL. The report executes above their UNION ALL. A cached
+plan can cover additional writes to those same keys. A newly overlapping
+key outside the planned set sends execution back to the original query.
+No report writes to the view or clears change records.

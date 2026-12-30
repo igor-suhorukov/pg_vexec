@@ -30,7 +30,17 @@ extern int64 vexec_matview_replace_rows(Query *query, Relation base, Relation vi
 extern List *vexec_matview_sources(Query *q);
 extern Query *vexec_matview_definition(Relation mv);
 extern Query *vexec_matview_rewrite(Query *q, Relation mv);
-extern List *vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot, List *filters);
+/* Each split is stored as ordinary nodes so cached plans own their keys. */
+typedef struct ViewScope
+{
+	List	   *filters;
+	List	   *splits;
+	bool		collect;
+} ViewScope;
+
+extern List *vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot, ViewScope *scope);
+extern Query *vexec_matview_split(Query *rw, Relation view, Oid source, List *split);
+extern Expr *vexec_matview_predicate(Relation base, AttrNumber att, ChangedKeys *keys);
 
 /* Kinds of records in the transactional change log. */
 #define MV_STATEMENT 0

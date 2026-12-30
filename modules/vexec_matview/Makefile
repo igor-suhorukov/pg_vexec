@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 MODULE_big = vexec_matview
-OBJS = matview.o catalog.o match.o variance.o totals.o incremental.o delta.o provider.o destination.o
+OBJS = matview.o hybrid.o catalog.o match.o variance.o totals.o incremental.o delta.o provider.o destination.o
 HEADERS = vexec_matview_source.h vexec_matview_destination.h
 EXTENSION = vexec_matview
 DATA = vexec_matview--1.0.sql vexec_matview--1.0--1.1.sql vexec_matview--1.1--1.2.sql \

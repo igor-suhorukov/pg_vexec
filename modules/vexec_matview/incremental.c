@@ -167,8 +167,6 @@ key_changed(ChangedKeys *keys, int64 key)
 	return false;
 }
 
-static Expr *key_predicate(Relation base, AttrNumber att, ChangedKeys *keys);
-
 static Datum key_datum(Oid type, int64 v);
 static int64 consume_rows(Relation mv, InsertReceiver *out, Portal p);
 
@@ -219,7 +217,7 @@ remove_old_rows(Relation view, AttrNumber output, ChangedKeys *keys)
 	scan = table_beginscan(view, snapshot, 0, NULL, 0);
 	slot = table_slot_create(view, NULL);
 	type = TupleDescAttr(RelationGetDescr(view), output - 1)->atttypid;
-	skipped = d && d->prune ? d->prune(scan, key_predicate(view, output, keys)) : 0;
+	skipped = d && d->prune ? d->prune(scan, vexec_matview_predicate(view, output, keys)) : 0;
 
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{
@@ -255,8 +253,8 @@ bound_test(Var *key, Form_pg_attribute attr, int64 value, const char *op)
 }
 
 /* Keep the key's native type so PostgreSQL can use a source index. */
-static Expr *
-key_predicate(Relation base, AttrNumber att, ChangedKeys *keys)
+Expr *
+vexec_matview_predicate(Relation base, AttrNumber att, ChangedKeys *keys)
 {
 	Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(base), att - 1);
 	Oid			type = attr->atttypid;
@@ -348,7 +346,7 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 	RestrictSearchPath();
 	if (keys)
 		query->jointree->quals = make_and_qual(query->jointree->quals,
-										  (Node *) key_predicate(base, att, keys));
+										  (Node *) vexec_matview_predicate(base, att, keys));
 	AcquireRewriteLocks(query, true, false);
 	rewritten = QueryRewrite(query);
 	if (list_length(rewritten) != 1)

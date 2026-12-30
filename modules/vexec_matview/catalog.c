@@ -211,13 +211,16 @@ excluded_key(List *filters, AttrNumber att, bool isnull, int64 key)
  * on an overlapping key, truncation, or an excessive planning cost. */
 static bool
 unaffected(SysScanDesc scan, HeapTuple row, Relation changes, Oid source,
-		   Datum *values, bool *nulls, List *filters)
+		   Datum *values, bool *nulls, ViewScope *scope)
 {
 	int			pending = 0;
 	int			seen = 0;
 	TupleDesc	desc = RelationGetDescr(changes);
 
-	if (!filters || nulls[12] || DatumGetInt32(pg_trigger_depth(NULL)) != 0)
+	List	   *keys = NIL;
+	List	   *split = scope && scope->splits && !scope->collect ? linitial(scope->splits) : NIL;
+
+	if (!scope || (!scope->filters && !scope->collect && !split) || nulls[12] || DatumGetInt32(pg_trigger_depth(NULL)) != 0)
 		return false;
 	for (int i = 0; i < 3; i++)
 	{
@@ -243,14 +246,43 @@ unaffected(SysScanDesc scan, HeapTuple row, Relation changes, Oid source,
 		{
 			Datum		value = heap_getattr(row, 2, desc, &isnull);
 
-			if (!excluded_key(filters, DatumGetInt16(values[10]), isnull,
+			if (!excluded_key(scope->filters, DatumGetInt16(values[10]), isnull,
 							  isnull ? 0 : DatumGetInt64(value)))
-				return false;
+			{
+				Const	   *key = makeConst(INT8OID, -1, InvalidOid, 8, value, isnull, FLOAT8PASSBYVAL);
+
+				if (!scope->collect)
+				{
+					/* Recheck the exact partition used by the cached plan.
+					 * A newly dirty key outside it requires the base plan. */
+					if (!split || intVal(lsecond(split)) != DatumGetInt16(values[10]) ||
+						intVal(lthird(split)) != DatumGetInt16(values[11]) ||
+						!list_member(lfourth(split), key))
+						return false;
+				}
+				else if (!list_member(keys, key))
+				{
+					if (list_length(keys) >= 128)
+						return false;
+					keys = lappend(keys, copyObject(key));
+				}
+			}
 		}
 		else
 			return false;
 	} while (HeapTupleIsValid(row = systable_getnext(scan)));
-	return pending == 0;
+	if (pending)
+		return false;
+	if (keys)
+	{
+		if (pg_class_aclcheck(source, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+			return false;
+		split = list_make4(list_make1_oid(DatumGetObjectId(values[0])),
+						   makeInteger(DatumGetInt16(values[10])),
+						   makeInteger(DatumGetInt16(values[11])), keys);
+		scope->splits = lappend(scope->splits, split);
+	}
+	return true;
 }
 
 /*
@@ -259,7 +291,7 @@ unaffected(SysScanDesc scan, HeapTuple row, Relation changes, Oid source,
  * the files as well as the OIDs prevents reading that newer generation.
  */
 static List *
-source_candidates(Oid source, Oid only_mv, Snapshot snapshot, List *filters)
+source_candidates(Oid source, Oid only_mv, Snapshot snapshot, ViewScope *scope)
 {
 	Relation	base = table_open(source, NoLock);
 	Relation	registry;
@@ -324,7 +356,7 @@ source_candidates(Oid source, Oid only_mv, Snapshot snapshot, List *filters)
 		change = systable_getnext(dirty);
 		clean = !HeapTupleIsValid(change) ||
 			(RelationGetDescr(registry)->natts == MV_REGISTRY_COLS &&
-			 unaffected(dirty, change, changes, source, values, nulls, filters));
+			 unaffected(dirty, change, changes, source, values, nulls, scope));
 		systable_endscan(dirty);
 		/* A query should not have to wait for an optional refresh. */
 		if (!clean || !ConditionalLockRelationOid(mv, AccessShareLock))
@@ -350,10 +382,10 @@ source_candidates(Oid source, Oid only_mv, Snapshot snapshot, List *filters)
 
 /* Keep exactly one lock on each view fresh for every input. */
 List *
-vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot, List *filters)
+vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot, ViewScope *scope)
 {
 	List	   *result = source_candidates(linitial_oid(sources), only_mv, snapshot,
-											 list_length(sources) == 1 ? filters : NIL);
+											 list_length(sources) == 1 ? scope : NULL);
 	ListCell   *cell;
 
 	for_each_from(cell, sources, 1)
@@ -364,7 +396,7 @@ vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot, List *fi
 		{
 			Oid			mv = lfirst_oid(candidate);
 
-			if (!source_candidates(lfirst_oid(cell), mv, snapshot, NIL))
+			if (!source_candidates(lfirst_oid(cell), mv, snapshot, NULL))
 				result = foreach_delete_current(result, candidate);
 			/* Release the extra lock on success, the original on failure. */
 			UnlockRelationOid(mv, AccessShareLock);

@@ -25,6 +25,7 @@
 PG_MODULE_MAGIC_EXT(.name = "vexec_matview", .version = "1.12");
 
 static bool enabled;
+static bool hybrid;
 static double iceberg_file_cost;
 static explain_per_node_hook_type previous_explain;
 static planner_hook_type previous_planner;
@@ -149,6 +150,7 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 	List	   *blocks = NIL;
 	List	   *sources = NIL;
 	List	   *filters = NIL;
+	List	   *chosen_split = NIL;
 	PlannedStmt *original = NULL;
 	PlannedStmt *best = NULL;
 	Oid			chosen = InvalidOid;
@@ -171,16 +173,28 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 	{
 		List	   *inputs = vexec_matview_sources(block);
 		List	   *candidates;
-		List	   *clauses;
+		ViewScope	scope = {0};
 
 		if (!inputs)
 			continue;
-		clauses = make_ands_implicit((Expr *) block->jointree->quals);
-		candidates = vexec_matview_candidates(inputs, InvalidOid, GetActiveSnapshot(), clauses);
+		scope.collect = hybrid;
+		scope.filters = make_ands_implicit((Expr *) block->jointree->quals);
+		candidates = vexec_matview_candidates(inputs, InvalidOid, GetActiveSnapshot(), &scope);
 		foreach_oid(mv, candidates)
 		{
 			Relation	view = table_open(mv, NoLock);
 			Replacement change = {block, vexec_matview_rewrite(block, view)};
+			List	   *split = NIL;
+
+			foreach_ptr(List, candidate, scope.splits)
+			{
+				if (linitial_oid((List *) linitial(candidate)) == mv && change.rewrite)
+				{
+					split = candidate;
+					change.rewrite = vexec_matview_split(change.rewrite, view, linitial_oid(inputs), split);
+					break;
+				}
+			}
 
 			table_close(view, NoLock);
 			if (change.rewrite)
@@ -199,7 +213,8 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 					best = alt;
 					chosen = mv;
 					sources = inputs;
-					filters = clauses;
+					filters = scope.filters;
+					chosen_split = split;
 					continue;
 				}
 			}
@@ -239,7 +254,8 @@ plan_matview(Query *q, const char *sql, int options, ParamListInfo params, Expla
 		 * its fallback inside the copied cached plan, never in global state.
 		 */
 		guard = makeDefElem("vexec_matview",
-							(Node *) list_make4(sources, list_make1_oid(chosen), original, copyObject(filters)), -1);
+							(Node *) list_make5(sources, list_make1_oid(chosen), original,
+											copyObject(filters), chosen_split), -1);
 		best->extension_state = lappend(best->extension_state, guard);
 	}
 	return best;
@@ -253,6 +269,7 @@ start_matview(QueryDesc *qd, int flags)
 		foreach_ptr(DefElem, item, qd->plannedstmt->extension_state)
 		{
 			List	   *state;
+			ViewScope	scope = {0};
 			List	   *sources;
 			Oid			mv;
 
@@ -261,9 +278,12 @@ start_matview(QueryDesc *qd, int flags)
 			state = (List *) item->arg;
 			sources = linitial(state);
 			mv = linitial_oid((List *) lsecond(state));
-			if (!enabled || InSecurityRestrictedOperation() ||
+			scope.filters = lfourth(state);
+			if (llast(state))
+				scope.splits = list_make1(llast(state));
+			if (!enabled || (scope.splits && !hybrid) || InSecurityRestrictedOperation() ||
 				!qd->snapshot || !IsMVCCSnapshot(qd->snapshot) ||
-				!vexec_matview_candidates(sources, mv, qd->snapshot, lfourth(state)))
+				!vexec_matview_candidates(sources, mv, qd->snapshot, &scope))
 				qd->plannedstmt = lthird_node(PlannedStmt, state);
 			else
 				UnlockRelationOid(mv, AccessShareLock);
@@ -326,6 +346,9 @@ _PG_init(void)
 	DefineCustomBoolVariable("vexec_matview.enabled",
 							 "Consider fresh registered materialized views when planning SELECT.",
 							 NULL, &enabled, false, PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec_matview.hybrid",
+							 "Consider combining unchanged heap groups with freshly computed keys.",
+							 NULL, &hybrid, false, PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 	DefineCustomRealVariable("vexec_matview.iceberg_file_cost",
 							 "Extra planner cost per remote data file in a materialized destination.",
 							 NULL, &iceberg_file_cost, 1.0, 0.0, 1e9, PGC_USERSET, GUC_EXPLAIN,
