@@ -434,6 +434,7 @@ extern const double *vpq_pruner_box(VpqPruner *p, AttrNumber attnum, const VpqSt
 extern bool vpq_pruner_active(VpqPruner *p);
 extern bool vpq_pruner_can_count(VpqPruner *p);
 extern bool vpq_pruner_all_match(VpqPruner *p, VpqFileEntry *file, int rg);
+extern bool vpq_pruner_filter_value(VpqPruner *p, VpqFileEntry *file, int rg, AttrNumber attnum, Datum *value);
 extern bool vpq_pruner_uses_column(VpqPruner *p, AttrNumber attnum);
 extern bool vpq_pruner_may_match(VpqPruner *p, VpqStatFn stat, VpqBloomFn bloom, void *arg, int64 rows);
 

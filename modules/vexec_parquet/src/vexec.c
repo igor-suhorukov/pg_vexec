@@ -161,6 +161,9 @@ typedef struct SrcState
 	int			year_col;
 	VpqYear    *year;
 	bool		skip_year;
+	bool		filter_first;
+	bool		filter_const;
+	Datum		filter_value;
 	uint64	   *batch_dict_ids;	/* last handoff, independent of batch retention */
 	uint64	   *dict_ids;		/* identity of each resident unit dictionary */
 	bool		any_nested;		/* PQ21: a nested layout asked for */
@@ -255,6 +258,7 @@ release_unit(SrcState *st)
 	}
 	st->year = NULL;
 	st->skip_year = false;
+	st->filter_const = false;
 	if (st->stream)
 		vpq_stream_close(st->stream);
 	st->stream = NULL;
@@ -392,6 +396,9 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 		int			s = 0;
 
 		st->nsteps = Min(spec->nsteps, MAX_STEPS);
+		st->filter_first = (flags & VEXEC_SRC_FILTER_FIRST) && spec->step_ends[0] == 1 &&
+			st->t->external && !st->t->opts.iceberg && !st->t->opts.hive_partitioning &&
+			!st->listing->policy;
 		for (int i = 0; i < st->ncols; i++)
 		{
 			while (s < st->nsteps - 1 && i >= spec->step_ends[s])
@@ -906,6 +913,14 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi, bool indexed)
 		st->checked_next[i] = 0;
 		st->text_known[i] = vpq_enable_text_marks && !rc->own && rc->fcol >= 0 && text_kind(rc->col->kind) &&
 			vpq_file_text_checked(st->handle, ref->rg, rc->fcol);
+	}
+	/* A proven filter needs no timestamp stream. Later steps still use
+	 * their original positions, selected rows and snapshot visibility. */
+	if (st->filter_first && st->rcols[0].mode == VPQ_RM_TIMESTAMP &&
+		vpq_pruner_filter_value(st->pruner, f, ref->rg, st->attnums[0], &st->filter_value))
+	{
+		st->filter_const = true;
+		goto visibility;
 	}
 	if (lo > 0 || hi < rg_rows)
 	{
@@ -1715,6 +1730,12 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 	int64		start;
 	int64		upos = pos;		/* PQ14: the rows' place in the unit */
 
+	if (st->filter_const && i == 0)
+	{
+		const_column(out, vc, col, st->filter_value, false);
+		vc->flags = VEXEC_COL_FILTER_CONST;
+		return;
+	}
 	if (st->skip_year && i == st->year_col)
 	{
 		vpq_year_read(st->year, out->cxt, vc, pos, n);

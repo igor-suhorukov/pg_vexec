@@ -690,9 +690,8 @@ vpq_pruner_can_count(VpqPruner *p)
 
 /* Every physical row satisfies the comparison, hence every visible row does. */
 static bool
-comparison_covers_group(VpqPruner *p, Atom *a, VpqFileEntry *file, int rg)
+comparison_covers_group(Atom *a, const VpqStat *s)
 {
-	const VpqStat *s = vpq_unit_stat(p->t, file, rg, a->attnum);
 	Datum		v = a->values[0];
 
 	if (a->isnull || s == NULL || s->nulls != 0 || !s->has_minmax || !s->exact || s->integer_conversion)
@@ -724,9 +723,36 @@ vpq_pruner_all_match(VpqPruner *p, VpqFileEntry *file, int rg)
 	{
 		PNode	   *n = lfirst(lc);
 
-		if (!comparison_covers_group(p, n->atom, file, rg))
+		if (!comparison_covers_group(n->atom, vpq_unit_stat(p->t, file, rg, n->atom->attnum)))
 			return false;
 	}
+	return true;
+}
+
+/* The column is used only by these filters. Its real minimum can stand
+ * for every row only when all comparisons on it hold for every row. */
+bool
+vpq_pruner_filter_value(VpqPruner *p, VpqFileEntry *file, int rg, AttrNumber attnum, Datum *value)
+{
+	const VpqStat *s = NULL;
+	ListCell   *lc;
+
+	if (!vpq_pruner_can_count(p))
+		return false;
+	foreach(lc, p->quals->args)
+	{
+		PNode	   *n = lfirst(lc);
+
+		if (n->atom->attnum != attnum)
+			continue;
+		if (!s)
+			s = vpq_unit_stat(p->t, file, rg, attnum);
+		if (!comparison_covers_group(n->atom, s))
+			return false;
+	}
+	if (!s)
+		return false;
+	*value = s->min;
 	return true;
 }
 

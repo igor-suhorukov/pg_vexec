@@ -203,6 +203,9 @@ typedef struct VexecColumn
  */
 #define VEXEC_COL_LENGTHS		0x02
 
+/* A constant supplied for a filter-only column using exact statistics. */
+#define VEXEC_COL_FILTER_CONST	0x04
+
 /* VexecSourceSpec.flags */
 #define VEXEC_SRC_COMPACT	0x0001	/* hand only visible rows */
 #define VEXEC_SRC_TIDS		0x0002	/* fill VexecSourceBatch.tids */
@@ -219,6 +222,14 @@ typedef struct VexecColumn
 #define VEXEC_SRC_COUNT_QUALS 0x0020	/* from minor version 19: aggregate()
 										 * may be asked count(*) under the
 										 * spec's quals */
+
+/*
+ * The first step has one column, used only in the supplied quals. A source
+ * that proves all its comparisons true throughout a unit may supply one
+ * representative value preserving every comparison, including on recheck.
+ * Other columns and the visibility mask are unchanged.
+ */
+#define VEXEC_SRC_FILTER_FIRST	0x0080
 
 /* At most this many steps */
 #define VEXEC_SRC_MAX_STEPS	8

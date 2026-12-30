@@ -225,6 +225,7 @@ typedef struct VexecScanState
 	/* H2: the units, and their rows, a source answered from statistics */
 	int64		stats_units;
 	int64		stats_rows;
+	int64		filter_const_batches;	/* first step supplied a proven constant */
 
 	/* VC14: the most columns a batch kept in the layout the source gave them */
 	int			kept_cols;
@@ -1433,6 +1434,34 @@ plan_steps(VexecScanState *s)
 
 static void ask_nested(VexecScanState *s, uint8 *layouts);
 
+/* In a stepped scan the leading timestamp can be a filter only.
+ * The source must still prove every condition using it. */
+static bool
+filter_only_timestamp(VexecScanState *s, const VexecSourceSpec *spec)
+{
+	VexecNode  *node = &s->node;
+	Plan	   *plan = node->css.ss.ps.plan;
+	Bitmapset  *used = NULL;
+	AttrNumber	attno;
+	Oid			type;
+	bool		only;
+
+	if (!vexec_enable_source_layouts || s->nsteps < 2 || s->step_ends[0] != 1 ||
+		s->need_tid || s->dev_planned || s->want_order || node->bound || node->jfilter ||
+		s->rel->rd_rel->relrowsecurity || !spec->quals ||
+		list_length(spec->quals) != list_length(plan->qual))
+		return false;
+	attno = spec->attnums[0];
+	type = TupleDescAttr(RelationGetDescr(s->rel), attno - 1)->atttypid;
+	if (type != TIMESTAMPOID && type != TIMESTAMPTZOID)
+		return false;
+	pull_varattnos((Node *) plan->targetlist, node->input_varno, &used);
+	only = !bms_is_member(-FirstLowInvalidHeapAttributeNumber, used) &&
+		!bms_is_member(attno - FirstLowInvalidHeapAttributeNumber, used);
+	bms_free(used);
+	return only;
+}
+
 /* Offer a year projection only for a literal built-in call. A second
  * consumer of the timestamp, including a whole-row Var, needs the original. */
 static void
@@ -1559,6 +1588,8 @@ begin_scan(VexecScanState *s)
 			spec->flags |= VEXEC_SRC_STEPS;
 			spec->nsteps = s->nsteps;
 			spec->step_ends = s->step_ends;
+			if (filter_only_timestamp(s, spec))
+				spec->flags |= VEXEC_SRC_FILTER_FIRST;
 		}
 		/* F7: the condition cache's granules passed over, and each batch's granule named */
 		if (s->cc_on)
@@ -2251,7 +2282,11 @@ fetch_source(VexecScanState *s)
 		(void) vexec_batch_apply_config_cols(in, &s->node.layout,
 											 s->nsteps > 0 ? s->step_of[0] : NULL, false);
 	if (s->nsteps > 0)
+	{
 		s->step_batches[0]++;
+		if (nfirst == 1 && (sb->columns[0].flags & VEXEC_COL_FILTER_CONST))
+			s->filter_const_batches++;
+	}
 	return true;
 }
 
@@ -4406,6 +4441,8 @@ scan_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainPropertyInteger("Year Exceptions", NULL, s->year.exceptions, es);
 		ExplainPropertyInteger("Year Bytes Skipped", NULL, s->year.bytes_skipped, es);
 	}
+	if (es->analyze && es->verbose && s->filter_const_batches > 0)
+		ExplainPropertyInteger("Filter Batches From Statistics", NULL, s->filter_const_batches, es);
 	if (es->analyze && es->verbose && s->length_batches > 0)
 		ExplainPropertyInteger("Text Columns Read for Their Lengths", NULL, s->nlength_cols, es);
 	/* VC5: likewise, only where the source handed a dictionary */

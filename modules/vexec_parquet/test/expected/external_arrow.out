@@ -616,6 +616,26 @@ BEGIN
 END $$;
 DEALLOCATE window_limit;
 RESET plan_cache_mode;
+-- A filter-only timestamp can skip its first step on a fully covered
+-- group. A second bound, a NULL or a projected timestamp still matters.
+DO $$
+DECLARE fmt text; p jsonb; n bigint; q text;
+BEGIN
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    q := $q$ FROM time_groups WHERE started >= timestamptz '1969-12-31 23:59:59.999998+00'
+      AND started < timestamptz '1970-01-01 00:00:00.000008+00'$q$;
+    EXECUTE 'SELECT sum(seq)' || q INTO n;
+    EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) SELECT sum(seq)' || q INTO p;
+    IF n <> 111 OR NOT jsonb_path_exists(p, '$.**."Filter Batches From Statistics" ? (@ == 1)')
+    THEN RAISE EXCEPTION 'unexpected timestamp projection % % %',fmt,n,p; END IF;
+    EXECUTE 'SELECT count(DISTINCT started) + sum(seq)' || q INTO n;
+    IF n <> 120 THEN RAISE EXCEPTION 'lost projected timestamps % %',fmt,n; END IF;
+    EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) SELECT max(started), sum(seq)' || q INTO p;
+    IF jsonb_path_exists(p, '$.**."Filter Batches From Statistics"')
+    THEN RAISE EXCEPTION 'projected timestamp was skipped %',p; END IF;
+  END LOOP;
+END $$;
 DROP TABLE time_groups;
 RESET max_parallel_workers_per_gather;
 RESET vexec.mode;
