@@ -984,7 +984,7 @@ varlena_bytes(Datum d, const char **p, int32 *len)
 {
 	varlena    *vl = (varlena *) DatumGetPointer(d);
 
-	if (VARATT_IS_EXTENDED(vl))
+	if (VARATT_IS_EXTERNAL(vl) || VARATT_IS_COMPRESSED(vl))
 		vl = pg_detoast_datum_packed(vl);
 	*p = VARDATA_ANY(vl);
 	*len = VARSIZE_ANY_EXHDR(vl);
@@ -1187,6 +1187,30 @@ dict_key_hashes(VexecAggState *s, int key, const VexecVec *v, int nrows)
 	return vexec_dict_key_hashes(&s->dict_hashes[key], s->node.mcxt, v, nrows);
 }
 
+static inline bool
+flat_byte_key(const VexecAggKeyCol *key, const VexecVec *v)
+{
+	return key->kind == KEY_BYTES && v->encoding == VEXEC_FLAT &&
+		v->shape.layout == VEXEC_DATUM;
+}
+
+/* A flat text or bytea key already has its Datum. A NULL contributes
+ * zero to the hash, but still occupies its place in the rotation. */
+static inline uint32
+datum_byte_hash(const VexecVec *v, int row, VexecAggProbe *p)
+{
+	p->scaled = false;
+	p->isnull = v->validity && !vexec_bit(v->validity, row);
+	if (p->isnull)
+	{
+		p->value = (Datum) 0;
+		return 0;
+	}
+	p->value = ((const Datum *) v->values)[row];
+	varlena_bytes(p->value, &p->bytes, &p->len);
+	return vexec_hash_bytes(p->bytes, p->len);
+}
+
 /*
  * The keys and hashes of a batch's rows, a key column at a time: integers
  * read from their array, Arrow's bytes where they are -- a dictionary's at
@@ -1202,30 +1226,33 @@ batch_keys(VexecAggState *s, const int *rows, int nlist)
 	int			i,
 				j;
 
-	/* One flat text or bytea key has no preceding or subsequent hash to
-	 * combine. Read its Datum directly and finish each row in one pass. */
-	if (nk == 1 && s->keys[0].kind == KEY_BYTES && !s->sorted && hashes == NULL)
+	/* Finish one or two flat byte keys in one pass. In the two-column
+	 * case this keeps both probes together and avoids a scratch hash
+	 * round trip for every row. */
+	if ((nk == 1 || nk == 2) && !s->sorted && hashes == NULL)
 	{
 		const VexecVec *v = &in->cols[s->keys[0].col];
+		const VexecVec *w = nk == 2 ? &in->cols[s->keys[1].col] : NULL;
 
-		if (v->encoding == VEXEC_FLAT && v->shape.layout == VEXEC_DATUM)
+		if (nk == 1 && flat_byte_key(&s->keys[0], v))
 		{
-			const Datum *values = v->values;
-
 			for (j = 0; j < nlist; j++)
 			{
 				int			row = rows[j];
-				VexecAggProbe *p = &s->rowkeys[row];
-				uint32		h = 0;
 
-				p->scaled = false;
-				p->isnull = vexec_vec_isnull(v, row);
-				p->value = p->isnull ? (Datum) 0 : values[row];
-				if (!p->isnull)
-				{
-					varlena_bytes(p->value, &p->bytes, &p->len);
-					h = vexec_hash_bytes(p->bytes, p->len);
-				}
+				s->rowhash[row] = murmurhash32(datum_byte_hash(v, row, &s->rowkeys[row]));
+			}
+			return;
+		}
+		if (w && flat_byte_key(&s->keys[0], v) && flat_byte_key(&s->keys[1], w))
+		{
+			for (j = 0; j < nlist; j++)
+			{
+				int			row = rows[j];
+				VexecAggProbe *p = &s->rowkeys[2 * row];
+				uint32		h = datum_byte_hash(v, row, p);
+
+				h = pg_rotate_left32(h, 1) ^ datum_byte_hash(w, row, p + 1);
 				s->rowhash[row] = murmurhash32(h);
 			}
 			return;
