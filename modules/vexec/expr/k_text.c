@@ -257,6 +257,30 @@ text_eq_const_offsets(VexecKernelCall *kc)
 	int			clen;
 
 	bytes_at(kc->args[ci], 0, &c, &clen);
+	/* A constant-size comparison lets the compiler use an unaligned
+	 * word load. Accumulate matches in a register, touching only active
+	 * values and preserving the other result bits. */
+	if (clen == 8 && (kc->call->funcid == F_BYTEAEQ || kc->call->funcid == F_BYTEANE))
+	{
+		uint64	   *bits = kc->result->values;
+
+		for (int w = 0; w < VEXEC_WORDS(kc->nrows); w++)
+		{
+			uint64		active = kc->active[w];
+			uint64		equal = 0;
+
+			for (uint64 word = active; word; word &= word - 1)
+			{
+				int			bit = pg_rightmost_one_pos64(word);
+				int			i = w * 64 + bit;
+
+				if (off[i + 1] - off[i] == 8 && memcmp(b + off[i], c, 8) == 0)
+					equal |= UINT64CONST(1) << bit;
+			}
+			bits[w] = (bits[w] & ~active) | (ne ? active ^ equal : equal);
+		}
+		return;
+	}
 	if (clen == 0)
 	{
 		VEXEC_FOREACH_ROW(kc->active, kc->nrows, i)

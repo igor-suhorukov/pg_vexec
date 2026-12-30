@@ -395,6 +395,32 @@ BEGIN
   IF a IS DISTINCT FROM 67::bigint OR b IS DISTINCT FROM 67::bigint
   THEN RAISE EXCEPTION 'binary scan differs'; END IF;
 END $$;
+-- Eight-byte comparisons in both operand orders, with NULLs, sparse
+-- selections, a short last bitmap word and variable-length values.
+DO $$
+DECLARE fmt text; differs boolean;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather = 0;
+  SET LOCAL vexec.batch_rows = 1024;
+  FOREACH fmt IN ARRAY ARRAY['arrow','postgres'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    EXECUTE $q$
+      WITH cmp AS (
+        SELECT seq, span_id = decode('0000000000003038','hex') AS eq,
+               decode('4000000000000000','hex') <> parent_span_id AS ne
+        FROM spans_ns WHERE seq % 3 <> 1
+      ), ref AS (
+        SELECT seq, span_id = decode('0000000000003038','hex') AS eq,
+               decode('4000000000000000','hex') <> parent_span_id AS ne
+        FROM spans_ref WHERE seq % 3 <> 1
+      )
+      SELECT EXISTS ((TABLE cmp EXCEPT ALL TABLE ref) UNION ALL (TABLE ref EXCEPT ALL TABLE cmp))
+    $q$ INTO differs;
+    IF differs OR (SELECT count(*) FROM byte_widths WHERE id = '12345678'::bytea) <> 2
+       OR (SELECT count(*) FROM byte_widths WHERE '12345678'::bytea <> id) <> 5
+    THEN RAISE EXCEPTION 'binary comparisons differ for %',fmt; END IF;
+  END LOOP;
+END $$;
 DROP TABLE byte_widths,empty_ids,required_ids;
 DROP TABLE spans_ns, spans_ref;
 RESET vexec.mode;
