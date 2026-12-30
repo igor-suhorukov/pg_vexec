@@ -322,7 +322,7 @@ extern int64 vexec_query_bound(PlannerInfo *root);
 extern void vexec_consider_sort(PlannerInfo *root, RelOptInfo *input_rel,
 								RelOptInfo *output_rel, VexecPlanState *ps,
 								const char *target_name);
-extern void vexec_sort_keep_scan(VexecPlanState *ps, Path *path);
+extern void vexec_sort_keep_scan(VexecPlanState *ps, Path *path, double unsampled_rows);
 extern Path *vexec_sort_kept_scan(VexecPlanState *ps, RelOptInfo *rel, bool partial);
 extern const char *vexec_orca_sort_refusal(Sort *sort);
 extern Plan *vexec_build_sort_from_sort(Sort *sort);

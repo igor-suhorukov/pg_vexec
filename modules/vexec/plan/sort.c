@@ -533,14 +533,17 @@ ranked_in_participants(Path *input, Path *pinput, int64 bound)
 		!(input != NULL && vexec_agg_path_device(input));
 }
 
+static bool unsampled_group_sort(VexecPlanState *ps, Path *path);
+
 /*
  * F17: core's Sort over a Gather of the same grouping, pinput, taken out of
  * the ordered relation where the Gather Merge over each participant's
  * bounded VecSort, gm, costs no more by add_path()'s fuzz, as M5's
- * drop_row_sort_gather() does for a scan
+ * drop_row_sort_gather() does for a scan.  Also break ties against a
+ * sorted grouping of a one-row Gather, checking startup cost as well.
  */
 static void
-drop_sort_over_gather(RelOptInfo *output_rel, Path *pinput, Path *gm)
+drop_sort_over_gather(VexecPlanState *ps, RelOptInfo *output_rel, Path *pinput, Path *gm)
 {
 	ListCell   *lc;
 
@@ -549,15 +552,16 @@ drop_sort_over_gather(RelOptInfo *output_rel, Path *pinput, Path *gm)
 		Path	   *p = lfirst(lc);
 		Path	   *sub;
 
-		if (!IsA(p, SortPath))
+		if (!IsA(p, SortPath) || gm->total_cost > p->total_cost * VEXEC_PATH_FUZZ ||
+			!pathkeys_contained_in(gm->pathkeys, p->pathkeys))
 			continue;
 		sub = ((SortPath *) p)->subpath;
-		if (!IsA(sub, GatherPath) || ((GatherPath *) sub)->subpath != pinput)
-			continue;
-		if (!pathkeys_contained_in(gm->pathkeys, p->pathkeys) ||
-			gm->total_cost > p->total_cost * VEXEC_PATH_FUZZ)
-			continue;
-		output_rel->pathlist = foreach_delete_current(output_rel->pathlist, lc);
+		if (IsA(sub, GatherPath) && ((GatherPath *) sub)->subpath == pinput)
+			output_rel->pathlist = foreach_delete_current(output_rel->pathlist, lc);
+		else if (gm->disabled_nodes <= p->disabled_nodes &&
+				 gm->startup_cost <= p->startup_cost * VEXEC_PATH_FUZZ &&
+				 unsampled_group_sort(ps, sub))
+			output_rel->pathlist = foreach_delete_current(output_rel->pathlist, lc);
 	}
 }
 
@@ -708,10 +712,11 @@ typedef struct VexecKeptScan
 	RelOptInfo *rel;
 	Path	   *path;			/* the serial VecScan's copy, or NULL */
 	Path	   *partial;		/* the parallel-aware one's, or NULL */
+	double		unsampled_rows;	/* after source pruning, -1 if analyzed or unknown */
 } VexecKeptScan;
 
 void
-vexec_sort_keep_scan(VexecPlanState *ps, Path *path)
+vexec_sort_keep_scan(VexecPlanState *ps, Path *path, double unsampled_rows)
 {
 	MemoryContext old = MemoryContextSwitchTo(ps->mcxt);
 	CustomPath *copy = palloc(sizeof(CustomPath));
@@ -726,6 +731,7 @@ vexec_sort_keep_scan(VexecPlanState *ps, Path *path)
 	{
 		kept = palloc0(sizeof(VexecKeptScan));
 		kept->rel = path->parent;
+		kept->unsampled_rows = unsampled_rows;
 		ps->kept_scans = lappend(ps->kept_scans, kept);
 	}
 	if (path->parallel_aware)
@@ -825,6 +831,38 @@ kept_scans_of(VexecPlanState *ps, RelOptInfo *rel)
 		if (((VexecKeptScan *) lfirst(lc))->rel == rel)
 			return lfirst(lc);
 	return NULL;
+}
+
+/*
+ * The one-row floor for a Gather can be an artifact of multiplying
+ * default selectivities on an unanalyzed source.  It makes the leader's
+ * sort for GroupAggregate look free even when many batches survive source
+ * pruning.  Only consider breaking a tie for a full sort of such a scan.
+ * An index or a source providing the grouping order can still stop early.
+ */
+static bool
+unsampled_group_sort(VexecPlanState *ps, Path *path)
+{
+	VexecKeptScan *kept;
+
+	if (!vexec_enable_uninformed_groups || !IsA(path, AggPath) || path->rows != 1 ||
+		((AggPath *) path)->aggstrategy != AGG_SORTED ||
+		((AggPath *) path)->aggsplit != AGGSPLIT_SIMPLE)
+		return false;
+	path = ((AggPath *) path)->subpath;
+	if (!IsA(path, SortPath))
+		return false;
+	path = ((SortPath *) path)->subpath;
+	if (!IsA(path, GatherPath) || path->rows != 1)
+		return false;
+	path = ((GatherPath *) path)->subpath;
+	if (IsA(path, ProjectionPath))
+		path = ((ProjectionPath *) path)->subpath;
+	if (!vexec_is_scan_path(path))
+		return false;
+	kept = kept_scans_of(ps, path->parent);
+	return kept && kept->unsampled_rows >=
+		Max(vexec_min_rows, (double) vexec_batch_rows * path->parallel_workers);
 }
 
 /* Return the retained serial or partial scan for aggregate costing. */
@@ -1326,7 +1364,7 @@ vexec_consider_sort(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output
 		 */
 		if (ranked_in_participants(input, pinput, bound) && dinput == NULL && rpinput == NULL)
 		{
-			drop_sort_over_gather(output_rel, pinput, gm);
+			drop_sort_over_gather(ps, output_rel, pinput, gm);
 			if (input != NULL && newpaths != NIL)
 			{
 				Path	   *over_gather = linitial(newpaths);

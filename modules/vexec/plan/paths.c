@@ -1321,6 +1321,7 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 	VexecCost	cost;
 	Cost		copy_cost = 0;
 	VexecSourceEstimate est = {.rows = -1, .bytes = -1};
+	double		unsampled_rows = -1;
 	Bitmapset  *attrs;
 	Relids		required_outer;
 	bool		add = ps->mode == VEXEC_MODE_AUTO || ps->mode == VEXEC_MODE_FORCE;
@@ -1436,6 +1437,8 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 	{
 		source_estimate(rel, relation, src, attrs, &est);
 		cache_left(rel, rte->relid, &est);	/* F21 */
+		if (relation->rd_rel->reltuples < 0)
+			unsampled_rows = est.rows;
 	}
 	table_close(relation, NoLock);
 
@@ -1570,7 +1573,7 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 		}
 		/* kept aside for an ORDER BY's late columns, where add_path() drops it */
 		if (rel->reloptkind == RELOPT_BASEREL && required_outer == NULL)
-			vexec_sort_keep_scan(ps, path);
+			vexec_sort_keep_scan(ps, path, unsampled_rows);
 		add_path(rel, path);
 
 		/*
@@ -1673,7 +1676,7 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 					rel->partial_pathlist = NIL;
 				ppath = vexec_scan_path(root, rel, prowpath, &pcost, quals.lazy != 0);
 				if (rel->reloptkind == RELOPT_BASEREL)
-					vexec_sort_keep_scan(ps, ppath);
+					vexec_sort_keep_scan(ps, ppath, unsampled_rows);
 				add_partial_path(rel, ppath);
 			}
 		}
