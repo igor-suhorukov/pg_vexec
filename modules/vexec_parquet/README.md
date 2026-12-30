@@ -126,6 +126,30 @@ expressions on the original values. Mixed encodings, nested fields and
 remote reads use Arrow's regular record batch reader. Use
 `SET vexec_parquet.enable_double_dict = off` to compare the two paths.
 
+## Time filters on Parquet row groups
+
+For a plain `count(*)`, use direct comparisons with constants of the column's
+type. The reader can use a group's exact minimum, maximum and NULL count
+to prove that every visible row qualifies. This works for `timestamp` and
+`timestamptz` and for conjunctions with supported integer comparisons.
+Groups that overlap a boundary still go through the normal scan. A
+parameter in a generic plan, a residual expression, or an
+incomplete set of statistics prevents a count from that evidence alone.
+
+A stepped vector scan can also avoid reading the leading timestamp column
+of an external file when only filters use it. It supplies the group's
+minimum as a constant only after proving every comparison on that column
+true for the entire group. Projecting the timestamp, using it in an
+aggregate or ordering by it requires the original values.
+
+In `EXPLAIN (ANALYZE, VERBOSE)`, look for `Units From Statistics` and
+`Rows From Statistics` for counts, and `Filter Batches From Statistics`
+for batches that skipped timestamp decoding. For a comparison, disable
+`vexec.enable_count_under_quals` for counts or
+`vexec_parquet.enable_pruning` for both optimizations and row-group pruning.
+See [time-window measurements](../../doc/benchmarks/2026-12-30-parquet-traces/windows.md)
+for sample queries and the effect of window width.
+
 ## Calendar years across local files
 
 For an unfiltered vector scan whose only use of a timestamp column is

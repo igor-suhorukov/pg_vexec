@@ -4,6 +4,9 @@ A lookup by eight-byte span ID took 6.2 ms on `main`, down from 44.8 ms.
 The same files also ran faster for time windows, grouping and node reports.
 These results cover CPU execution on two branches of pg_vexec.
 
+The [follow-up measurements](windows.md) cover time filters that can
+use exact row-group statistics for counts and grouped reports.
+
 ## Reading a capture
 
 Preload `vexec,vexec_parquet` on PostgreSQL 19. In a scratch database,
