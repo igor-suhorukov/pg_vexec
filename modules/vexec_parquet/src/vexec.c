@@ -1849,7 +1849,20 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 				break;
 			}
 		case VPQ_RM_TIMESTAMP:
-			if (rc->ftype.unit == VPQ_UNIT_US)
+			if (rc->ftype.unit == VPQ_UNIT_NS)
+			{
+				const int64 *ns = (const int64 *) a->values + start;
+				Timestamp  *ts = source_buffer(out, sizeof(Timestamp) * Max(n, 1), false);
+
+				/* The entire int64 nanosecond range (1677-2262) is finite
+				 * in PostgreSQL. Convert a slice without per-row checks. */
+				for (int k = 0; k < n; k++)
+					ts[k] = vpq_ns_to_usecs(ns[k]) - VPQ_EPOCH_USECS;
+				set_shape(vc, VEXEC_FIXED, sizeof(Timestamp), 0);
+				vc->values = ts;
+				vc->validity = validity_of(out, a, pos, n);
+			}
+			else if (rc->ftype.unit == VPQ_UNIT_US)
 			{
 				if (!rc->own)
 				{

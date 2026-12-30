@@ -15,6 +15,13 @@
 #define VPQ_EPOCH_DAYS		10957
 #define VPQ_EPOCH_USECS		INT64CONST(946684800000000)
 
+/* Floor at the Unix epoch, including negative fractional microseconds. */
+static inline int64
+vpq_ns_to_usecs(int64 ns)
+{
+	return ns / 1000 - (ns % 1000 < 0);
+}
+
 extern bool vpq_numeric_to_int128(Datum d, int scale, int128 *out);
 extern Datum vpq_int128_to_numeric(int128 value, int scale);
 extern Datum vpq_numeric_coerce(Datum value, int32 typmod);

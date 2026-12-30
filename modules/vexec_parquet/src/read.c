@@ -631,7 +631,7 @@ vpq_to_usecs(int64 v, int unit)
 		case VPQ_UNIT_US:
 			return v;
 		default:
-			return v / 1000 - (v % 1000 < 0 ? 1 : 0);
+			return vpq_ns_to_usecs(v);
 	}
 }
 

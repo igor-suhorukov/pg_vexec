@@ -513,3 +513,30 @@ END $$;
 RESET max_parallel_workers_per_gather;
 RESET vexec.mode;
 DROP TABLE arrow_numbers;
+-- Nanoseconds on both sides of 1970, including int64 endpoints and NULLs.
+-- The metadata shortcut for max() must round just like a scan.
+SELECT :'data' || '/spans.parquet' AS spans_file \gset
+CREATE TABLE spans_ns (seq integer, start_time timestamptz, end_time timestamp, clock_time time)
+  USING vexec_parquet WITH (location=:'spans_file');
+SET vexec.mode = off;
+CREATE TEMP TABLE spans_ref AS TABLE spans_ns;
+SET vexec.mode = force;
+DO $$
+DECLARE fmt text; differs boolean;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather = 0;
+  SET LOCAL vexec.batch_rows = 1024;
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    EXECUTE $q$
+      SELECT EXISTS ((TABLE spans_ns EXCEPT ALL TABLE spans_ref)
+                     UNION ALL (TABLE spans_ref EXCEPT ALL TABLE spans_ns))
+        OR (SELECT ROW(min(start_time),max(start_time),max(end_time),max(clock_time)) FROM spans_ns)
+            IS DISTINCT FROM
+           (SELECT ROW(min(start_time),max(start_time),max(end_time),max(clock_time)) FROM spans_ref)
+    $q$ INTO differs;
+    IF differs THEN RAISE EXCEPTION 'span columns differ for %',fmt; END IF;
+  END LOOP;
+END $$;
+DROP TABLE spans_ns, spans_ref;
+RESET vexec.mode;

@@ -475,32 +475,6 @@ vpq_stats_decode(VpqTable *t, bytea *raw, VpqStatsIndex *ix, int c, int rg, VpqS
 	}
 }
 
-/* An integer of a time unit as microseconds, rounded toward lower (up false) or higher bounds */
-static int64
-to_usecs(int64 v, int unit, bool up)
-{
-	switch (unit)
-	{
-		case VPQ_UNIT_S:
-			return v * 1000000;
-		case VPQ_UNIT_MS:
-			return v * 1000;
-		case VPQ_UNIT_US:
-			return v;
-		default:
-			{
-				int64		q = v / 1000;
-				int64		r = v % 1000;
-
-				if (r != 0 && up && v > 0)
-					q++;
-				else if (r != 0 && !up && v < 0)
-					q--;
-				return q;
-			}
-	}
-}
-
 /*
  * An external file's statistics of a row group's column, as a column of
  * the table's kind reads them: false where the footer has none this file's
@@ -620,14 +594,15 @@ vpq_stat_from_footer(VpqTable *t, VpqColumn *col, vpq_file *file, int fcol, int 
 			}
 			if (type.id != VPQ_T_TIMESTAMP)
 				return true;
-			out->min = TimestampGetDatum(to_usecs(lo.i, type.unit, false) - VPQ_EPOCH_USECS);
-			out->max = TimestampGetDatum(to_usecs(hi.i, type.unit, true) - VPQ_EPOCH_USECS);
+			/* Exact extrema go straight to aggregates. Both use the row conversion. */
+			out->min = TimestampGetDatum(vpq_to_usecs(lo.i, type.unit) - VPQ_EPOCH_USECS);
+			out->max = TimestampGetDatum(vpq_to_usecs(hi.i, type.unit) - VPQ_EPOCH_USECS);
 			break;
 		case VPQ_K_TIME:
 			if (type.id != VPQ_T_TIME32 && type.id != VPQ_T_TIME64)
 				return true;
-			out->min = Int64GetDatum(to_usecs(lo.i, type.unit, false));
-			out->max = Int64GetDatum(to_usecs(hi.i, type.unit, true));
+			out->min = Int64GetDatum(vpq_to_usecs(lo.i, type.unit));
+			out->max = Int64GetDatum(vpq_to_usecs(hi.i, type.unit));
 			break;
 		case VPQ_K_NUMERIC:
 		case VPQ_K_NUMERIC_ANY:
