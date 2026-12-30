@@ -1817,6 +1817,115 @@ read_page_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 		read_page_values(hr, in, row, take, false);
 }
 
+/* Constant bounds on a signed four-byte attribute immediately after a run of
+ * varlenas. A range miss needs neither a list of offsets nor any Datums. */
+typedef struct HeapPackedRange
+{
+	uint32		start;
+	uint32		align;
+	uint32		low;
+	uint32		width;
+} HeapPackedRange;
+
+static bool
+packed_range(const VexecHeapReader *hr, HeapPackedRange *range)
+{
+	int64		lower = PG_INT32_MIN;
+	int64		upper = PG_INT32_MAX;
+	int			attnum = hr->cwalk_start + hr->var_prefix + 1;
+
+	if (!hr->checks_now || hr->var_prefix == 0 || hr->jf_now || hr->need_tid || hr->bound != NULL)
+		return false;
+	for (int i = 0; i < hr->nchecks; i++)
+	{
+		const VexecHeapCheck *k = &hr->checks[i];
+		int64		v;
+
+		if (k->kind != VEXEC_CHECK_INT || k->attnum != attnum || k->attlen != 4 ||
+			k->is_unsigned || k->negate || k->nvalues != 1)
+			return false;
+		v = k->ints[0];
+		if (v < PG_INT32_MIN || v > PG_INT32_MAX)
+			return false;
+		switch (k->cmp)
+		{
+			case COMPARE_GE:
+			case COMPARE_GT:
+				lower = Max(lower, v + (k->cmp == COMPARE_GT));
+				break;
+			case COMPARE_LE:
+			case COMPARE_LT:
+				upper = Min(upper, v - (k->cmp == COMPARE_LT));
+				break;
+			case COMPARE_EQ:
+				lower = Max(lower, v);
+				upper = Min(upper, v);
+				break;
+			default:
+				return false;
+		}
+	}
+	if (lower > upper)
+		return false;
+	/* Unsigned subtraction maps [lower, upper] to [0, width] even
+	 * across zero. Compute both inclusive endpoints in int64 first. */
+	range->low = (uint32) lower;
+	range->width = (uint32) (upper - lower);
+	range->align = TupleDescCompactAttr(hr->desc, attnum - 1)->attalignby;
+	range->start = 0;
+	if (hr->cwalk_start > 0)
+	{
+		CompactAttribute *prev = TupleDescCompactAttr(hr->desc, hr->cwalk_start - 1);
+
+		range->start = prev->attcacheoff + prev->attlen;
+	}
+	return true;
+}
+
+/* Stop before the first tuple needing the full walk. The caller
+ * processes it and the rest of this page with the usual checks. */
+static pg_noinline int
+read_packed_range(VexecHeapReader *hr, VexecBatch *in, int row, int take,
+				  bool page_values, const HeapPackedRange *range, int *consumed)
+{
+	HeapScanDesc scan = hr->scan;
+	Page		page = BufferGetPage(scan->rs_cbuf);
+	const OffsetNumber *visible = scan->rs_vistuples + hr->index;
+	int			prefix = hr->var_prefix;
+	int			i;
+
+	for (i = 0; i < take; i++)
+	{
+		ItemId		lpp = PageGetItemId(page, visible[i]);
+		HeapTupleHeader tup = (HeapTupleHeader) PageGetItem(page, lpp);
+		const char *base = (const char *) tup + tup->t_hoff;
+		uint32		off = range->start;
+		uint32		value;
+
+		Assert(ItemIdIsNormal(lpp));
+		if (unlikely((tup->t_infomask & HEAP_HASNULL) ||
+					 HeapTupleHeaderGetNatts(tup) < hr->check_maxattr))
+			goto done;
+		for (int j = 0; j < prefix; j++)
+		{
+			const char *p = base + off;
+
+			if (unlikely(!VARATT_IS_SHORT(p) || VARATT_IS_EXTERNAL(p)))
+				goto done;
+			off += VARSIZE_SHORT(p);
+		}
+		memcpy(&value, base + TYPEALIGN(range->align, off), sizeof(value));
+		if (value - range->low > range->width)
+			continue;
+		/* Revisit the prefix only for survivors. No offsets to save on
+		 * rejected rows, even when several prefix columns are projected. */
+		deform(hr, in, row++, tup, page_values);
+	}
+done:
+	*consumed = i;
+	return row;
+}
+
 /*
  * A selective decimal prefix often rejects a whole page. Walk its visible
  * offsets without dispatching the general tuple checks for each miss.
@@ -1860,6 +1969,8 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 	int			nextra = 0;
 	int			check_offset = -1;
 	int			join_offset = -1;
+	HeapPackedRange range;
+	bool		use_range;
 	int			row = 0;
 	int			dropped = 0;	/* rows the checks dropped */
 	int64		prior = hr->prefiltered;
@@ -1898,6 +2009,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 		join_offset = TupleDescCompactAttr(hr->desc, hr->jf_att)->attcacheoff;
 	if (hr->extra_join_filters != NULL)
 		nextra = heap_join_filters_for_batch(hr, extra_checks);
+	use_range = nextra == 0 && packed_range(hr, &range);
 
 	/* Which filters are active can change between batches. Bind a single
 	 * fixed offset here, before visiting the pages in this batch. */
@@ -1956,7 +2068,19 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 			}
 			page = BufferGetPage(scan->rs_cbuf);
 			i = 0;
-			if (check_offset >= 0 && !bounded && nextra == 0 &&
+			if (use_range)
+			{
+				int			rejected;
+
+				out = read_packed_range(hr, in, row, take, page_values, &range, &i);
+				rejected = i - (out - row);
+				hr->prefiltered += rejected;
+				dropped += rejected;
+				/* Single checks are accounted for at batch end. */
+				if (hr->nchecks > 1)
+					VEXEC_COUNT_WORK(rejected[VEXEC_CHECK_INT], rejected);
+			}
+			else if (check_offset >= 0 && !bounded && nextra == 0 &&
 				hr->checks->kind == VEXEC_CHECK_INT_LIKE && !hr->checks->int_like->modulus)
 			{
 				i = skip_integer_like_misses(hr->checks, check_offset, page,
