@@ -581,6 +581,13 @@ vexec_heap_checks(Relation rel, Index scanrelid, List *quals, bool allow_modulo,
 	if (n == 0 && params != NULL && quals != NIL &&
 		check_param_bytes(linitial(quals), scanrelid, rel, params, checks))
 		n = 1;
+	/*
+	 * A lone date comparison still needs both offsets for every tuple.
+	 * Leave it to the vector filter. With other checks, the heap walk can
+	 * share those offsets and stop before fetching the remaining columns.
+	 */
+	if (n == 1 && checks[0].other_attnum)
+		n = 0;
 	*ncheck = n;
 	*nquals = n;
 	if (n == 0)
