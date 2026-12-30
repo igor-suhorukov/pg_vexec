@@ -382,6 +382,9 @@ ntrace = 12345
 times = [-(1 << 63), -1001, -1000, -999, -1, 0, 1, 999, 1000, 1001, (1 << 63) - 1]
 pq.write_table(pa.table({
     "seq": pa.array(range(ntrace), pa.int32()),
+    "span_type": pa.array(nul([i % 256 for i in range(ntrace)]), pa.uint8()),
+    "code": pa.array(nul([65535 - i for i in range(ntrace)], 5), pa.uint16()),
+    "database_oid": pa.array(nul([4294967295 - i for i in range(ntrace)], 13), pa.uint32()),
     "start_time": pa.array(nul([times[i % len(times)] for i in range(ntrace)]), pa.timestamp("ns", tz="UTC")),
     "clock_time": pa.array(nul([i * 1000007 for i in range(ntrace)]), pa.time64("ns")),
     "end_time": pa.array(nul([i * 1000 - 10000007 for i in range(ntrace)], 11), pa.timestamp("ns")),

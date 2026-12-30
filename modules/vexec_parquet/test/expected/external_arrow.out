@@ -516,7 +516,8 @@ DROP TABLE arrow_numbers;
 -- Nanoseconds on both sides of 1970, including int64 endpoints and NULLs.
 -- The metadata shortcut for max() must round just like a scan.
 SELECT :'data' || '/spans.parquet' AS spans_file \gset
-CREATE TABLE spans_ns (seq integer, start_time timestamptz, end_time timestamp, clock_time time)
+CREATE TABLE spans_ns (seq integer, start_time timestamptz, end_time timestamp, clock_time time,
+  span_type smallint, code integer, database_oid bigint)
   USING vexec_parquet WITH (location=:'spans_file');
 SET vexec.mode = off;
 CREATE TEMP TABLE spans_ref AS TABLE spans_ns;

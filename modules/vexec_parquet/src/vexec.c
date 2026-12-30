@@ -1777,6 +1777,44 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 				vc->validity = validity_of(out, a, pos, n);
 				break;
 			}
+		case VPQ_RM_INT:
+			/* The SQL widths inferred for uint8/16/32 cover every input.
+			 * Keep checked conversion for other declarations, including oid. */
+			if (rc->ftype.id == VPQ_T_UINT8 && col->kind == VPQ_K_INT2)
+			{
+				const uint8 *src = a->values + start;
+				int16	   *dst = source_buffer(out, sizeof(int16) * Max(n, 1), false);
+
+				for (int k = 0; k < n; k++)
+					dst[k] = src[k];
+				vc->values = dst;
+			}
+			else if (rc->ftype.id == VPQ_T_UINT16 && col->kind == VPQ_K_INT4)
+			{
+				const uint16 *src = (const uint16 *) a->values + start;
+				int32	   *dst = source_buffer(out, sizeof(int32) * Max(n, 1), false);
+
+				for (int k = 0; k < n; k++)
+					dst[k] = src[k];
+				vc->values = dst;
+			}
+			else if (rc->ftype.id == VPQ_T_UINT32 && col->kind == VPQ_K_INT8)
+			{
+				const uint32 *src = (const uint32 *) a->values + start;
+				int64	   *dst = source_buffer(out, sizeof(int64) * Max(n, 1), false);
+
+				for (int k = 0; k < n; k++)
+					dst[k] = src[k];
+				vc->values = dst;
+			}
+			else
+			{
+				generic_column(st, out, vc, rc, a, pos, n);
+				break;
+			}
+			set_shape(vc, VEXEC_FIXED, col->typlen, 0);
+			vc->validity = validity_of(out, a, pos, n);
+			break;
 		case VPQ_RM_IMAGE_FIXED:
 			set_shape(vc, VEXEC_FIXED, col->typlen, 0);
 			vc->values = a->values + start * col->typlen;
