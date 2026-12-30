@@ -32,15 +32,21 @@
  */
 #include "postgres.h"
 
+#include "access/table.h"
 #include "nodes/extensible.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/restrictinfo.h"
+#include "parser/parsetree.h"
+#include "utils/fmgroids.h"
+#include "utils/lsyscache.h"
 
 #include "vexec.h"
 #include "exec/exec.h"
+#include "expr/expr.h"
 #include "plan/plan.h"
+#include "source/source.h"
 
 /* A streaming single-relation SELECT can ask for a small input batch.
  * This is a batch size, not an input row bound: rejected rows cause more
@@ -230,6 +236,68 @@ vexec_scan_path_row_output(Path *path)
 	return false;
 }
 
+/* Only plain text column tests with a deterministic collation can move. */
+static text *
+text_test_constant(Expr *expr, Oid func)
+{
+	OpExpr	   *op;
+	Const	   *c;
+
+	if (!IsA(expr, OpExpr))
+		return NULL;
+	op = (OpExpr *) expr;
+	if (list_length(op->args) != 2 || !IsA(linitial(op->args), Var) ||
+		linitial_node(Var, op->args)->vartype != TEXTOID || !IsA(lsecond(op->args), Const) ||
+		(OidIsValid(op->opfuncid) ? op->opfuncid : get_opcode(op->opno)) != func ||
+		!OidIsValid(vexec_collation_class(op->inputcollid)))
+		return NULL;
+	c = lsecond_node(Const, op->args);
+	return c->constisnull || c->consttype != TEXTOID ? NULL : DatumGetTextPP(c->constvalue);
+}
+
+/*
+ * plan_steps() loads columns in qual order.  A nonempty test can discard
+ * a whole batch before the source fetches the column for a negative
+ * substring search.  Only exchange adjacent, equally privileged tests
+ * and leave general LIKE patterns (including invalid escapes) in place.
+ * Change the scan's private list, never the planner's RestrictInfos.
+ */
+static void
+order_source_tests(PlannerInfo *root, RelOptInfo *rel, List *clauses, List *quals)
+{
+	for (int i = 1; i < list_length(quals); i++)
+	{
+		ListCell   *prev = list_nth_cell(quals, i - 1);
+		ListCell   *cur = list_nth_cell(quals, i);
+		Expr	   *expr = lfirst(prev);
+		text	   *pattern = text_test_constant(expr, F_TEXTNLIKE);
+		text	   *value;
+		int			kind;
+		char	   *lit;
+		int			len;
+		Relation	relation;
+		const VexecSourceRoutine *src;
+		const char *how;
+
+		if (!pattern || list_nth_node(RestrictInfo, clauses, i - 1)->security_level !=
+			list_nth_node(RestrictInfo, clauses, i)->security_level)
+			continue;
+		value = text_test_constant(lfirst(cur), F_TEXTNE);
+		if (!value || VARSIZE_ANY_EXHDR(value) != 0 ||
+			!vexec_like_classify(VARDATA_ANY(pattern), VARSIZE_ANY_EXHDR(pattern), &kind, &lit, &len) ||
+			kind != VEXEC_LIKE_CONTAINS)
+			continue;
+		relation = table_open(planner_rt_fetch(rel->relid, root)->relid, NoLock);
+		src = vexec_source_for(relation, &how);
+		table_close(relation, NoLock);
+		if (!src || !VEXEC_SOURCE_HAS(src, next_rest))
+			return;
+		lfirst(prev) = lfirst(cur);
+		lfirst(cur) = expr;
+		i++;
+	}
+}
+
 /* VecScan's plan: a SeqScan's quals and target list on a CustomScan. */
 static Plan *
 plan_vecscan(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
@@ -237,11 +305,13 @@ plan_vecscan(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path,
 {
 	CustomScan *cscan = makeNode(CustomScan);
 
-	(void) root;
 	(void) custom_plans;
 	cscan->scan.plan.targetlist = tlist;
 	/* the clauses as a SeqScan's: RestrictInfos stripped, pseudoconstants gated above */
 	cscan->scan.plan.qual = extract_actual_clauses(clauses, false);
+	if (vexec_enable_source_steps && vexec_is_scan_path(&best_path->path) &&
+		list_length(clauses) == list_length(cscan->scan.plan.qual))
+		order_source_tests(root, rel, clauses, cscan->scan.plan.qual);
 	cscan->scan.scanrelid = rel->relid;
 	cscan->flags = best_path->flags;
 	cscan->custom_plans = NIL;
