@@ -418,6 +418,16 @@ for part, values in enumerate([
 pq.write_table(pa.table({"s": pa.array([250] * 4103, pa.uint8())}),
                os.path.join(out, "one-value.parquet"))
 
+# Compact late payloads with NULLs and a new code first seen mid-group.
+rows = range(3 * 8192 + 65)
+pq.write_table(pa.table({
+    "id": pa.array(rows, pa.int32()),
+    "label": [None if i % 17 == 0 else "late" if i % 8192 == 4501
+              else ("red", "blue", "a longer category")[i % 3] for i in rows],
+    "val": [None if i % 13 == 0 else (i % 7) * 0.25 for i in rows],
+}), os.path.join(out, "late-keys.parquet"), row_group_size=8192,
+    use_dictionary=["label", "val"], compression="zstd", store_schema=False)
+
 # Dense batches followed by new keys in and beyond the first batch's range.
 rows = range(16511)
 pq.write_table(pa.table({

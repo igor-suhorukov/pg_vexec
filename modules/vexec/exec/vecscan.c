@@ -1618,6 +1618,8 @@ begin_scan(VexecScanState *s)
 		if (vexec_batch_dictionary)
 		{
 			spec->flags |= VEXEC_SRC_DICT;
+			if (vexec_enable_source_layouts)
+				spec->flags |= VEXEC_SRC_DICT_OFFSETS;
 			if (s->dict_ids == NULL)
 			{
 				s->dict_src_ids = palloc0(sizeof(uint64) * Max(s->nattrs, 1));

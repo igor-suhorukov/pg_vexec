@@ -108,6 +108,7 @@
 #include "year.h"
 
 #define MAX_STEPS VEXEC_SRC_MAX_STEPS
+#define COMPACT_GROUP_ROWS 65536
 
 /* One batch's arrays; a retained one keeps the unit's columns too */
 /* PQ21 (pg_vector_executor.md §3.40): a nested column of a batch, as its source's Datums are made of it */
@@ -157,6 +158,7 @@ typedef struct SrcState
 	AttrNumber *attnums;
 	uint8	   *want;
 	bool		allow_dict;
+	bool		dict_offsets;
 	VexecSourceYear *year_request;
 	int			year_col;
 	VpqYear    *year;
@@ -186,6 +188,7 @@ typedef struct SrcState
 	int		   *chunk_pos;		/* per spec column: its index in its step's chunk, -1 none */
 	int		   *step_fcols[MAX_STEPS];
 	int			step_nfcols[MAX_STEPS];
+	bool		step_dict[MAX_STEPS];	/* requested dictionary in this file */
 	bool		step_sparse[MAX_STEPS];	/* all physical columns support selected-page reads */
 	/* the current unit */
 	int			unit;			/* -1 none */
@@ -374,6 +377,7 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 	st->unit = -1;
 	st->ncols = spec->ncolumns;
 	st->allow_dict = (flags & VEXEC_SRC_DICT) != 0;
+	st->dict_offsets = (flags & VEXEC_SRC_DICT_OFFSETS) != 0;
 	st->dict_ids = palloc0(sizeof(uint64) * Max(st->ncols, 1));
 	st->batch_dict_ids = palloc0(sizeof(uint64) * Max(st->ncols, 1));
 	st->attnums = palloc(sizeof(AttrNumber) * Max(st->ncols, 1));
@@ -487,6 +491,7 @@ open_file(SrcState *st, int file)
 	{
 		st->step_fcols[s] = palloc(sizeof(int) * Max(st->ncols, 1));
 		st->step_sparse[s] = true;
+		st->step_dict[s] = false;
 	}
 	for (int i = 0; i < st->ncols; i++)
 	{
@@ -538,8 +543,12 @@ open_reader(SrcState *st)
 			VpqReadCol *rc = &st->rcols[i];
 			VpqColumn *col = rc->col;
 
-			/* Late payloads retain their page-index and selection-aware reads. */
-			if (st->col_step[i] == 0 && st->want[i] == VEXEC_OFFSETS &&
+			/* Prefer the requested layout for large row groups. For
+			 * compact groups allow Arrow's offsets in place of views.
+			 * Page reads still use the logical schema. */
+			if ((st->want[i] == VEXEC_OFFSETS ||
+				 (st->want[i] == VEXEC_VIEW && st->dict_offsets &&
+				  f->rows <= (int64) f->nunits * COMPACT_GROUP_ROWS)) &&
 				rc->mode == VPQ_RM_STRING && rc->ftype.id == VPQ_T_STRING &&
 				col->kind == VPQ_K_TEXT && GetDatabaseEncoding() == PG_UTF8 &&
 				(col->basetype != VARCHAROID || col->typmod < 0))
@@ -547,6 +556,7 @@ open_reader(SrcState *st)
 				if (!dictionaries)
 					dictionaries = palloc0(sizeof(bool) * vpq_file_columns(st->handle));
 				dictionaries[rc->fcol] = true;
+				st->step_dict[st->col_step[i]] = true;
 			}
 		}
 	}
@@ -1692,11 +1702,12 @@ dictionary_column(SrcState *st, SrcOut *out, int i, const vpq_array *a, int64 po
 	const int32 *offsets;
 	const void **buffers;
 	int64	   *sizes;
-	int32	   *codes;
+	const int32 *codes;
 	bool		resident = out->rest[st->col_step[i]] == NULL;
 
-	if (!st->allow_dict || st->want[i] != VEXEC_OFFSETS || !d || d->length <= 0 ||
-		d->length > PG_INT32_MAX || d->null_count != 0 ||
+	if (!st->allow_dict || (st->want[i] != VEXEC_OFFSETS &&
+							!(st->dict_offsets && st->want[i] == VEXEC_VIEW)) ||
+		!d || d->length <= 0 || d->length > PG_INT32_MAX || d->null_count != 0 ||
 		(d->type.id != VPQ_T_STRING && d->type.id != VPQ_T_BINARY))
 		return false;
 	offsets = (const int32 *) d->values + d->offset;
@@ -1706,14 +1717,35 @@ dictionary_column(SrcState *st, SrcOut *out, int i, const vpq_array *a, int64 po
 		 (!(resident && st->dict_ids[i]) &&
 		  !text_whole(d->data ? (const char *) d->data : zeros, offsets, NULL, d->length))))
 		return false;
-	codes = source_buffer(out, sizeof(int32) * Max(n, 1), false);
-	for (int k = 0; k < n; k++)
+	vc->validity = validity_of(out, a, pos, n);
+	/* The executor validates every code against the dictionary size.
+	 * Reuse Arrow int32 indices directly when there are no NULLs.
+	 * For nullable indices, replace unspecified NULL slots with zero. */
+	if (a->type.index_width == 4 && !vc->validity)
+		codes = (const int32 *) a->values + a->offset + pos;
+	else
 	{
-		int64		code = vpq_array_null(a, pos + k) ? 0 : vpq_dict_index(a, a->offset + pos + k);
+		int32	   *copy = source_buffer(out, sizeof(int32) * Max(n, 1), false);
 
-		if (code < 0 || code >= d->length)
-			elog(ERROR, "invalid Parquet dictionary index");
-		codes[k] = (int32) code;
+		if (a->type.index_width == 4)
+		{
+			const int32 *src = (const int32 *) a->values + a->offset + pos;
+
+			for (int k = 0; k < n; k++)
+				copy[k] = (vc->validity[k / 64] >> (k % 64)) & 1 ? src[k] : 0;
+		}
+		else
+		{
+			for (int k = 0; k < n; k++)
+			{
+				int64		code = vpq_array_null(a, pos + k) ? 0 : vpq_dict_index(a, a->offset + pos + k);
+
+				if (code < 0 || code >= d->length)
+					elog(ERROR, "invalid Parquet dictionary index");
+				copy[k] = (int32) code;
+			}
+		}
+		codes = copy;
 	}
 	dict = source_buffer(out, sizeof(*dict), true);
 	buffers = source_buffer(out, sizeof(*buffers), false);
@@ -1730,7 +1762,6 @@ dictionary_column(SrcState *st, SrcOut *out, int i, const vpq_array *a, int64 po
 	vc->codes = codes;
 	vc->dictionary = dict;
 	vc->ndictionary = d->length;
-	vc->validity = validity_of(out, a, pos, n);
 	if (rc->col->kind == VPQ_K_TEXT)
 		vc->flags = dict->flags = VEXEC_COL_TEXT_WHOLE;
 	if (resident && !st->dict_ids[i] && next_id != PG_UINT64_MAX)
@@ -2295,6 +2326,35 @@ src_next(void *arg, VexecSourceBatch *batch)
 }
 
 /*
+ * When a dense selection first reaches a compact payload, let Arrow
+ * keep its dictionary for the whole group. Limit the extra read to
+ * one compressed byte per row overall and at most 64K rows. Keep the
+ * range reader for partial groups and once page reads have started.
+ */
+static bool
+compact_payload(SrcState *st, int step, int live, int n)
+{
+	VpqUnitRef *ref = &st->listing->units[st->unit];
+	int64		budget = st->rows;
+
+	if (live < (n + 3) / 4 || st->ranges[step] || st->lo != 0 || st->rows > COMPACT_GROUP_ROWS ||
+		st->rows != st->listing->files[ref->file].unit_rows[ref->rg] || !st->allow_dict)
+		return false;
+	open_reader(st);
+	if (!st->step_dict[step])
+		return false;
+	for (int i = 0; i < st->step_nfcols[step]; i++)
+	{
+		int64		bytes = vpq_file_column_bytes(st->handle, ref->rg, st->step_fcols[step][i]);
+
+		if (bytes <= 0 || bytes > budget)
+			return false;
+		budget -= bytes;
+	}
+	return true;
+}
+
+/*
  * A later step's columns of the batch next() handed last: the pages that
  * hold its rows alone, read forward through the unit (PQ13,
  * pg_vector_executor.md §3.37) -- a batch with no row left never asks, and
@@ -2315,7 +2375,8 @@ src_next_rest(void *arg, VexecSourceBatch *batch, int step, const uint64 *select
 	{
 		int			live = 0;
 
-		if (selected && st->step_sparse[step] && st->step_nfcols[step] && !st->whole[step])
+		if (selected && st->step_nfcols[step] && !st->whole[step] &&
+			(st->step_sparse[step] || (st->rows <= COMPACT_GROUP_ROWS && !st->ranges[step])))
 		{
 			int			words = out->n / 64;
 			int			tail = out->n % 64;
@@ -2324,7 +2385,7 @@ src_next_rest(void *arg, VexecSourceBatch *batch, int step, const uint64 *select
 			if (tail)
 				live += pg_popcount64(selected[words] & (PG_UINT64_MAX >> (64 - tail)));
 		}
-		if (live > 0 && live <= out->n / 2)
+		if (st->step_sparse[step] && live > 0 && live <= out->n / 2)
 		{
 			int rc;
 
@@ -2341,7 +2402,8 @@ src_next_rest(void *arg, VexecSourceBatch *batch, int step, const uint64 *select
 						st->checked_next[i] = -1;
 			}
 		}
-		if (out->rest[step] == NULL && !indexed_step(st, step))
+		if (out->rest[step] == NULL && !indexed_step(st, step) &&
+			!compact_payload(st, step, live, out->n))
 			out->rest[step] = read_range(st, step, st->lo + out->pos, out->n);
 		if (out->rest[step] != NULL)
 			vpq_scan_stats.step_batches++;

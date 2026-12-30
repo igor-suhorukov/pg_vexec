@@ -463,6 +463,40 @@ BEGIN
   IF p::text NOT LIKE '%Count Histogram Rows%' THEN RAISE EXCEPTION 'missing flat groups %',p; END IF;
 END $$;
 DROP TABLE constant_keys,single_key;
+-- A later step can keep a small dictionary. Codes restart at each row group.
+SELECT :'data' || '/late-keys.parquet' AS late_file \gset
+CREATE TABLE late_keys (id int, label text, val float8) USING vexec_parquet WITH (location=:'late_file');
+DO $$
+DECLARE p jsonb; q text; layout text;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather = 0;
+  SET LOCAL vexec.batch_rows = 1024;
+  SET LOCAL vexec.batch_format = arrow;
+  SET LOCAL enable_sort = off;
+  q := 'SELECT label,count(*),sum(val),count(val) FILTER (WHERE val>0.25) AS hi
+        FROM late_keys WHERE id%5<>0 GROUP BY label';
+  SET LOCAL vexec.mode = off;
+  EXECUTE 'CREATE TEMP TABLE late_ref AS ' || q;
+  FOREACH layout IN ARRAY ARRAY['view','offsets'] LOOP
+    PERFORM set_config('vexec.batch_varlena_layout',layout,true);
+    SET LOCAL vexec.mode = force;
+    SET LOCAL vexec.batch_dictionary = on;
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) ' || q INTO p;
+    IF p::text NOT LIKE '%Batches With Dictionaries%' OR p::text NOT LIKE '%Batches Keyed by Columns%'
+       OR p::text NOT LIKE '%Columns by Step%'
+    THEN RAISE EXCEPTION 'missing late dictionary groups for % %',layout,p; END IF;
+    EXECUTE 'CREATE TEMP TABLE late_got AS ' || q;
+    SET LOCAL vexec.batch_dictionary = off;
+    EXECUTE 'CREATE TEMP TABLE late_flat AS ' || q;
+    SET LOCAL vexec.mode = off;
+    IF EXISTS ((TABLE late_ref EXCEPT ALL TABLE late_got) UNION ALL (TABLE late_got EXCEPT ALL TABLE late_ref)
+        UNION ALL (TABLE late_ref EXCEPT ALL TABLE late_flat) UNION ALL (TABLE late_flat EXCEPT ALL TABLE late_ref))
+    THEN RAISE EXCEPTION 'late dictionary mismatch for %',layout; END IF;
+    DROP TABLE late_got,late_flat;
+  END LOOP;
+  DROP TABLE late_ref;
+END $$;
+DROP TABLE late_keys;
 -- A late key in an empty slot and keys beyond the current array range
 -- must retry the batch without duplicating the counts accumulated so far.
 SELECT :'data' || '/key-groups.parquet' AS keys_file \gset

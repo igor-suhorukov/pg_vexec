@@ -236,6 +236,10 @@ typedef struct VexecColumn
  * A constant encoding must preserve every projected value and NULL. */
 #define VEXEC_SRC_COUNT_KEY		0x0200
 
+/* With VEXEC_SRC_DICT, a VIEW request also accepts a dictionary
+ * backed by the source's OFFSETS buffers. */
+#define VEXEC_SRC_DICT_OFFSETS	0x0100
+
 /* At most this many steps */
 #define VEXEC_SRC_MAX_STEPS	8
 
