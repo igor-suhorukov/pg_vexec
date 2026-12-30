@@ -4397,6 +4397,30 @@ count_histogram(VexecAggState *s, int nlist, Size stateoff)
 	return true;
 }
 
+/* Once a dictionary's selected codes all have groups, reuse them
+ * without building probes. A miss leaves the usual path to insert the
+ * group and update the cache. NULL occupies its own trailing slot. */
+static bool
+dict_key_groups(VexecAggState *s, const VexecVec *v, int nlist)
+{
+	if (!v->dict_id || v->dict_id != s->dict_group_id)
+		return false;
+	for (int j = 0; j < nlist; j++)
+	{
+		int			row = s->rows[j];
+		int			code = vexec_vec_isnull(v, row) ? v->dictionary->nvalues : v->codes[row];
+		char	   *group = s->dict_groups[code];
+
+		if (!group)
+			return false;
+		s->groups[row] = group;
+	}
+	s->dict_group_hits += nlist;
+	s->vector_key_batches++;
+	CHECK_FOR_INTERRUPTS();
+	return true;
+}
+
 /*
  * A few interleaved text keys can make every row start a run. Resolve
  * each distinct byte string once per batch. Keep pointers only to this
@@ -4414,6 +4438,8 @@ byte_key_groups(VexecAggState *s, int nlist)
 	char	   *groups[4];
 	int			used = 0;
 
+	if (v->encoding == VEXEC_DICT)
+		return dict_key_groups(s, v, nlist);
 	if (!s->table || !s->ngroups || s->ngroups > lengthof(keys) ||
 		v->encoding != VEXEC_FLAT || v->shape.layout != VEXEC_OFFSETS || v->nbuffers != 1)
 		return false;
