@@ -313,6 +313,7 @@ typedef struct VpqStat
 	Datum		max;
 	bool		has_box;		/* PQ18: a geometry column's X and Y bounds (geo.c) */
 	bool		geo_checked;	/* every WKB passed this column's typed receive */
+	int32		binary_width;	/* physical bytea width, zero if unknown */
 	double		box[4];			/* xmin, xmax, ymin, ymax */
 } VpqStat;
 

@@ -47,7 +47,7 @@
 
 #define VEXEC_SOURCE_RENDEZVOUS	"vexec/source_v1"	/* the major version is
 													 * in the name */
-#define VEXEC_SOURCE_MINOR		29	/* 1: aggregate; 2: set_keys; 3:
+#define VEXEC_SOURCE_MINOR		31	/* 1: aggregate; 2: set_keys; 3:
 									 * dictionary_id, estimate_ex; 4:
 									 * fetch_columns, ordering, a fetch's
 									 * price; 5: columns in steps; 6:
@@ -73,7 +73,8 @@
 									 * 26: runtime with static comparisons;
 									 * 27: packed spatial probe;
 									 * 28: constant distance;
-									 * 29: spatial instrumentation */
+									 * 29: spatial instrumentation;
+									 * 30: reserved; 31: sums of bytea lengths */
 
 /*
  * How a column holds its values (§3.4).  A format -- PostgreSQL's or
@@ -419,7 +420,8 @@ typedef enum VexecSourceAggKind
 	VEXEC_SRC_AGG_MIN,			/* the least of them, by the btree ordering
 								 * of the type's min() */
 	VEXEC_SRC_AGG_MAX,			/* the greatest */
-	VEXEC_SRC_AGG_SUM			/* their sum, as the type's sum() returns it */
+	VEXEC_SRC_AGG_SUM,			/* their sum, as the type's sum() returns it */
+	VEXEC_SRC_AGG_SUM_BYTES		/* sum(octet_length(bytea)), int8 or NULL */
 } VexecSourceAggKind;
 
 typedef struct VexecSourceAgg
@@ -900,6 +902,9 @@ typedef struct VexecSourceRoutine
 	/* From minor 20: nearby TIDs share storage pages. A bounded sort may
 	 * fetch winners in TID order and project the saved slots in rank order. */
 	bool		tid_fetch_locality;
+
+	/* Minor 31: aggregate() accepts VEXEC_SRC_AGG_SUM_BYTES requests. */
+	bool		sum_byte_lengths;
 } VexecSourceRoutine;
 
 /*

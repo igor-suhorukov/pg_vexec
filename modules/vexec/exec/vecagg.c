@@ -10286,7 +10286,8 @@ mark_outer_vars(Node *node, bool *needed)
  * statistics.  A plain aggregate over a VecScan with no qual whose source
  * can; and every transition, without a FILTER, one whose state statistics
  * give exactly (vexec_aggtrans_stats_requests()), over nothing or over a
- * column of the scan's table.
+ * column of the scan's table. A source can also supply the int8 transition
+ * state for sum(length(bytea)) or its octet_length synonym.
  */
 static void
 stats_setup(VexecAggState *s, List *inputs)
@@ -10323,7 +10324,19 @@ stats_setup(VexecAggState *s, List *inputs)
 			Expr	   *arg = list_nth_node(TargetEntry, inputs, t->firstarg)->expr;
 			Var		   *v;
 			TargetEntry *ctle;
+			bool		bytes = false;
 
+			if (IsA(arg, FuncExpr) && t->kind == VEXEC_AGG_SUM_INT &&
+				t->aggref->aggfnoid == F_SUM_INT4)
+			{
+				FuncExpr   *fn = (FuncExpr *) arg;
+
+				if ((fn->funcid != F_LENGTH_BYTEA && fn->funcid != F_OCTET_LENGTH_BYTEA) ||
+					!vexec_scan_can_sum_bytes(child))
+					return;
+				arg = linitial(fn->args);
+				bytes = true;
+			}
 			if (!IsA(arg, Var) || ((Var *) arg)->varno != OUTER_VAR ||
 				((Var *) arg)->varattno < 1 ||
 				((Var *) arg)->varattno > list_length(cplan->targetlist))
@@ -10336,6 +10349,14 @@ stats_setup(VexecAggState *s, List *inputs)
 				return;
 			attnum = v->varattno;
 			argtype = v->vartype;
+			if (bytes)
+			{
+				if (argtype != BYTEAOID)
+					return;
+				s->stats_first[i] = n;
+				reqs[n++] = (VexecSourceAgg) {VEXEC_SRC_AGG_SUM_BYTES, attnum, INT8OID, InvalidOid};
+				continue;
+			}
 		}
 		k = vexec_aggtrans_stats_requests(t, argtype, attnum, &reqs[n]);
 		if (k < 0)

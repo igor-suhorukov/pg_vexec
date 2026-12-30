@@ -2377,6 +2377,18 @@ vexec_scan_can_aggregate(VexecNode *node)
 		 (vexec_enable_count_under_quals && VEXEC_SOURCE_HAS(s->src, count_under_quals)));
 }
 
+/* Never send an extended aggregate request to an older source. */
+bool
+vexec_scan_can_sum_bytes(VexecNode *node)
+{
+	VexecScanState *s = (VexecScanState *) node;
+
+	Assert(node->kind == VEXEC_NODE_SCAN && s->src != NULL);
+	return s->src->minor >= 31 &&
+		s->src->size >= offsetof(VexecSourceRoutine, sum_byte_lengths) + sizeof(bool) &&
+		s->src->sum_byte_lengths;
+}
+
 /*
  * F35 and F37 (§3.38): a text Var's uses in an expression, as VexecLengthUses
  * says: length(col), or col = '' or col <> '' under a deterministic collation,

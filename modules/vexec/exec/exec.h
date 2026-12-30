@@ -785,6 +785,7 @@ extern void vexec_scan_plan_rank(CustomScan *cscan, int64 bound, int n, const At
 extern void vexec_scan_read_unit(VexecNode *node, const VexecSourceUnit *unit);
 extern void vexec_scan_resume(VexecNode *node);
 extern bool vexec_scan_can_aggregate(VexecNode *node);
+extern bool vexec_scan_can_sum_bytes(VexecNode *node);
 extern void vexec_scan_count_under_quals(VexecNode *node);
 
 /*

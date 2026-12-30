@@ -542,6 +542,41 @@ BEGIN
     IF differs THEN RAISE EXCEPTION 'span columns differ for %',fmt; END IF;
   END LOOP;
 END $$;
+-- Physical width and null counts give exact length sums. Scan the other
+-- files, including a variable column whose extrema are both eight bytes.
+SELECT :'data' || '/byte-width-*.parquet' AS widths,
+       :'data' || '/byte-width-1.parquet' AS empty_ids \gset
+CREATE TABLE byte_widths (id bytea) USING vexec_parquet WITH (location=:'widths');
+CREATE TABLE empty_ids (id bytea) USING vexec_parquet WITH (location=:'empty_ids');
+CREATE TABLE required_ids (id bytea NOT NULL) USING vexec_parquet WITH (location=:'empty_ids');
+DO $$
+DECLARE fmt text; p jsonb; q text; a bigint; b bigint; n bigint;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather = 0;
+  q := 'SELECT sum(length(id)),sum(octet_length(id)),count(*) FROM byte_widths';
+  FOREACH fmt IN ARRAY ARRAY['arrow','postgres'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    EXECUTE q INTO a,b,n;
+    EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) ' || q INTO p;
+    IF ROW(a,b,n) IS DISTINCT FROM ROW(67::bigint,67::bigint,16::bigint)
+       OR NOT jsonb_path_exists(p, '$.**."Rows From Statistics" ? (@ == 8)')
+    THEN RAISE EXCEPTION 'mixed binary length sums % % % %',a,b,n,p; END IF;
+    IF (SELECT sum(length(id)) FROM empty_ids) IS NOT NULL
+       OR (SELECT sum(length(id)) FROM byte_widths WHERE length(id) < 8) IS DISTINCT FROM 3::bigint
+       OR (SELECT sum(length(id)) FILTER (WHERE length(id) = 16) FROM byte_widths) IS DISTINCT FROM 32::bigint
+    THEN RAISE EXCEPTION 'unexpected null or filtered sum for %',fmt; END IF;
+    BEGIN
+      PERFORM sum(length(id)) FROM required_ids;
+      RAISE EXCEPTION 'missing NOT NULL error';
+    EXCEPTION WHEN not_null_violation THEN NULL;
+    END;
+  END LOOP;
+  SET LOCAL vexec.aggregate_statistics = off;
+  EXECUTE q INTO a,b,n;
+  IF a IS DISTINCT FROM 67::bigint OR b IS DISTINCT FROM 67::bigint
+  THEN RAISE EXCEPTION 'binary scan differs'; END IF;
+END $$;
+DROP TABLE byte_widths,empty_ids,required_ids;
 DROP TABLE spans_ns, spans_ref;
 RESET vexec.mode;
 -- A fresh backend projects scalar fields on opposite sides of nested

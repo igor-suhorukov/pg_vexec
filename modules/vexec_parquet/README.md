@@ -5,7 +5,7 @@ and written by [Apache Arrow C++](https://arrow.apache.org/docs/cpp/) alone
 (26.0, its Parquet and S3 libraries), on the local filesystem or S3, with
 [vexec](../../README.md)'s batch source and batch sink.  It serves vexec the
 same internal contracts as ch_table_engines' `parquet` access method does
-(`include/vexec_source.h` at minor 29, `include/vexec_sink.h` at minor 0),
+(`include/vexec_source.h` at minor 31, `include/vexec_sink.h` at minor 0),
 without ClickHouse: no engine library, no ClickHouse code, no ClickHouse
 setting.
 
@@ -125,6 +125,22 @@ array in row order. PostgreSQL still computes `round`, `avg` and other
 expressions on the original values. Mixed encodings, nested fields and
 remote reads use Arrow's regular record batch reader. Use
 `SET vexec_parquet.enable_double_dict = off` to compare the two paths.
+
+## Fixed binary length sums
+
+For an external Parquet column declared as `bytea`, a plain aggregate can
+use the file's fixed binary width and the row group's non-null count.
+
+```sql
+EXPLAIN (ANALYZE, VERBOSE, TIMING OFF)
+SELECT sum(length(id)), sum(octet_length(parent_id)) FROM events;
+```
+
+Look for `Rows From Statistics` on the scan. A group with only NULLs
+contributes no value to the sum. Variable-width binary columns, missing
+null counts, and groups with visible deletions use the normal reader.
+A filter on the scan or the aggregate also requires reading rows.
+Set `vexec.aggregate_statistics = off` to compare the two paths.
 
 ## Time filters on Parquet row groups
 
@@ -793,7 +809,7 @@ Arrow's:
 | begin/next/retain/release/rescan/end | ClickHouse's columns cut into batches | Arrow's arrays cut into batches of `max_rows`, each column pointing into Arrow's buffers where vexec's layout is Arrow's (FIXED, SCALED, OFFSETS, VIEW), the rest converted |
 | units | ClickHouse's parts and granules | row groups, from the listing a scan takes as it begins; a parallel scan's shared by an atomic counter |
 | `estimate`, `estimate_ex` | parts' rows and bytes | row groups' rows and the spec's columns' compressed bytes, in the units its quals keep, plus the largest reported single-column distinct count per unit rounded down to a power of two for planning |
-| `aggregate` | part statistics | count(*) from the row-group count less snapshot-visible deletions. Column counts and extrema use exact statistics from intact row groups |
+| `aggregate` | part statistics | count(*) from the row-group count less snapshot-visible deletions. Column counts, extrema and fixed binary length sums use statistics from intact row groups |
 | `set_keys`, `set_join_keys` | granule pruning | row groups whose min/max no key meets passed over |
 | steps (`next_rest`) | columns in steps | a later step's columns read for a batch only where a row is left |
 | `fetch_columns`, `estimate_ex`'s `fetch` | a fetch's columns decoded alone (VC16), a row read where it lies (VC34) | a fetch's named columns alone, each from the data page holding its row -- found by the offset index, or by the pages' headers -- that page kept for the next fetch in it; priced as a page of each column |

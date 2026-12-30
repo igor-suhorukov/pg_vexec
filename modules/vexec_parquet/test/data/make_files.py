@@ -394,6 +394,17 @@ pq.write_table(pa.table({
     "end_time": pa.array(nul([i * 1000 - 10000007 for i in range(ntrace)], 11), pa.timestamp("ns")),
 }), os.path.join(out, "spans.parquet"), row_group_size=5003, compression="zstd", write_page_index=True)
 
+# Only the fixed binary files with known null counts can supply length sums.
+# The variable-width file has equally long extrema and a shorter middle value.
+for part, (kind, values, stats) in enumerate([
+    (pa.binary(8), [b"12345678", None, b"abcdefgh", None], True),
+    (pa.binary(8), [None] * 4, True),
+    (pa.binary(), [b"12345678", b"abc", b"zzzzzzzz", None], True),
+    (pa.binary(16), [b"x" * 16, b"y" * 16, None, None], False),
+]):
+    pq.write_table(pa.table({"id": pa.array(values, kind)}),
+                   os.path.join(out, f"byte-width-{part}.parquet"), write_statistics=stats)
+
 # Six row groups. Fractional microseconds straddle the epoch and the
 # fourth group has a NULL among otherwise qualifying rows.
 ns = [(i - 10) * 1000 + 999 for i in range(24)]

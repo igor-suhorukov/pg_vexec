@@ -4,7 +4,7 @@
  * vexec.c
  *	  vexec's batch source and batch sink for vexec_parquet's tables -- the
  *	  contracts of pg_accel's vexec_source.h and vexec_sink.h, at the source's
- *	  minor version 12, as ch_table_engines' parquet access method serves
+ *	  minor version 31, as ch_table_engines' parquet access method serves
  *	  them over ClickHouse's readers (its src/vexec.c), here over Arrow's.
  *
  *	  The source.  vexec begins the scan itself, through table_beginscan(),
@@ -49,7 +49,7 @@
  *	  unit's columns until released.
  *
  *	  aggregate() subtracts snapshot-visible deletions for count(*). It
- *	  answers column counts and extrema from exact stats of intact units. estimate()
+ *	  answers counts, extrema and fixed binary length sums for intact units. estimate()
  *	  and estimate_ex() price the spec's columns' bytes in the units its
  *	  quals keep, and a fetch by TID as a data page of each column (scan.c's
  *	  point reads); fetch_columns() names the columns such a fetch reads.
@@ -2632,6 +2632,20 @@ answer_from_stats(SrcState *st, VpqFileEntry *f, int rg, int ndead, const VexecS
 	s = vpq_unit_stat(t, f, rg, req->attnum);
 	if (s == NULL || s->nulls < 0)
 		return false;
+	if (req->kind == VEXEC_SRC_AGG_SUM_BYTES)
+	{
+		int64		total;
+
+		/* Never infer a fixed width from matching min/max lengths. A
+		 * NOT NULL violation must still be reported by the reader. */
+		if (req->type != INT8OID || col->typid != BYTEAOID || s->binary_width <= 0 ||
+			s->nulls > rows || (col->notnull && s->nulls > 0) ||
+			pg_mul_s64_overflow(rows - s->nulls, s->binary_width, &total))
+			return false;
+		answer->value = Int64GetDatum(total);
+		answer->isnull = (s->nulls == rows);
+		return true;
+	}
 	if (req->kind == VEXEC_SRC_AGG_COUNT)
 	{
 		answer->value = Int64GetDatum(rows - s->nulls);
@@ -3258,6 +3272,7 @@ static VexecSourceRoutine source = {
 	.scan_figures = src_scan_figures,
 	.planning_figures = src_planning_figures,
 	.tid_fetch_locality = true,
+	.sum_byte_lengths = true,
 };
 
 static VexecSinkRoutine sink = {

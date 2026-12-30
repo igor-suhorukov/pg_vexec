@@ -500,7 +500,10 @@ vpq_stat_from_footer(VpqTable *t, VpqColumn *col, vpq_file *file, int fcol, int 
 	if (!vpq_file_column_stats(file, rg, fcol, &nulls, &has_minmax, &lo, &hi, &lo_exact, &hi_exact, &out->distinct_bits))
 		return false;
 	out->nulls = nulls;
-	(void) vpq_file_column(file, fcol, &name, &field_id, &type, &nullable);
+	/* The schema proves the width even when the group has no extrema. */
+	if (vpq_file_column(file, fcol, &name, &field_id, &type, &nullable) &&
+		col->kind == VPQ_K_BYTEA && type.id == VPQ_T_FIXED_BINARY)
+		out->binary_width = type.byte_width;
 	if (!has_minmax)
 		return true;
 	out->exact = lo_exact && hi_exact;
