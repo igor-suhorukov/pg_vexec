@@ -26,7 +26,7 @@ without changing the report's SQL.
 | Compare the original plan with plans using different views | ❌ | ✅ Chooses the lowest estimated total cost |
 | Detect when local writes make a view stale | ❌ | ✅ Triggers track writes to source tables |
 | Fall back to the original plan when a view becomes stale | ❌ | ✅ Includes prepared queries |
-| Refresh only changed keys | ❌ | ✅ [Incremental maintenance](#incremental-maintenance) for eligible single-table views |
+| Refresh only changed keys | ❌ | ✅ [Incremental maintenance](#incremental-maintenance) for single tables and fact tables in eligible joins |
 | Automatically roll up finer groups into coarser totals | ❌ | ✅ For supported aggregates |
 | Substitute views in joins, CTEs and subqueries | ❌ | ✅ Subject to [matching limits](#matching-limits) |
 | Check external source freshness before substitution | ❌ | ✅ Through [external freshness providers](#external-freshness-providers) |
@@ -174,8 +174,8 @@ SELECT vexec_matview.unregister('sales_daily');
 * **Writes** fire an internal, always-enabled statement trigger per distinct
   source of each registered view. The status view lists one row per source.
   INSERT, UPDATE, DELETE, COPY FROM and TRUNCATE on any source mark the
-  entire view stale transactionally. A statement that changes no rows can also mark it stale.
-  Each trigger firing appends one small indexed record until the next refresh.
+  view stale transactionally. Even a statement that changes no rows can
+  mark it stale. Incremental registrations also track the affected keys.
   Rollback removes the change along with the write.
 * **Refresh** uses native PostgreSQL commands. The extension installs event
   triggers to track refresh and drop. A refresh clears only changes visible
@@ -194,17 +194,19 @@ SELECT vexec_matview.unregister('sales_daily');
 * **Removal** of a registered view removes its tracking trigger. Dropping
   the extension leaves user tables and materialized views intact. Register
   the views again after a logical dump and restore because tracking uses local
-  object identifiers.
+  object identifiers. [Export registration commands](Maintenance.md#recreating-registrations-after-a-logical-restore)
+  before taking the dump.
 
 ## When to refresh a materialized view
 
-Registration performs the first refresh. After that, triggers on local
-tables mark the view stale when data changes. Queries against the source
-tables skip the stale view until you refresh it. `vexec_matview` has no
-built-in scheduler.
+Registration performs the first refresh. By default, writes invalidate
+the view until the next refresh. With keyed tracking, reports can still
+use [unchanged keys](Maintenance.md#reports-on-unchanged-keys).
+`vexec_matview` has no built-in scheduler.
 
 | Refresh method | Support |
 | --- | --- |
+| In the writing transaction | ✅ [Immediate maintenance](Maintenance.md#immediate-maintenance) for eligible heap views |
 | Manually (ON DEMAND) | ✅ Run the refresh command in a SQL session. |
 | On a schedule with `pg_cron` | ✅ Schedule the SQL command with the separate `pg_cron` extension. |
 | On a schedule with system `cron` | ✅ Run the SQL command through `psql` from a cron job. |
@@ -234,7 +236,9 @@ test accepts `psql -v target=vexec_duckdb` or `-v target=vexec_parquet`.
 ## Incremental maintenance
 
 A superuser can opt in when registering a managed materialized view that
-projects or groups rows from one supported table. Choose a source column
+projects or groups rows from one table or an
+[eligible inner join](Maintenance.md#fact-tables-and-dimensions).
+Choose a stored source column
 of type smallint, integer, bigint or date. The view must expose that column
 directly, possibly under an alias. For grouped views it must be a grouping
 key. The following example continues after unregistering `sales_daily`
@@ -247,23 +251,30 @@ SELECT vexec_matview.refresh_incremental('sales_daily');
 TABLE vexec_matview.status;
 ```
 
-Registration performs a full refresh. An additional row trigger records
-changed keys, including old and new values on UPDATE and null keys. Writes
-therefore cost extra log space proportional to the number of changed rows.
-Until refresh, readers fall back to the source in the usual way.
+Registration performs a full refresh. New heap registrations capture
+distinct changed keys per statement, including both old and new keys on
+UPDATE and NULL keys. Older registrations and other storage methods retain
+row triggers. See the [upgrade instructions](Maintenance.md#upgrades).
 
 `refresh_incremental` waits for writers at READ COMMITTED, then locks out
 new writers until commit. Ordinary readers can still see the previous rows.
-The extension scans the view for affected rows, deletes those rows, and
-executes the stored definition with a key restriction to repopulate them.
-An index on the source key can reduce the input scan. Unchanged rows retain
-their physical IDs. The operation and log cleanup roll back together.
+The extension replaces affected rows and preserves other physical IDs.
+[Indexes on the view and source](Maintenance.md#choosing-indexes) can
+reduce both scans. [Eligible integer aggregates](Maintenance.md#exact-integer-changes)
+can merge signed changes directly. Publication and log cleanup roll back
+together.
+
+To let the planner combine saved rows with freshly computed keys, enable
+[`vexec_matview.hybrid`](Maintenance.md#combining-a-summary-with-its-source).
+For direct reads that must reflect each completed write, consider
+[`register_immediate`](Maintenance.md#immediate-maintenance). Both options
+are off by default.
 
 The return value counts replacement rows inserted. It can be zero when
 groups disappear. A return value of `-1` means a native full refresh ran,
 for example after TRUNCATE, a storage or trigger change, an unpopulated
 view, or more than 10,000 distinct changed keys. A full refresh can block
-readers. Re-register after modifying the row trigger to restore incremental
+readers. Re-register after modifying a capture trigger to restore incremental
 tracking. Normal `REFRESH MATERIALIZED VIEW` and `unregister` remain available.
 
 ## Matching limits
@@ -312,8 +323,7 @@ tracking. Normal `REFRESH MATERIALIZED VIEW` and `unregister` remain available.
   multiple grouping sets are excluded to avoid counting subtotals twice.
 * Outer joins, volatile or user-defined functions and unsupported expressions
   keep the original plan. Each eligible candidate adds planning work.
-  Registration and refresh are explicit. Scheduling and automatic
-  recommendations are outside this version.
+  Registration is explicit. Scheduling remains external.
 
 ## Verification
 
@@ -326,8 +336,9 @@ transactions across a heap swap and incremental changes.
 
 From the repository root, `test/vexec/run.sh matview` runs both suites in
 three fresh clusters using the repository's PostgreSQL 19 Parquet test image.
-It also compares the ordered results of 225 generated queries with substitution
-off and on in each cluster.
+Each cluster compares 225 generated queries with substitution off and on
+and runs 75 batches of writes against three summaries, checking their
+results against a fresh aggregation after every batch.
 The standalone cluster uses no preload libraries. The other clusters force
 batch execution and check that the selected view uses a VecScan. The third
 also uses managed Parquet sources for the reporting and concurrency tests.
