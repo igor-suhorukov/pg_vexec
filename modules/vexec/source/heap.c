@@ -39,7 +39,8 @@
  *
  *	fixed-width, bool	its bytes, at the column's stride: the tuple holds
  *						them as a slot's Datum would;
- *	varlena				for the types whose functions take a short header
+ *	bounded numeric		a scaled int64 directly where the layout allows it;
+ *	other varlena		for the types whose functions take a short header
  *						as it is, a Datum pointing into the page, which the
  *						batch keeps pinned (below); for the others, and past
  *						the pins, a copy in the batch's arena with the
@@ -638,7 +639,10 @@ store_value(VexecHeapReader *hr, VexecBatch *in, int c, int row, const char *p,
 			}
 			pg_fallthrough;
 		case HC_COPY:
-			((Datum *) v->values)[row] = vexec_varlena_copy(in, v->type, PointerGetDatum(p));
+			if (v->shape.layout == VEXEC_SCALED)
+				vexec_vec_write_scaled(in, v, row, PointerGetDatum(p));
+			else
+				((Datum *) v->values)[row] = vexec_varlena_copy(in, v->type, PointerGetDatum(p));
 			break;
 	}
 }
@@ -670,6 +674,9 @@ store_datum(VexecBatch *in, int c, int row, Datum d, bool isnull)
 		vexec_bit_set(v->validity, row);
 	switch (v->shape.layout)
 	{
+		case VEXEC_SCALED:
+			vexec_vec_write_scaled(in, v, row, d);
+			break;
 		case VEXEC_BYTE_BOOL:
 			((uint8 *) v->values)[row] = DatumGetBool(d) ? 1 : 0;
 			break;
@@ -1960,7 +1967,8 @@ skip_integer_like_misses(const VexecHeapCheck *check, int offset, Page page,
  * pages as they take.  False at the end.
  */
 bool
-vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
+vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows,
+					   const VexecLayoutConfig *layout)
 {
 	HeapScanDesc scan = hr->scan;
 	bool		deforms = hr->ncols > 0 || hr->need_tid;
@@ -1986,7 +1994,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 		return false;
 	checks_for_batch(hr);
 	if (deforms)
-		vexec_batch_begin_rows_limit(in, max_rows);
+		vexec_batch_begin_scaled_rows(in, max_rows, layout);
 	/* F24: the batch's room, or the setting's rows where no column is made */
 	limit = deforms ? in->room : max_rows;
 

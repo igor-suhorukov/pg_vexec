@@ -1932,7 +1932,7 @@ fetch_heap(VexecScanState *s, bool first)
 		s->rewind_filtered = 0;
 	}
 	ok = s->cache_hit ? read_projection(s) :
-		vexec_heap_reader_next(s->heap, in, s->batch_rows);
+		vexec_heap_reader_next(s->heap, in, s->batch_rows, &s->node.layout);
 
 	if (s->cache_build)
 	{

@@ -93,7 +93,8 @@ extern VexecHeapReader *vexec_heap_reader_begin(TableScanDesc scan, VexecBatch *
 extern VexecHeapReader *vexec_heap_reader_begin_bitmap(TableScanDesc scan, VexecBatch *batch,
 													   int nattrs, const AttrNumber *attrs,
 													   bool need_tid, TupleTableSlot *slot);
-extern bool vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows);
+extern bool vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows,
+								   const VexecLayoutConfig *layout);
 extern void vexec_heap_reader_rescan(VexecHeapReader *hr);
 extern void vexec_heap_reader_end(VexecHeapReader *hr);
 extern int64 vexec_heap_reader_pages(VexecHeapReader *hr);
