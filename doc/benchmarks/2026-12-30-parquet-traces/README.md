@@ -6,6 +6,8 @@ These results cover CPU execution on two branches of pg_vexec.
 
 The [follow-up measurements](windows.md) cover time filters that can
 use exact row-group statistics for counts and grouped reports.
+See the [binary and grouping benchmarks](batches.md) for the subsequent
+changes to ID length sums, lookups and counts by span type.
 
 ## Reading a capture
 
