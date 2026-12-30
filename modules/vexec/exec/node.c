@@ -1332,23 +1332,34 @@ project_row(VexecNode *node, int row)
 	return ExecStoreVirtualTuple(slot);
 }
 
-/* The rows of the batch to give out: candidates, redo rows, a child's. */
+/*
+ * Visit candidates and both kinds of redo row in input order. Search their
+ * union a word at a time: searching each bitmap to the end separately would
+ * rescan the entire empty redo suffix for every passing row.
+ */
 static int
 next_row(VexecNode *node)
 {
 	int			n = node->in->nrows;
-	int			a = vexec_bits_next(node->candidates, n, node->next_row);
-	int			b = vexec_bits_next(node->redo, n, node->next_row);
-	int			r = a < 0 ? b : (b < 0 ? a : Min(a, b));
+	int			from = node->next_row;
+	uint64		mask = ~UINT64CONST(0) << (from & 63);
 
-	if (node->child_redo != NULL)
+	for (int w = from >> 6; w < VEXEC_WORDS(n); w++)
 	{
-		int			c = vexec_bits_next(node->child_redo, n, node->next_row);
+		uint64		rows = node->candidates[w] | node->redo[w];
 
-		if (c >= 0 && (r < 0 || c < r))
-			r = c;
+		if (node->child_redo != NULL)
+			rows |= node->child_redo[w];
+		rows &= mask;
+		if (rows)
+		{
+			int			row = w * 64 + pg_rightmost_one_pos64(rows);
+
+			return row < n ? row : -1;
+		}
+		mask = ~UINT64CONST(0);
 	}
-	return r;
+	return -1;
 }
 
 /* The row interface: the node's next row, or an empty slot at the end. */
