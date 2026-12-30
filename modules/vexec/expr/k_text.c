@@ -220,11 +220,13 @@ text_cmp(VexecKernelCall *kc)
 	}
 }
 
-/* Under a deterministic collation only (above). */
+/* Only bytea compares raw bytes without a collation. The text operators
+ * still require a deterministic collation. */
 static bool
 text_bind(VexecExpr *call, const void *info)
 {
-	Oid			cls = vexec_collation_class(call->collation);
+	Oid			cls = (call->funcid == F_BYTEAEQ || call->funcid == F_BYTEANE) ?
+		C_COLLATION_OID : vexec_collation_class(call->collation);
 	TextCall   *tc;
 
 	if (cls == InvalidOid)
@@ -1378,6 +1380,7 @@ static const struct
 	TextInfo	info;
 }			text_funcs[] =
 {
+	{F_BYTEAEQ, {TOP_EQ, false}}, {F_BYTEANE, {TOP_NE, false}},
 	{F_TEXTEQ, {TOP_EQ, false}}, {F_TEXTNE, {TOP_NE, false}},
 	{F_TEXT_LT, {TOP_LT, false}}, {F_TEXT_LE, {TOP_LE, false}},
 	{F_TEXT_GT, {TOP_GT, false}}, {F_TEXT_GE, {TOP_GE, false}},
@@ -1410,6 +1413,8 @@ vexec_kernels_text(void (*add) (Oid, const VexecKernelDef *, const void *))
 	add(F_CHAR_LENGTH_TEXT, &len_def, &len_chars);
 	add(F_CHARACTER_LENGTH_TEXT, &len_def, &len_chars);
 	add(F_OCTET_LENGTH_TEXT, &octet_len_def, &len_octets);
+	add(F_OCTET_LENGTH_BYTEA, &octet_len_def, &len_octets);
+	add(F_LENGTH_BYTEA, &octet_len_def, &len_octets);
 	add(F_BPCHAR_BPCHAR_INT4_BOOL, &bpchar_coerce_def, &coerce_bpchar);
 	add(F_VARCHAR_VARCHAR_INT4_BOOL, &varchar_coerce_def, &coerce_varchar);
 }

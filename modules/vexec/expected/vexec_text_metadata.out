@@ -152,6 +152,42 @@ BEGIN
   END;
 END $$;
 ROLLBACK;
+-- Binary comparisons and lengths on unencoded bytes, including embedded
+-- zeroes, an empty value, trailing spaces, NULLs and out-of-line payloads.
+CREATE TEMP TABLE metadata_ids (id int, a bytea, b bytea);
+ALTER TABLE metadata_ids ALTER COLUMN a SET STORAGE EXTERNAL;
+INSERT INTO metadata_ids
+  SELECT i,CASE i%7 WHEN 0 THEN NULL WHEN 1 THEN ''::bytea
+    WHEN 2 THEN decode('00ff20','hex') WHEN 3 THEN decode('00ff','hex')
+    WHEN 4 THEN decode(repeat('ffe100',1024),'hex')
+    ELSE int8send(i::bigint) END,
+    CASE WHEN i%5<>0 THEN decode('00ff','hex') END
+  FROM generate_series(1,4097)i;
+DO $$
+DECLARE fmt text; layout text; q text; expected text; p jsonb;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather=0;
+  q := 'SELECT id, length(a), octet_length(a), a=b, a<>b, a=decode(''00ff'',''hex''),
+               decode(''00ff20'',''hex'')<>a FROM metadata_ids WHERE id%3<>1';
+  SET LOCAL vexec.mode=off;
+  expected:=pg_temp.metadata_answer(q);
+  SET LOCAL vexec.mode=force;
+  FOREACH fmt IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',fmt,true);
+    FOREACH layout IN ARRAY ARRAY['datum','offsets','view'] LOOP
+      PERFORM set_config('vexec.batch_varlena_layout',layout,true);
+      IF length(expected)<>32 OR expected IS DISTINCT FROM pg_temp.metadata_answer(q)
+      THEN RAISE EXCEPTION 'bytea mismatch in %/%',fmt,layout; END IF;
+    END LOOP;
+  END LOOP;
+  EXECUTE 'EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON)
+    SELECT octet_length(a),length(b) FROM metadata_ids WHERE a<>b' INTO p;
+  IF NOT jsonb_path_exists(p,'$.**."Kernel Steps" ? (@ > 0)')
+     OR jsonb_path_exists(p,'$.**."Fallback Steps" ? (@ > 0)')
+     OR p::text LIKE '%Row-by-Row Targets%'
+  THEN RAISE EXCEPTION 'expected bytea kernels: %',p; END IF;
+END $$;
+DROP TABLE metadata_ids;
 DROP FUNCTION pg_temp.raw_metadata_text(bytea),pg_temp.metadata_answer(text);
 DROP TABLE metadata_text,metadata_external;
 RESET vexec.mode;

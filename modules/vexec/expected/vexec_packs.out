@@ -240,8 +240,8 @@ SELECT * FROM vexec_how('SELECT id, tp_bytes(x) FROM tp WHERE x <> ''''::bytea',
 ---------------------------------------------------------
  Vec Seq Scan on public.tp (actual rows=2947.00 loops=1)
  Vector Quals: 1 of 1
- Kernel Steps: 0
- Fallback Steps: 1
+ Kernel Steps: 1
+ Fallback Steps: 0
  Declared Calls: tp_bytes(bytea) [vexec_testpack: check]
  Rows Through Declared Calls: 2947
 (6 rows)
