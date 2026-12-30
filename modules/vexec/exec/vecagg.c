@@ -4547,6 +4547,100 @@ dict_key_groups(VexecAggState *s, const VexecVec *v, int nlist)
 	return true;
 }
 
+/* Resolve a representative row without inserting a new group. */
+static inline char *
+lookup_byte_group(VexecAggState *s, int row)
+{
+	VexecAggEntry *e;
+	uint32		hash;
+
+	batch_keys(s, &row, 1);
+	s->probe = &s->rowkeys[row * s->nkeys];
+	hash = s->rowhash[row];
+	*(uint32 *) s->probe_group = hash;
+	e = vagg_lookup_hash(s->table, s->probe_group, hash);
+	return e ? e->group : NULL;
+}
+
+/* Include the short header in the comparison so trailing zero bytes and
+ * empty values remain distinct. External pointers have a zero short size. */
+static inline bool
+short_key_bits(Datum value, uint32 *bits)
+{
+	const varlena *vl = (const varlena *) DatumGetPointer(value);
+
+	if (!VARATT_IS_SHORT(vl))
+		return false;
+	*bits = 0;
+	switch (VARSIZE_SHORT(vl))
+	{
+		case 1:
+			memcpy(bits, vl, 1);
+			break;
+		case 2:
+			memcpy(bits, vl, 2);
+			break;
+		case 3:
+			memcpy(bits, vl, 3);
+			break;
+		case 4:
+			memcpy(bits, vl, 4);
+			break;
+		default:
+			return false;
+	}
+	return true;
+}
+
+/* A pair of short codes can identify a few groups across an entire
+ * batch. Resolve each pair through the ordinary table once. A miss or
+ * an unsuitable value retries the batch before advancing any states. */
+static pg_noinline bool
+short_pair_groups(VexecAggState *s, int nlist)
+{
+	const VexecVec *a = &s->node.in->cols[s->keys[0].col];
+	const VexecVec *b = &s->node.in->cols[s->keys[1].col];
+	uint64		keys[4];
+	char	   *groups[4];
+	int			used = 0;
+
+	if (!s->table || !s->ngroups || s->ngroups > lengthof(keys) ||
+		a->encoding != VEXEC_FLAT || b->encoding != VEXEC_FLAT ||
+		a->shape.layout != VEXEC_DATUM || b->shape.layout != VEXEC_DATUM ||
+		a->validity || b->validity)
+		return false;
+	for (int j = 0; j < nlist; j++)
+	{
+		int			row = s->rows[j];
+		uint32		left,
+					right;
+		uint64		pair;
+		int			i;
+
+		if (!short_key_bits(((const Datum *) a->values)[row], &left) ||
+			!short_key_bits(((const Datum *) b->values)[row], &right))
+			return false;
+		pair = int4_pair(left, right);
+		for (i = 0; i < used; i++)
+			if (keys[i] == pair)
+				break;
+		if (i == used)
+		{
+			if (used == lengthof(keys))
+				return false;
+			groups[i] = lookup_byte_group(s, row);
+			if (!groups[i])
+				return false;
+			keys[i] = pair;
+			used++;
+		}
+		s->groups[row] = groups[i];
+	}
+	s->vector_key_batches++;
+	CHECK_FOR_INTERRUPTS();
+	return true;
+}
+
 /*
  * A few interleaved text keys can make every row start a run. Resolve
  * each distinct byte string once per batch. Keep pointers only to this
@@ -4586,21 +4680,13 @@ byte_key_groups(VexecAggState *s, int nlist)
 				break;
 		if (i == used)
 		{
-			VexecAggEntry *e;
-			uint32		hash;
-
 			if (used == lengthof(keys))
 				return false;
-			batch_keys(s, &row, 1);
-			s->probe = &s->rowkeys[row];
-			hash = s->rowhash[row];
-			*(uint32 *) s->probe_group = hash;
-			e = vagg_lookup_hash(s->table, s->probe_group, hash);
-			if (!e)
+			groups[i] = lookup_byte_group(s, row);
+			if (!groups[i])
 				return false;
 			keys[i] = bytes;
 			lens[i] = len;
-			groups[i] = e->group;
 			used++;
 		}
 		s->groups[row] = groups[i];
@@ -4941,11 +5027,12 @@ agg_batch(VexecAggState *s)
 		return;
 	s->keys_vectored = false;
 	s->keys_runs = false;
-	if (s->strategy == AGG_HASHED && s->nkeys == 1 && s->keys[0].kind == KEY_BYTES &&
+	if (s->strategy == AGG_HASHED && (s->nkeys == 1 || s->nkeys == 2) &&
+		s->keys[0].kind == KEY_BYTES && (s->nkeys == 1 || s->keys[1].kind == KEY_BYTES) &&
 		s->ntrans > 0 && nlist >= 128 && vexec_enable_vector_keys && all_batched &&
 		!s->sorted && !s->spilling && !s->reading && !s->frozen && !s->bypass &&
 		!s->topk_skip && !s->join_filter && !s->shared_counts && !s->any_lazy &&
-		!any_redo && byte_key_groups(s, nlist))
+		!any_redo && (s->nkeys == 1 ? byte_key_groups(s, nlist) : short_pair_groups(s, nlist)))
 	{
 		taken = node->candidates;
 		goto batched;
