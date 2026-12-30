@@ -24,6 +24,7 @@
 #include "vexec.h"
 #include "vexec_resource.h"
 #include "batch/batch.h"
+#include "exec/profile.h"
 #include "exec/keyhash.h"
 
 #define ARENA_CHUNK		(64 * 1024)
@@ -175,6 +176,7 @@ vexec_batch_reset(VexecBatch *batch)
 	batch->nrows = 0;
 	batch->selection = NULL;
 	batch->filling = false;
+	VEXEC_COUNT_WORK(allocated_bytes, sizeof(VexecVec) * Max(batch->ncols, 1));
 	batch->cols = vexec_buffer_alloc(batch->mcxt, sizeof(VexecVec) * Max(batch->ncols, 1),
 									 0, MCXT_ALLOC_ZERO, VEXEC_BUFFER_BATCH);
 	for (i = 0; i < batch->ncols; i++)
@@ -198,6 +200,7 @@ vexec_batch_free(VexecBatch *batch)
 void *
 vexec_batch_alloc(VexecBatch *batch, Size size)
 {
+	VEXEC_COUNT_WORK(allocated_bytes, Max(size, 1));
 	return vexec_buffer_alloc(batch->mcxt, Max(size, 1), VEXEC_ALIGN,
 							  MCXT_ALLOC_HUGE, VEXEC_BUFFER_BATCH);
 }
@@ -205,6 +208,7 @@ vexec_batch_alloc(VexecBatch *batch, Size size)
 void *
 vexec_batch_alloc0(VexecBatch *batch, Size size)
 {
+	VEXEC_COUNT_WORK(allocated_bytes, Max(size, 1));
 	return vexec_buffer_alloc(batch->mcxt, Max(size, 1), VEXEC_ALIGN,
 							  MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO, VEXEC_BUFFER_BATCH);
 }
@@ -269,6 +273,7 @@ vexec_arena_alloc(VexecArena *arena, Size len, Size align, int *chunkno, int32 *
 			arena->maxchunks = newmax;
 		}
 		c = &arena->chunks[arena->nchunks++];
+		VEXEC_COUNT_WORK(allocated_bytes, size);
 		c->data = vexec_buffer_alloc(arena->mcxt, size, VEXEC_ALIGN,
 									 MCXT_ALLOC_HUGE, VEXEC_BUFFER_ARENA);
 		c->size = size;

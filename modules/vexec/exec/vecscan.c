@@ -1923,6 +1923,8 @@ fetch_heap(VexecScanState *s, bool first)
 		if (!s->node.bound && !s->node.jfilter && !s->heap_join_filters)
 		{
 			CHECK_FOR_INTERRUPTS();
+			VEXEC_COUNT_WORK(batch_reuses, 1);
+			VEXEC_COUNT_WORK(heap_rows_avoided, s->rewind_filtered + in->nrows);
 			InstrCountFiltered1(&s->node.css, s->rewind_filtered);
 			s->done = true;
 			return true;

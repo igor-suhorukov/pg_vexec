@@ -1290,7 +1290,11 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 				p = tp + hr->offs[a];
 			}
 			if (!check_passes(k, p))
+			{
+				if (unlikely(hr->nchecks > 1))
+					VEXEC_COUNT_WORK(rejected[k->kind], 1);
 				return HEAP_CHECKED;
+			}
 		}
 		while (c < hr->ncols && hr->attrs[c] <= cached)
 		{
@@ -1389,7 +1393,11 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 			p = hr->offs[a] < 0 ? NULL : tp + hr->offs[a];
 		}
 		if (!check_passes(k, p))
+		{
+			if (unlikely(hr->nchecks > 1))
+				VEXEC_COUNT_WORK(rejected[k->kind], 1);
 			return HEAP_CHECKED;
+		}
 	}
 
 	/* passed: the attributes at fixed offsets, then those the walk passed */
@@ -1835,6 +1843,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 	int			join_offset = -1;
 	int			row = 0;
 	int			dropped = 0;	/* rows the checks dropped */
+	int64		prior = hr->prefiltered;
 	int			limit;
 	int			i;
 
@@ -1904,6 +1913,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 		}
 
 		take = Min(scan->rs_ntuples - hr->index, (uint32) (limit - row));
+		VEXEC_COUNT_WORK(heap_examined, take);
 		if (cached_columns)
 		{
 			read_cached_columns(hr, in, row, take);
@@ -2041,6 +2051,14 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows)
 	 * getnextslot counts them, the checks' too, which the scan's quals
 	 * reject after the access method returns them
 	 */
+	if (unlikely(vexec_active_profile != NULL))
+	{
+		/* One check accounts for all prefilter drops, including page skips. */
+		if (hr->nchecks == 1)
+			vexec_active_profile->rejected[hr->checks->kind] += hr->prefiltered - prior;
+		vexec_active_profile->heap_read = true;
+		vexec_active_profile->columns_deformed += (int64) row * hr->ncols;
+	}
 	if (dropped > 0 && !hr->bitmap && pgstat_should_count_relation(hr->rel))
 		hr->rel->pgstat_info->counts.tuples_returned += dropped;
 	if (row == 0)

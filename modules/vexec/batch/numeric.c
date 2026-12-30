@@ -42,6 +42,7 @@
 
 #include "vexec.h"
 #include "batch/batch.h"
+#include "exec/profile.h"
 
 #define NBASE			10000
 #define DEC_DIGITS		4
@@ -138,7 +139,7 @@ vexec_numeric_to_scaled(Datum num, int scale, int digits, int width, int128 *res
 	if (scale < 0 || scale > 38)
 		return false;
 	if (VARATT_IS_EXTERNAL(vl) || VARATT_IS_COMPRESSED(vl))
-		vl = detoast_attr(vl);
+		vl = vexec_detoast_profiled(vl);
 	payload = VARDATA_ANY(vl);
 	len = (int) VARSIZE_ANY_EXHDR(vl);
 	if (len < (int) sizeof(uint16))
@@ -278,7 +279,7 @@ vexec_numeric_dscale(Datum num)
 
 	if (VARATT_IS_EXTERNAL(vl) || VARATT_IS_COMPRESSED(vl))
 	{
-		vl = detoast_attr(vl);
+		vl = vexec_detoast_profiled(vl);
 		copied = true;
 	}
 	if (VARSIZE_ANY_EXHDR(vl) < (int) sizeof(uint16))
@@ -316,7 +317,7 @@ vexec_numeric_parts(Datum num, VexecNumericParts *parts)
 
 	memset(parts, 0, sizeof(VexecNumericParts));
 	if (VARATT_IS_EXTERNAL(vl) || VARATT_IS_COMPRESSED(vl))
-		vl = detoast_attr(vl);
+		vl = vexec_detoast_profiled(vl);
 	payload = VARDATA_ANY(vl);
 	len = (int) VARSIZE_ANY_EXHDR(vl);
 	if (len < (int) sizeof(uint16))

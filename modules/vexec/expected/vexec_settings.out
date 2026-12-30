@@ -120,13 +120,14 @@ FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
  vexec.pool_workers                    | 0                         |      | postmaster | integer | 0       | 64           |                             | f
  vexec.precision                       | precise                   |      | user       | enum    |         |              | {precise,fast}              | t
  vexec.prefer_vector_sort              | on                        |      | user       | bool    |         |              |                             | t
+ vexec.profile_work                    | off                       |      | user       | bool    |         |              |                             | f
  vexec.remember_agg_sizes              | on                        |      | user       | bool    |         |              |                             | f
  vexec.repartition_min_rows            | 500000                    |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.repartition_shared_memory       | -1                        | kB   | user       | integer | -1      | 2147483647   |                             | f
  vexec.scan_row_bytes                  | 32                        |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.scan_rows_per_worker            | 163840                    |      | user       | integer | 0       | 2147483647   |                             | t
  vexec.trust_source_text               | on                        |      | user       | bool    |         |              |                             | f
-(113 rows)
+(114 rows)
 
 -- the modes
 SET vexec.mode = explain;

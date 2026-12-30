@@ -35,6 +35,8 @@
  */
 #include "postgres.h"
 
+#include <sys/resource.h>
+
 #include "access/sysattr.h"
 #include "catalog/objectaccess.h"
 #include "catalog/pg_proc_d.h"
@@ -68,6 +70,11 @@
 #include "expr/expr.h"
 #include "expr/kernel.h"
 #include "motion/motion.h"
+#include "source/source.h"
+
+VexecWorkProfile *vexec_active_profile;
+
+static VexecBatch *next_made_batch(PlanState *ps);
 
 void
 vexec_check_execute(Oid funcid, Oid roleid)
@@ -137,6 +144,8 @@ vexec_node_begin(VexecNode *node, EState *estate)
 		elog(ERROR, "vexec: a vector node in EvalPlanQual's plan");
 
 	node->mcxt = CurrentMemoryContext;
+	if (vexec_profile_work)
+		node->profile = palloc0(sizeof(VexecWorkProfile));
 	node->layout = vexec_layout_config();
 	node->eager_econtext = CreateExprContext(estate);
 	node->work = vexec_batch_create(node->mcxt, 0, NULL);
@@ -1052,7 +1061,7 @@ eval_batch(VexecNode *node)
 
 /* The next input batch with rows in it, and its eager parts; false at the end. */
 static bool
-next_batch(VexecNode *node)
+next_input_batch(VexecNode *node)
 {
 	vexec_pool_kick();		/* F3: the leader's pool workers started, as its fragment first runs */
 	for (;;)
@@ -1079,6 +1088,66 @@ next_batch(VexecNode *node)
 		node->next_row = 0;
 		return true;
 	}
+}
+
+/*
+ * Only profiled batches enter this scope. Exclude nested profiled batches
+ * from the parent's backend CPU. Native children are included. Always
+ * restore the caller, including on cancellation or a caught SQL error.
+ */
+static int64
+backend_cpu_us(void)
+{
+	struct rusage u;
+
+	if (getrusage(RUSAGE_SELF, &u) != 0)
+		return -1;
+	return ((int64) u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000000 +
+		u.ru_utime.tv_usec + u.ru_stime.tv_usec;
+}
+
+static bool
+profile_batch(VexecNode *node, VexecBatch **made)
+{
+	VexecWorkProfile *previous = vexec_active_profile;
+	VexecWorkProfile *current = node->profile;
+	int64		start = backend_cpu_us();
+	bool		ok;
+
+	PG_TRY();
+	{
+		vexec_active_profile = current;
+		if (made)
+		{
+			*made = next_made_batch(&node->css.ss.ps);
+			ok = *made != NULL;
+		}
+		else
+			ok = next_input_batch(node);
+	}
+	PG_FINALLY();
+	{
+		int64		end = backend_cpu_us();
+
+		vexec_active_profile = previous;
+		if (start >= 0 && end >= start)
+		{
+			current->cpu_us += end - start;
+			if (previous)
+				previous->cpu_us -= end - start;
+			current->sampled = true;
+		}
+	}
+	PG_END_TRY();
+	return ok;
+}
+
+static inline bool
+next_batch(VexecNode *node)
+{
+	if (unlikely(node->profile != NULL))
+		return profile_batch(node, NULL);
+	return next_input_batch(node);
 }
 
 /*
@@ -1497,7 +1566,14 @@ vexec_next_batch(PlanState *ps)
 	if (ps->instrument)
 		InstrStartNode(ps->instrument);
 	if (node->next_out != NULL)
+	{
+		if (unlikely(node->profile != NULL))
+		{
+			profile_batch(node, &out);
+			return out;
+		}
 		return next_made_batch(ps);
+	}
 
 	ok = !node->finished && next_batch(node);
 	node->have_batch = false;
@@ -1730,6 +1806,53 @@ vexec_node_explain_declared(VexecNode *node, ExplainState *es)
  * ---------------------------------------------------------------------
  */
 
+/* Keys are static, including on the abort-safe reporter path. */
+static void
+report_profile(VexecNode *node, PgOtelProbeAttrs *attrs, const VexecNodeFigures *f)
+{
+	static const char *const rejected[] = {
+		[VEXEC_CHECK_INT] = "vexec.reject_int",
+		[VEXEC_CHECK_BYTES] = "vexec.reject_bytes",
+		[VEXEC_CHECK_PARAM_BYTES] = "vexec.reject_param_bytes",
+		[VEXEC_CHECK_LIKE] = "vexec.reject_like",
+		[VEXEC_CHECK_NULL] = "vexec.reject_null",
+		[VEXEC_CHECK_INT_SET] = "vexec.reject_int_set",
+		[VEXEC_CHECK_BYTES_SET] = "vexec.reject_bytes_set",
+		[VEXEC_CHECK_INT_LIKE] = "vexec.reject_int_like",
+		[VEXEC_CHECK_INT_MOD] = "vexec.reject_mod"
+	};
+	const VexecWorkProfile *d = node->profile;
+
+	StaticAssertStmt(lengthof(rejected) == lengthof(d->rejected), "predicate profile mismatch");
+#define REPORT(field) attrs->add_int(attrs, "vexec." #field, d->field)
+	if (d->sampled)
+	{
+		REPORT(cpu_us);
+		REPORT(allocated_bytes);
+		REPORT(copy_bytes);
+		REPORT(short_expanded);
+		REPORT(toast_fetches);
+		REPORT(toast_decompressions);
+	}
+	if (d->heap_read)
+	{
+		REPORT(heap_examined);
+		REPORT(columns_deformed);
+		REPORT(batch_reuses);
+		REPORT(heap_rows_avoided);
+		for (int i = 0; i < lengthof(rejected); i++)
+			if (d->rejected[i] > 0)
+				attrs->add_int(attrs, rejected[i], d->rejected[i]);
+	}
+	if (node->kind == VEXEC_NODE_HASHJOIN)
+	{
+		REPORT(hash_probes);
+		REPORT(hash_collisions);
+		attrs->add_int(attrs, "vexec.join_rejected", f->join_rejected);
+	}
+#undef REPORT
+}
+
 /* A count where there is one: below 0, none */
 static void
 add_count(PgOtelProbeAttrs *attrs, const char *key, int64 value)
@@ -1841,10 +1964,14 @@ vexec_node_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
 		if (f.sort_method != NULL)
 			attrs->add_string(attrs, "vexec.sort_method", f.sort_method);
 		add_count(attrs, "vexec.sort_space_kb", f.sort_space_kb);
+		if (node->profile && node->profile->heap_read && f.rows_prefiltered < 0)
+			f.rows_prefiltered = 0;
 		add_count(attrs, "vexec.rows_prefiltered", f.rows_prefiltered);
 		add_count(attrs, "vexec.granules_passed_over", f.granules_passed_over);
 		add_count(attrs, "vexec.units_not_searched", f.units_not_searched);
 		add_count(attrs, "vexec.units_from_statistics", f.units_from_statistics);
+		if (node->profile)
+			report_profile(node, attrs, &f);
 		for (int i = 0; i < f.nsource; i++)
 			if (f.source[i].key != NULL)
 				attrs->add_int(attrs, f.source[i].key, f.source[i].value);

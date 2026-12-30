@@ -5430,6 +5430,8 @@ probe_round(HjState *s)
 			{
 				if (s->prefetch_probes)
 					probe_ahead(s, ob, row);
+				if (unlikely(s->node.profile != NULL))
+					s->node.profile->hash_probes++;
 				s->inprog_next = ob->probe_heads ? ob->probe_heads[row] : hash_head(s, ob->hashes[row]);
 				if (s->dev != NULL && s->dev->pairs && ob >= s->dev->win &&
 					ob < s->dev->win + s->dev->wn)
@@ -5515,11 +5517,19 @@ probe_round(HjState *s)
 				cr = rid & (HJ_CHUNK_ROWS - 1);
 				s->inprog_next = ch->next[cr];
 				if (ch->hashes[cr] != h)
+				{
+					if (unlikely(s->node.profile != NULL))
+						s->node.profile->hash_collisions++;
 					continue;
+				}
 				if (s->simple)
 				{
 					if (!keys_equal(s, okv, &ch->keys[cr * s->nkeys]))
+					{
+						if (unlikely(s->node.profile != NULL))
+							s->node.profile->hash_collisions++;
 						continue;
+					}
 					if (s->unequal_col[0])
 					{
 						int64 value;
@@ -5859,6 +5869,8 @@ slot_text_lookup(HjState *s, Datum datum)
 	key.u.p = VARDATA_ANY(value);
 	key.len = VARSIZE_ANY_EXHDR(value);
 	hash = murmurhash32(vexec_hash_bytes(key.u.p, key.len));
+	if (unlikely(s->node.profile != NULL))
+		s->node.profile->hash_probes++;
 	link = hash_head(s, hash);
 	while (link)
 	{
@@ -5867,6 +5879,8 @@ slot_text_lookup(HjState *s, Datum datum)
 
 		if (chunk->hashes[row] == hash && key_equal(&s->keys[0], &key, &chunk->keys[row]))
 			break;
+		if (unlikely(s->node.profile != NULL))
+			s->node.profile->hash_collisions++;
 		link = chunk->next[row];
 	}
 	if ((Pointer) value != DatumGetPointer(datum))
@@ -6914,6 +6928,7 @@ vexec_hashjoin_figures(VexecNode *node, VexecNodeFigures *f, bool on_error)
 	HjDevice   *d = s->dev;
 	int64		rows = hj_spilled_rows(s);
 
+	f->join_rejected = s->join_filtered;
 	if (rows > 0)
 		f->spilled_rows = rows;
 	if (!node->ran)

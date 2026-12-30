@@ -36,6 +36,7 @@
 
 #include "vexec.h"
 #include "batch/batch.h"
+#include "exec/profile.h"
 
 /* the largest |time| an interval may have in nanoseconds: INT64_MAX / 1000 µs */
 #define INTERVAL_NS_MAX_USECS	(PG_INT64_MAX / 1000)
@@ -324,7 +325,7 @@ datum_payload(VexecBatch *batch, const VexecType *type, Datum *datum,
 		if (VARATT_IS_EXTERNAL(vl) || VARATT_IS_COMPRESSED(vl))
 		{
 			MemoryContext old = MemoryContextSwitchTo(batch->mcxt);
-			varlena    *plain = detoast_attr(vl);
+			varlena    *plain = vexec_detoast_profiled(vl);
 
 			MemoryContextSwitchTo(old);
 			*datum = vexec_varlena_copy(batch, type, PointerGetDatum(plain));

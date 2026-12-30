@@ -134,6 +134,7 @@ double		vexec_compact_threshold = 0.25;
 
 /* the rows a batch is filled with (F24, §3.38), and the batch formats (§3.4.4) */
 int			vexec_heap_cache_kb = 0;
+bool		vexec_profile_work = false;
 int			vexec_batch_rows = VEXEC_BATCH_ROWS_SETTING_MAX;
 bool		vexec_arrow_embeddings = true;
 int			vexec_batch_format = VEXEC_FORMAT_POSTGRES;
@@ -892,6 +893,10 @@ define_settings(void)
 							"Limited to work_mem. Zero disables caching.",
 							&vexec_heap_cache_kb, 0, 0, 1048576,
 							PGC_USERSET, GUC_UNIT_KB, NULL, NULL, NULL);
+	DefineCustomBoolVariable("vexec.profile_work",
+							 "Measure CPU and physical work during vector batch execution.",
+							 "Adds per-batch CPU sampling and detailed counters to node reports.",
+							 &vexec_profile_work, false, PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("vexec.batch_rows",
 							"The rows a vector node puts into a batch.",
 							"Each node fills a batch it makes with up to this many rows, a power of two "

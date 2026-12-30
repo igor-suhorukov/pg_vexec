@@ -69,6 +69,41 @@ SELECT * FROM otel_keys($$SELECT count(*) FROM ot JOIN ot2 USING (k)$$)
 SELECT * FROM otel_keys($$SELECT id FROM ot WHERE s = 7 AND d > '2020-02-01' AND id % 2 = 0$$)
   WHERE name = 'VecScan' AND key = 'vexec.rows_prefiltered';
 
+-- The optional counters distinguish physical visits from batch input.
+DO $$
+DECLARE
+  q text := 'SELECT id, k FROM ot WHERE id < 11';
+  attrs jsonb;
+BEGIN
+  IF EXISTS (SELECT FROM vexec_test.otel_report(q) WHERE key = 'vexec.heap_examined') THEN
+    RAISE EXCEPTION 'detailed reporting enabled by default';
+  END IF;
+  SET LOCAL vexec.profile_work = on;
+  SELECT jsonb_object_agg(key, value) INTO attrs
+    FROM vexec_test.otel_report(q) WHERE name = 'VecScan';
+  IF attrs->>'vexec.heap_examined' IS DISTINCT FROM '200000'
+     OR attrs->>'vexec.reject_int' IS DISTINCT FROM '199990'
+     OR attrs->>'vexec.columns_deformed' IS DISTINCT FROM '20'
+     OR attrs->>'vexec.rows_in' IS DISTINCT FROM '10'
+     OR NOT (attrs ?& ARRAY['vexec.cpu_us', 'vexec.allocated_bytes', 'vexec.copy_bytes',
+                            'vexec.short_expanded', 'vexec.toast_fetches', 'vexec.toast_decompressions']) THEN
+    RAISE EXCEPTION 'incorrect work counters: %', attrs;
+  END IF;
+  -- An error must unwind a nested profiling scope before a subsequent query.
+  BEGIN
+    PERFORM id FROM ot WHERE id / (id - id) = 1;
+    RAISE EXCEPTION 'missing division by zero';
+  EXCEPTION WHEN division_by_zero THEN
+    NULL;
+  END;
+  SELECT jsonb_object_agg(key, value) INTO attrs
+    FROM vexec_test.otel_report('SELECT count(*) FROM ot JOIN ot2 USING (k)') WHERE name = 'VecHashJoin';
+  IF attrs IS NULL OR NOT (attrs ?& ARRAY['vexec.hash_probes', 'vexec.hash_collisions',
+                                          'vexec.join_rejected']) THEN
+    RAISE EXCEPTION 'missing hash join counters: %', attrs;
+  END IF;
+END $$;
+
 -- a source's figures (OT5): the test source's batches and rows on its scan's
 -- span, the units answered from their statistics (OT3), and the estimates
 -- its planning asked for on the statement's

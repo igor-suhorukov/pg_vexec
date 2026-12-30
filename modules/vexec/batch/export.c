@@ -57,6 +57,7 @@
 #include "vexec.h"
 #include "batch/arrow_abi.h"
 #include "batch/batch.h"
+#include "exec/profile.h"
 #include "batch/export.h"
 
 /*
@@ -328,7 +329,7 @@ views_over_datums(Export *ex, const VexecVec *v, int n,
 			{
 				MemoryContext old = MemoryContextSwitchTo(ex->ecxt);
 
-				vl = detoast_attr(vl);
+				vl = vexec_detoast_profiled(vl);
 				MemoryContextSwitchTo(old);
 			}
 			p = VARDATA_ANY(vl);

@@ -47,6 +47,7 @@
 
 #include "vexec.h"
 #include "batch/batch.h"
+#include "exec/profile.h"
 #include "expr/expr.h"
 
 #define VEXEC_SCAN_NAME		"VecScan"
@@ -570,6 +571,7 @@ struct VexecNode
 	bool		ran;
 
 	VexecNodeStats stats;
+	VexecWorkProfile *profile;	/* optional, local to this executor */
 	int64 ctas_batches;
 
 	/*
@@ -705,6 +707,7 @@ typedef struct VexecNodeFigures
 	const char *sort_method;
 	int64		sort_space_kb;
 	/* OT3: a vector scan's pruning */
+	int64		join_rejected;
 	int64		rows_prefiltered;
 	int64		granules_passed_over;
 	int64		units_not_searched;

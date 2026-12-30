@@ -44,6 +44,27 @@
 
 #include "vexec.h"
 #include "batch/batch.h"
+#include "exec/profile.h"
+
+/* Only count real detoast requests. Copying an external pointer is cheap. */
+struct varlena *
+vexec_detoast_profiled(struct varlena *vl)
+{
+	if (likely(vexec_active_profile == NULL))
+		return detoast_attr(vl);
+	if (VARATT_IS_EXTERNAL_ONDISK(vl))
+	{
+		varatt_external ext;
+
+		VARATT_EXTERNAL_GET_POINTER(ext, vl);
+		vexec_active_profile->toast_fetches++;
+		if (VARATT_EXTERNAL_IS_COMPRESSED(ext))
+			vexec_active_profile->toast_decompressions++;
+	}
+	else if (VARATT_IS_COMPRESSED(vl))
+		vexec_active_profile->toast_decompressions++;
+	return detoast_attr(vl);
+}
 
 /* Every column empty, in its build shape, room for a batch's rows. */
 void
@@ -87,6 +108,22 @@ vexec_batch_begin_rows_limit(VexecBatch *batch, int room)
 	batch->filling = true;
 }
 
+/* Keep accounting out of each hot copy path. Flattening an expanded
+ * object is not a memcpy. An indirect value is counted at its target. */
+static pg_noinline void
+profile_copy(const VexecType *type, const varlena *vl)
+{
+	if (type->typlen == -2)
+		vexec_active_profile->copy_bytes += strlen((const char *) vl) + 1;
+	else if (VARATT_IS_SHORT(vl) && !VARATT_IS_EXTERNAL(vl) && !type->short_ok)
+	{
+		vexec_active_profile->short_expanded++;
+		vexec_active_profile->copy_bytes += VARSIZE_SHORT(vl) - VARHDRSZ_SHORT;
+	}
+	else if (!VARATT_IS_EXTERNAL_EXPANDED(vl) && !VARATT_IS_EXTERNAL_INDIRECT(vl))
+		vexec_active_profile->copy_bytes += VARSIZE_ANY(vl);
+}
+
 /*
  * A varlena or cstring Datum copied into the batch's arena, in the form the
  * batch holds it (above).
@@ -98,6 +135,8 @@ vexec_varlena_copy(VexecBatch *batch, const VexecType *type, Datum value)
 	Size		align = Max(type->alignby, sizeof(int32));
 	char	   *p;
 
+	if (unlikely(vexec_active_profile != NULL))
+		profile_copy(type, vl);
 	if (type->typlen == -2)
 	{
 		Size		len = strlen(DatumGetCString(value)) + 1;
