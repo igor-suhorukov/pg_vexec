@@ -72,3 +72,22 @@ current multiplicity of each affected value to determine whether the first
 copy arrived or the last disappeared. An index on (key, x) can help these
 lookups. A NULL sum and average are preserved for all-NULL groups.
 No maintenance columns are added to the materialized view.
+
+## Fact tables and dimensions
+
+For an inner join, pass the name of a directly projected integer or date
+key from the first table to `register_incremental`. That table must occur
+only once, the target must be a heap and the normal grouping restrictions
+apply. For example, use a sales day to partition a daily regional report.
+
+```sql
+CREATE MATERIALIZED VIEW regional AS
+SELECT f.sold, d.region, sum(f.amount) AS revenue
+FROM sales f JOIN stores d ON f.store_id = d.id
+GROUP BY f.sold, d.region WITH NO DATA;
+SELECT vexec_matview.register_incremental('regional', 'sold');
+```
+
+Changes confined to sales rebuild just the affected days. A change to
+stores triggers a full rebuild at the next incremental refresh, returning
+-1. The refresh locks all inputs against writers in OID order.

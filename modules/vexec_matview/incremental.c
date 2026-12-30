@@ -21,6 +21,7 @@
 #include "parser/parse_oper.h"
 #include "rewrite/rewriteHandler.h"
 #include "tcop/tcopprot.h"
+#include "storage/lmgr.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -432,9 +433,10 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 {
 	Oid			mv = PG_GETARG_OID(0);
 	Relation	view;
-	Relation	base;
+	Relation	base = NULL;
 	Query	   *query;
 	List	   *sources;
+	List	   *locked;
 	Oid			oidtype = OIDOID;
 	Datum		arg = ObjectIdGetDatum(mv);
 	HeapTuple	row;
@@ -460,15 +462,28 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 	view = table_open(mv, ExclusiveLock);
 	query = vexec_matview_definition(view);
 	sources = query ? vexec_matview_sources(query) : NIL;
-	if (list_length(sources) != 1)
+	if (!sources || list_member_oid(list_copy_tail(sources, 1), linitial_oid(sources)))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("expected an incremental materialized view")));
-	base = table_open(linitial_oid(sources), ShareRowExclusiveLock);
 	CheckTableNotInUse(view, "refresh incrementally");
-	CheckTableNotInUse(base, "refresh incrementally");
-	if (!vexec_matview_supported_source(base))
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("unsupported incremental source")));
+	/* Every result row belongs to the projected key of the first input.
+	 * Changes to any other input may affect arbitrary keys. Lock the
+	 * entire join in stable order before checking their write barriers. */
+	locked = list_union_oid(NIL, sources);
+	list_sort(locked, list_oid_cmp);
+	foreach_oid(source, locked)
+	{
+		Relation	input = table_open(source, ShareRowExclusiveLock);
+
+		CheckTableNotInUse(input, "refresh incrementally");
+		if (!vexec_matview_supported_source(input))
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("unsupported incremental source")));
+		if (source == linitial_oid(sources))
+			base = input;
+		else
+			table_close(input, NoLock);
+	}
 
 	SPI_connect();
 	PushCopiedSnapshot(GetTransactionSnapshot());
@@ -496,10 +511,18 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 				" i.tgenabled='A' AND i.xmin=r.insert_xmin AND i.ctid=r.insert_tid"
 				" AND d.tgenabled='A' AND d.xmin=r.delete_xmin AND d.ctid=r.delete_tid)"
 				" FROM vexec_matview.registry r LEFT JOIN pg_trigger i ON i.oid=r.capture_insert"
-				" LEFT JOIN pg_trigger d ON d.oid=r.capture_delete WHERE r.mv=$1",
+				" LEFT JOIN pg_trigger d ON d.oid=r.capture_delete WHERE r.mv=$1 AND r.capture IS NOT NULL",
 				1, &oidtype, &arg, NULL, true, 0) != SPI_OK_SELECT || SPI_processed != 1)
 			elog(ERROR, "could not check statement tracking");
 		safe = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull)) && !isnull;
+	}
+	if (safe && list_length(sources) > 1)
+	{
+		List	   *dimensions = list_copy_tail(sources, 1);
+
+		safe = vexec_matview_candidates(dimensions, mv, GetActiveSnapshot(), NULL) != NIL;
+		if (safe)
+			UnlockRelationOid(mv, AccessShareLock);
 	}
 	if (safe && RelationIsPopulated(view) && vexec_matview_destination_current(view, GetActiveSnapshot()) &&
 		read_keys(watch, &keys))

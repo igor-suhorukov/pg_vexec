@@ -177,4 +177,29 @@ BEGIN
 END $$;
 DROP MATERIALIZED VIEW stock;
 DROP TABLE inventory;
+CREATE TABLE dim(id int, region text);
+CREATE TABLE orders(d int, shop int, x int);
+INSERT INTO dim VALUES (1,'west'),(2,'east');
+INSERT INTO orders VALUES (1,1,5),(2,2,9);
+CREATE MATERIALIZED VIEW regional AS
+SELECT f.d AS day, b.region, sum(f.x) AS s
+FROM orders f JOIN dim b ON f.shop=b.id GROUP BY f.d,b.region WITH NO DATA;
+DO $$
+DECLARE old_tid tid;
+BEGIN
+    PERFORM vexec_matview.register_incremental('regional','d');
+    SELECT ctid INTO old_tid FROM regional WHERE day=2;
+    UPDATE orders SET shop=2,d=3 WHERE shop=1;
+    ASSERT vexec_matview.refresh_incremental('regional') = 1;
+    ASSERT (SELECT ctid=old_tid FROM regional WHERE day=2);
+    ASSERT (SELECT s=5 AND region='east' FROM regional WHERE day=3);
+    ASSERT NOT EXISTS (SELECT FROM regional WHERE day=1);
+    INSERT INTO orders VALUES (3,1,15);
+    UPDATE dim SET region='north' WHERE id=1;
+    ASSERT vexec_matview.refresh_incremental('regional') = -1;
+    ASSERT (SELECT s=15 FROM regional WHERE day=3 AND region='north');
+    ASSERT (SELECT bool_and(fresh) FROM vexec_matview.status);
+END $$;
+DROP MATERIALIZED VIEW regional;
+DROP TABLE orders, dim;
 DROP EXTENSION vexec_matview;

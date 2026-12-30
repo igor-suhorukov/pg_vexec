@@ -470,6 +470,7 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	Query	   *definition;
 	List	   *sources;
 	List	   *watches = NIL;
+	Oid			fact;
 	ListCell   *src;
 	ListCell   *trig;
 	Oid			types[] = {OIDOID, OIDOID, OIDOID, OIDOID, INT2OID, INT2OID, OIDOID, OIDOID};
@@ -491,9 +492,12 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	if (!sources)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("unsupported materialized view definition")));
-	if (PG_NARGS() == 2 && list_length(sources) != 1)
+	fact = linitial_oid(sources);
+	if (PG_NARGS() == 2 && list_length(sources) > 1 &&
+		(list_member_oid(list_copy_tail(sources, 1), fact) ||
+		 view->rd_rel->relam != HEAP_TABLE_AM_OID))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("incremental registration requires a managed materialized view over one table")));
+						errmsg("incremental joins require a heap target and a non-repeated first source")));
 	table_close(view, NoLock);
 
 	/*
@@ -501,6 +505,8 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	 * Earlier commits may have been invisible to the registering SELECT.
 	 */
 	sources = list_union_oid(NIL, sources);
+	if (PG_NARGS() == 2)
+		list_sort(sources, list_oid_cmp);
 	foreach_oid(source, sources)
 	{
 		Relation	base = table_open(source, ShareRowExclusiveLock);
@@ -509,7 +515,7 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("registration requires permanent, non-inherited heap, managed Parquet or managed DuckDB sources without row security")));
 		watches = lappend_oid(watches, add_watch(source, mv, InvalidOid, InvalidAttrNumber, 0, 0));
-		if (PG_NARGS() == 2)
+		if (PG_NARGS() == 2 && source == fact)
 		{
 			AggregateColumns cols = {0};
 			int			measure = 0;
@@ -521,11 +527,11 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 				vexec_matview_aggregate_columns(definition, key, &cols) &&
 				!TupleDescAttr(RelationGetDescr(base), cols.measure - 1)->attgenerated)
 				measure = cols.distinct_count ? -cols.measure : cols.measure;
-			capture = add_watch(source, mv, linitial_oid(watches), key, batch ? TRIGGER_TYPE_UPDATE : 0, measure);
+			capture = add_watch(source, mv, llast_oid(watches), key, batch ? TRIGGER_TYPE_UPDATE : 0, measure);
 			if (batch)
 			{
-				args[6] = ObjectIdGetDatum(add_watch(source, mv, linitial_oid(watches), key, TRIGGER_TYPE_INSERT, measure));
-				args[7] = ObjectIdGetDatum(add_watch(source, mv, linitial_oid(watches), key, TRIGGER_TYPE_DELETE, measure));
+				args[6] = ObjectIdGetDatum(add_watch(source, mv, llast_oid(watches), key, TRIGGER_TYPE_INSERT, measure));
+				args[7] = ObjectIdGetDatum(add_watch(source, mv, llast_oid(watches), key, TRIGGER_TYPE_DELETE, measure));
 			}
 		}
 		table_close(base, NoLock);
@@ -561,20 +567,21 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	}
 	if (OidIsValid(capture))
 	{
+		args[1] = ObjectIdGetDatum(fact);
 		args[3] = ObjectIdGetDatum(capture);
 		args[4] = Int16GetDatum(key);
 		args[5] = Int16GetDatum(output);
 		if (SPI_execute_with_args("UPDATE vexec_matview.registry r SET "
 								  "capture=t.oid,capture_xmin=t.xmin,capture_tid=t.ctid,"
 								  "key_attnum=$5,output_attnum=$6 FROM pg_trigger t "
-								  "WHERE r.mv=$1 AND t.oid=$4",
+								  "WHERE r.mv=$1 AND r.source=$2 AND t.oid=$4",
 								  6, types, args, NULL, false, 0) != SPI_OK_UPDATE || SPI_processed != 1)
 			elog(ERROR, "could not register incremental tracking");
 		if (batch &&
 			(SPI_execute_with_args("UPDATE vexec_matview.registry SET "
 								   "capture_insert=i.oid,insert_xmin=i.xmin,insert_tid=i.ctid,"
 								   "capture_delete=d.oid,delete_xmin=d.xmin,delete_tid=d.ctid "
-								   "FROM pg_trigger i, pg_trigger d WHERE mv=$1 AND i.oid=$7 AND d.oid=$8",
+								   "FROM pg_trigger i, pg_trigger d WHERE mv=$1 AND source=$2 AND i.oid=$7 AND d.oid=$8",
 								   8, types, args, NULL, false, 0) != SPI_OK_UPDATE || SPI_processed != 1))
 			elog(ERROR, "could not register statement tracking");
 	}
