@@ -197,6 +197,7 @@ struct VexecHeapReader
 	int			cwalk_start;	/* the same with X3's checks' attributes, */
 	HeapWalkStep *cwalk;		/* stepped on too, up to the deepest read */
 	int			ncwalk;			/* or checked */
+	int			var_prefix;		/* consecutive varlenas through the first check */
 
 	bool		on_page;		/* rs_cbuf holds a prepared page */
 	uint32		index;			/* its next tuple, into rs_vistuples[] */
@@ -865,6 +866,16 @@ checked_walk(VexecHeapReader *hr)
 	if (hr->cwalk != NULL)
 		pfree(hr->cwalk);
 	hr->cwalk = walk_steps(hr, hr->cwalk_start, end, checked, &hr->ncwalk);
+	/* Each varlena occupies exactly one step, even if it isn't projected. */
+	hr->var_prefix = 0;
+	if (hr->nchecks > 0)
+	{
+		int			a = hr->cwalk_start;
+
+		while (a < hr->checks[0].attnum && TupleDescCompactAttr(hr->desc, a)->attlen == -1)
+			a++;
+		hr->var_prefix = a - hr->cwalk_start;
+	}
 	pfree(checked);
 }
 
@@ -1223,6 +1234,21 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 				hr->jf_typlen == 4 ? *(const int32 *) p : *(const int16 *) p;
 			if (!join_key_passes(hr, key, false, tup, tp, cached))
 				return HEAP_JOINED;
+		}
+		/*
+		 * A late filter often follows several packed numerics or strings.
+		 * Read their one-byte headers directly, keeping the offsets for
+		 * surviving rows. Resume the ordinary walk at the first padding
+		 * byte, long datum or TOAST pointer. A join may have walked ahead.
+		 */
+		for (; si < hr->var_prefix; si++)
+		{
+			const char *p = tp + off;
+
+			if (!VARATT_IS_SHORT(p) || VARATT_IS_EXTERNAL(p))
+				break;
+			hr->offs[cached + si] = (int32) off;
+			off += VARSIZE_SHORT(p);
 		}
 		for (int i = 0; i < hr->nchecks; i++)
 		{
