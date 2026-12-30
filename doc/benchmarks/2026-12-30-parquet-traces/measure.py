@@ -62,6 +62,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", help="baseline PostgreSQL socket directory")
     parser.add_argument("after", help="candidate PostgreSQL socket directory")
+    parser.add_argument("--groups", action="store_true",
+                        help="also time text grouping with and without filters")
     parser.add_argument("--pairs", type=int, default=15)
     args = parser.parse_args()
     out = csv.writer(sys.stdout, lineterminator="\n")
@@ -69,7 +71,15 @@ def main():
     with ExitStack() as stack:
         reference = session(stack, args.before, "off")
         arms = [session(stack, h, "auto") for h in (args.before, args.after)]
-        for name, query in queries(reference).items():
+        workload = queries(reference)
+        if args.groups:
+            workload.update({
+                "names": "SELECT name,count(*) FROM trace_spans GROUP BY 1 ORDER BY 1",
+                "node_types": "SELECT node_type,count(*) FROM trace_spans GROUP BY 1 ORDER BY 1",
+                "filtered_nodes": """SELECT node_type,count(*),sum(ntuples)
+                    FROM trace_spans WHERE span_type=6 GROUP BY 1 ORDER BY 1""",
+            })
+        for name, query in workload.items():
             expected = sql(reference, query)
             for p in arms:
                 if sql(p, query) != expected:

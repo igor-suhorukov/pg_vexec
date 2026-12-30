@@ -8,6 +8,8 @@ The [follow-up measurements](windows.md) cover time filters that can
 use exact row-group statistics for counts and grouped reports.
 See the [binary and grouping benchmarks](batches.md) for the subsequent
 changes to ID length sums, lookups and counts by span type.
+The [grouping measurements](groups.md) cover constant database IDs,
+repeated text keys and the filtered node report.
 
 ## Reading a capture
 
