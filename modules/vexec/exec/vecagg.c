@@ -4396,6 +4396,67 @@ count_histogram(VexecAggState *s, int nlist, Size stateoff)
 }
 
 /*
+ * A few interleaved text keys can make every row start a run. Resolve
+ * each distinct byte string once per batch. Keep pointers only to this
+ * batch and the existing groups. A NULL or a new key leaves all transition
+ * states untouched for the normal grouping path.
+ */
+static pg_noinline bool
+byte_key_groups(VexecAggState *s, int nlist)
+{
+	const VexecVec *v = &s->node.in->cols[s->keys[0].col];
+	const int32 *off = v->values;
+	const char *data;
+	const char *keys[4];
+	int32		lens[4];
+	char	   *groups[4];
+	int			used = 0;
+
+	if (!s->table || !s->ngroups || s->ngroups > lengthof(keys) ||
+		v->encoding != VEXEC_FLAT || v->shape.layout != VEXEC_OFFSETS || v->nbuffers != 1)
+		return false;
+	data = v->buffers[0];
+	for (int j = 0; j < nlist; j++)
+	{
+		int			row = s->rows[j];
+		const char *bytes;
+		int32		len;
+		int			i;
+
+		if (vexec_vec_isnull(v, row))
+			return false;
+		bytes = data + off[row];
+		len = off[row + 1] - off[row];
+		for (i = 0; i < used; i++)
+			if (lens[i] == len && (!len || memcmp(keys[i], bytes, len) == 0))
+				break;
+		if (i == used)
+		{
+			VexecAggEntry *e;
+			uint32		hash;
+
+			if (used == lengthof(keys))
+				return false;
+			batch_keys(s, &row, 1);
+			s->probe = &s->rowkeys[row];
+			hash = s->rowhash[row];
+			*(uint32 *) s->probe_group = hash;
+			e = vagg_lookup_hash(s->table, s->probe_group, hash);
+			if (!e)
+				return false;
+			keys[i] = bytes;
+			lens[i] = len;
+			groups[i] = e->group;
+			used++;
+		}
+		s->groups[row] = groups[i];
+	}
+	s->vector_key_batches++;
+	CHECK_FOR_INTERRUPTS();
+	return true;
+}
+
+/*
  * Cached groups of two or three native 64-bit keys, one or more float8.
  * Raw bits and NULL flags identify a cached group. A miss uses the usual
  * SQL key hash and equality, so different representations of equal floats
@@ -4722,6 +4783,15 @@ agg_batch(VexecAggState *s)
 		return;
 	s->keys_vectored = false;
 	s->keys_runs = false;
+	if (s->strategy == AGG_HASHED && s->nkeys == 1 && s->keys[0].kind == KEY_BYTES &&
+		s->ntrans > 0 && nlist >= 128 && vexec_enable_vector_keys && all_batched &&
+		!s->sorted && !s->spilling && !s->reading && !s->frozen && !s->bypass &&
+		!s->topk_skip && !s->join_filter && !s->shared_counts && !s->any_lazy &&
+		!any_redo && byte_key_groups(s, nlist))
+	{
+		taken = node->candidates;
+		goto batched;
+	}
 	if (s->count_cache_ok && vexec_enable_vector_keys && all_batched &&
 		!any_redo && count_key_cache(s, nlist))
 		return;

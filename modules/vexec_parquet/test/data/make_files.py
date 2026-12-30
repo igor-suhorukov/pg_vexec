@@ -409,6 +409,8 @@ for part, (kind, values, stats) in enumerate([
 rows = range(16511)
 pq.write_table(pa.table({
     "i": pa.array(rows, pa.int32()),
+    "label": pa.array([None if i == 16379 else "" if i == 12288 else "new" if i == 8191
+                       else ("alpha", "bravo")[i % 2] for i in rows]),
     "k": pa.array([None if i == 16381 else 32767 if i == 16382 else -32768 if i == 16383
                    else 0 if i == 8191 else i % 4 * 2 - 3 for i in rows], pa.int16()),
 }), os.path.join(out, "key-groups.parquet"), row_group_size=4096, use_dictionary=False)
