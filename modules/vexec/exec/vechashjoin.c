@@ -6137,8 +6137,10 @@ side_init(HjState *s, HjSide *side, PlanState *ps, int sidx, int first_attno, in
 	hjbatch_init(s, &side->one);
 
 	/*
-	 * A plain int4 key is already present in the payload. On variable
-	 * records, keep only the hash and recover the key from its column.
+	 * A plain int4 key is already present in the payload. Recover it from
+	 * there on variable records and when it is the entire fixed payload.
+	 * NULL keys never reach these files. Exclude semi/anti builds, which
+	 * can spill a normalized key with an all-NULL placeholder row.
 	 */
 	side->spill_hash_col = ncols + s->nkeys;
 	if (s->simple && s->nkeys == 1 && s->keys[0].type[sidx] == INT4OID &&
@@ -6150,7 +6152,7 @@ side_init(HjState *s, HjSide *side, PlanState *ps, int sidx, int first_attno, in
 
 		if (key->varno == INDEX_VAR && col > 0 && col <= ncols)
 			for (i = 0; i < ncols; i++)
-				if (!TupleDescAttr(side->desc, i)->attbyval)
+				if (ncols == 1 || !TupleDescAttr(side->desc, i)->attbyval)
 				{
 					side->spill_key_col = col;
 					side->spill_hash_col = ncols;
