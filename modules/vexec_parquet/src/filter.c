@@ -93,7 +93,7 @@ struct VpqPruner
 	VpqTable   *t;
 	MemoryContext cxt;
 	PNode	   *quals;			/* AND of the quals' prunable parts, or NULL */
-	Atom	   *count_qual;		/* the complete qual is one integer comparison */
+	Atom	   *count_qual;		/* one comparison covers the entire qual */
 	unsigned	keysets_present;	/* includes keys the pruner cannot compile */
 	List	   *keysets[NKEYSETS];	/* Atom *: the spec's keys, set_keys()'s, set_join_keys()'s */
 };
@@ -509,6 +509,26 @@ key_atom(VpqPruner *p, const ScanKeyData *k)
 	return a;
 }
 
+/* Only built-in comparisons whose order agrees with the statistics.
+ * In particular, exclude timestamp/timestamptz cross-type operators,
+ * whose conversion depends on the session time zone. */
+static bool
+count_comparison(VpqTable *t, Node *qual, PNode *n)
+{
+	Atom	   *a;
+	Oid			type;
+
+	if (!IsA(qual, OpExpr) || ((OpExpr *) qual)->opno >= FirstNormalObjectId ||
+		n == NULL || n->kind != NODE_ATOM)
+		return false;
+	a = n->atom;
+	type = t->cols[a->attnum - 1].typid;
+	if (type == TIMESTAMPOID || type == TIMESTAMPTZOID)
+		return a->right_type == type;
+	return (type == INT2OID || type == INT4OID || type == INT8OID) &&
+		(a->right_type == INT2OID || a->right_type == INT4OID || a->right_type == INT8OID);
+}
+
 VpqPruner *
 vpq_pruner_make(VpqTable *t, List *quals, int nkeys, const ScanKeyData *keys)
 {
@@ -532,17 +552,8 @@ vpq_pruner_make(VpqTable *t, List *quals, int nkeys, const ScanKeyData *keys)
 			and->args = lappend(and->args, n);
 			/* A partial AND can reject a group, but cannot prove every row
 			 * qualifies. Accept only a single original, built-in comparison. */
-			if (list_length(quals) == 1 && IsA(lfirst(lc), OpExpr) && n->kind == NODE_ATOM)
-			{
-				OpExpr	   *op = lfirst_node(OpExpr, lc);
-				Atom	   *a = n->atom;
-				Oid			type = t->cols[a->attnum - 1].typid;
-
-				if (op->opno < FirstNormalObjectId &&
-					(type == INT2OID || type == INT4OID || type == INT8OID) &&
-					(a->right_type == INT2OID || a->right_type == INT4OID || a->right_type == INT8OID))
-					p->count_qual = a;
-			}
+			if (list_length(quals) == 1 && count_comparison(t, lfirst(lc), n))
+				p->count_qual = n->atom;
 		}
 	}
 	p->quals = and->args != NIL ? and : NULL;

@@ -566,3 +566,27 @@ END $$;
 DROP TABLE span_attrs;
 RESET max_parallel_workers_per_gather;
 RESET vexec.mode;
+-- Full timestamp groups can be counted, even around a negative fractional
+-- microsecond. The group containing a NULL still needs the scan.
+SELECT :'data' || '/windows.parquet' AS windows_file \gset
+CREATE TABLE time_groups (seq integer, started timestamptz, finished timestamp)
+  USING vexec_parquet WITH (location=:'windows_file');
+SET vexec.mode = force;
+SET max_parallel_workers_per_gather = 0;
+DO $$
+DECLARE p jsonb; n bigint;
+BEGIN
+  EXECUTE $q$EXPLAIN (ANALYZE, FORMAT JSON) SELECT count(*) FROM time_groups
+    WHERE started >= timestamptz '1969-12-31 23:59:59.999998+00'$q$ INTO p;
+  SELECT count(*) INTO n FROM time_groups WHERE started >= timestamptz '1969-12-31 23:59:59.999998+00';
+  IF n <> 15 OR NOT jsonb_path_exists(p, '$.**."Rows From Statistics" ? (@ == 12)')
+  THEN RAISE EXCEPTION 'unexpected timestamp group count % %',n,p; END IF;
+  EXECUTE $q$EXPLAIN (ANALYZE, FORMAT JSON) SELECT count(*) FROM time_groups
+    WHERE timestamp '1970-01-01' >= finished$q$ INTO p;
+  IF (SELECT count(*) FROM time_groups WHERE timestamp '1970-01-01' >= finished) <> 10
+     OR NOT jsonb_path_exists(p, '$.**."Rows From Statistics" ? (@ == 8)')
+  THEN RAISE EXCEPTION 'unexpected upper bound %',p; END IF;
+END $$;
+DROP TABLE time_groups;
+RESET max_parallel_workers_per_gather;
+RESET vexec.mode;

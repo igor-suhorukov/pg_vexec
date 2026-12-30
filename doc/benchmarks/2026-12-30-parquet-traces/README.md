@@ -49,8 +49,8 @@ SELECT footers_projected, projections_refused FROM vexec_parquet.scan_stats();
 
 ## Measurements
 
-The control and candidate revisions were `726fd5e` and `2df92e0` on `main`,
-and `e5954f6` and `e7a39ed` on `gpu_acceleration`. Each comparison used the
+On `main` we compared `726fd5e` with `2df92e0`. The second comparison used
+`e5954f6` as the baseline and `e7a39ed` as the candidate. Both used the
 same PostgreSQL 19.0 build from `REL_19_STABLE` at `29552d60514`, Arrow C++
 26.0.0, GCC 14.2 and an AMD Ryzen 9 9955HX3D. CUDA was disabled.
 
@@ -62,7 +62,7 @@ execution milliseconds from 15 alternating pairs after warm-up on CPU 13.
 Planning time is excluded. [Per-pair timings](spans.csv) also include
 a separate run with server affinity set to CPUs 0–15.
 
-| Query | main before | main after | Speedup | GPU branch before | GPU branch after | Speedup |
+| Query | main before | main after | Speedup | e5954f6 | e7a39ed | Speedup |
 |---|---:|---:|---:|---:|---:|---:|
 | Group by span type | 15.084 | 7.888 | 1.91× | 22.964 | 11.337 | 2.03× |
 | Time window | 22.476 | 15.450 | 1.45× | 21.952 | 14.986 | 1.46× |
@@ -119,29 +119,29 @@ The table reports the median of paired percentage changes. Positive means
 slower. PostgreSQL uses schedule wall time, PostGIS uses database active time.
 The [individual pairs](suites.csv) exclude the initial warm-ups. Each PostgreSQL
 cell contains five pairs. PostGIS has three pairs in `off`, eight on `main`
-and seven on `gpu_acceleration` in the enabled modes. The additional
+and seven for the second comparison in the enabled modes. The additional
 simultaneous runs are reported separately.
 
-| Branch | Suite | off | auto | force |
+| Build | Suite | off | auto | force |
 |---|---|---:|---:|---:|
 | main | PostgreSQL | +2.22% | −0.23% | −1.40% |
 | main | PostGIS | +2.41% | −2.70% | −1.06% |
-| gpu_acceleration | PostgreSQL | +1.70% | +0.13% | +0.89% |
-| gpu_acceleration | PostGIS | +6.44% | +4.92% | +1.07% |
+| e7a39ed | PostgreSQL | +1.70% | +0.13% | +0.89% |
+| e7a39ed | PostGIS | +6.44% | +4.92% | +1.07% |
 
-The machine was shared. In particular, PostGIS timings on the GPU branch rose
+The machine was shared. In particular, PostGIS timings for the second build rose
 even with vector execution off. A separate build logged each binding of the
 new bytea kernels. The PostGIS suite in `auto` and `force` bound none of them,
 and a bytea control query bound all four. Neither upstream suite loads
 `vexec_parquet`.
 
-To control for changing load on the GPU branch, six more pairs in each
+To control for changing load, the second build ran six more pairs in each
 enabled mode ran simultaneously on CPUs 10 and 13. The servers swapped
 cores between pairs. The median change was +0.47% in `auto` and +0.23% in
 `force`. The answers matched in all 12 pairs.
 
 With Parquet preloaded, all 64 executor regressions on `main` and 62 on
-`gpu_acceleration` passed. Each also passed 12 metamorphic cases, client
+`e7a39ed` passed. Each also passed 12 metamorphic cases, client
 checks, 23 Parquet tests and five isolation tests.
 
 ### ClickBench
@@ -165,12 +165,12 @@ plan shapes. The totals sum the 43 per-query medians in milliseconds.
 The last column takes the median percentage change in the [seven pairs
 of totals](clickbench-pairs.csv), summing each round separately.
 
-| Branch | Mode | Baseline | Candidate | Change | Median paired change |
+| Build | Mode | Baseline | Candidate | Change | Median paired change |
 |---|---|---:|---:|---:|---:|
 | main | auto | 2377.308 | 2365.160 | −0.51% | −0.02% |
 | main | force | 2342.467 | 2373.045 | +1.31% | +0.59% |
-| gpu_acceleration | auto | 2404.687 | 2404.903 | +0.01% | −0.40% |
-| gpu_acceleration | force | 2284.748 | 2286.558 | +0.08% | +0.57% |
+| e7a39ed | auto | 2404.687 | 2404.903 | +0.01% | −0.40% |
+| e7a39ed | force | 2284.748 | 2286.558 | +0.08% | +0.57% |
 
 For queries above 1 ms in the baseline, either a 5% increase in median
 execution time or a median paired increase above 5% triggered 19 extra
@@ -183,12 +183,12 @@ all servers in reverse order, swapped which server ran first and measured
 51 more pairs of each query in both modes. All changes in the CSV use the
 original baseline as the denominator.
 
-| Branch | Mode | Q3 after restart | Q8 after restart |
+| Build | Mode | Q3 after restart | Q8 after restart |
 |---|---|---:|---:|
 | main | auto | −2.86% | +3.23% |
 | main | force | −1.59% | +3.68% |
-| gpu_acceleration | auto | −3.88% | −3.19% |
-| gpu_acceleration | force | −1.57% | +2.09% |
+| e7a39ed | auto | −3.88% | −3.19% |
+| e7a39ed | force | −1.57% | +2.09% |
 
 Q3 ran faster in all four comparisons after the restart. Q8 took up to
 3.68% longer on three of them and ran faster on the fourth. The shared

@@ -594,9 +594,22 @@ vpq_stat_from_footer(VpqTable *t, VpqColumn *col, vpq_file *file, int fcol, int 
 			}
 			if (type.id != VPQ_T_TIMESTAMP)
 				return true;
-			/* Exact extrema go straight to aggregates. Both use the row conversion. */
-			out->min = TimestampGetDatum(vpq_to_usecs(lo.i, type.unit) - VPQ_EPOCH_USECS);
-			out->max = TimestampGetDatum(vpq_to_usecs(hi.i, type.unit) - VPQ_EPOCH_USECS);
+			/* An exact answer must not hide a conversion error. Also leave
+			 * microsecond infinity sentinels to the reader, which handles
+			 * them before adjusting the epoch. */
+			{
+				int64		min_us;
+				int64		max_us;
+
+				if ((type.unit == VPQ_UNIT_US &&
+					 (TIMESTAMP_NOT_FINITE(lo.i) || TIMESTAMP_NOT_FINITE(hi.i))) ||
+					pg_sub_s64_overflow(vpq_to_usecs(lo.i, type.unit), VPQ_EPOCH_USECS, &min_us) ||
+					pg_sub_s64_overflow(vpq_to_usecs(hi.i, type.unit), VPQ_EPOCH_USECS, &max_us) ||
+					!IS_VALID_TIMESTAMP(min_us) || !IS_VALID_TIMESTAMP(max_us))
+					return true;
+				out->min = TimestampGetDatum(min_us);
+				out->max = TimestampGetDatum(max_us);
+			}
 			break;
 		case VPQ_K_TIME:
 			if (type.id != VPQ_T_TIME32 && type.id != VPQ_T_TIME64)

@@ -393,3 +393,12 @@ pq.write_table(pa.table({
     "clock_time": pa.array(nul([i * 1000007 for i in range(ntrace)]), pa.time64("ns")),
     "end_time": pa.array(nul([i * 1000 - 10000007 for i in range(ntrace)], 11), pa.timestamp("ns")),
 }), os.path.join(out, "spans.parquet"), row_group_size=5003, compression="zstd", write_page_index=True)
+
+# Six row groups. Fractional microseconds straddle the epoch and the
+# fourth group has a NULL among otherwise qualifying rows.
+ns = [(i - 10) * 1000 + 999 for i in range(24)]
+pq.write_table(pa.table({
+    "seq": pa.array(range(24), pa.int32()),
+    "started": pa.array([None if i == 14 else v for i, v in enumerate(ns)], pa.timestamp("ns", tz="UTC")),
+    "finished": pa.array([v + 1000 for v in ns], pa.timestamp("ns")),
+}), os.path.join(out, "windows.parquet"), row_group_size=4, write_page_index=True)
