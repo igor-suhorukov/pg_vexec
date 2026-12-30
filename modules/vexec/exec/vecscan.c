@@ -2701,6 +2701,28 @@ vexec_scan_quals(VexecNode *node, Index *varno)
 	return cscan->scan.plan.qual;
 }
 
+/*
+ * textlike itself can raise on a dangling escape. The heap prefilter
+ * has already proved a narrower case: a column against a valid literal
+ * pattern under a deterministic collation. Require that proof for every
+ * qual, since checks are sorted by attribute rather than qual position.
+ */
+bool
+vexec_scan_literal_like_quals(PlanState *ps)
+{
+	VexecScanState *s;
+
+	if (!IsA(ps, CustomScanState) || ((CustomScanState *) ps)->methods != &scan_exec_methods)
+		return false;
+	s = (VexecScanState *) ps;
+	if (!s->nchecks || s->nchecked_quals != list_length(ps->plan->qual))
+		return false;
+	for (int i = 0; i < s->nchecks; i++)
+		if (s->checks[i].kind != VEXEC_CHECK_LIKE)
+			return false;
+	return true;
+}
+
 /* W4: the units' column of the relation's attribute attnum -- the spec's -- or -1. */
 int
 vexec_scan_attr_unit_column(VexecNode *node, AttrNumber attnum)

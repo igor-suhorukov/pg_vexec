@@ -758,6 +758,7 @@ extern Node *vexec_create_scan_state(CustomScan *cscan);
 extern Node *vexec_create_bitmapscan_state(CustomScan *cscan);
 extern bool vexec_scan_can_units(VexecNode *node, bool filters, const char **why);
 extern List *vexec_scan_quals(VexecNode *node, Index *varno);
+extern bool vexec_scan_literal_like_quals(PlanState *ps);
 extern void vexec_scan_units_filtered(VexecNode *node);
 extern void vexec_scan_read_unit_bytes(VexecNode *node, const VexecSourceUnit *unit, int stream,
 									   uint64 offset, uint64 length, void *dest);

@@ -690,7 +690,8 @@ vexec_state_read_ahead_safe(PlanState *ps)
 		return true;
 	check_stack_depth();
 	plan = ps->plan;
-	if (!exprs_pure((Node *) plan->targetlist) || !exprs_pure((Node *) plan->qual))
+	if (!exprs_pure((Node *) plan->targetlist) ||
+		(!exprs_pure((Node *) plan->qual) && !vexec_scan_literal_like_quals(ps)))
 		return false;
 
 	switch (nodeTag(plan))
