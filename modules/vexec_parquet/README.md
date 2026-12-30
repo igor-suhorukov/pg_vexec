@@ -61,7 +61,9 @@ SELECT kind, count(*) FROM events_lake GROUP BY kind;
 For local files, the [pgvexec CLI](../../cli/pgvexec/README.md) can infer
 the schema and start a temporary server. See the [ClickBench](../../doc/benchmarks/README.md#clickbench-on-parquet)
 and [NYC Taxi](../../doc/benchmarks/README.md#nyc-taxi) measurements for
-examples of querying Parquet directly.
+examples of querying Parquet directly. The [trace analysis example](../../doc/benchmarks/2026-12-30-parquet-traces/README.md)
+shows how to query trace files by span ID, time window and plan node
+with a table that declares only the fields you need.
 
 ## Standalone on vanilla PostgreSQL 19
 
