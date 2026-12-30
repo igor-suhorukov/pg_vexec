@@ -3337,6 +3337,8 @@ batch_one_key(VexecAggState *s, const int *rows, int nlist)
 		VexecVec   *v = &in->cols[k->col];
 		bool		fnull = vexec_vec_isnull(v, first);
 
+		if (k->kind == KEY_BITS && v->encoding == VEXEC_CONST)
+			continue;
 		if (v->validity != NULL || fnull)
 			for (int j = 1; j < nlist; j++)
 				if (vexec_vec_isnull(v, rows[j]) != fnull)
@@ -4723,10 +4725,14 @@ agg_batch(VexecAggState *s)
 		!any_redo && array_small_counts(s, n))
 		return;
 
-	/* A constant GROUP BY can leave no physical keys. Keep hashed
-	 * semantics for empty input, but skip listing every row of a full
-	 * batch just to reconstruct the same selection in agg_one_key(). */
-	if (s->strategy == AGG_HASHED && !s->nkeys && all_batched && !any_redo &&
+	/* A constant GROUP BY can leave no physical keys. A source can also
+	 * supply a single constant key for this batch alone. In either case,
+	 * skip the row list once the choice of counting table is settled. */
+	if (s->strategy == AGG_HASHED &&
+		(!s->nkeys || (s->nkeys == 1 && s->keys[0].kind == KEY_BITS &&
+					   in->cols[s->keys[0].col].encoding == VEXEC_CONST &&
+					   (!s->array_ok || s->array_decided) && !s->counts && !s->topk_skip)) &&
+		all_batched && !any_redo &&
 		!s->any_lazy && !s->sorted && !s->bypass && !s->join_filter &&
 		!s->shared_counts && vexec_enable_one_key_batches && n > 1 &&
 		vexec_bits_count(node->candidates, n) == n)
@@ -10768,6 +10774,13 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 		s->count_cache_ok &= has_float;
 	}
 	s->batched = palloc0_array(bool, Max(s->ntrans, 1));
+	/* Constant keys can go directly to one group. Arithmetic over a
+	 * flat column, on the other hand, benefits from keeping its layout. */
+	if (vexec_enable_one_key_batches && node->vec_child &&
+		node->vec_child->kind == VEXEC_NODE_SCAN && s->strategy == AGG_HASHED &&
+		s->nkeys == 1 && s->keys[0].kind == KEY_BITS && s->ntrans == 1 &&
+		s->trans[0].kind == VEXEC_AGG_COUNT_STAR && s->trans[0].filter < 0)
+		vexec_scan_count_key(node->vec_child, s->keys[0].col);
 	stats_setup(s, inputs);
 	s->argvals = palloc0_array(Datum, FUNC_MAX_ARGS);
 	s->argnulls = palloc0_array(bool, FUNC_MAX_ARGS);

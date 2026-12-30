@@ -232,6 +232,10 @@ typedef struct VexecColumn
  */
 #define VEXEC_SRC_FILTER_FIRST	0x0080
 
+/* The only source column is a direct grouping key for count(*).
+ * A constant encoding must preserve every projected value and NULL. */
+#define VEXEC_SRC_COUNT_KEY		0x0200
+
 /* At most this many steps */
 #define VEXEC_SRC_MAX_STEPS	8
 

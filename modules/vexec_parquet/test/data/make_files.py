@@ -405,6 +405,19 @@ for part, (kind, values, stats) in enumerate([
     pq.write_table(pa.table({"id": pa.array(values, kind)}),
                    os.path.join(out, f"byte-width-{part}.parquet"), write_statistics=stats)
 
+# Alternate constant, varying and nullable groups. One file omits statistics.
+for part, values in enumerate([
+    [4294967295] * 4103 + [i % 3 for i in range(4103)] +
+    [None] + [7] * 4102 + [7] * 4103 + [0] * 37,
+    [23] * 2051 + [None] * 17,
+]):
+    pq.write_table(pa.table({"k": pa.array(values, pa.uint32())}),
+                   os.path.join(out, f"constant-key-{part}.parquet"),
+                   row_group_size=4103, write_statistics=part == 0)
+
+pq.write_table(pa.table({"s": pa.array([250] * 4103, pa.uint8())}),
+               os.path.join(out, "one-value.parquet"))
+
 # Dense batches followed by new keys in and beyond the first batch's range.
 rows = range(16511)
 pq.write_table(pa.table({

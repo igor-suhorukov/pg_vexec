@@ -163,7 +163,9 @@ typedef struct SrcState
 	bool		skip_year;
 	bool		filter_first;
 	bool		filter_const;
-	Datum		filter_value;
+	bool		count_key;
+	bool		integer_const;
+	Datum		constant_value;
 	uint64	   *batch_dict_ids;	/* last handoff, independent of batch retention */
 	uint64	   *dict_ids;		/* identity of each resident unit dictionary */
 	bool		any_nested;		/* PQ21: a nested layout asked for */
@@ -259,6 +261,7 @@ release_unit(SrcState *st)
 	st->year = NULL;
 	st->skip_year = false;
 	st->filter_const = false;
+	st->integer_const = false;
 	if (st->stream)
 		vpq_stream_close(st->stream);
 	st->stream = NULL;
@@ -387,6 +390,7 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 			st->any_nested = true;
 	}
 	st->tids = (flags & VEXEC_SRC_TIDS) != 0;
+	st->count_key = (flags & VEXEC_SRC_COUNT_KEY) != 0 && st->ncols == 1;
 	st->count_quals = (flags & VEXEC_SRC_COUNT_QUALS) != 0;
 	st->max_rows = spec->max_rows > 0 ? (uint32) spec->max_rows : 1024;
 	st->nsteps = 1;
@@ -881,6 +885,34 @@ clear_spans(SrcState *st)
 	st->nspans = st->next_span = 0;
 }
 
+/*
+ * A single integer count key can use the actual value of a constant
+ * row group for every purpose, including output. Require a lossless file
+ * mapping even when the bounds would fit a narrower declaration.
+ */
+static bool
+constant_integer(SrcState *st, int rg)
+{
+	VpqReadCol *rc = &st->rcols[0];
+	VpqColumn  *col = rc->col;
+	VpqStat		stat;
+	bool		is_unsigned;
+	int			width;
+
+	if ((rc->mode != VPQ_RM_FIXED && rc->mode != VPQ_RM_INT) ||
+		(col->typid != INT2OID && col->typid != INT4OID && col->typid != INT8OID) ||
+		!col->typbyval || col->mask || rc->fcol < 0)
+		return false;
+	width = vpq_int_width(rc->ftype.id, &is_unsigned);
+	if (!width || width > col->typlen || (is_unsigned && width == col->typlen))
+		return false;
+	if (!vpq_stat_from_footer(st->t, col, st->handle, rc->fcol, rg, &stat) ||
+		!stat.has_minmax || !stat.exact || stat.nulls != 0 || stat.min != stat.max)
+		return false;
+	st->constant_value = stat.min;
+	return true;
+}
+
 /* A unit made the current one -- rows [lo, hi) of its row group, all of them where hi is -1 -- its first step read */
 static void
 begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi, bool indexed)
@@ -914,10 +946,17 @@ begin_unit_rows(SrcState *st, int unit, int64 lo, int64 hi, bool indexed)
 		st->text_known[i] = vpq_enable_text_marks && !rc->own && rc->fcol >= 0 && text_kind(rc->col->kind) &&
 			vpq_file_text_checked(st->handle, ref->rg, rc->fcol);
 	}
+	if (st->count_key && vpq_enable_pruning && st->t->external &&
+		!st->t->opts.iceberg && !st->t->opts.hive_partitioning &&
+		!st->listing->policy && constant_integer(st, ref->rg))
+	{
+		st->integer_const = true;
+		goto visibility;
+	}
 	/* A proven filter needs no timestamp stream. Later steps still use
 	 * their original positions, selected rows and snapshot visibility. */
 	if (st->filter_first && st->rcols[0].mode == VPQ_RM_TIMESTAMP &&
-		vpq_pruner_filter_value(st->pruner, f, ref->rg, st->attnums[0], &st->filter_value))
+		vpq_pruner_filter_value(st->pruner, f, ref->rg, st->attnums[0], &st->constant_value))
 	{
 		st->filter_const = true;
 		goto visibility;
@@ -1730,10 +1769,11 @@ fill_column(SrcState *st, SrcOut *out, int i, int64 pos, int n)
 	int64		start;
 	int64		upos = pos;		/* PQ14: the rows' place in the unit */
 
-	if (st->filter_const && i == 0)
+	if ((st->filter_const || st->integer_const) && i == 0)
 	{
-		const_column(out, vc, col, st->filter_value, false);
-		vc->flags = VEXEC_COL_FILTER_CONST;
+		const_column(out, vc, col, st->constant_value, false);
+		if (st->filter_const)
+			vc->flags = VEXEC_COL_FILTER_CONST;
 		return;
 	}
 	if (st->skip_year && i == st->year_col)

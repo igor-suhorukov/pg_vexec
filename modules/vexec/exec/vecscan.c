@@ -201,6 +201,7 @@ typedef struct VexecScanState
 	int			nattrs;			/* input columns that are attributes */
 	AttrNumber *attrs;			/* their attnos */
 	bool		need_tid;		/* the last input column is ctid */
+	bool		count_key;		/* one source column grouped by a count */
 	bool		count_quals;	/* F36: begin the source with VEXEC_SRC_COUNT_QUALS */
 	int			batch_rows;		/* LIMIT's demand on this streaming scan */
 	int			initial_batch_rows;
@@ -1583,6 +1584,8 @@ begin_scan(VexecScanState *s)
 			s->count_quals = false;
 		if (s->count_quals)
 			spec->flags |= VEXEC_SRC_COUNT_QUALS;
+		if (s->count_key && s->nattrs == 1)
+			spec->flags |= VEXEC_SRC_COUNT_KEY;
 		if (s->nsteps > 0)
 		{
 			spec->flags |= VEXEC_SRC_STEPS;
@@ -2528,6 +2531,18 @@ plan_lengths(VexecScanState *s)
 			s->nlength_cols++;
 		}
 	pfree(w.uses);
+}
+
+/* Only a direct Var can carry the source's constant encoding through
+ * the scan to the grouping table. */
+void
+vexec_scan_count_key(VexecNode *node, int col)
+{
+	VexecScanState *s = (VexecScanState *) node;
+	Expr	   *e = vexec_scan_output_expr(node, col);
+
+	if (e && IsA(e, Var) && ((Var *) e)->varattno > 0)
+		s->count_key = true;
 }
 
 /*

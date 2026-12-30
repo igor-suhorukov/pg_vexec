@@ -787,6 +787,7 @@ extern void vexec_scan_resume(VexecNode *node);
 extern bool vexec_scan_can_aggregate(VexecNode *node);
 extern bool vexec_scan_can_sum_bytes(VexecNode *node);
 extern void vexec_scan_count_under_quals(VexecNode *node);
+extern void vexec_scan_count_key(VexecNode *node, int col);
 
 /*
  * F35 and F37 (§3.38): how an expression over a scan reads text columns: uses[i],
