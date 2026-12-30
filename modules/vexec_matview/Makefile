@@ -7,8 +7,9 @@ DATA = vexec_matview--1.0.sql vexec_matview--1.0--1.1.sql vexec_matview--1.1--1.
        vexec_matview--1.2--1.3.sql vexec_matview--1.3--1.4.sql vexec_matview--1.4--1.5.sql \
        vexec_matview--1.5--1.6.sql vexec_matview--1.6--1.7.sql vexec_matview--1.7--1.8.sql
 DATA += vexec_matview--1.8--1.9.sql vexec_matview--1.9--1.10.sql
+DATA += vexec_matview--1.10--1.11.sql
 PGFILEDESC = "vexec_matview - cost-based materialized view substitution"
-REGRESS = matview
+REGRESS = matview maintenance
 ISOLATION = matview_concurrent matview_incremental
 
 PG_CONFIG ?= pg_config

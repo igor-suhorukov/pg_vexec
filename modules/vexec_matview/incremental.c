@@ -169,16 +169,57 @@ key_changed(ChangedKeys *keys, int64 key)
 
 static Expr *key_predicate(Relation base, AttrNumber att, ChangedKeys *keys);
 
+static Datum key_datum(Oid type, int64 v);
+static int64 consume_rows(Relation mv, InsertReceiver *out, Portal p);
+
+/* Let the planner choose between a scan and index probes for heap targets.
+ * Fetch bounded batches of TIDs using the same snapshot as the replacement.
+ * The stored output column may be an alias or only part of a group key. */
+static void
+remove_heap_rows(Relation view, AttrNumber output, ChangedKeys *keys)
+{
+	Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(view), output - 1);
+	Oid			type = attr->atttypid;
+	Oid			arraytype = get_array_type(type);
+	Datum	   *values = palloc_array(Datum, keys->count);
+	Datum		arg;
+	const char *col = quote_identifier(NameStr(attr->attname));
+	char	   *name = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(view)),
+												   RelationGetRelationName(view));
+	char	   *sql = psprintf("SELECT ctid FROM %s WHERE %s OPERATOR(pg_catalog.=) ANY ($1)%s",
+							   name, col, keys->has_null ? psprintf(" OR %s IS NULL", col) : "");
+	Portal		portal;
+
+	for (int i = 0; i < keys->count; i++)
+		values[i] = key_datum(type, keys->values[i]);
+	arg = PointerGetDatum(construct_array(values, keys->count, type, attr->attlen,
+										 attr->attbyval, attr->attalign));
+	SPI_connect();
+	portal = SPI_cursor_open_with_args(NULL, sql, 1, &arraytype, &arg, NULL, true,
+									   CURSOR_OPT_NO_SCROLL);
+	consume_rows(view, NULL, portal);
+	SPI_finish();
+}
+
 static int
 remove_old_rows(Relation view, AttrNumber output, ChangedKeys *keys)
 {
 	Snapshot	snapshot = GetActiveSnapshot();
-	TableScanDesc scan = table_beginscan(view, snapshot, 0, NULL, 0);
-	TupleTableSlot *slot = table_slot_create(view, NULL);
-	Oid			type = TupleDescAttr(RelationGetDescr(view), output - 1)->atttypid;
-
+	TableScanDesc scan;
+	TupleTableSlot *slot;
+	Oid			type;
 	const VexecMatviewDestination *d = vexec_matview_destination(view);
-	int			skipped = d && d->prune ? d->prune(scan, key_predicate(view, output, keys)) : 0;
+	int			skipped;
+
+	if (!keys->ends && view->rd_rel->relam == HEAP_TABLE_AM_OID && view->rd_rel->relhasindex)
+	{
+		remove_heap_rows(view, output, keys);
+		return 0;
+	}
+	scan = table_beginscan(view, snapshot, 0, NULL, 0);
+	slot = table_slot_create(view, NULL);
+	type = TupleDescAttr(RelationGetDescr(view), output - 1)->atttypid;
+	skipped = d && d->prune ? d->prune(scan, key_predicate(view, output, keys)) : 0;
 
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{
@@ -520,6 +561,13 @@ apply_groups(Relation mv, InsertReceiver *out, const char *scan, ArrayType *dirt
 	Datum		arg = PointerGetDatum(dirty);
 	Portal		p = SPI_cursor_open_with_args(NULL, scan, dirty ? 1 : 0, &type, &arg,
 											   NULL, false, CURSOR_OPT_NO_SCROLL);
+
+	return consume_rows(mv, out, p);
+}
+
+static int64
+consume_rows(Relation mv, InsertReceiver *out, Portal p)
+{
 	TupleTableSlot *input = out ? MakeSingleTupleTableSlot(RelationGetDescr(mv), &TTSOpsHeapTuple) : NULL;
 	int64		rows = 0;
 
