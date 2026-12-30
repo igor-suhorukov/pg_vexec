@@ -33,6 +33,7 @@
  *							and timestamptz, by their btree families;
  *							text and bytea = and <>, under a deterministic
  *							collation, which compare their bytes
+ *	date column op date column	ordered comparisons of two dates
  *	column = ANY (array)	of those types' equalities, the array a
  *							constant; its values a set (expr/inset.h)
  *							where they are many enough for a lookup to
@@ -254,6 +255,38 @@ check_modulo(OpExpr *op, Index scanrelid, Relation rel, VexecHeapCheck *k)
 }
 
 static bool
+check_dates(OpExpr *op, Index scanrelid, Relation rel, VexecHeapCheck *k)
+{
+	Var		   *left = column_of(linitial(op->args), scanrelid, rel);
+	Var		   *right = column_of(lsecond(op->args), scanrelid, rel);
+	Oid			fn;
+	bool		reversed;
+	bool		inclusive;
+
+	if (!left || !right || left->vartype != DATEOID || right->vartype != DATEOID ||
+		op->opretset || op->opresulttype != BOOLOID)
+		return false;
+	fn = get_opcode(op->opno);
+	if ((fn != F_DATE_LT && fn != F_DATE_LE && fn != F_DATE_GT && fn != F_DATE_GE) ||
+		!vexec_kernel_permitted(fn))
+		return false;
+
+	/* The walk compares the later attribute against the earlier one.
+	 * Normalize the operator here so both offsets are known at that step. */
+	k->kind = VEXEC_CHECK_INT;
+	k->attnum = Max(left->varattno, right->varattno);
+	k->other_attnum = Min(left->varattno, right->varattno);
+	k->attlen = sizeof(int32);
+	reversed = left->varattno < right->varattno;
+	inclusive = fn == F_DATE_LE || fn == F_DATE_GE;
+	if ((fn == F_DATE_LT || fn == F_DATE_LE) != reversed)
+		k->cmp = inclusive ? COMPARE_LE : COMPARE_LT;
+	else
+		k->cmp = inclusive ? COMPARE_GE : COMPARE_GT;
+	return true;
+}
+
+static bool
 check_opexpr(OpExpr *op, Index scanrelid, Relation rel, VexecHeapCheck *k)
 {
 	Node	   *left;
@@ -295,7 +328,7 @@ check_opexpr(OpExpr *op, Index scanrelid, Relation rel, VexecHeapCheck *k)
 			return false;
 	}
 	else
-		return false;
+		return check_dates(op, scanrelid, rel, k);
 	if (c->constisnull)
 		return false;
 	set_opfuncid(op);

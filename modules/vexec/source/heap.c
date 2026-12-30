@@ -885,7 +885,11 @@ checked_walk(VexecHeapReader *hr)
 		hr->offs = palloc(sizeof(int32) * Max(hr->desc->natts, 1));
 	checked = palloc0(sizeof(bool) * Max(end, 1));
 	for (int i = 0; i < hr->nchecks; i++)
+	{
 		checked[hr->checks[i].attnum - 1] = true;
+		if (hr->checks[i].other_attnum)
+			checked[hr->checks[i].other_attnum - 1] = true;
+	}
 	if (hr->jf != NULL)
 		checked[hr->jf_att] = true;
 	hr->cwalk_start = Min(hr->desc->firstNonCachedOffsetAttr, end);
@@ -1031,6 +1035,36 @@ check_int(const VexecHeapCheck *k, const char *p)
 				memcpy(&v, p, sizeof(v));
 				return v;
 			}
+	}
+}
+
+/* Both dates are present when the walk reaches the later one. A NULL
+ * operand fails any ordered comparison, including a pair of NULLs. */
+static inline bool
+dates_pass(const VexecHeapReader *hr, const VexecHeapCheck *k,
+		   const char *tp, int cached, const char *p)
+{
+	int			a = k->other_attnum - 1;
+	int			off = a < cached ? TupleDescCompactAttr(hr->desc, a)->attcacheoff : hr->offs[a];
+	int32		x;
+	int32		y;
+
+	if (p == NULL || off < 0)
+		return false;
+	memcpy(&x, p, sizeof(x));
+	memcpy(&y, tp + off, sizeof(y));
+	switch (k->cmp)
+	{
+		case COMPARE_LT:
+			return x < y;
+		case COMPARE_LE:
+			return x <= y;
+		case COMPARE_GT:
+			return x > y;
+		case COMPARE_GE:
+			return x >= y;
+		default:
+			pg_unreachable();
 	}
 }
 
@@ -1315,7 +1349,7 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 				}
 				p = tp + hr->offs[a];
 			}
-			if (!check_passes(k, p))
+			if (!(k->other_attnum ? dates_pass(hr, k, tp, cached, p) : check_passes(k, p)))
 			{
 				if (unlikely(hr->nchecks > 1))
 					VEXEC_COUNT_WORK(rejected[k->kind], 1);
@@ -1418,7 +1452,7 @@ deform_checked(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup
 			walked = Max(walked, a + 1);
 			p = hr->offs[a] < 0 ? NULL : tp + hr->offs[a];
 		}
-		if (!check_passes(k, p))
+		if (!(k->other_attnum ? dates_pass(hr, k, tp, cached, p) : check_passes(k, p)))
 		{
 			if (unlikely(hr->nchecks > 1))
 				VEXEC_COUNT_WORK(rejected[k->kind], 1);
@@ -2022,6 +2056,7 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows,
 	/* Which filters are active can change between batches. Bind a single
 	 * fixed offset here, before visiting the pages in this batch. */
 	if (hr->checks_now && !hr->jf_now && hr->nchecks == 1 &&
+		!hr->checks[0].other_attnum &&
 		hr->checks[0].attnum <= hr->desc->firstNonCachedOffsetAttr)
 		check_offset = TupleDescCompactAttr(hr->desc, hr->checks[0].attnum - 1)->attcacheoff;
 

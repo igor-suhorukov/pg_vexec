@@ -61,6 +61,7 @@ typedef struct VexecHeapCheck
 	VexecHeapCheckKind kind;
 	bool		negate;			/* <>, NOT LIKE, IS NOT NULL */
 	bool		is_unsigned;	/* INT: an oid */
+	AttrNumber	other_attnum;	/* INT: earlier date column, or zero for constants */
 	int			cmp;			/* INT: COMPARE_EQ, _LT, _LE, _GT, _GE */
 	int			like_kind;		/* LIKE: VEXEC_LIKE_* (expr.h) */
 	int			nvalues;		/* INT and BYTES: equal to any of them */
