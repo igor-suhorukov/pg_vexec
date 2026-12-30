@@ -480,6 +480,7 @@ register_view(FunctionCallInfo fcinfo, bool immediate)
 	Oid			types[] = {OIDOID, OIDOID, OIDOID, OIDOID, INT2OID, INT2OID, OIDOID, OIDOID};
 	Datum		args[8];
 	bool		batch = false;
+	bool		merge;
 	Oid			capture = InvalidOid;
 	AttrNumber	key = InvalidAttrNumber;
 	AttrNumber	output = InvalidAttrNumber;
@@ -499,6 +500,7 @@ register_view(FunctionCallInfo fcinfo, bool immediate)
 	if (immediate && (list_length(sources) != 1 || view->rd_rel->relam != HEAP_TABLE_AM_OID))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("immediate maintenance requires one heap source and a heap target")));
+	merge = view->rd_rel->relam == HEAP_TABLE_AM_OID && superuser_arg(view->rd_rel->relowner);
 	fact = linitial_oid(sources);
 	if (PG_NARGS() == 2 && list_length(sources) > 1 &&
 		(list_member_oid(list_copy_tail(sources, 1), fact) ||
@@ -533,7 +535,7 @@ register_view(FunctionCallInfo fcinfo, bool immediate)
 			key = vexec_matview_key_column(definition, source, NameStr(*PG_GETARG_NAME(1)), &output);
 			batch = base->rd_rel->relam == HEAP_TABLE_AM_OID &&
 				get_attnum(vexec_matview_catalog("registry"), "capture_insert") != InvalidAttrNumber;
-			if (batch && get_attnum(vexec_matview_catalog("changes"), "row_delta") &&
+			if (batch && merge && get_attnum(vexec_matview_catalog("changes"), "row_delta") &&
 				vexec_matview_aggregate_columns(definition, key, &cols) &&
 				!TupleDescAttr(RelationGetDescr(base), cols.measure - 1)->attgenerated)
 				measure = cols.distinct_count ? -cols.measure : cols.measure;

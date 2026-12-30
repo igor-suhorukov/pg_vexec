@@ -101,6 +101,7 @@ static char *
 merge_sql(Relation base, Relation view, AttrNumber key, AttrNumber output, AggregateColumns *c)
 {
 	StringInfoData sql;
+	StringInfoData projection;
 	const char *source = relation_name(base);
 	const char *target = relation_name(view);
 	const char *k = column_name(base, key);
@@ -129,22 +130,30 @@ merge_sql(Relation base, Relation view, AttrNumber key, AttrNumber output, Aggre
 						 " min(d.lo) AS lo,max(d.hi) AS hi,min(d.gone_lo) AS gone_lo,max(d.gone_hi) AS gone_hi,"
 						 " sum(CASE WHEN d.item IS NULL OR d.nc=0 THEN 0"
 						 " WHEN copies=0 THEN -1 WHEN copies=d.nc THEN 1 ELSE 0 END) AS nd"
-						 " FROM movements d CROSS JOIN LATERAL"
-						 " (SELECT count(*) AS copies FROM %s b WHERE %s AND b.%s=d.item) m"
-						 " GROUP BY d.k),", source, match, x);
+						 " FROM (SELECT m.k,m.item,m.nr,m.nc,m.dx,m.lo,m.hi,m.gone_lo,m.gone_hi,"
+						 " count(b.%s) AS copies FROM movements m LEFT JOIN %s b"
+						 " ON b.%s=m.item AND (b.%s=m.k OR (m.k IS NULL AND b.%s IS NULL))"
+						 " GROUP BY m.k,m.item,m.nr,m.nc,m.dx,m.lo,m.hi,m.gone_lo,m.gone_hi) d"
+						 " GROUP BY d.k),", x, source, x, k, k);
 	}
-	appendStringInfo(&sql,
-					 " merged AS (SELECT d.*,coalesce(v.%s,0)+d.nr AS rows_now,"
+	/* Keep the ordinary join hashable for large batches. A separate
+	 * branch handles the single NULL group without a sentinel value. */
+	initStringInfo(&projection);
+	appendStringInfo(&projection,
+					 "SELECT d.*,coalesce(v.%s,0)+d.nr AS rows_now,"
 					 " coalesce(v.%s,0)+d.nc AS count_now,coalesce(v.%s,0)+d.dx AS sum_now",
 					 column_name(view, c->rows), column_name(view, c->count), column_name(view, c->sum));
 	if (c->distinct_count)
-		appendStringInfo(&sql, ",coalesce(v.%s,0)+d.nd AS distinct_now", column_name(view, c->distinct_count));
+		appendStringInfo(&projection, ",coalesce(v.%s,0)+d.nd AS distinct_now", column_name(view, c->distinct_count));
 	if (c->minimum)
-		appendStringInfo(&sql, ",v.%s AS old_min", column_name(view, c->minimum));
+		appendStringInfo(&projection, ",v.%s AS old_min", column_name(view, c->minimum));
 	if (c->maximum)
-		appendStringInfo(&sql, ",v.%s AS old_max", column_name(view, c->maximum));
-	appendStringInfo(&sql, " FROM %s d LEFT JOIN %s v ON (v.%s=d.k OR (d.k IS NULL AND v.%s IS NULL))) SELECT ",
-					 c->distinct_count ? "grouped" : "movements", target, out, out);
+		appendStringInfo(&projection, ",v.%s AS old_max", column_name(view, c->maximum));
+	appendStringInfo(&sql,
+					 " merged AS (%s FROM %s d LEFT JOIN %s v ON v.%s=d.k WHERE d.k IS NOT NULL"
+					 " UNION ALL %s FROM %s d LEFT JOIN %s v ON v.%s IS NULL WHERE d.k IS NULL) SELECT ",
+					 projection.data, c->distinct_count ? "grouped" : "movements", target, out,
+					 projection.data, c->distinct_count ? "grouped" : "movements", target, out);
 	for (int i = 1; i <= RelationGetDescr(view)->natts; i++)
 	{
 		const char *expr;
