@@ -120,4 +120,61 @@ RESET vexec_matview.hybrid;
 DROP FUNCTION uses_history(text);
 DROP MATERIALIZED VIEW daily_history;
 DROP TABLE history;
+CREATE TABLE ledger(day date, x bigint);
+INSERT INTO ledger VALUES ('2020-01-01',1),('2020-01-01',1),('2020-01-01',2),(NULL,NULL);
+CREATE MATERIALIZED VIEW stats AS
+SELECT day AS d, count(*) AS n, sum(x) AS s, avg(x) AS a, count(x) AS nx,
+       min(x) AS lo, max(x) AS hi, count(DISTINCT x) AS nd
+FROM ledger GROUP BY day;
+CREATE UNIQUE INDEX ON stats(d) NULLS NOT DISTINCT;
+CREATE FUNCTION check_stats() RETURNS void LANGUAGE plpgsql SET vexec_matview.enabled=off AS $$
+BEGIN
+    ASSERT vexec_matview.refresh_incremental('stats') >= 0;
+    ASSERT NOT EXISTS (
+        WITH expected AS (
+            SELECT day,count(*),sum(x),avg(x),count(x),min(x),max(x),count(DISTINCT x)
+            FROM ledger GROUP BY day
+        )
+        (TABLE expected EXCEPT ALL TABLE stats) UNION ALL (TABLE stats EXCEPT ALL TABLE expected));
+END $$;
+DO $$
+BEGIN
+    PERFORM vexec_matview.register_incremental('stats','day');
+    INSERT INTO ledger VALUES ('2020-01-01',3),(NULL,-1),('infinity',9),('-infinity',NULL);
+    ASSERT (SELECT sum(row_delta) FROM vexec_matview.changes) = 4;
+    PERFORM check_stats();
+    UPDATE ledger SET x=5 WHERE x=1;
+    UPDATE ledger SET day=NULL WHERE x=2;
+    DELETE FROM ledger WHERE x=9;
+    PERFORM check_stats();
+    INSERT INTO ledger VALUES (NULL,'-9223372036854775808'),(NULL,'9223372036854775807');
+    PERFORM check_stats();
+    INSERT INTO ledger VALUES ('2024-01-01',1),('2024-01-01',2),('2024-01-01',NULL);
+    DELETE FROM ledger WHERE day='2024-01-01' AND x IS NOT NULL;
+    PERFORM check_stats();
+    UPDATE ledger SET x=NULL;
+    PERFORM check_stats();
+    DELETE FROM ledger;
+    PERFORM check_stats();
+END $$;
+DROP FUNCTION check_stats();
+DROP MATERIALIZED VIEW stats;
+DROP TABLE ledger;
+CREATE TABLE inventory(k smallint, x int);
+INSERT INTO inventory SELECT 2,1 FROM generate_series(1,10000);
+CREATE MATERIALIZED VIEW stock AS
+SELECT k, sum(x) AS s, count(*) AS n, count(x) AS m, avg(x) AS a FROM inventory GROUP BY k;
+DO $$
+DECLARE reads bigint;
+BEGIN
+    PERFORM vexec_matview.register_incremental('stock','k');
+    INSERT INTO inventory VALUES (2,4),(2,NULL),(3,NULL);
+    SELECT seq_tup_read INTO reads FROM pg_stat_xact_user_tables WHERE relname='inventory';
+    ASSERT vexec_matview.refresh_incremental('stock') = 2;
+    ASSERT (SELECT seq_tup_read FROM pg_stat_xact_user_tables WHERE relname='inventory') = reads;
+    ASSERT (SELECT n=10002 AND m=10001 AND s=10004 AND a=10004::numeric/10001 FROM stock WHERE k=2);
+    ASSERT (SELECT n=1 AND m=0 AND s IS NULL AND a IS NULL FROM stock WHERE k=3);
+END $$;
+DROP MATERIALIZED VIEW stock;
+DROP TABLE inventory;
 DROP EXTENSION vexec_matview;

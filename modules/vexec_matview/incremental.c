@@ -344,6 +344,8 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 	SetUserIdAndSecContext(view->rd_rel->relowner, context | SECURITY_RESTRICTED_OPERATION);
 	level = NewGUCNestLevel();
 	RestrictSearchPath();
+	if (keys && keys->watch && superuser() && view->rd_rel->relam == HEAP_TABLE_AM_OID)
+		pending = vexec_matview_merge(query, base, view, att, output, keys->watch);
 	if (keys)
 		query->jointree->quals = make_and_qual(query->jointree->quals,
 										  (Node *) vexec_matview_predicate(base, att, keys));
@@ -351,7 +353,7 @@ vexec_matview_replace_rows(Query *query, Relation base, Relation view, AttrNumbe
 	rewritten = QueryRewrite(query);
 	if (list_length(rewritten) != 1)
 		elog(ERROR, "unexpected rewrite during incremental refresh");
-	plan = pg_plan_query(linitial_node(Query, rewritten), sql, 0, NULL, NULL);
+	plan = pending ? NULL : pg_plan_query(linitial_node(Query, rewritten), sql, 0, NULL, NULL);
 
 	/* Iceberg position deletes and their replacements must use one
 	 * command ID so the writer publishes exactly one snapshot. */
@@ -502,14 +504,16 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 	if (safe && RelationIsPopulated(view) && vexec_matview_destination_current(view, GetActiveSnapshot()) &&
 		read_keys(watch, &keys))
 	{
-		/* Clear the log transactionally before evaluating the definition.
-		 * A failure anywhere below rolls back the deletion too. */
+		/* Aggregate maintenance reads the log under the refresh snapshot.
+		 * Both publication and log removal roll back on a failed write. */
+		if (get_attnum(vexec_matview_catalog("changes"), "row_delta"))
+			keys.watch = watch;
+		if (keys.count || keys.has_null)
+			inserted = vexec_matview_replace_rows(query, base, view, key, output, &keys);
 		arg = ObjectIdGetDatum(watch);
 		if (SPI_execute_with_args("DELETE FROM vexec_matview.changes WHERE watch=$1",
 								  1, &oidtype, &arg, NULL, false, 0) != SPI_OK_DELETE)
 			elog(ERROR, "could not remove incremental changes");
-		if (keys.count || keys.has_null)
-			inserted = vexec_matview_replace_rows(query, base, view, key, output, &keys);
 		table_close(base, NoLock);
 		table_close(view, NoLock);
 	}

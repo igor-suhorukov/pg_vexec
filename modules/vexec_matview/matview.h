@@ -16,6 +16,7 @@ typedef struct ChangedKeys
 	int64	   *ends;			/* optional inclusive interval ends */
 	int			count;
 	bool		has_null;
+	Oid			watch;			/* local change log, if available */
 } ChangedKeys;
 
 extern Tuplestorestate *vexec_matview_delta(Relation view, PlannedStmt *plan, const char *sql);
@@ -49,6 +50,25 @@ extern Expr *vexec_matview_predicate(Relation base, AttrNumber att, ChangedKeys 
 #define MV_COMPLETE 3
 
 #define MV_REGISTRY_COLS 18
+#define MV_CHANGE_COLS 11
+
+typedef struct AggregateColumns
+{
+	AttrNumber measure;
+	AttrNumber rows;
+	AttrNumber count;
+	AttrNumber sum;
+	AttrNumber average;
+	AttrNumber minimum;
+	AttrNumber maximum;
+	AttrNumber distinct_count;
+} AggregateColumns;
+
+extern bool vexec_matview_aggregate_columns(Query *query, AttrNumber key, AggregateColumns *cols);
+extern char *vexec_matview_transition_sql(const char *key, const char *measure, bool distinct,
+										 bool old_rows, bool new_rows);
+extern Tuplestorestate *vexec_matview_merge(Query *query, Relation base, Relation view,
+										   AttrNumber key, AttrNumber output, Oid watch);
 
 extern bool vexec_matview_managed_storage(Relation rel);
 extern bool vexec_matview_supported_source(Relation rel);

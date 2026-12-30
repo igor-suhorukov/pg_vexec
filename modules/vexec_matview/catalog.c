@@ -326,7 +326,7 @@ source_candidates(Oid source, Oid only_mv, Snapshot snapshot, ViewScope *scope)
 	if (!((RelationGetDescr(registry)->natts == 7 && RelationGetDescr(changes)->natts == 1) ||
 		  ((RelationGetDescr(registry)->natts == 12 ||
 				RelationGetDescr(registry)->natts == MV_REGISTRY_COLS) &&
-			   RelationGetDescr(changes)->natts == 3)))
+			   (RelationGetDescr(changes)->natts == 3 || RelationGetDescr(changes)->natts == MV_CHANGE_COLS))))
 		elog(ERROR, "unexpected vexec_matview catalog layout");
 	ScanKeyInit(&key, 2, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(source));
 	scan = systable_beginscan(registry, InvalidOid, false, snapshot, 1, &key);
@@ -406,7 +406,7 @@ vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot, ViewScop
 }
 
 static Oid
-add_watch(Oid source, Oid mv, Oid watch, AttrNumber key, int event)
+add_watch(Oid source, Oid mv, Oid watch, AttrNumber key, int event, int measure)
 {
 	CreateTrigStmt *stmt = makeNode(CreateTrigStmt);
 	ObjectAddress trigger;
@@ -441,6 +441,8 @@ add_watch(Oid source, Oid mv, Oid watch, AttrNumber key, int event)
 		stmt->timing = TRIGGER_TYPE_AFTER;
 		stmt->args = list_make2(makeString(psprintf("%u", watch)),
 								makeString(psprintf("%d", key)));
+		if (measure)
+			stmt->args = lappend(stmt->args, makeString(psprintf("%d", measure)));
 	}
 	else
 	{
@@ -506,17 +508,24 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 		if (!vexec_matview_supported_source(base))
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("registration requires permanent, non-inherited heap, managed Parquet or managed DuckDB sources without row security")));
-		watches = lappend_oid(watches, add_watch(source, mv, InvalidOid, InvalidAttrNumber, 0));
+		watches = lappend_oid(watches, add_watch(source, mv, InvalidOid, InvalidAttrNumber, 0, 0));
 		if (PG_NARGS() == 2)
 		{
+			AggregateColumns cols = {0};
+			int			measure = 0;
+
 			key = vexec_matview_key_column(definition, source, NameStr(*PG_GETARG_NAME(1)), &output);
 			batch = base->rd_rel->relam == HEAP_TABLE_AM_OID &&
 				get_attnum(vexec_matview_catalog("registry"), "capture_insert") != InvalidAttrNumber;
-			capture = add_watch(source, mv, linitial_oid(watches), key, batch ? TRIGGER_TYPE_UPDATE : 0);
+			if (batch && get_attnum(vexec_matview_catalog("changes"), "row_delta") &&
+				vexec_matview_aggregate_columns(definition, key, &cols) &&
+				!TupleDescAttr(RelationGetDescr(base), cols.measure - 1)->attgenerated)
+				measure = cols.distinct_count ? -cols.measure : cols.measure;
+			capture = add_watch(source, mv, linitial_oid(watches), key, batch ? TRIGGER_TYPE_UPDATE : 0, measure);
 			if (batch)
 			{
-				args[6] = ObjectIdGetDatum(add_watch(source, mv, linitial_oid(watches), key, TRIGGER_TYPE_INSERT));
-				args[7] = ObjectIdGetDatum(add_watch(source, mv, linitial_oid(watches), key, TRIGGER_TYPE_DELETE));
+				args[6] = ObjectIdGetDatum(add_watch(source, mv, linitial_oid(watches), key, TRIGGER_TYPE_INSERT, measure));
+				args[7] = ObjectIdGetDatum(add_watch(source, mv, linitial_oid(watches), key, TRIGGER_TYPE_DELETE, measure));
 			}
 		}
 		table_close(base, NoLock);
@@ -611,12 +620,13 @@ vexec_matview_unregister(PG_FUNCTION_ARGS)
 }
 
 static void
-record_change(Relation changes, Oid watch, int16 kind, TupleTableSlot *slot, AttrNumber key)
+record_change(Relation changes, Oid watch, int16 kind, TupleTableSlot *slot, AttrNumber key, bool totals)
 {
-	Datum		values[3] = {ObjectIdGetDatum(watch), 0, Int16GetDatum(kind)};
-	bool		nulls[3] = {false, true, false};
+	Datum		values[MV_CHANGE_COLS] = {ObjectIdGetDatum(watch), 0, Int16GetDatum(kind)};
+	bool		nulls[MV_CHANGE_COLS] = {false, true, false};
 	HeapTuple	tuple;
 
+	memset(nulls + 3, true, sizeof(bool) * (MV_CHANGE_COLS - 3));
 	if (slot)
 	{
 		Datum		value = slot_getattr(slot, key, &nulls[1]);
@@ -624,6 +634,11 @@ record_change(Relation changes, Oid watch, int16 kind, TupleTableSlot *slot, Att
 
 		if (!nulls[1])
 			values[1] = Int64GetDatum(vexec_matview_key(value, type));
+		if (totals)
+		{
+			for (int i = 3; i < MV_CHANGE_COLS; ++i)
+				values[i] = slot_getattr(slot, i - 1, &nulls[i]);
+		}
 	}
 	tuple = heap_form_tuple(RelationGetDescr(changes), values, nulls);
 	CatalogTupleInsert(changes, tuple);
@@ -646,7 +661,15 @@ capture_batch(TriggerData *data, Relation changes, Oid watch, AttrNumber key)
 	SPI_connect();
 	if (SPI_register_trigger_data(data) != SPI_OK_TD_REGISTER)
 		elog(ERROR, "could not register materialized view transitions");
-	if (data->tg_oldtable && data->tg_newtable)
+	if (data->tg_trigger->tgnargs == 3)
+	{
+		int			measure = pg_strtoint16(data->tg_trigger->tgargs[2]);
+		const char *name = get_attname(RelationGetRelid(data->tg_relation), abs(measure), false);
+
+		sql = vexec_matview_transition_sql(column, quote_identifier(name), measure < 0,
+										   data->tg_oldtable != NULL, data->tg_newtable != NULL);
+	}
+	else if (data->tg_oldtable && data->tg_newtable)
 		sql = psprintf("SELECT %s FROM vx_old UNION SELECT %s FROM vx_new", column, column);
 	else
 		sql = psprintf("SELECT DISTINCT %s FROM %s", column, data->tg_oldtable ? "vx_old" : "vx_new");
@@ -661,7 +684,7 @@ capture_batch(TriggerData *data, Relation changes, Oid watch, AttrNumber key)
 		for (uint64 i = 0; i < n; i++)
 		{
 			ExecStoreHeapTuple(SPI_tuptable->vals[i], slot, false);
-			record_change(changes, watch, MV_KEY, slot, 1);
+			record_change(changes, watch, MV_KEY, slot, 1, data->tg_trigger->tgnargs == 3);
 			ExecClearTuple(slot);
 		}
 		SPI_freetuptable(SPI_tuptable);
@@ -672,7 +695,7 @@ capture_batch(TriggerData *data, Relation changes, Oid watch, AttrNumber key)
 	SPI_cursor_close(cursor);
 	SPI_finish();
 	AtEOXact_GUC(false, level);
-	record_change(changes, watch, MV_COMPLETE, NULL, InvalidAttrNumber);
+	record_change(changes, watch, MV_COMPLETE, NULL, InvalidAttrNumber, false);
 }
 
 /*
@@ -690,23 +713,24 @@ vexec_matview_invalidate(PG_FUNCTION_ARGS)
 		elog(ERROR, "expected an internal vexec_matview trigger");
 	trigger = data->tg_trigger;
 	changes = table_open(vexec_matview_catalog("changes"), RowExclusiveLock);
-	if (RelationGetDescr(changes)->natts != 1 && RelationGetDescr(changes)->natts != 3)
+	if (RelationGetDescr(changes)->natts != 1 && RelationGetDescr(changes)->natts != 3 &&
+		RelationGetDescr(changes)->natts != MV_CHANGE_COLS)
 		elog(ERROR, "unexpected vexec_matview change log layout");
 	if (TRIGGER_FIRED_FOR_ROW(data->tg_event))
 	{
 		Oid			watch = atooid(trigger->tgargs[0]);
 		AttrNumber	key = pg_strtoint16(trigger->tgargs[1]);
 
-		record_change(changes, watch, MV_KEY, data->tg_trigslot, key);
+		record_change(changes, watch, MV_KEY, data->tg_trigslot, key, false);
 		if (TRIGGER_FIRED_BY_UPDATE(data->tg_event))
-			record_change(changes, watch, MV_KEY, data->tg_newslot, key);
+			record_change(changes, watch, MV_KEY, data->tg_newslot, key, false);
 	}
 	else if (TRIGGER_FIRED_AFTER(data->tg_event))
 		capture_batch(data, changes, atooid(trigger->tgargs[0]), pg_strtoint16(trigger->tgargs[1]));
 	else
 		record_change(changes, trigger->tgoid,
 					  TRIGGER_FIRED_BY_TRUNCATE(data->tg_event) ? MV_TRUNCATE : MV_STATEMENT,
-					  NULL, InvalidAttrNumber);
+					  NULL, InvalidAttrNumber, false);
 	table_close(changes, NoLock);
 	PG_RETURN_POINTER(NULL);
 }

@@ -54,3 +54,21 @@ key, including NULL. The report executes above their UNION ALL. A cached
 plan can cover additional writes to those same keys. A newly overlapping
 key outside the planned set sends execution back to the original query.
 No report writes to the view or clears change records.
+
+## Exact integer changes
+
+From 1.13, new heap registrations with one grouping column and an
+unfiltered COUNT(*), COUNT(x) and SUM(x) on the same smallint, integer
+or bigint column can merge signed changes into the stored result.
+The output may also include AVG(x), MIN(x), MAX(x) and COUNT(DISTINCT x).
+The materialized view must be a heap owned by a superuser for this
+optimization. Other owners and definitions use ordinary keyed refresh.
+
+The log stores the net row and non-null counts, exact sum, and endpoints
+of added and removed values. When a removal may have invalidated an
+endpoint, refresh checks the current group's minimum or maximum. For
+DISTINCT, capture retains one record per key and value. Refresh checks the
+current multiplicity of each affected value to determine whether the first
+copy arrived or the last disappeared. An index on (key, x) can help these
+lookups. A NULL sum and average are preserved for all-NULL groups.
+No maintenance columns are added to the materialized view.
