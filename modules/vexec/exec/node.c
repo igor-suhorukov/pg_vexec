@@ -1753,7 +1753,17 @@ vexec_node_report(PlanState *ps, PgOtelProbeAttrs *attrs, int when)
 	attrs->add_int(attrs, "vexec.kernels", node->nkernels);
 	attrs->add_int(attrs, "vexec.fallbacks", node->nfallbacks);
 	if (!node->ran && node->segments_seen == 0)
+	{
+		/* Gather can return worker spills without running the join here. */
+		if (node->kind == VEXEC_NODE_HASHJOIN && ps->worker_instrument)
+		{
+			VexecNodeFigures f;
+
+			vexec_node_figures(node, &f, when == PG_OTEL_PROBE_REPORT_ABORT);
+			add_count(attrs, "vexec.spilled_rows", f.spilled_rows);
+		}
 		return;
+	}
 	attrs->add_int(attrs, "vexec.batches", st->batches);
 	attrs->add_int(attrs, "vexec.rows_in", st->rows_in);
 	if (st->batches > 0)

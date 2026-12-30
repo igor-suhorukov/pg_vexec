@@ -3689,6 +3689,16 @@ spill_outer(HjState *s)
 					ob->hashes[row]);
 	}
 	spill_queue(s);
+
+	/*
+	 * A private hash table below Gather gets no CustomScan DSM callbacks.
+	 * Publish the worker's cumulative first-level writes in the node's
+	 * secondary tuple counter.  Both sides are complete before any output,
+	 * even under LIMIT.  A rescan replaces this value, and PostgreSQL adds
+	 * each worker's final count once, including across Gather relaunches.
+	 */
+	if (IsParallelWorker() && s->node.css.ss.ps.instrument)
+		s->node.css.ss.ps.instrument->ntuples2 = s->spilled_rows;
 }
 
 /*
@@ -6793,6 +6803,18 @@ hj_explain_device(HjState *s, ExplainState *es)
 	}
 }
 
+/* Only workers populate ntuples2.  The leader may never have run the join. */
+static int64
+hj_spilled_rows(HjState *s)
+{
+	PlanState  *ps = &s->node.css.ss.ps;
+	int64		rows = s->spilled_rows;
+
+	if (!IsParallelWorker() && ps->instrument)
+		rows += (int64) ps->instrument->ntuples2;
+	return rows;
+}
+
 /*
  * pg_otel_probe's span of a VecHashJoin that ran (node.c; pg_vector_executor.md
  * §3.41): its device strategy, as hj_explain_device() prints it -- the task
@@ -6804,7 +6826,12 @@ vexec_hashjoin_figures(VexecNode *node, VexecNodeFigures *f, bool on_error)
 {
 	HjState    *s = (HjState *) node;
 	HjDevice   *d = s->dev;
+	int64		rows = hj_spilled_rows(s);
 
+	if (rows > 0)
+		f->spilled_rows = rows;
+	if (!node->ran)
+		return;
 	if (d == NULL && s->dev_why != NULL)
 	{
 		f->device = "none";
@@ -6839,7 +6866,6 @@ vexec_hashjoin_figures(VexecNode *node, VexecNodeFigures *f, bool on_error)
 	if (s->spilled_parts > 0)
 	{
 		f->spilled_partitions = s->spilled_parts;
-		f->spilled_rows = s->spilled_rows;
 		f->spill_depth = s->max_depth;
 	}
 }
@@ -6941,15 +6967,23 @@ hj_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 		if (s->shared_rows > 0)
 			ExplainPropertyInteger("Shared Table Rows", NULL, s->shared_rows, es);
 		ExplainPropertyInteger("Memory Usage", "kB", (int64) ((s->peak_memory + 1023) / 1024), es);
+	}
+	if (es->analyze)
+	{
+		int64		rows = hj_spilled_rows(s);
+
+		/* Partitions and depth describe the local table only. */
+		if (s->spilled_parts > 0)
+			ExplainPropertyInteger("Spilled Partitions", NULL, s->spilled_parts, es);
+		if (rows > 0)
+			ExplainPropertyInteger("Spilled Rows", NULL, rows, es);
 		if (s->spilled_parts > 0)
 		{
-			ExplainPropertyInteger("Spilled Partitions", NULL, s->spilled_parts, es);
-			ExplainPropertyInteger("Spilled Rows", NULL, s->spilled_rows, es);
 			ExplainPropertyInteger("Spill Depth", NULL, s->max_depth, es);
 			if (s->blocked_builds)
 				ExplainPropertyInteger("Skew Build Blocks", NULL, s->blocked_builds, es);
 		}
-		if (es->verbose)
+		if (es->verbose && s->node.ran)
 		{
 			ExplainPropertyInteger("Rounds", NULL, s->rounds, es);
 			if (s->outer_rows_one > 0)

@@ -210,3 +210,56 @@ BEGIN
   END IF;
 END $$;
 RESET vexec.mode;
+-- A private VecHashJoin below Gather builds once per participant that
+-- finds probe rows. Each of the three scans probes 10000 matching keys.
+BEGIN;
+SET LOCAL vexec.mode = auto;
+CREATE TABLE ot_rescan AS SELECT generate_series(1,3) AS id;
+CREATE TABLE ot_hash AS SELECT generate_series(1,10000) AS id, 'xxxxx'::text AS t;
+ALTER TABLE ot_rescan SET (parallel_workers=0);
+ALTER TABLE ot_hash SET (parallel_workers=2);
+ANALYZE ot_rescan, ot_hash;
+SET LOCAL enable_parallel_hash=off;
+SET LOCAL min_parallel_table_scan_size=0;
+SET LOCAL parallel_setup_cost=0;
+SET LOCAL parallel_tuple_cost=0;
+SET LOCAL enable_material=off;
+SET LOCAL enable_mergejoin=off;
+SET LOCAL work_mem='64kB';
+SET LOCAL hash_mem_multiplier=1;
+DO $$
+DECLARE
+  q text := $q$EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+    SELECT count(*) FROM ot_rescan o
+      LEFT JOIN (SELECT a.id FROM ot_hash a JOIN ot_hash b USING (id)) j
+      ON o.id < j.id + 1 AND o.id > j.id - 1$q$;
+  p jsonb; hj jsonb; leader bool; builds int; figures jsonb;
+BEGIN
+  SET LOCAL max_parallel_workers_per_gather=2;
+  FOREACH leader IN ARRAY ARRAY[false,true] LOOP
+    PERFORM set_config('parallel_leader_participation',leader::text,true);
+    EXECUTE q INTO p;
+    hj := jsonb_path_query_first(p,'$.** ? (@."Custom Plan Provider" == "VecHashJoin")');
+    builds := (hj#>>'{Plans,1,Actual Loops}')::int;
+    IF NOT jsonb_path_exists(p,'$.** ? (@."Workers Launched" > 0 && @."Actual Loops" == 3)')
+       OR builds IS NULL OR (hj->>'Spilled Rows')::bigint IS DISTINCT FROM 10000*(builds+3) THEN
+      RAISE EXCEPTION 'wrong parallel spill count with leader %: %',leader,p;
+    END IF;
+  END LOOP;
+  -- Keep the two-worker plan but launch only one worker. With the leader
+  -- disabled each pass spills exactly one build and one probe input.
+  SET LOCAL parallel_leader_participation=off;
+  SET LOCAL max_parallel_workers=1;
+  SELECT jsonb_object_agg(key,value) INTO figures
+    FROM vexec_test.otel_report(q) WHERE name='VecHashJoin';
+  IF figures->>'vexec.spilled_rows' IS DISTINCT FROM '60000' OR figures ? 'vexec.batches' THEN
+    RAISE EXCEPTION 'wrong worker-only spill attributes: %',figures;
+  END IF;
+  SET LOCAL work_mem='4MB';
+  SELECT jsonb_object_agg(key,value) INTO figures
+    FROM vexec_test.otel_report(q) WHERE name='VecHashJoin';
+  IF figures IS NULL OR figures ? 'vexec.spilled_rows' THEN
+    RAISE EXCEPTION 'unexpected in-memory join attributes: %',figures;
+  END IF;
+END $$;
+ROLLBACK;
