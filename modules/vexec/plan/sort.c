@@ -552,11 +552,12 @@ drop_sort_over_gather(VexecPlanState *ps, RelOptInfo *output_rel, Path *pinput, 
 		Path	   *p = lfirst(lc);
 		Path	   *sub;
 
-		if (!IsA(p, SortPath) || gm->total_cost > p->total_cost * VEXEC_PATH_FUZZ ||
+		if (gm->total_cost > p->total_cost * VEXEC_PATH_FUZZ ||
 			!pathkeys_contained_in(gm->pathkeys, p->pathkeys))
 			continue;
-		sub = ((SortPath *) p)->subpath;
-		if (IsA(sub, GatherPath) && ((GatherPath *) sub)->subpath == pinput)
+		/* ORDER BY the grouping keys needs no second sort. */
+		sub = IsA(p, SortPath) ? ((SortPath *) p)->subpath : p;
+		if (IsA(p, SortPath) && IsA(sub, GatherPath) && ((GatherPath *) sub)->subpath == pinput)
 			output_rel->pathlist = foreach_delete_current(output_rel->pathlist, lc);
 		else if (gm->disabled_nodes <= p->disabled_nodes &&
 				 gm->startup_cost <= p->startup_cost * VEXEC_PATH_FUZZ &&
@@ -1127,11 +1128,6 @@ vexec_consider_sort(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output
 		vexec_alt_refuse(ps, alt, "a parameterized input");
 		return;
 	}
-	if (input != NULL && pathkeys_contained_in(root->sort_pathkeys, input->pathkeys))
-	{
-		vexec_alt_refuse(ps, alt, "its input is in the order already");
-		return;
-	}
 
 	/*
 	 * The input's cheapest partial path, sorted in each participant under a
@@ -1147,6 +1143,20 @@ vexec_consider_sort(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output
 			(input != NULL && !equal(pinput->pathtarget->exprs, input->pathtarget->exprs)) ||
 			pathkeys_contained_in(root->sort_pathkeys, pinput->pathkeys))
 			pinput = NULL;
+	}
+	if (input != NULL && pathkeys_contained_in(root->sort_pathkeys, input->pathkeys))
+	{
+		/*
+		 * GroupAggregate can provide the requested order by sorting the
+		 * entire Gather first.  Compare the worker-ranked alternative with
+		 * that plan directly, without sorting the ordered input again.
+		 */
+		if (!ranked_in_participants(input, pinput, bound) || !unsampled_group_sort(ps, input))
+		{
+			vexec_alt_refuse(ps, alt, "its input is in the order already");
+			return;
+		}
+		input = NULL;
 	}
 	if (input == NULL && pinput == NULL)
 	{
