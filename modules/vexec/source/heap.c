@@ -1068,6 +1068,15 @@ dates_pass(const VexecHeapReader *hr, const VexecHeapCheck *k,
 	}
 }
 
+static inline bool
+matches_bytes(const VexecHeapCheck *k, const char *data, int len)
+{
+	for (int i = 0; i < k->nvalues; i++)
+		if (len == k->lens[i] && memcmp(data, k->bytes[i], len) == 0)
+			return true;
+	return false;
+}
+
 /*
  * Whether a tuple's attribute, at p -- NULL for a NULL -- passes a check:
  * as the qual would answer, a NULL failing, except where the reader cannot
@@ -1163,8 +1172,7 @@ check_passes(VexecHeapCheck *k, const char *p)
 				alen = VARSIZE_ANY_EXHDR(p);
 				if (k->kind == VEXEC_CHECK_BYTES)
 				{
-					for (int i = 0; i < k->nvalues && !m; i++)
-						m = alen == k->lens[i] && memcmp(a, k->bytes[i], alen) == 0;
+					m = matches_bytes(k, a, alen);
 					break;
 				}
 				switch (k->like_kind)
@@ -1858,6 +1866,44 @@ read_page_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 		read_page_values(hr, in, row, take, false);
 }
 
+/* Common entry conditions for the packed page loops. Both can reject
+ * rows before materializing any of the projected prefix columns. */
+static bool
+packed_start(const VexecHeapReader *hr, uint32 *start)
+{
+	if (!hr->checks_now || hr->var_prefix == 0 || hr->jf_now || hr->need_tid || hr->bound != NULL)
+		return false;
+	*start = 0;
+	if (hr->cwalk_start > 0)
+	{
+		CompactAttribute *prev = TupleDescCompactAttr(hr->desc, hr->cwalk_start - 1);
+
+		*start = prev->attcacheoff + prev->attlen;
+	}
+	return true;
+}
+
+/* Zero is also a valid start offset. A nonempty short prefix always
+ * finishes at a positive offset, so zero signals the ordinary walk. */
+static inline uint32
+packed_offset(const VexecHeapReader *hr, HeapTupleHeader tup, uint32 off)
+{
+	const char *base = (const char *) tup + tup->t_hoff;
+
+	if (unlikely((tup->t_infomask & HEAP_HASNULL) ||
+				 HeapTupleHeaderGetNatts(tup) < hr->check_maxattr))
+		return 0;
+	for (int j = 0; j < hr->var_prefix; j++)
+	{
+		const char *p = base + off;
+
+		if (unlikely(!VARATT_IS_SHORT(p) || VARATT_IS_EXTERNAL(p)))
+			return 0;
+		off += VARSIZE_SHORT(p);
+	}
+	return off;
+}
+
 /* Constant bounds on a signed four-byte attribute following a packed
  * prefix. A range miss needs neither a list of offsets nor any Datums. */
 typedef struct HeapPackedRange
@@ -1878,8 +1924,6 @@ packed_range(const VexecHeapReader *hr, HeapPackedRange *range)
 	int			first = hr->cwalk_start + hr->var_prefix + 1;
 	int			attnum = 0;
 
-	if (!hr->checks_now || hr->var_prefix == 0 || hr->jf_now || hr->need_tid || hr->bound != NULL)
-		return false;
 	range->recheck = false;
 	for (int i = 0; i < hr->nchecks; i++)
 	{
@@ -1940,13 +1984,6 @@ packed_range(const VexecHeapReader *hr, HeapPackedRange *range)
 	 * across zero. Compute both inclusive endpoints in int64 first. */
 	range->low = (uint32) lower;
 	range->width = (uint32) (upper - lower);
-	range->start = 0;
-	if (hr->cwalk_start > 0)
-	{
-		CompactAttribute *prev = TupleDescCompactAttr(hr->desc, hr->cwalk_start - 1);
-
-		range->start = prev->attcacheoff + prev->attlen;
-	}
 	return true;
 }
 
@@ -1959,7 +1996,6 @@ read_packed_range(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 	HeapScanDesc scan = hr->scan;
 	Page		page = BufferGetPage(scan->rs_cbuf);
 	const OffsetNumber *visible = scan->rs_vistuples + hr->index;
-	int			prefix = hr->var_prefix;
 	int			misses = 0;
 	int			i;
 
@@ -1968,21 +2004,12 @@ read_packed_range(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 		ItemId		lpp = PageGetItemId(page, visible[i]);
 		HeapTupleHeader tup = (HeapTupleHeader) PageGetItem(page, lpp);
 		const char *base = (const char *) tup + tup->t_hoff;
-		uint32		off = range->start;
+		uint32		off = packed_offset(hr, tup, range->start);
 		uint32		value;
 
 		Assert(ItemIdIsNormal(lpp));
-		if (unlikely((tup->t_infomask & HEAP_HASNULL) ||
-					 HeapTupleHeaderGetNatts(tup) < hr->check_maxattr))
-			goto done;
-		for (int j = 0; j < prefix; j++)
-		{
-			const char *p = base + off;
-
-			if (unlikely(!VARATT_IS_SHORT(p) || VARATT_IS_EXTERNAL(p)))
-				goto done;
-			off += VARSIZE_SHORT(p);
-		}
+		if (unlikely(off == 0))
+			break;
 		memcpy(&value, base + TYPEALIGN(range->align, off) + range->skip, sizeof(value));
 		if (value - range->low > range->width)
 		{
@@ -1999,10 +2026,75 @@ read_packed_range(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 		else
 			deform(hr, in, row++, tup, page_values);
 	}
-done:
 	/* deform_checked accounts for any further multi-check rejections. */
 	if (hr->nchecks > 1)
 		VEXEC_COUNT_WORK(rejected[VEXEC_CHECK_INT], misses);
+	*consumed = i;
+	return row;
+}
+
+/* Adjacent byte equalities after one run of unneeded fixed fields.
+ * Its end offsets already account for padding at every alignment. */
+static const HeapWalkStep *
+packed_gap(const VexecHeapReader *hr)
+{
+	const HeapWalkStep *gap;
+	int			first = hr->checks[0].attnum;
+
+	if (hr->var_prefix >= hr->ncwalk)
+		return NULL;
+	gap = &hr->cwalk[hr->var_prefix];
+	if (!gap->natts || gap->attnum + gap->natts != first - 1)
+		return NULL;
+	for (int i = 0; i < hr->nchecks; i++)
+	{
+		const VexecHeapCheck *k = &hr->checks[i];
+
+		if (k->kind != VEXEC_CHECK_BYTES || k->negate || k->attnum != first + i)
+			return NULL;
+	}
+	return gap;
+}
+
+static pg_noinline int
+read_packed_bytes(VexecHeapReader *hr, VexecBatch *in, int row, int take,
+				  bool page_values, uint32 start, const HeapWalkStep *gap, int *consumed)
+{
+	HeapScanDesc scan = hr->scan;
+	Page		page = BufferGetPage(scan->rs_cbuf);
+	const OffsetNumber *visible = scan->rs_vistuples + hr->index;
+	int			first = row;
+	int			i;
+
+	for (i = 0; i < take; i++)
+	{
+		ItemId		lpp = PageGetItemId(page, visible[i]);
+		HeapTupleHeader tup = (HeapTupleHeader) PageGetItem(page, lpp);
+		const char *base = (const char *) tup + tup->t_hoff;
+		uint32		off = packed_offset(hr, tup, start);
+		int			j;
+
+		Assert(ItemIdIsNormal(lpp));
+		if (unlikely(off == 0))
+			break;
+		off = (off & ~(uint32) 7) + gap->end[off & 7];
+		for (j = 0; j < hr->nchecks; j++)
+		{
+			const char *p = base + off;
+
+			if (unlikely(!VARATT_IS_SHORT(p) || VARATT_IS_EXTERNAL(p)))
+				goto done;
+			if (!matches_bytes(&hr->checks[j], VARDATA_SHORT(p),
+							   VARSIZE_SHORT(p) - VARHDRSZ_SHORT))
+				break;
+			off += VARSIZE_SHORT(p);
+		}
+		if (j == hr->nchecks)
+			deform(hr, in, row++, tup, page_values);
+	}
+done:
+	if (hr->nchecks > 1)
+		VEXEC_COUNT_WORK(rejected[VEXEC_CHECK_BYTES], i - (row - first));
 	*consumed = i;
 	return row;
 }
@@ -2052,7 +2144,8 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows,
 	int			check_offset = -1;
 	int			join_offset = -1;
 	HeapPackedRange range;
-	bool		use_range;
+	bool		use_range = false;
+	const HeapWalkStep *gap = NULL;
 	int			row = 0;
 	int			dropped = 0;	/* rows the checks dropped */
 	int64		prior = hr->prefiltered;
@@ -2091,7 +2184,13 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows,
 		join_offset = TupleDescCompactAttr(hr->desc, hr->jf_att)->attcacheoff;
 	if (hr->extra_join_filters != NULL)
 		nextra = heap_join_filters_for_batch(hr, extra_checks);
-	use_range = nextra == 0 && packed_range(hr, &range);
+	if (nextra == 0 && packed_start(hr, &range.start))
+	{
+		if (hr->checks[0].kind == VEXEC_CHECK_BYTES)
+			gap = packed_gap(hr);
+		else
+			use_range = packed_range(hr, &range);
+	}
 
 	/* Which filters are active can change between batches. Bind a single
 	 * fixed offset here, before visiting the pages in this batch. */
@@ -2151,11 +2250,14 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows,
 			}
 			page = BufferGetPage(scan->rs_cbuf);
 			i = 0;
-			if (use_range)
+			if (use_range || gap)
 			{
 				int			rejected;
 
-				out = read_packed_range(hr, in, row, take, page_values, &range, &i);
+				if (gap)
+					out = read_packed_bytes(hr, in, row, take, page_values, range.start, gap, &i);
+				else
+					out = read_packed_range(hr, in, row, take, page_values, &range, &i);
 				rejected = i - (out - row);
 				hr->prefiltered += rejected;
 				dropped += rejected;
