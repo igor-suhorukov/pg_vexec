@@ -363,3 +363,26 @@ BEGIN
 END $$;
 DROP TABLE spans_ns, spans_ref;
 RESET vexec.mode;
+
+-- A fresh backend projects scalar fields on opposite sides of nested
+-- groups. Asking for the list itself must still use the complete schema.
+CREATE TABLE span_attrs (seq integer, tags text[], span_type smallint)
+  USING vexec_parquet WITH (location=:'spans_file');
+\c
+SET vexec.mode = force;
+SET max_parallel_workers_per_gather = 0;
+DO $$
+BEGIN
+  PERFORM * FROM vexec_parquet.scan_stats(true);
+  IF (SELECT count(*) FROM span_attrs WHERE span_type IS DISTINCT FROM
+      CASE WHEN seq % 7 <> 3 THEN seq % 256 END) <> 0
+     OR (SELECT footers_projected FROM vexec_parquet.scan_stats()) = 0
+  THEN RAISE EXCEPTION 'expected projected scalar columns'; END IF;
+  PERFORM * FROM vexec_parquet.scan_stats(true);
+  IF (SELECT count(*) FROM span_attrs WHERE tags IS DISTINCT FROM ARRAY[seq::text]) <> 0
+     OR (SELECT footers_projected FROM vexec_parquet.scan_stats()) <> 0
+  THEN RAISE EXCEPTION 'expected full schema for lists'; END IF;
+END $$;
+DROP TABLE span_attrs;
+RESET max_parallel_workers_per_gather;
+RESET vexec.mode;

@@ -384,6 +384,8 @@ pq.write_table(pa.table({
     "seq": pa.array(range(ntrace), pa.int32()),
     "span_id": pa.array([i.to_bytes(8, "big") for i in range(ntrace)], pa.binary(8)),
     "parent_span_id": pa.array(nul([i.to_bytes(8, "little") for i in range(ntrace)]), pa.binary(8)),
+    "attributes": pa.array([[{"key": "a", "value": i}] for i in range(ntrace)]),
+    "tags": pa.array([[str(i)] for i in range(ntrace)]),
     "span_type": pa.array(nul([i % 256 for i in range(ntrace)]), pa.uint8()),
     "code": pa.array(nul([65535 - i for i in range(ntrace)], 5), pa.uint16()),
     "database_oid": pa.array(nul([4294967295 - i for i in range(ntrace)], 13), pa.uint32()),

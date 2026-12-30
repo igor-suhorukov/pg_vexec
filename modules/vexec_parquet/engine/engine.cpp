@@ -3696,7 +3696,7 @@ vpq_chunk_release(vpq_chunk *chunk)
 // checked to be of the types the file's own reader makes, and a file where
 // one is not is read through its whole footer -- and each row group's
 // sorting columns, which name the file's columns by their places.  A
-// footer that does not walk, a schema not flat, an encrypted file: none.
+// footer that does not walk, a nested selection or an encrypted file: none.
 //
 namespace
 {
@@ -3986,7 +3986,7 @@ struct FooterIndex
 	std::vector<TField> top;	// FileMetaData's fields
 	std::vector<TField> root;	// the schema's root's fields
 	int			schema_elem = T_STRUCT;
-	std::vector<Span> leaves;	// the root's children, each a leaf
+	std::vector<Span> leaves;	// physical order, empty for nested leaves
 	struct RowGroup
 	{
 		std::vector<TField> fields;
@@ -4020,6 +4020,12 @@ walk_footer(const uint8_t *B, uint32_t len, FooterIndex &x)
 
 				if (x.schema_elem != T_STRUCT || elems.empty())
 					return false;
+				// Parquet stores schema nodes in preorder. Count outstanding
+				// children under the current root field without recursing.
+				// Preserve every leaf's ordinal for chunks and column orders.
+				size_t		fields_left = 0;
+				size_t		pending = 0;
+
 				for (size_t i = 0; i < elems.size(); i++)
 				{
 					Walk		e(B, elems[i]);
@@ -4033,17 +4039,30 @@ walk_footer(const uint8_t *B, uint32_t len, FooterIndex &x)
 
 							children = n.zigzag();
 						}
+					if ((uint64_t) children > elems.size() - i - 1)
+						return false;
 					if (i == 0)
 					{
-						if ((uint64_t) children != elems.size() - 1)
-							return false;	/* not a flat schema */
+						fields_left = children;
 						x.root = std::move(ef);
 						continue;
 					}
-					if (children != 0)
-						return false;
-					x.leaves.push_back(elems[i]);
+					bool top_level = pending == 0;
+
+					if (top_level)
+					{
+						if (!fields_left)
+							return false;
+						--fields_left;
+					}
+					else
+						--pending;
+					pending += children;
+					if (!children)
+						x.leaves.push_back(top_level ? elems[i] : Span{0, 0});
 				}
+				if (fields_left || pending)
+					return false;
 				schema = true;
 			}
 			else if (f.id == FMD_ROW_GROUPS && f.type == T_LIST)
@@ -4104,7 +4123,7 @@ project_footer(const FooterIndex &x, const uint8_t *B, const std::vector<int> &l
 	int			last = 0;
 
 	for (int c : leaves)
-		if (c < 0 || c >= (int) x.leaves.size())
+		if (c < 0 || c >= (int) x.leaves.size() || x.leaves[c].b == x.leaves[c].e)
 			return false;
 	for (const TField &f : x.top)
 	{

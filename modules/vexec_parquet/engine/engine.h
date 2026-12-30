@@ -611,7 +611,7 @@ extern int	vpq_reader_open_cols(vpq_file *file, const bool *dictionaries, const 
  * PQ11: the index of a file's footer -- where its schema elements, row
  * groups and column chunks lie -- walked from its bytes, malloc()ed for the
  * caller to free(), for the shared footer cache; VPQ_NOT_FOUND where it is
- * not one a footer is projected of: a schema not flat, an encrypted file
+ * not possible to index the footer, e.g. an encrypted file
  */
 extern int	vpq_file_index(vpq_file *file, char **index, size_t *len);
 

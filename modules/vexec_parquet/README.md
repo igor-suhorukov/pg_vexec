@@ -867,8 +867,9 @@ A process's first query of a table reads no footer it need not
   it, an Arrow schema there naming every column: a column whose type Arrow
   makes otherwise of its Parquet type alone -- a large string, a
   dictionary -- has its file read through the footer whole.  So is a file
-  of a nested schema, an encrypted one, or one whose index the cache does
-  not hold.
+  with encrypted metadata or without a cached index. A scan of top-level
+  scalar fields can use the projected footer even when other fields contain
+  nested attributes. Selecting a nested field requires the full footer.
 
 ### How a scan reads on the CPU
 
