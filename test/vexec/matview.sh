@@ -39,6 +39,7 @@ for config in standalone vector parquet; do
 	make -s -C "$module" PG_CONFIG="$BINDIR/pg_config" installcheck \
 		REGRESS_OPTS="$opts" ISOLATION_OPTS="$opts"
 	"${psql[@]}" -v am="$am" -f "$here/matview_compare.sql"
+	"${psql[@]}" -f "$module/sql/maintenance_compare.sql"
 	"${psql[@]}" -f "$module/sql/external_delta.sql"
 	if [ "$config" = vector ]; then
 		"${psql[@]}" -f "$here/fdw.sql"
