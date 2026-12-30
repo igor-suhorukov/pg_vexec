@@ -3021,6 +3021,51 @@ spill_rewind(BufFile *file)
 }
 
 /*
+ * Fixed record for a side consisting solely of a plain int4 key. Both
+ * fields are present for every spilled row. Keep the normal on-disk
+ * layout so repartitioning can copy the records unchanged.
+ */
+typedef struct HjInt4Spill
+{
+	bool		isnull[2];
+	char		key[sizeof(int32)];
+	char		hash[sizeof(uint32)];
+} HjInt4Spill;
+
+/* Read straight into the batch's build shape, skipping the virtual slot. */
+static void
+read_int4_spill(BufFile *file, HjBatch *hb, VexecBatch *b, Size budget)
+{
+	HjInt4Spill records[128];
+	Size		cost = sizeof(HjInt4Spill) + sizeof(HjKeyVal);
+	int			limit = b->room;
+	int32	   *values = b->cols[0].values;
+	int			n = 0;
+
+	/* As in the general loop, include the row that reaches the budget. */
+	if (budget < cost * limit)
+		limit = (budget + cost - 1) / cost;
+	while (n < limit)
+	{
+		int			want = Min(limit - n, (int) lengthof(records));
+		Size		bytes = BufFileRead(file, records, want * sizeof(HjInt4Spill));
+		int			got = bytes / sizeof(HjInt4Spill);
+
+		if (bytes % sizeof(HjInt4Spill))
+			elog(ERROR, "incomplete VecHashJoin spill record");
+		for (int i = 0; i < got; i++, n++)
+		{
+			memcpy(&values[n], records[i].key, sizeof(int32));
+			memcpy(&hb->hashes[n], records[i].hash, sizeof(uint32));
+			hb->keys[n].u.i = values[n];
+		}
+		if (got < want)
+			break;
+	}
+	b->cols[0].nvalues = b->nrows = n;
+}
+
+/*
  * Rows of a file into a side batch, up to a batch of them, their keys and
  * hashes beside: how many.
  */
@@ -3035,17 +3080,24 @@ file_batch(HjState *s, HjSide *side, BufFile *file, HjBatch *hb, VexecBatch *b)
 	vexec_batch_begin_rows(b);
 	hjbatch_begin(side, hb, b, b->room, true);
 	MemoryContextReset(s->readcxt);
-	while (b->nrows < b->room && bytes < budget)
+	if (side->spill_key_col && side->ncols == 1 &&
+		side->fixed_spill_size == sizeof(HjInt4Spill) &&
+		b->cols[0].shape.layout == VEXEC_FIXED && b->cols[0].shape.stride == sizeof(int32))
+		read_int4_spill(file, hb, b, budget);
+	else
 	{
-		uint32		len = spill_read(s, side, file);
-		int			r = b->nrows;
+		while (b->nrows < b->room && bytes < budget)
+		{
+			uint32		len = spill_read(s, side, file);
+			int			r = b->nrows;
 
-		if (!len)
-			break;
-		bytes += len + sizeof(HjKeyVal) * s->nkeys;
+			if (!len)
+				break;
+			bytes += len + sizeof(HjKeyVal) * s->nkeys;
 
-		vexec_batch_add_values(b, side->readslot->tts_values, side->readslot->tts_isnull);
-		spill_keys(s, side, &hb->keys[r * s->nkeys], &hb->hashes[r], hb->keycxt);
+			vexec_batch_add_values(b, side->readslot->tts_values, side->readslot->tts_isnull);
+			spill_keys(s, side, &hb->keys[r * s->nkeys], &hb->hashes[r], hb->keycxt);
+		}
 	}
 	n = b->nrows;
 	if (n == 0)
