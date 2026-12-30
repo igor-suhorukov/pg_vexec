@@ -2202,26 +2202,56 @@ spill_close_all(VexecAggState *s)
  * ---------------------------------------------------------------------
  */
 
-/* Restore compact records in the same build shape as ordinary input. */
+/*
+ * Read a validity word's worth of rows at a time. The int4 build shape
+ * holds native values even when the configured output layout is Arrow.
+ * Records are unaligned, so copy the bytes into the column directly.
+ */
 static void
 read_int4_spills(BufFile *file, VexecBatch *in, int width)
 {
-	uint8		record[AGG_INT4_SPILL_BYTES];
-	Datum		values[AGG_INT4_SPILL_COLS];
-	bool		nulls[AGG_INT4_SPILL_COLS];
+	uint8		records[64 * AGG_INT4_SPILL_BYTES];
+	int			n = 0;
 
-	while (in->nrows < in->room && BufFileReadMaybeEOF(file, record, width, true))
+	Assert(in->nrows == 0 && width == 1 + in->ncols * (int) sizeof(int32));
+	while (n < in->room)
 	{
+		int			want = Min(64, in->room - n);
+		Size		bytes = BufFileRead(file, records, want * width);
+		int			got = bytes / width;
+		uint64		all;
+
+		if (bytes % width)
+			elog(ERROR, "incomplete VecAgg spill record");
+		if (!got)
+			break;
+		all = ~UINT64CONST(0) >> (64 - got);
 		for (int i = 0; i < in->ncols; i++)
 		{
-			int32		value;
+			VexecVec   *v = &in->cols[i];
+			int32	   *values = v->values;
+			uint64		valid = 0;
 
-			memcpy(&value, record + 1 + i * sizeof(int32), sizeof(value));
-			values[i] = Int32GetDatum(value);
-			nulls[i] = (record[0] & (1U << i)) == 0;
+			Assert(v->shape.layout == VEXEC_FIXED && v->shape.stride == sizeof(int32));
+			for (int r = 0; r < got; r++)
+			{
+				const uint8 *record = records + r * width;
+
+				memcpy(&values[n + r], record + 1 + i * sizeof(int32), sizeof(int32));
+				valid |= (uint64) ((record[0] >> i) & 1) << r;
+			}
+			if (valid != all && v->validity == NULL)
+				v->validity = vexec_bitmap_alloc(in, in->room, true);
+			if (v->validity)
+				v->validity[n / 64] = valid;
 		}
-		vexec_batch_add_values(in, values, nulls);
+		n += got;
+		if (got < want)
+			break;
 	}
+	in->nrows = n;
+	for (int i = 0; i < in->ncols; i++)
+		in->cols[i].nvalues = n;
 }
 
 /* Rows into the row batch, from the child or from a partition. */
