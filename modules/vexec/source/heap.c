@@ -1858,14 +1858,16 @@ read_page_columns(VexecHeapReader *hr, VexecBatch *in, int row, int take)
 		read_page_values(hr, in, row, take, false);
 }
 
-/* Constant bounds on a signed four-byte attribute immediately after a run of
- * varlenas. A range miss needs neither a list of offsets nor any Datums. */
+/* Constant bounds on a signed four-byte attribute following a packed
+ * prefix. A range miss needs neither a list of offsets nor any Datums. */
 typedef struct HeapPackedRange
 {
 	uint32		start;
 	uint32		align;
 	uint32		low;
 	uint32		width;
+	uint32		skip;
+	bool		recheck;
 } HeapPackedRange;
 
 static bool
@@ -1873,14 +1875,26 @@ packed_range(const VexecHeapReader *hr, HeapPackedRange *range)
 {
 	int64		lower = PG_INT32_MIN;
 	int64		upper = PG_INT32_MAX;
-	int			attnum = hr->cwalk_start + hr->var_prefix + 1;
+	int			first = hr->cwalk_start + hr->var_prefix + 1;
+	int			attnum = 0;
 
 	if (!hr->checks_now || hr->var_prefix == 0 || hr->jf_now || hr->need_tid || hr->bound != NULL)
 		return false;
+	range->recheck = false;
 	for (int i = 0; i < hr->nchecks; i++)
 	{
 		const VexecHeapCheck *k = &hr->checks[i];
 		int64		v;
+
+		/* A column comparison is not a constant bound. Leave it and
+		 * any trailing byte predicates to the checked walk on hits. */
+		if (k->other_attnum || k->kind == VEXEC_CHECK_BYTES)
+		{
+			range->recheck = true;
+			continue;
+		}
+		if (attnum == 0)
+			attnum = k->attnum;
 
 		if (k->kind != VEXEC_CHECK_INT || k->attnum != attnum || k->attlen != 4 ||
 			k->is_unsigned || k->negate || k->nvalues != 1)
@@ -1906,13 +1920,26 @@ packed_range(const VexecHeapReader *hr, HeapPackedRange *range)
 				return false;
 		}
 	}
-	if (lower > upper)
+	/* Avoid a second walk for potentially broad, one-sided filters. */
+	if (range->recheck && (lower == PG_INT32_MIN || upper == PG_INT32_MAX))
 		return false;
+	if (attnum < first || lower > upper)
+		return false;
+	/* Once aligned, consecutive int32 values have fixed displacements
+	 * from the end of the packed prefix, even if it varies by row. */
+	range->align = TupleDescCompactAttr(hr->desc, attnum - 1)->attalignby;
+	for (int a = first; a < attnum; a++)
+	{
+		CompactAttribute *attr = TupleDescCompactAttr(hr->desc, a - 1);
+
+		if (attr->attlen != 4 || attr->attalignby != range->align || range->align > 4)
+			return false;
+	}
+	range->skip = (attnum - first) * sizeof(int32);
 	/* Unsigned subtraction maps [lower, upper] to [0, width] even
 	 * across zero. Compute both inclusive endpoints in int64 first. */
 	range->low = (uint32) lower;
 	range->width = (uint32) (upper - lower);
-	range->align = TupleDescCompactAttr(hr->desc, attnum - 1)->attalignby;
 	range->start = 0;
 	if (hr->cwalk_start > 0)
 	{
@@ -1933,6 +1960,7 @@ read_packed_range(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 	Page		page = BufferGetPage(scan->rs_cbuf);
 	const OffsetNumber *visible = scan->rs_vistuples + hr->index;
 	int			prefix = hr->var_prefix;
+	int			misses = 0;
 	int			i;
 
 	for (i = 0; i < take; i++)
@@ -1955,14 +1983,26 @@ read_packed_range(VexecHeapReader *hr, VexecBatch *in, int row, int take,
 				goto done;
 			off += VARSIZE_SHORT(p);
 		}
-		memcpy(&value, base + TYPEALIGN(range->align, off), sizeof(value));
+		memcpy(&value, base + TYPEALIGN(range->align, off) + range->skip, sizeof(value));
 		if (value - range->low > range->width)
+		{
+			misses++;
 			continue;
+		}
 		/* Revisit the prefix only for survivors. No offsets to save on
 		 * rejected rows, even when several prefix columns are projected. */
-		deform(hr, in, row++, tup, page_values);
+		if (range->recheck)
+		{
+			if (deform_checked(hr, in, row, tup, page_values, false) == HEAP_KEPT)
+				row++;
+		}
+		else
+			deform(hr, in, row++, tup, page_values);
 	}
 done:
+	/* deform_checked accounts for any further multi-check rejections. */
+	if (hr->nchecks > 1)
+		VEXEC_COUNT_WORK(rejected[VEXEC_CHECK_INT], misses);
 	*consumed = i;
 	return row;
 }
@@ -2119,9 +2159,6 @@ vexec_heap_reader_next(VexecHeapReader *hr, VexecBatch *in, int max_rows,
 				rejected = i - (out - row);
 				hr->prefiltered += rejected;
 				dropped += rejected;
-				/* Single checks are accounted for at batch end. */
-				if (hr->nchecks > 1)
-					VEXEC_COUNT_WORK(rejected[VEXEC_CHECK_INT], rejected);
 			}
 			else if (check_offset >= 0 && !bounded && nextra == 0 &&
 				hr->checks->kind == VEXEC_CHECK_INT_LIKE && !hr->checks->int_like->modulus)
