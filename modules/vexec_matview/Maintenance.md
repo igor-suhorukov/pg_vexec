@@ -91,3 +91,25 @@ SELECT vexec_matview.register_incremental('regional', 'sold');
 Changes confined to sales rebuild just the affected days. A change to
 stores triggers a full rebuild at the next incremental refresh, returning
 -1. The refresh locks all inputs against writers in OID order.
+
+## Immediate maintenance
+
+Version 1.14 adds an explicit alternative for a heap view over one heap
+table. It uses the same projected integer or date key rules.
+
+```sql
+SELECT vexec_matview.register_immediate('sales_daily','sold');
+```
+
+The writer maintains the summary in the same transaction. After each
+completed statement the stored rows are available to direct readers in
+that transaction. Concurrent writers serialize on the view until commit.
+A rollback discards both changes. Writers must use READ COMMITTED.
+Maintenance errors abort the statement. Prefer deferred registration for
+bulk loads and heavily contended inputs.
+
+TRUNCATE and oversized batches perform a complete result comparison.
+REFRESH WITH NO DATA suspends publication until a normal full refresh.
+A native refresh whose snapshot predates a committed maintenance operation
+fails with SQLSTATE 40001. Retry in a new transaction. Unregister before
+changing maintenance modes.

@@ -10,9 +10,10 @@ DATA += vexec_matview--1.8--1.9.sql vexec_matview--1.9--1.10.sql
 DATA += vexec_matview--1.10--1.11.sql
 DATA += vexec_matview--1.11--1.12.sql
 DATA += vexec_matview--1.12--1.13.sql
+DATA += vexec_matview--1.13--1.14.sql
 PGFILEDESC = "vexec_matview - cost-based materialized view substitution"
 REGRESS = matview maintenance
-ISOLATION = matview_concurrent matview_incremental
+ISOLATION = matview_concurrent matview_incremental matview_immediate
 
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)

@@ -41,6 +41,7 @@
 #include "matview.h"
 
 PG_FUNCTION_INFO_V1(vexec_matview_register);
+PG_FUNCTION_INFO_V1(vexec_matview_register_immediate);
 PG_FUNCTION_INFO_V1(vexec_matview_unregister);
 PG_FUNCTION_INFO_V1(vexec_matview_invalidate);
 PG_FUNCTION_INFO_V1(vexec_matview_refreshed);
@@ -406,14 +407,14 @@ vexec_matview_candidates(List *sources, Oid only_mv, Snapshot snapshot, ViewScop
 }
 
 static Oid
-add_watch(Oid source, Oid mv, Oid watch, AttrNumber key, int event, int measure)
+add_watch(Oid source, Oid mv, Oid watch, AttrNumber key, int event, int measure, bool immediate)
 {
 	CreateTrigStmt *stmt = makeNode(CreateTrigStmt);
 	ObjectAddress trigger;
 	ObjectAddress ref;
 
 	stmt->trigname = "vexec_matview";
-	stmt->funcname = list_make2(makeString("vexec_matview"), makeString("invalidate"));
+	stmt->funcname = list_make2(makeString("vexec_matview"), makeString(immediate ? "maintain" : "invalidate"));
 	stmt->events = TRIGGER_TYPE_INSERT | TRIGGER_TYPE_UPDATE | TRIGGER_TYPE_DELETE;
 	if (OidIsValid(watch))
 	{
@@ -421,7 +422,7 @@ add_watch(Oid source, Oid mv, Oid watch, AttrNumber key, int event, int measure)
 		if (event)
 		{
 			stmt->events = event;
-			if (event != TRIGGER_TYPE_INSERT)
+			if (event == TRIGGER_TYPE_DELETE || event == TRIGGER_TYPE_UPDATE)
 			{
 				TriggerTransition *old = makeNode(TriggerTransition);
 
@@ -429,7 +430,7 @@ add_watch(Oid source, Oid mv, Oid watch, AttrNumber key, int event, int measure)
 				old->isTable = true;
 				stmt->transitionRels = lappend(stmt->transitionRels, old);
 			}
-			if (event != TRIGGER_TYPE_DELETE)
+			if (event == TRIGGER_TYPE_INSERT || event == TRIGGER_TYPE_UPDATE)
 			{
 				TriggerTransition *new = makeNode(TriggerTransition);
 
@@ -441,7 +442,7 @@ add_watch(Oid source, Oid mv, Oid watch, AttrNumber key, int event, int measure)
 		stmt->timing = TRIGGER_TYPE_AFTER;
 		stmt->args = list_make2(makeString(psprintf("%u", watch)),
 								makeString(psprintf("%d", key)));
-		if (measure)
+		if (measure || immediate)
 			stmt->args = lappend(stmt->args, makeString(psprintf("%d", measure)));
 	}
 	else
@@ -449,6 +450,8 @@ add_watch(Oid source, Oid mv, Oid watch, AttrNumber key, int event, int measure)
 		stmt->timing = TRIGGER_TYPE_BEFORE;
 		stmt->events |= TRIGGER_TYPE_TRUNCATE;
 	}
+	if (immediate)
+		stmt->args = lappend(stmt->args, makeString(psprintf("%u", mv)));
 	trigger = CreateTriggerFiringOn(stmt, NULL, source, InvalidOid, InvalidOid,
 									InvalidOid, InvalidOid, InvalidOid, NULL,
 									true, false, TRIGGER_FIRES_ALWAYS);
@@ -462,8 +465,8 @@ add_watch(Oid source, Oid mv, Oid watch, AttrNumber key, int event, int measure)
 	return trigger.objectId;
 }
 
-Datum
-vexec_matview_register(PG_FUNCTION_ARGS)
+static Datum
+register_view(FunctionCallInfo fcinfo, bool immediate)
 {
 	Oid			mv = PG_GETARG_OID(0);
 	Relation	view;
@@ -492,6 +495,9 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	if (!sources)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("unsupported materialized view definition")));
+	if (immediate && (list_length(sources) != 1 || view->rd_rel->relam != HEAP_TABLE_AM_OID))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("immediate maintenance requires one heap source and a heap target")));
 	fact = linitial_oid(sources);
 	if (PG_NARGS() == 2 && list_length(sources) > 1 &&
 		(list_member_oid(list_copy_tail(sources, 1), fact) ||
@@ -514,7 +520,10 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 		if (!vexec_matview_supported_source(base))
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("registration requires permanent, non-inherited heap, managed Parquet or managed DuckDB sources without row security")));
-		watches = lappend_oid(watches, add_watch(source, mv, InvalidOid, InvalidAttrNumber, 0, 0));
+		if (immediate && base->rd_rel->relam != HEAP_TABLE_AM_OID)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("immediate maintenance requires a heap source")));
+		watches = lappend_oid(watches, add_watch(source, mv, InvalidOid, InvalidAttrNumber, 0, 0, immediate));
 		if (PG_NARGS() == 2 && source == fact)
 		{
 			AggregateColumns cols = {0};
@@ -527,11 +536,13 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 				vexec_matview_aggregate_columns(definition, key, &cols) &&
 				!TupleDescAttr(RelationGetDescr(base), cols.measure - 1)->attgenerated)
 				measure = cols.distinct_count ? -cols.measure : cols.measure;
-			capture = add_watch(source, mv, llast_oid(watches), key, batch ? TRIGGER_TYPE_UPDATE : 0, measure);
+			capture = add_watch(source, mv, llast_oid(watches), key, batch ? TRIGGER_TYPE_UPDATE : 0, measure, immediate);
 			if (batch)
 			{
-				args[6] = ObjectIdGetDatum(add_watch(source, mv, llast_oid(watches), key, TRIGGER_TYPE_INSERT, measure));
-				args[7] = ObjectIdGetDatum(add_watch(source, mv, llast_oid(watches), key, TRIGGER_TYPE_DELETE, measure));
+				args[6] = ObjectIdGetDatum(add_watch(source, mv, llast_oid(watches), key, TRIGGER_TYPE_INSERT, measure, immediate));
+				args[7] = ObjectIdGetDatum(add_watch(source, mv, llast_oid(watches), key, TRIGGER_TYPE_DELETE, measure, immediate));
+				if (immediate)
+					add_watch(source, mv, llast_oid(watches), key, TRIGGER_TYPE_TRUNCATE, 0, true);
 			}
 		}
 		table_close(base, NoLock);
@@ -587,6 +598,18 @@ vexec_matview_register(PG_FUNCTION_ARGS)
 	}
 	SPI_finish();
 	PG_RETURN_VOID();
+}
+
+Datum
+vexec_matview_register(PG_FUNCTION_ARGS)
+{
+	return register_view(fcinfo, false);
+}
+
+Datum
+vexec_matview_register_immediate(PG_FUNCTION_ARGS)
+{
+	return register_view(fcinfo, true);
 }
 
 Datum
@@ -663,14 +686,14 @@ capture_batch(TriggerData *data, Relation changes, Oid watch, AttrNumber key)
 	Portal		cursor;
 	int			level = NewGUCNestLevel();
 	TupleTableSlot *slot;
+	int			measure = data->tg_trigger->tgnargs >= 3 ? pg_strtoint16(data->tg_trigger->tgargs[2]) : 0;
 
 	RestrictSearchPath();
 	SPI_connect();
 	if (SPI_register_trigger_data(data) != SPI_OK_TD_REGISTER)
 		elog(ERROR, "could not register materialized view transitions");
-	if (data->tg_trigger->tgnargs == 3)
+	if (measure)
 	{
-		int			measure = pg_strtoint16(data->tg_trigger->tgargs[2]);
 		const char *name = get_attname(RelationGetRelid(data->tg_relation), abs(measure), false);
 
 		sql = vexec_matview_transition_sql(column, quote_identifier(name), measure < 0,
@@ -691,7 +714,7 @@ capture_batch(TriggerData *data, Relation changes, Oid watch, AttrNumber key)
 		for (uint64 i = 0; i < n; i++)
 		{
 			ExecStoreHeapTuple(SPI_tuptable->vals[i], slot, false);
-			record_change(changes, watch, MV_KEY, slot, 1, data->tg_trigger->tgnargs == 3);
+			record_change(changes, watch, MV_KEY, slot, 1, measure != 0);
 			ExecClearTuple(slot);
 		}
 		SPI_freetuptable(SPI_tuptable);
@@ -715,10 +738,22 @@ vexec_matview_invalidate(PG_FUNCTION_ARGS)
 	TriggerData *data = (TriggerData *) fcinfo->context;
 	Relation	changes;
 	Trigger    *trigger;
+	Oid			immediate = InvalidOid;
 
 	if (!CALLED_AS_TRIGGER(fcinfo) || !data->tg_trigger->tgisinternal)
 		elog(ERROR, "expected an internal vexec_matview trigger");
 	trigger = data->tg_trigger;
+	if (trigger->tgnargs == 1 || trigger->tgnargs == 4)
+	{
+		immediate = atooid(trigger->tgargs[trigger->tgnargs - 1]);
+		if (IsolationUsesXactSnapshot() || InSecurityRestrictedOperation())
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("immediate maintenance requires READ COMMITTED outside restricted operations")));
+		/* Serialize writers before any source rows are changed. The AFTER
+		 * callback takes a new snapshot after the previous writer commits. */
+		if (TRIGGER_FIRED_BEFORE(data->tg_event))
+			LockRelationOid(immediate, ExclusiveLock);
+	}
 	changes = table_open(vexec_matview_catalog("changes"), RowExclusiveLock);
 	if (RelationGetDescr(changes)->natts != 1 && RelationGetDescr(changes)->natts != 3 &&
 		RelationGetDescr(changes)->natts != MV_CHANGE_COLS)
@@ -732,6 +767,8 @@ vexec_matview_invalidate(PG_FUNCTION_ARGS)
 		if (TRIGGER_FIRED_BY_UPDATE(data->tg_event))
 			record_change(changes, watch, MV_KEY, data->tg_newslot, key, false);
 	}
+	else if (TRIGGER_FIRED_AFTER(data->tg_event) && TRIGGER_FIRED_BY_TRUNCATE(data->tg_event))
+		record_change(changes, atooid(trigger->tgargs[0]), MV_COMPLETE, NULL, InvalidAttrNumber, false);
 	else if (TRIGGER_FIRED_AFTER(data->tg_event))
 		capture_batch(data, changes, atooid(trigger->tgargs[0]), pg_strtoint16(trigger->tgargs[1]));
 	else
@@ -739,6 +776,11 @@ vexec_matview_invalidate(PG_FUNCTION_ARGS)
 					  TRIGGER_FIRED_BY_TRUNCATE(data->tg_event) ? MV_TRUNCATE : MV_STATEMENT,
 					  NULL, InvalidAttrNumber, false);
 	table_close(changes, NoLock);
+	if (OidIsValid(immediate) && TRIGGER_FIRED_AFTER(data->tg_event))
+	{
+		CommandCounterIncrement();
+		vexec_matview_apply(immediate, true);
+	}
 	PG_RETURN_POINTER(NULL);
 }
 
@@ -755,6 +797,28 @@ vexec_matview_refreshed(PG_FUNCTION_ARGS)
 	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))
 		elog(ERROR, "expected a materialized view event trigger");
 	SPI_connect();
+	/* A writer can publish and consume its change records while native
+	 * REFRESH is waiting for its lock. Never let an older snapshot replace
+	 * that generation after the writer has already cleared the log. */
+	plan = SPI_prepare("SELECT r.xmin FROM vexec_matview.registry r "
+					   "JOIN pg_event_trigger_ddl_commands() d ON d.objid=r.mv "
+					   "WHERE d.classid='pg_class'::regclass AND d.command_tag='REFRESH MATERIALIZED VIEW'",
+					   0, NULL);
+	if (!plan || SPI_execute_snapshot(plan, NULL, NULL, GetLatestSnapshot(),
+									  InvalidSnapshot, true, true, 0) != SPI_OK_SELECT)
+		elog(ERROR, "could not check materialized view generation");
+	for (uint64 i = 0; i < SPI_processed; i++)
+	{
+		bool		isnull;
+		TransactionId xid = DatumGetTransactionId(SPI_getbinval(SPI_tuptable->vals[i],
+																SPI_tuptable->tupdesc, 1, &isnull));
+
+		if (TransactionIdIsNormal(xid) && !TransactionIdIsCurrentTransactionId(xid) &&
+			XidInMVCCSnapshot(xid, GetActiveSnapshot()))
+			ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+							errmsg("materialized view changed after the refresh snapshot"),
+							errhint("Retry the refresh in a new transaction.")));
+	}
 	plan = SPI_prepare(
 					   "WITH updated AS ("
 					   " UPDATE vexec_matview.registry r SET"

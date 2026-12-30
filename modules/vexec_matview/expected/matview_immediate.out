@@ -1,0 +1,63 @@
+Parsed test spec with 3 sessions
+
+starting permutation: start append check finish check
+step start: BEGIN; INSERT INTO messages VALUES (1,10);
+step append: INSERT INTO messages VALUES (1,20); <waiting ...>
+step check: SELECT count(*) AS groups, coalesce(sum(s),0) AS total FROM running;
+groups|total
+------+-----
+     0|    0
+(1 row)
+
+step finish: COMMIT;
+step append: <... completed>
+step check: SELECT count(*) AS groups, coalesce(sum(s),0) AS total FROM running;
+groups|total
+------+-----
+     1|   30
+(1 row)
+
+
+starting permutation: start append cancel check
+step start: BEGIN; INSERT INTO messages VALUES (1,10);
+step append: INSERT INTO messages VALUES (1,20); <waiting ...>
+step cancel: ROLLBACK;
+step append: <... completed>
+step check: SELECT count(*) AS groups, coalesce(sum(s),0) AS total FROM running;
+groups|total
+------+-----
+     1|   20
+(1 row)
+
+
+starting permutation: start refresh finish check
+step start: BEGIN; INSERT INTO messages VALUES (1,10);
+step refresh: REFRESH MATERIALIZED VIEW running; <waiting ...>
+step finish: COMMIT;
+step refresh: <... completed>
+ERROR:  materialized view changed after the refresh snapshot
+step check: SELECT count(*) AS groups, coalesce(sum(s),0) AS total FROM running;
+groups|total
+------+-----
+     1|   10
+(1 row)
+
+
+starting permutation: snapshot start finish refresh check end_snapshot
+step snapshot: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM running;
+count
+-----
+    0
+(1 row)
+
+step start: BEGIN; INSERT INTO messages VALUES (1,10);
+step finish: COMMIT;
+step refresh: REFRESH MATERIALIZED VIEW running;
+ERROR:  materialized view changed after the refresh snapshot
+step check: SELECT count(*) AS groups, coalesce(sum(s),0) AS total FROM running;
+groups|total
+------+-----
+     1|   10
+(1 row)
+
+step end_snapshot: ROLLBACK;

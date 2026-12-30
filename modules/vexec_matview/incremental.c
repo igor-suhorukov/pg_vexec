@@ -25,6 +25,7 @@
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
 #include "utils/portal.h"
 #include "utils/queryenvironment.h"
@@ -428,10 +429,9 @@ vexec_matview_rebuild(Relation view, Query *query)
 	return rows;
 }
 
-Datum
-vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
+int64
+vexec_matview_apply(Oid mv, bool immediate)
 {
-	Oid			mv = PG_GETARG_OID(0);
 	Relation	view;
 	Relation	base = NULL;
 	Query	   *query;
@@ -473,9 +473,10 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 	list_sort(locked, list_oid_cmp);
 	foreach_oid(source, locked)
 	{
-		Relation	input = table_open(source, ShareRowExclusiveLock);
+		Relation	input = table_open(source, immediate ? AccessShareLock : ShareRowExclusiveLock);
 
-		CheckTableNotInUse(input, "refresh incrementally");
+		if (!immediate)
+			CheckTableNotInUse(input, "refresh incrementally");
 		if (!vexec_matview_supported_source(input))
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("unsupported incremental source")));
@@ -493,7 +494,7 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 			" AND t.tgenabled='A' AND t.xmin=r.watch_xmin AND t.ctid=r.watch_tid"
 			" AND c.tgenabled='A' AND c.xmin=r.capture_xmin AND c.ctid=r.capture_tid"
 			" FROM vexec_matview.registry r JOIN pg_trigger t ON t.oid=r.watch"
-			" JOIN pg_trigger c ON c.oid=r.capture WHERE r.mv=$1 AND pg_trigger_depth()=0",
+			" JOIN pg_trigger c ON c.oid=r.capture WHERE r.mv=$1",
 			1, &oidtype, &arg, NULL, true, 0) != SPI_OK_SELECT || SPI_processed != 1)
 		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						errmsg("expected an incremental registration outside a trigger")));
@@ -516,6 +517,26 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 			elog(ERROR, "could not check statement tracking");
 		safe = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull)) && !isnull;
 	}
+	if (immediate)
+	{
+		Datum		id = ObjectIdGetDatum(watch);
+
+		/* MERGE, ON CONFLICT and nested statements can have several
+		 * transition sets. Publish only after the final set is captured. */
+		if (SPI_execute_with_args(
+				"SELECT FROM vexec_matview.changes WHERE watch=$1 HAVING"
+				" count(*) FILTER (WHERE kind IN (0,2)) <> count(*) FILTER (WHERE kind=3)",
+				1, &oidtype, &id, NULL, true, 1) != SPI_OK_SELECT)
+			elog(ERROR, "could not check completed captures");
+		if (SPI_processed || !RelationIsPopulated(view))
+		{
+			table_close(base, NoLock);
+			table_close(view, NoLock);
+			PopActiveSnapshot();
+			SPI_finish();
+			return 0;
+		}
+	}
 	if (safe && list_length(sources) > 1)
 	{
 		List	   *dimensions = list_copy_tail(sources, 1);
@@ -524,15 +545,24 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 		if (safe)
 			UnlockRelationOid(mv, AccessShareLock);
 	}
-	if (safe && RelationIsPopulated(view) && vexec_matview_destination_current(view, GetActiveSnapshot()) &&
-		read_keys(watch, &keys))
+	safe = safe && RelationIsPopulated(view) && vexec_matview_destination_current(view, GetActiveSnapshot()) &&
+		read_keys(watch, &keys);
+	if (safe || immediate)
 	{
 		/* Aggregate maintenance reads the log under the refresh snapshot.
 		 * Both publication and log removal roll back on a failed write. */
 		if (get_attnum(vexec_matview_catalog("changes"), "row_delta"))
 			keys.watch = watch;
-		if (keys.count || keys.has_null)
+		if (!safe)
+			inserted = vexec_matview_replace_rows(query, base, view, 0, 0, NULL);
+		else if (keys.count || keys.has_null)
 			inserted = vexec_matview_replace_rows(query, base, view, key, output, &keys);
+		/* Version the registry row in the publishing transaction so a
+		 * concurrent native refresh can reject an obsolete snapshot. */
+		if (SPI_execute_with_args("UPDATE vexec_matview.registry SET "
+								  "source_file=pg_relation_filenode(source), mv_file=pg_relation_filenode(mv) "
+								  "WHERE mv=$1", 1, &oidtype, &arg, NULL, false, 0) != SPI_OK_UPDATE)
+			elog(ERROR, "could not publish incremental generation");
 		arg = ObjectIdGetDatum(watch);
 		if (SPI_execute_with_args("DELETE FROM vexec_matview.changes WHERE watch=$1",
 								  1, &oidtype, &arg, NULL, false, 0) != SPI_OK_DELETE)
@@ -558,7 +588,16 @@ vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
 	}
 	PopActiveSnapshot();
 	SPI_finish();
-	PG_RETURN_INT64(inserted);
+	return inserted;
+}
+
+Datum
+vexec_matview_refresh_incremental(PG_FUNCTION_ARGS)
+{
+	if (DatumGetInt32(pg_trigger_depth(NULL)) != 0)
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("expected an incremental registration outside a trigger")));
+	PG_RETURN_INT64(vexec_matview_apply(PG_GETARG_OID(0), false));
 }
 
 /* A change provider supplies complete new groups as a relation, never

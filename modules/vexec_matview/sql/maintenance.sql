@@ -202,4 +202,45 @@ BEGIN
 END $$;
 DROP MATERIALIZED VIEW regional;
 DROP TABLE orders, dim;
+CREATE TABLE feed(id int PRIMARY KEY,k int,x int);
+CREATE MATERIALIZED VIEW live AS
+SELECT k,count(*) AS n,count(x) AS m,sum(x) AS s FROM feed GROUP BY k WITH NO DATA;
+CREATE ROLE regress_mv_writer;
+GRANT INSERT ON feed TO regress_mv_writer;
+DO $$ BEGIN PERFORM vexec_matview.register_immediate('live','k'); END $$;
+SET ROLE regress_mv_writer;
+INSERT INTO feed VALUES (1,1,7),(2,1,NULL);
+RESET ROLE;
+DO $$
+BEGIN
+    ASSERT (SELECT n=2 AND m=1 AND s=7 FROM live WHERE k=1);
+    INSERT INTO feed VALUES (1,2,9),(3,NULL,8)
+        ON CONFLICT (id) DO UPDATE SET k=excluded.k,x=excluded.x;
+    ASSERT (SELECT count(*)=3 AND sum(s)=17 FROM live);
+    ASSERT (SELECT fresh FROM vexec_matview.status WHERE matview='live'::regclass);
+    BEGIN
+        DELETE FROM feed;
+        ASSERT NOT EXISTS (TABLE live);
+        RAISE EXCEPTION 'rollback';
+    EXCEPTION WHEN raise_exception THEN NULL;
+    END;
+    ASSERT (SELECT sum(s)=17 FROM live);
+    TRUNCATE feed;
+    ASSERT NOT EXISTS (TABLE live);
+    INSERT INTO feed VALUES (10,2,11);
+    ASSERT (SELECT s=11 FROM live);
+    ASSERT NOT EXISTS (TABLE vexec_matview.changes);
+END $$;
+REFRESH MATERIALIZED VIEW live WITH NO DATA;
+INSERT INTO feed VALUES (11,2,3);
+REFRESH MATERIALIZED VIEW live;
+DO $$
+BEGIN
+    ASSERT (SELECT n=2 AND s=14 FROM live);
+    UPDATE feed SET x=x+1;
+    ASSERT (SELECT s=16 FROM live);
+END $$;
+DROP MATERIALIZED VIEW live;
+DROP TABLE feed;
+DROP ROLE regress_mv_writer;
 DROP EXTENSION vexec_matview;
