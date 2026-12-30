@@ -99,6 +99,10 @@ vexec_matview_key_column(Query *query, Oid source, const char *key, AttrNumber *
 {
 	AttrNumber	att = vexec_matview_range_key(query, source, key, output);
 
+	if (att && get_attgenerated(source, att) == ATTRIBUTE_GENERATED_VIRTUAL)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("incremental keys must be stored columns"),
+						errhint("Transition tables do not contain virtual generated values.")));
 	if (att)
 		return att;
 	ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -503,7 +507,8 @@ vexec_matview_apply(Oid mv, bool immediate)
 	watch = DatumGetObjectId(SPI_getbinval(row, desc, 1, &isnull));
 	key = DatumGetInt16(SPI_getbinval(row, desc, 2, &isnull));
 	output = DatumGetInt16(SPI_getbinval(row, desc, 3, &isnull));
-	safe = DatumGetBool(SPI_getbinval(row, desc, 4, &isnull));
+	safe = DatumGetBool(SPI_getbinval(row, desc, 4, &isnull)) &&
+		get_attgenerated(RelationGetRelid(base), key) != ATTRIBUTE_GENERATED_VIRTUAL;
 	batch = get_attnum(vexec_matview_catalog("registry"), "capture_insert") != InvalidAttrNumber;
 	if (safe && batch)
 	{

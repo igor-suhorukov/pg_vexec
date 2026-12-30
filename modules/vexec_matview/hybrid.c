@@ -54,6 +54,13 @@ vexec_matview_split(Query *rw, Relation view, Oid source, List *split)
 			keys.values[keys.count++] = DatumGetInt64(value->constvalue);
 	}
 	base = table_open(source, NoLock);
+	/* This branch goes directly to the planner. A virtual column would
+	 * first need expansion by the rule rewriter. */
+	if (RelationGetDescr(base)->constr && RelationGetDescr(base)->constr->has_generated_virtual)
+	{
+		table_close(base, NoLock);
+		return NULL;
+	}
 	current->jointree->quals = make_and_qual(current->jointree->quals,
 		(Node *) vexec_matview_predicate(base, intVal(lsecond(split)), &keys));
 	table_close(base, NoLock);

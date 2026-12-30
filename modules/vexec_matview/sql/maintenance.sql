@@ -1,5 +1,31 @@
 -- SPDX-License-Identifier: Apache-2.0
-CREATE EXTENSION vexec_matview;
+CREATE EXTENSION vexec_matview VERSION '1.10';
+CREATE TABLE legacy(k int, x int);
+CREATE MATERIALIZED VIEW prior AS
+SELECT k, count(*) AS n, count(x) AS m, sum(x) AS s FROM legacy GROUP BY k;
+DO $$ BEGIN PERFORM vexec_matview.register_incremental('prior','k'); END $$;
+INSERT INTO legacy VALUES (1,10),(1,20);
+ALTER EXTENSION vexec_matview UPDATE;
+DO $$
+BEGIN
+    ASSERT vexec_matview.refresh_incremental('prior') = 1;
+    ASSERT (SELECT s=30 FROM prior);
+    UPDATE legacy SET k=2 WHERE x=10;
+    ASSERT vexec_matview.refresh_incremental('prior') = 2;
+    ASSERT (SELECT s=10 FROM prior WHERE k=2);
+END $$;
+DROP MATERIALIZED VIEW prior;
+DROP TABLE legacy;
+CREATE TABLE computed(id int, k int GENERATED ALWAYS AS (id%5) VIRTUAL);
+CREATE MATERIALIZED VIEW bad_key AS SELECT k, count(*) AS n FROM computed GROUP BY k;
+DO $$
+BEGIN
+    PERFORM vexec_matview.register_incremental('bad_key','k');
+    RAISE EXCEPTION 'accepted a virtual maintenance key';
+EXCEPTION WHEN feature_not_supported THEN NULL;
+END $$;
+DROP MATERIALIZED VIEW bad_key;
+DROP TABLE computed;
 CREATE TABLE mv_events ("day key" integer, x bigint);
 INSERT INTO mv_events SELECT i, 1 FROM generate_series(1,30000) i;
 CREATE MATERIALIZED VIEW mv_days AS

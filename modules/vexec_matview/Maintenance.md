@@ -130,3 +130,16 @@ view. Do this before reopening writes. The commands carry no local OIDs,
 file identities, change records or credentials. An external registration
 without a usable range key uses the ordinary external API, which also
 supports incremental output comparison.
+
+## Upgrades
+
+Install the new library and SQL files, restart sessions using the old
+library (restart the server if preloaded), then run
+`ALTER EXTENSION vexec_matview UPDATE;` in each database. Pending changes
+survive this upgrade. Re-register old heap views to enable statement
+capture and the new aggregate optimizations.
+
+Choose a stored key. Virtual generated columns are unavailable in change
+records. Upgrade marks older registrations on virtual keys stale and
+their incremental refresh uses a full rebuild. Hybrid plans skip sources
+with virtual columns.

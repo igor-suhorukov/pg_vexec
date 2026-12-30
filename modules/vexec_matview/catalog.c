@@ -217,11 +217,12 @@ unaffected(SysScanDesc scan, HeapTuple row, Relation changes, Oid source,
 	int			pending = 0;
 	int			seen = 0;
 	TupleDesc	desc = RelationGetDescr(changes);
-
 	List	   *keys = NIL;
 	List	   *split = scope && scope->splits && !scope->collect ? linitial(scope->splits) : NIL;
 
-	if (!scope || (!scope->filters && !scope->collect && !split) || nulls[12] || DatumGetInt32(pg_trigger_depth(NULL)) != 0)
+	if (!scope || (!scope->filters && !scope->collect && !split) ||
+		nulls[12] || DatumGetInt32(pg_trigger_depth(NULL)) != 0 ||
+		get_attgenerated(source, DatumGetInt16(values[10])) == ATTRIBUTE_GENERATED_VIRTUAL)
 		return false;
 	for (int i = 0; i < 3; i++)
 	{

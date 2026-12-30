@@ -41,3 +41,9 @@ BEGIN ATOMIC
     ORDER BY n.nspname,c.relname;
 END;
 REVOKE ALL ON FUNCTION vexec_matview.registration_commands() FROM PUBLIC;
+
+-- Old row triggers also cannot capture virtual key values. Require a new
+-- baseline before reusing a view that might have missed these changes.
+UPDATE vexec_matview.registry r SET source_file=0
+FROM pg_attribute a
+WHERE a.attrelid=r.source AND a.attnum=r.key_attnum AND a.attgenerated='v';
