@@ -107,6 +107,42 @@ vexec_varlena_copy(VexecBatch *batch, const VexecType *type, Datum value)
 		return PointerGetDatum(p);
 	}
 
+	if (VARATT_IS_SHORT(vl) && !VARATT_IS_EXTERNAL(vl))
+	{
+		Size		len = VARSIZE_SHORT(vl);
+
+		if (type->short_ok)
+		{
+			p = vexec_arena_alloc(&batch->arena, len, 1, NULL, NULL);
+			memcpy(p, vl, len);
+		}
+		else
+		{
+			Size		datalen = len - VARHDRSZ_SHORT;
+
+			p = vexec_arena_alloc(&batch->arena, datalen + VARHDRSZ, align, NULL, NULL);
+			SET_VARSIZE(p, datalen + VARHDRSZ);
+			/* Inline the common payload sizes of packed numerics. */
+			switch (datalen)
+			{
+				case 2:
+					memcpy(VARDATA(p), VARDATA_SHORT(vl), 2);
+					break;
+				case 4:
+					memcpy(VARDATA(p), VARDATA_SHORT(vl), 4);
+					break;
+				case 6:
+					memcpy(VARDATA(p), VARDATA_SHORT(vl), 6);
+					break;
+				case 8:
+					memcpy(VARDATA(p), VARDATA_SHORT(vl), 8);
+					break;
+				default:
+					memcpy(VARDATA(p), VARDATA_SHORT(vl), datalen);
+			}
+		}
+		return PointerGetDatum(p);
+	}
 	if (VARATT_IS_EXTERNAL_EXPANDED(vl))
 	{
 		ExpandedObjectHeader *eoh = DatumGetEOHP(value);
@@ -130,25 +166,6 @@ vexec_varlena_copy(VexecBatch *batch, const VexecType *type, Datum value)
 
 		p = vexec_arena_alloc(&batch->arena, len, 1, NULL, NULL);
 		memcpy(p, vl, len);
-		return PointerGetDatum(p);
-	}
-	if (VARATT_IS_SHORT(vl))
-	{
-		Size		len = VARSIZE_SHORT(vl);
-
-		if (type->short_ok)
-		{
-			p = vexec_arena_alloc(&batch->arena, len, 1, NULL, NULL);
-			memcpy(p, vl, len);
-		}
-		else
-		{
-			Size		datalen = len - VARHDRSZ_SHORT;
-
-			p = vexec_arena_alloc(&batch->arena, datalen + VARHDRSZ, align, NULL, NULL);
-			SET_VARSIZE(p, datalen + VARHDRSZ);
-			memcpy(VARDATA(p), VARDATA_SHORT(vl), datalen);
-		}
 		return PointerGetDatum(p);
 	}
 
