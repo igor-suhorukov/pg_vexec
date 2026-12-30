@@ -194,6 +194,7 @@ struct VexecHeapReader
 	int			walk_start;
 	HeapWalkStep *walk;
 	int			nwalk;
+	int			packed_steps;	/* leading varlenas in the projection walk */
 	int			cwalk_start;	/* the same with X3's checks' attributes, */
 	HeapWalkStep *cwalk;		/* stepped on too, up to the deepest read */
 	int			ncwalk;			/* or checked */
@@ -559,6 +560,9 @@ build_walk(VexecHeapReader *hr)
 {
 	hr->walk_start = Min(hr->desc->firstNonCachedOffsetAttr, hr->maxattr);
 	hr->walk = walk_steps(hr, hr->walk_start, hr->maxattr, NULL, &hr->nwalk);
+	while (hr->packed_steps < hr->nwalk &&
+		   TupleDescCompactAttr(hr->desc, hr->walk_start + hr->packed_steps)->attlen == -1)
+		hr->packed_steps++;
 }
 
 /* A walk step: past it, and, one attribute's, its offset kept. */
@@ -736,8 +740,23 @@ deform(VexecHeapReader *hr, VexecBatch *in, int row, HeapTupleHeader tup,
 		 */
 		if (limit == hr->maxattr && first_null >= limit)
 		{
+			int			i = 0;
+
 			Assert(cached == hr->walk_start);
-			for (int i = 0; i < hr->nwalk; i++)
+			/* As in the checked walk, a short datum needs no alignment
+			 * or descriptor lookup. Resume at the first exceptional value. */
+			for (; i < hr->packed_steps; i++)
+			{
+				const char *p = tp + off;
+				int			col = hr->walk[i].col;
+
+				if (!VARATT_IS_SHORT(p) || VARATT_IS_EXTERNAL(p))
+					break;
+				off += VARSIZE_SHORT(p);
+				if (col >= 0)
+					store_value(hr, in, col, row, p, page_values);
+			}
+			for (; i < hr->nwalk; i++)
 			{
 				const HeapWalkStep *st = &hr->walk[i];
 				uint32		at = 0;
