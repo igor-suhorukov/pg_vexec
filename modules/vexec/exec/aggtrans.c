@@ -47,7 +47,8 @@
  * function builds from the bytes its serialization function would have
  * written -- and PostgreSQL's final or serialization function takes it from
  * there.  So every final function that shares a transition is served, and
- * a row Agg, a Motion or a Gather may follow the stage.
+ * a row Agg, a Motion or a Gather may follow the stage. A built-in SUM
+ * can also return a finite accumulator directly at the final stage.
  *
  *-------------------------------------------------------------------------
  */
@@ -80,6 +81,7 @@
 #include "utils/expandeddatum.h"
 #include "utils/float.h"
 #include "utils/fmgroids.h"
+#include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
 #include "utils/numeric.h"
 #include "utils/pg_locale.h"
@@ -859,6 +861,10 @@ set_kind(VexecAggTrans *t, VexecAggKind kind, const char *name, Size size)
 	t->kind = kind;
 	t->kindname = name;
 	t->statesize = size;
+	if (kind == VEXEC_AGG_SUM_NUMERIC)
+		t->direct_sum = vexec_kernel_permitted(F_NUMERIC_AVG_DESERIALIZE);
+	else if (kind == VEXEC_AGG_SUM_INT128 || kind == VEXEC_AGG_COMBINE_INT128)
+		t->direct_sum = vexec_kernel_permitted(F_INT8_AVG_DESERIALIZE);
 }
 
 /*
@@ -3374,6 +3380,39 @@ pg_state(VexecAggTrans *t, AggState *aggstate, void *state, bool internal,
 }
 
 /*
+ * SUM and AVG can share a transition. Only the built-in SUM finalizer
+ * needs just the accumulated digits and display scale. Keep the internal
+ * state path for wrapped functions, special values and overflow numerics.
+ */
+static inline bool
+direct_sum_result(VexecAggTrans *t, AggStatePerAgg peragg, void *state, Datum *value)
+{
+	if (peragg->numFinalArgs != 1 || peragg->aggdirectargs != NIL)
+		return false;
+	if (t->kind == VEXEC_AGG_SUM_NUMERIC && peragg->finalfn.fn_addr == numeric_sum)
+	{
+		const NumericState *s = state;
+
+		if (!s->called || s->n == 0 || s->nan || s->pinf || s->ninf ||
+			s->overflow || s->accscale != s->maxscale)
+			return false;
+		*value = vexec_scaled_to_numeric(NULL, s->sum, s->accscale);
+		return true;
+	}
+	if ((t->kind == VEXEC_AGG_SUM_INT128 || t->kind == VEXEC_AGG_COMBINE_INT128) &&
+		peragg->finalfn.fn_addr == numeric_poly_sum)
+	{
+		const Int128State *s = state;
+
+		if (!s->called || s->n == 0)
+			return false;
+		*value = vexec_scaled_to_numeric(NULL, s->sum, 0);
+		return true;
+	}
+	return false;
+}
+
+/*
  * An aggregate's result for a group, as finalize_aggregate() and
  * finalize_partialaggregate() make it (nodeAgg.c:1046-1195), in the output
  * tuple's memory.
@@ -3394,6 +3433,13 @@ vexec_aggtrans_result(VexecAggTrans *t, AggState *aggstate, int aggno, void *sta
 		OidIsValid(pertrans->serialfn_oid);
 
 	old = MemoryContextSwitchTo(aggstate->ss.ps.ps_ExprContext->ecxt_per_tuple_memory);
+	if (t->direct_sum && !DO_AGGSPLIT_SKIPFINAL(split) &&
+		direct_sum_result(t, peragg, state, value))
+	{
+		*isnull = false;
+		MemoryContextSwitchTo(old);
+		return;
+	}
 	pg_state(t, aggstate, state, !serialized, &sv, &snull, &bytes);
 
 	if (DO_AGGSPLIT_SKIPFINAL(split))

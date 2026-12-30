@@ -129,6 +129,7 @@ typedef struct VexecAggTrans
 	bool		larger;			/* MINMAX, MINMAX_TEXT: max */
 	bool		is_and;			/* BOOL: bool_and */
 	bool		single;			/* SUM_FLOAT, ACCUM_FLOAT: a float4 input */
+	bool		direct_sum;		/* SUM may bypass internal state deserialization */
 	int16		width;			/* the input's bytes: SUM_INT, AVG_INT,
 								 * MINMAX */
 	Oid			collation;		/* MINMAX_TEXT */
