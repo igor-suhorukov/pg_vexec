@@ -2289,7 +2289,7 @@ fill_rows(VexecAggState *s)
 	TupleDesc	desc = s->indesc;
 
 	vexec_batch_reset(in);
-	vexec_batch_begin_rows(in);
+	vexec_batch_begin_scaled_rows(in, vexec_batch_rows, &s->node.layout);
 	while (in->nrows < in->room)
 	{
 		TupleTableSlot *slot;

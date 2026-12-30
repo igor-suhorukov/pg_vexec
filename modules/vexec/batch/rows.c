@@ -9,7 +9,9 @@
  * of every access method without a source -- is written in its columns'
  * build shapes, the PostgreSQL format's with numerics as Datums, and then
  * converted to the shapes the format in effect gives them
- * (vexec_batch_apply_config).  Varlena values are copied into the batch's
+ * (vexec_batch_apply_config). Readers that append rows in order may
+ * write bounded numerics directly as scaled integers instead.
+ * Varlena values are copied into the batch's
  * arena with their headers, since a child's slot is valid only until its
  * next call: short headers kept for the types whose functions take them,
  * 4-byte headers at the type's alignment for the others; compressed and
@@ -106,6 +108,47 @@ vexec_batch_begin_rows_limit(VexecBatch *batch, int room)
 		}
 	}
 	batch->filling = true;
+}
+
+/* For readers that append in order and apply this layout after filling. */
+void
+vexec_batch_begin_scaled_rows(VexecBatch *in, int room, const VexecLayoutConfig *layout)
+{
+	vexec_batch_begin_rows_limit(in, room);
+	if (sizeof(Datum) != sizeof(int64) || layout->numeric == VEXEC_NUMERIC_VARLENA)
+		return;
+	for (int i = 0; i < in->ncols; i++)
+		if (in->types[i]->scaled_width == 8)
+			vexec_type_shape(in->types[i], layout, &in->cols[i].shape);
+}
+
+/*
+ * A scaled int64 fits the slot allocated for a Datum. Decode directly
+ * from the tuple, including unaligned short headers. On the first value
+ * that needs the ordinary representation (e.g. NaN), restore just this
+ * column's prefix and let the normal layout conversion handle the batch.
+ */
+void
+vexec_vec_write_scaled(VexecBatch *in, VexecVec *v, int row, Datum d)
+{
+	const VexecType *type = v->type;
+	const varlena *vl = (const varlena *) DatumGetPointer(d);
+	int128		value;
+
+	if (likely(!VARATT_IS_EXTERNAL(vl) && !VARATT_IS_COMPRESSED(vl) &&
+			   vexec_numeric_to_scaled(d, type->scale, type->digits, 8, &value)))
+	{
+		((int64 *) v->values)[row] = (int64) value;
+		return;
+	}
+	for (int i = 0; i < row; i++)
+	{
+		if (!v->validity || vexec_bit(v->validity, i))
+			((Datum *) v->values)[i] =
+				vexec_scaled_to_numeric(in, ((int64 *) v->values)[i], type->scale);
+	}
+	vexec_type_build_shape(type, &v->shape);
+	((Datum *) v->values)[row] = vexec_varlena_copy(in, type, d);
 }
 
 /* Keep accounting out of each hot copy path. Flattening an expanded
@@ -272,6 +315,9 @@ vexec_vec_write_build(VexecBatch *batch, VexecVec *v, int row, const Datum *valu
 						memcpy(p, DatumGetPointer(d), type->typlen);
 					break;
 				}
+			case VEXEC_SCALED:
+				vexec_vec_write_scaled(batch, v, row, d);
+				break;
 			case VEXEC_DATUM:
 				((Datum *) v->values)[row] = vexec_varlena_copy(batch, type, d);
 				break;

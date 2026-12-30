@@ -398,6 +398,8 @@ extern VEXEC_API bool vexec_scaled_numeric_eq(int64 value, int scale, Datum num)
 /* rows.c */
 extern VEXEC_API void vexec_batch_begin_rows(VexecBatch *batch);
 extern void vexec_batch_begin_rows_limit(VexecBatch *batch, int room);
+extern void vexec_batch_begin_scaled_rows(VexecBatch *in, int room, const VexecLayoutConfig *layout);
+extern void vexec_vec_write_scaled(VexecBatch *in, VexecVec *v, int row, Datum d);
 extern void vexec_vec_write_build(VexecBatch *batch, VexecVec *v, int row, const Datum *value, bool isnull);
 extern VEXEC_API void vexec_batch_add_values(VexecBatch *batch, const Datum *values,
 												  const bool *isnull);
