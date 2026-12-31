@@ -1,0 +1,310 @@
+--- pg_dump.c
++++ pg_dump.c
+@@ -61,6 +61,7 @@
+ #include "common/int.h"
+ #include "common/relpath.h"
+ #include "common/shortest_dec.h"
++#include "columnar.h"
+ #include "compress_io.h"
+ #include "dumputils.h"
+ #include "fe_utils/option_utils.h"
+@@ -418,6 +419,8 @@
+ static void read_dump_filters(const char *filename, DumpOptions *dopt);
+
+
++static const char *table_format;
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -446,6 +449,7 @@
+ 	char	   *compression_algorithm_str = "none";
+ 	char	   *error_detail = NULL;
+ 	bool		user_compression_defined = false;
++	bool		writer_options = false;
+ 	DataDirSyncMethod sync_method = DATA_DIR_SYNC_METHOD_FSYNC;
+ 	bool		data_only = false;
+ 	bool		schema_only = false;
+@@ -539,6 +543,27 @@
+ 		{"exclude-extension", required_argument, NULL, 17},
+ 		{"sequence-data", no_argument, &dopt.sequence_data, 1},
+ 		{"restrict-key", required_argument, NULL, 25},
++		{"include-globals", no_argument, NULL, 27},
++		{"include-roles", no_argument, NULL, 27},
++		{"include-tablespaces", no_argument, NULL, 27},
++		{"no-role-passwords", no_argument, NULL, 27},
++		{"large-object-layout", required_argument, NULL, 26},
++		{"parquet-row-group-size", required_argument, NULL, 26},
++		{"parquet-page-size", required_argument, NULL, 26},
++		{"parquet-dictionary", required_argument, NULL, 26},
++		{"parquet-bloom-filter", required_argument, NULL, 26},
++		{"target-file-size", required_argument, NULL, 26},
++		{"partition-by", required_argument, NULL, 26},
++		{"sort-by", required_argument, NULL, 26},
++		{"iceberg-version", required_argument, NULL, 26},
++		{"iceberg-property", required_argument, NULL, 26},
++		{"write-mode", required_argument, NULL, 26},
++		{"iceberg-branch", required_argument, NULL, 26},
++		{"iceberg-tag", required_argument, NULL, 26},
++		{"iceberg-catalog", required_argument, NULL, 26},
++		{"catalog-uri", required_argument, NULL, 26},
++		{"catalog-warehouse", required_argument, NULL, 26},
++		{"catalog-namespace", required_argument, NULL, 26},
+
+ 		{NULL, 0, NULL, 0}
+ 	};
+@@ -557,6 +582,10 @@
+
+ 	if (argc > 1)
+ 	{
++		if (argc == 2 && strcmp(argv[1], "--decode-large-objects") == 0)
++			return decode_large_objects();
++		if (strcmp(argv[1], "--restore") == 0)
++			restore_tables(argc, argv);
+ 		if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-?") == 0)
+ 		{
+ 			help(progname);
+@@ -799,6 +828,16 @@
+ 				with_statistics = true;
+ 				break;
+
++			case 27:
++				global_option(long_options[optindex].name);
++				writer_options = true;
++				break;
++
++			case 26:
++				columnar_option(long_options[optindex].name, optarg);
++				writer_options = true;
++				break;
++
+ 			case 25:
+ 				dopt.restrict_key = pg_strdup(optarg);
+ 				break;
+@@ -830,6 +869,39 @@
+ 	if (dopt.column_inserts && dopt.dump_inserts == 0)
+ 		dopt.dump_inserts = DUMP_DEFAULT_ROWS_PER_INSERT;
+
++	if (pg_strcasecmp(format, "parquet") == 0 ||
++		pg_strcasecmp(format, "iceberg") == 0)
++	{
++		if (!filename || !*filename || strcmp(filename, "-") == 0)
++			pg_fatal("format %s requires a destination (-f PATH or -f s3://BUCKET/PREFIX)", format);
++		if (dumpencoding && pg_char_to_encoding(dumpencoding) != pg_char_to_encoding("UTF8"))
++			pg_fatal("format %s requires UTF8 encoding", format);
++		if (dopt.outputLOs && dopt.dontOutputLOs)
++			pg_fatal("cannot specify both --large-objects and --no-large-objects");
++		if (dopt.dump_inserts || dopt.binary_upgrade ||
++			dopt.outputCreateDB || dopt.outputClean || dopt.restrict_key ||
++			schema_only || no_data || statistics_only ||
++			!(dopt.dumpSections & DUMP_DATA))
++			pg_fatal("format %s supports only table data using COPY", format);
++
++		table_format = pg_strcasecmp(format, "parquet") == 0 ? "parquet" : "iceberg";
++		format = "p";
++		dumpencoding = "UTF8";
++
++		/* Arrow also provides codecs outside PostgreSQL's archive set. */
++		if (strcmp(compression_algorithm_str, "snappy") == 0 ||
++			strcmp(compression_algorithm_str, "brotli") == 0)
++		{
++			columnar_option("parquet-codec", compression_detail ?
++							psprintf("%s:%s", compression_algorithm_str, compression_detail) :
++							compression_algorithm_str);
++			compression_algorithm_str = "none";
++			compression_detail = NULL;
++		}
++	}
++	else if (writer_options)
++		pg_fatal("columnar options require -F parquet or -F iceberg");
++
+ 	/* *-only options are incompatible with each other */
+ 	check_mut_excl_opts(data_only, "-a/--data-only",
+ 						schema_only, "-s/--schema-only",
+@@ -965,7 +1037,7 @@
+ 		dopt.outputCreateDB = 1;
+
+ 	/* Parallel backup only in the directory archive format so far */
+-	if (archiveFormat != archDirectory && numWorkers > 1)
++	if (!table_format && archiveFormat != archDirectory && numWorkers > 1)
+ 		pg_fatal("parallel backup only supported by the directory format");
+
+ 	/* Open the output file */
+@@ -1284,7 +1356,9 @@
+ 	 * inside CloseArchive().  This is, um, bizarre; but not worth changing
+ 	 * right now.
+ 	 */
+-	if (plainText)
++	if (table_format)
++		export_tables(fout, argv[0], table_format, filename, user_compression_defined);
++	else if (plainText)
+ 		RestoreArchive(fout);
+
+ 	CloseArchive(fout);
+@@ -1299,11 +1373,13 @@
+ 	printf(_("%s exports a PostgreSQL database as an SQL script or to other formats.\n\n"), progname);
+ 	printf(_("Usage:\n"));
+ 	printf(_("  %s [OPTION]... [DBNAME]\n"), progname);
++	printf(_("  %s --restore -f PATH -d DBNAME [OPTION]... (see --restore --help)\n"), progname);
+
+ 	printf(_("\nGeneral options:\n"));
+ 	printf(_("  -f, --file=FILENAME          output file or directory name\n"));
+ 	printf(_("  -F, --format=c|d|t|p         output file format (custom, directory, tar,\n"
+ 			 "                               plain text (default))\n"));
++	printf(_("  -F, --format=parquet|iceberg export table data to -f PATH or s3://BUCKET/PREFIX\n"));
+ 	printf(_("  -j, --jobs=NUM               use this many parallel jobs to dump\n"));
+ 	printf(_("  -v, --verbose                verbose mode\n"));
+ 	printf(_("  -V, --version                output version information, then exit\n"));
+@@ -1314,6 +1390,30 @@
+ 	printf(_("  --sync-method=METHOD         set method for syncing files to disk\n"));
+ 	printf(_("  -?, --help                   show this help, then exit\n"));
+
++	printf(_("\nParquet and Iceberg options (sizes in bytes, KB, MB or GB):\n"));
++	printf(_("  -Z, --compress=METHOD[:LEVEL]  none, gzip, lz4, zstd, snappy or brotli\n"));
++	printf(_("  --include-globals                save roles and tablespaces to globals.sql\n"));
++	printf(_("  --include-roles                  save roles and memberships\n"));
++	printf(_("  --include-tablespaces            save tablespace definitions\n"));
++	printf(_("  --no-role-passwords              omit role password hashes\n"));
++	printf(_("  --large-object-layout=LAYOUT    table (default), auto, archive or objects\n"));
++	printf(_("  --parquet-row-group-size=SIZE     approximate uncompressed row group size\n"));
++	printf(_("  --parquet-page-size=SIZE          target Parquet data page size\n"));
++	printf(_("  --parquet-dictionary=on|off       dictionary encoding (default off)\n"));
++	printf(_("  --parquet-bloom-filter=COLUMNS    write Bloom filters for these columns\n"));
++	printf(_("  --target-file-size=SIZE           split output into files by uncompressed size\n"));
++	printf(_("  --partition-by=EXPRS              Iceberg transforms, e.g. days(ts),bucket(8,id)\n"));
++	printf(_("  --sort-by=COLUMNS                 Iceberg file ordering, e.g. id,ts desc\n"));
++	printf(_("  --iceberg-version=1|2             Iceberg format version (default 2)\n"));
++	printf(_("  --iceberg-property=KEY=VALUE      set a table property (repeatable)\n"));
++	printf(_("  --write-mode=MODE                 create (default), append or overwrite\n"));
++	printf(_("  --iceberg-branch=NAME             write to an Iceberg branch (default main)\n"));
++	printf(_("  --iceberg-tag=NAME                tag the new snapshot\n"));
++	printf(_("  --iceberg-catalog=TYPE            local (default), rest or lakekeeper\n"));
++	printf(_("  --catalog-uri=URL                 Iceberg REST catalog base URI\n"));
++	printf(_("  --catalog-warehouse=NAME          catalog warehouse\n"));
++	printf(_("  --catalog-namespace=NAME          catalog namespace (default source schema)\n"));
++
+ 	printf(_("\nOptions controlling the output content:\n"));
+ 	printf(_("  -a, --data-only              dump only the data, not the schema or statistics\n"));
+ 	printf(_("  -b, --large-objects          include large objects in dump\n"));
+@@ -1464,6 +1564,12 @@
+ 			AH->use_role = pg_strdup(use_role);
+ 	}
+
++	if (table_format)
++	{
++		ExecuteSqlStatement(AH, "SET TIME ZONE 'UTC'");
++		ExecuteSqlStatement(AH, "SET bytea_output = 'hex'");
++	}
++
+ 	/* Set the datestyle to ISO to ensure the dump's portability */
+ 	ExecuteSqlStatement(AH, "SET DATESTYLE = ISO");
+
+@@ -2384,6 +2490,7 @@
+ 	int			ret;
+ 	char	   *copybuf;
+ 	const char *column_list;
++	const char *options = table_format ? " WITH (FORMAT csv, NULL '\\N')" : "";
+
+ 	pg_log_info("dumping contents of table \"%s.%s\"",
+ 				tbinfo->dobj.namespace->dobj.name, classname);
+@@ -2420,15 +2527,15 @@
+ 		else
+ 			appendPQExpBufferStr(q, "* ");
+
+-		appendPQExpBuffer(q, "FROM %s %s) TO stdout;",
++		appendPQExpBuffer(q, "FROM %s %s) TO stdout%s;",
+ 						  fmtQualifiedDumpable(tbinfo),
+-						  tdinfo->filtercond ? tdinfo->filtercond : "");
++						  tdinfo->filtercond ? tdinfo->filtercond : "", options);
+ 	}
+ 	else
+ 	{
+-		appendPQExpBuffer(q, "COPY %s %s TO stdout;",
++		appendPQExpBuffer(q, "COPY %s %s TO stdout%s;",
+ 						  fmtQualifiedDumpable(tbinfo),
+-						  column_list);
++						  column_list, options);
+ 	}
+ 	res = ExecuteSqlQuery(fout, q->data, PGRES_COPY_OUT);
+ 	PQclear(res);
+@@ -2493,7 +2600,8 @@
+ 		 * ----------
+ 		 */
+ 	}
+-	archprintf(fout, "\\.\n\n\n");
++	if (!table_format)
++		archprintf(fout, "\\.\n\n\n");
+
+ 	if (ret == -2)
+ 	{
+@@ -2870,6 +2978,7 @@
+ 	char	   *tdDefn = NULL;
+ 	char	   *copyStmt;
+ 	const char *copyFrom;
++	const TableInfo *copyTarget = tbinfo;
+
+ 	/* We had better have loaded per-column details about this table */
+ 	Assert(tbinfo->interesting);
+@@ -2888,6 +2997,7 @@
+ 		char	   *sanitized;
+
+ 		parentTbinfo = getRootTableInfo(tbinfo);
++		copyTarget = parentTbinfo;
+ 		copyFrom = fmtQualifiedDumpable(parentTbinfo);
+ 		sanitized = sanitize_line(copyFrom, true);
+ 		printfPQExpBuffer(copyBuf, "-- load via partition root %s",
+@@ -2938,6 +3048,10 @@
+ 									   .dumpFn = dumpFn,
+ 									   .dumpArg = tdinfo));
+
++		/* Keep the actual load target without parsing a quoted COPY statement. */
++		if (table_format)
++			te->formatData = (void *) copyTarget;
++
+ 		/*
+ 		 * Set the TocEntry's dataLength in case we are doing a parallel dump
+ 		 * and want to order dump jobs by table size.  We choose to measure
+@@ -4175,6 +4289,21 @@
+ 	destroyPQExpBuffer(cquery);
+ }
+
++/* Reuse the metadata collected by pg_dump, without per-object queries. */
++void
++append_object_notes(PQExpBuffer header, Oid oid)
++{
++	CommentItem *comment;
++	SecLabelItem *labels;
++	int			count;
++
++	if (ncomments && findComments(LargeObjectRelationId, oid, &comment))
++		appendPQExpBufferStr(header, comment->descr);
++	count = findSecLabels(LargeObjectRelationId, oid, &labels);
++	for (int i = 0; i < count; i++)
++		appendPQExpBuffer(header, "%c%s%c%s", 0, labels[i].provider, 0, labels[i].label);
++}
++
+ /*
+  * dumpLOs:
+  *	dump the data contents of the large objects in the given group
+@@ -4191,6 +4320,7 @@
+ 	for (int i = 0; i < loinfo->numlos; i++)
+ 	{
+ 		Oid			loOid = loinfo->looids[i];
++		int64		offset = 0;
+ 		int			loFd;
+ 		int			cnt;
+
+@@ -4210,7 +4340,13 @@
+ 				pg_fatal("error reading large object %u: %s",
+ 						 loOid, PQerrorMessage(conn));
+
++			if (table_format && offset < 8 * 1024 * 1024)
++			{
++				offset += cnt;
++				if (offset >= 8 * 1024 * 1024)
++					check_object_size(conn, loOid, loFd, offset);
++			}
+ 			WriteData(fout, buf, cnt);
+ 		} while (cnt > 0);
+
+ 		lo_close(conn, loFd);

@@ -48,4 +48,10 @@ cli install-cli uninstall-cli clean-cli:
 test-cli: cli
 	python3 test/cli/test_cli.py '$(CURDIR)/cli/pgvexec/pgvexec'
 
+# Standalone PostgreSQL client. PG_SRC must match PG_CONFIG.
+pg_dump_parquet install-pg_dump_parquet uninstall-pg_dump_parquet clean-pg_dump_parquet test-pg_dump_parquet:
+	$(MAKE) -C modules/pg_dump_parquet PG_CONFIG='$(PG_CONFIG)' $(if $(PG_SRC),PG_SRC='$(abspath $(PG_SRC))') \
+		$(patsubst test,check,$(patsubst pg_dump_parquet,all,$(patsubst %-pg_dump_parquet,%,$@)))
+
 .PHONY: all install uninstall clean cli install-cli uninstall-cli clean-cli test-cli
+.PHONY: pg_dump_parquet install-pg_dump_parquet uninstall-pg_dump_parquet clean-pg_dump_parquet test-pg_dump_parquet

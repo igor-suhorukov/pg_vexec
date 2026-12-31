@@ -27,6 +27,9 @@ test cases, total query time fell from 225 to 62 seconds (**3.63×**).
   product or region directly on your application tables. [Compare the same
   sales report](cli/pgvexec/README.md#compare-a-sales-report-in-docker) with
   batch execution on and off.
+- **Export and recover a database snapshot.** Use [pg_dump_parquet](modules/pg_dump_parquet/README.md)
+  to write Parquet files or Iceberg tables locally or to S3. Restore the
+  schema and rows in one transaction, or read the files directly with Arrow.
 - **Compare this season with last year.** Query recent orders in PostgreSQL
   alongside archived orders in [Parquet on S3](modules/vexec_parquet/README.md#quick-start).
   Compare revenue by product category without importing the archive first.

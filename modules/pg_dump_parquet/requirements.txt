@@ -1,0 +1,5 @@
+# Only needed for the two additional formats.
+pyarrow>=27
+pyiceberg[pyarrow,sql-sqlite]>=0.11.1,<0.12
+# Required by --restore.
+psycopg[binary]>=3.2,<4
