@@ -29,7 +29,8 @@ def cluster():
                         "--locale=C", "-E", "UTF8"], check=True, stdout=subprocess.DEVNULL)
         ctl = ["pg_ctl", "-D", db, "-s", "-w"]
         subprocess.run([*ctl, "-l", root / "pg.log", "-o",
-                        f"-F -k '{tmp}' -p 55437 -c listen_addresses=''", "start"], check=True)
+                        f"-F -k '{tmp}' -p 55437 -c listen_addresses='' -c max_prepared_transactions=4",
+                        "start"], check=True)
         try:
             yield root
         finally:

@@ -401,6 +401,49 @@ before their table loads. One transaction covers database objects and data.
 A failed load rolls back transactional changes. As in PostgreSQL generally,
 updates to existing sequence counters via `setval` are not rolled back.
 
+### Restore in a caller's transaction
+
+The installed `pg_dump_parquet_io` package lives beside the executable.
+Put that parent directory on the Python import path. In a source checkout
+use `modules/pg_dump_parquet`. Use a dedicated Psycopg 3 connection with
+UTF-8 client encoding. Saved SQL can change session settings such as
+`search_path`. Only load trusted backups.
+
+```python
+import psycopg
+from pg_dump_parquet_io import restore_into
+
+with psycopg.connect("dbname=shop_copy") as conn:
+    with conn.transaction():
+        result = restore_into(conn, "shop-pq", progress=print)
+        # Run any additional checks before leaving the transaction.
+        print(result["tables"], result["rows"])
+```
+
+`restore_into` never commits, prepares, rolls back or closes the connection.
+It accepts an active transaction (including one started by `tpc_begin`)
+or an idle connection with autocommit disabled. The latter starts a
+transaction implicitly. The caller must roll back on **any** exception,
+including file errors and progress callback failures. An idle autocommit
+connection is rejected. Roles and tablespaces are always skipped. Provision
+them separately before loading the database.
+
+The optional callback receives a dictionary after the large objects and
+after each table, with `event` set to `large_objects` or `table`. A table
+event includes the destination `relation` as a list of identifiers and the
+number of `rows` loaded. The return value contains `format`, `tables`, `rows`
+and `large_objects`. The last is `None` or a dictionary with `layout`, `bytes`
+and, for table and object layouts, `count`. Archive bytes measure the
+encoded archive. Progress and totals describe work in the open transaction.
+
+Use `data_only=True` or `table="public.orders"` for the equivalent of
+`-a` or `-t`. Set `large_objects=False` to skip them or `True` to include
+them with a table selection. The optional `iceberg_catalog`, `catalog_uri`,
+`catalog_warehouse` and `catalog_namespace` arguments use the corresponding
+CLI settings. Full exports use the saved Iceberg snapshot IDs.
+
+### Manual and selective loads
+
 For a new local export with no numbered scripts, you can also run the
 database scripts directly with `psql`. Use an empty target with all required
 roles and tablespaces. Each command below commits separately. Use the single

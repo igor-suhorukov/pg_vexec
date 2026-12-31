@@ -22,7 +22,7 @@ from pyiceberg.transforms import (
 )
 from pyiceberg.typedef import Record
 
-from writer import Writer, file_groups, sized
+from .writer import Writer, file_groups, sized
 
 
 def catalog(storage, opts):

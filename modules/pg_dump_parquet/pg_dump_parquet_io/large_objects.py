@@ -236,6 +236,7 @@ def restore_table(cur, item, schema, reader):
             count += 1
     if count != item.get("rows", count) or total != item.get("bytes", total):
         raise ValueError("large object totals do not match the manifest")
+    return {"layout": "table", "count": count, "bytes": total}
 
 
 def restore_objects(cur, storage, item):
@@ -253,3 +254,4 @@ def restore_objects(cur, storage, item):
             count += 1
     if count != item["count"] or total != item["bytes"]:
         raise ValueError("large object totals do not match the manifest")
+    return {"layout": "objects", "count": count, "bytes": total}

@@ -7,15 +7,20 @@ import json
 import logging
 import os
 import subprocess
+import sys
 import unittest
 
 import boto3
 from moto.server import ThreadedMotoServer
+import psycopg
 import pyarrow as pa
 import pyarrow.parquet as pq
 from pyiceberg.table import StaticTable
 
 from cluster import PROGRAM, cluster, exported_snapshot, sql
+
+sys.path.insert(0, str(PROGRAM.parent))
+from pg_dump_parquet_io import restore_into
 
 
 def dump(*args, error=None):
@@ -705,6 +710,67 @@ col" text);
                     self.assertEqual(pq.read_table(root / entry["file"]).to_pylist(), [{"i": 1}])
         dump("-Fparquet", "-f", self.root / "expired", "--snapshot", snapshot,
              error=f'snapshot "{snapshot}" does not exist')
+
+    def test_caller_transaction(self):
+        sql("CREATE DATABASE caller_source")
+        sql("CREATE TABLE tx_data(id int PRIMARY KEY); INSERT INTO tx_data VALUES (7), (8); "
+            "SELECT lo_from_bytea(81234, 'abc')", "caller_source")
+        for fmt, layout in (("parquet", "archive"), ("iceberg", "table"), ("parquet", "objects")):
+            db = "caller_" + layout
+            sql(f"CREATE DATABASE {db}")
+            path = self.root / db
+            with exported_snapshot("caller_source") as snapshot:
+                dump("-F", fmt, "-f", path, "--snapshot", snapshot, "--include-roles",
+                     "--large-object-layout", layout, "caller_source")
+            events = []
+            with psycopg.connect(dbname=db) as conn:
+                conn.execute("CREATE TABLE marker(i integer)")
+                info = restore_into(conn, path, progress=events.append)
+                self.assertEqual((info["format"], info["tables"], info["rows"]), (fmt, 1, 2))
+                self.assertEqual(info["large_objects"]["layout"], layout)
+                self.assertEqual([e["event"] for e in events], ["large_objects", "table"])
+                self.assertEqual(events[-1]["relation"], ["public", "tx_data"])
+                self.assertEqual(conn.execute("SELECT lo_get(81234)").fetchone()[0], b"abc")
+                self.assertEqual(sql("SELECT to_regclass('public.tx_data') IS NULL", db), "t")
+                conn.rollback()
+                self.assertEqual(sql("SELECT to_regclass('public.marker') IS NULL", db), "t")
+                self.assertFalse(conn.autocommit)
+
+                # The caller can still prepare the entire restore or discard it.
+                for commit in (False, True):
+                    conn.tpc_begin("restore_" + layout)
+                    restore_into(conn, path)
+                    conn.tpc_prepare()
+                    self.assertEqual(sql("SELECT to_regclass('public.tx_data') IS NULL", db), "t")
+                    if commit:
+                        conn.tpc_commit()
+                    else:
+                        conn.tpc_rollback()
+                self.assertEqual(sql("SELECT sum(id) FROM tx_data", db), "15")
+
+    def test_caller_errors(self):
+        sql("CREATE DATABASE caller_errors")
+        path = self.root / "caller_errors"
+        dump("-Fparquet", "-tpublic.mixed", "-f", path)
+        with psycopg.connect(dbname="caller_errors", autocommit=True) as conn:
+            with self.assertRaisesRegex(ValueError, "active transaction"):
+                restore_into(conn, path)
+            with conn.transaction():
+                restore_into(conn, path)
+                self.assertEqual(conn.execute("SELECT key FROM public.mixed").fetchone()[0], 22)
+        with psycopg.connect(dbname="caller_errors") as conn:
+            with self.assertRaises(psycopg.errors.DuplicateTable):
+                restore_into(conn, path)
+            self.assertEqual(conn.info.transaction_status, psycopg.pq.TransactionStatus.INERROR)
+            conn.rollback()
+
+            def cancel(event):
+                raise RuntimeError("stop load")
+
+            with self.assertRaisesRegex(RuntimeError, "stop load"):
+                restore_into(conn, path, data_only=True, progress=cancel)
+            conn.rollback()
+            self.assertEqual(conn.execute("SELECT count(*) FROM public.mixed").fetchone()[0], 1)
 
     def test_schema_only(self):
         sql("CREATE DATABASE definitions")

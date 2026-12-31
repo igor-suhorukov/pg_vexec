@@ -23,16 +23,18 @@ def catalog_options(parser):
     parser.add_argument("--catalog-namespace")
 
 
-def validate_catalog(parser, opts):
+def validate_catalog(opts):
+    if opts.iceberg_catalog not in (None, "local", "rest", "lakekeeper"):
+        raise ValueError("unknown Iceberg catalog type")
     if "" in (opts.catalog_namespace, opts.catalog_warehouse, opts.catalog_uri):
-        parser.error("catalog parameters cannot be empty")
+        raise ValueError("catalog parameters cannot be empty")
     if opts.iceberg_catalog in ("rest", "lakekeeper"):
         url = urlsplit(opts.catalog_uri or "")
         if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
                 or url.query or url.fragment):
-            parser.error("REST catalogs require --catalog-uri with an HTTP(S) base URL without credentials")
+            raise ValueError("REST catalogs require --catalog-uri with an HTTP(S) base URL without credentials")
     elif opts.catalog_uri or opts.catalog_warehouse or opts.catalog_namespace:
-        parser.error("catalog parameters require --iceberg-catalog=rest or lakekeeper")
+        raise ValueError("catalog parameters require --iceberg-catalog=rest or lakekeeper")
 
 
 def options(fmt, codec, level, args):
@@ -67,7 +69,7 @@ def options(fmt, codec, level, args):
     elif codec == "zstd" or (codec == "gzip" and int(level) > 0):
         opts.compression["compression_level"] = int(level)
     if fmt == "iceberg":
-        validate_catalog(parser, opts)
+        validate_catalog(opts)
         if not opts.iceberg_branch or opts.iceberg_tag in ("", "main", opts.iceberg_branch):
             parser.error("Iceberg branches and tags require distinct nonempty names")
         opts.properties = {}
