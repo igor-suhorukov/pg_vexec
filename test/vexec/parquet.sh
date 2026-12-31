@@ -110,10 +110,11 @@ for part in ${PARQUET_PARTS:-suite parquet differential}; do
 				--temp-instance="$W/instance" --temp-config="$MOD/test/regress.conf" --bindir="$BINDIR" \
 				--inputdir="$MOD/test" --expecteddir="$MOD/test" --outputdir="$W/regress" \
 				--encoding=UTF8 --no-locale \
-				setup types dml mvcc options external vexec otel fetch footers cpu projection external_arrow bloom encodings $geo nested s3 iceberg catalogs governance vending lakefs ) > "$W/regress.out" 2>&1
+				setup types dml mvcc options external copy vexec otel fetch footers cpu projection external_arrow bloom encodings $geo nested s3 iceberg catalogs governance vending lakefs ) > "$W/regress.out" 2>&1
 			r=$?
 			grep -E "^(ok|not ok)|^# (All|[0-9]+ of)" "$W/regress.out" | grep -E "not ok|^#"
 			[ $r -eq 0 ] || { rc=1; head -200 "$W/regress/regression.diffs"; }
+			AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test "$PYTHON" -I "$MOD/test/data/check_copy.py" || rc=1
 			"$PYTHON" -I "$MOD/test/data/check_lineage.py" "$W/regress/log/postmaster.log" || rc=1
 			for event in 'op=resolve .* snapshot_id=200 http=200 result=ok' 'op=load .* http=403 result=error'; do
 				grep -E "vexec_parquet catalog $event" "$W/regress/log/postmaster.log" |

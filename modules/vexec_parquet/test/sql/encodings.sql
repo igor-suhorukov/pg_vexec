@@ -18,6 +18,17 @@ RESET vexec.mode;
 CREATE TABLE own_texts (id int8, t text) USING vexec_parquet;
 INSERT INTO own_texts SELECT * FROM texts;
 SELECT t, octet_length(t), count(*) FROM own_texts GROUP BY t ORDER BY t NULLS LAST;
+-- COPY exports strings in UTF8, including column names.
+SELECT :'data' || '/copy_latin.parquet' AS cp \gset
+CREATE TEMP TABLE cp_latin ("clé" text);
+INSERT INTO cp_latin VALUES ('café');
+COPY cp_latin TO :'cp' (FORMAT parquet);
+COPY cp_latin FROM :'cp' (FORMAT parquet);
+DO $$ BEGIN
+  IF (SELECT count(*) FROM cp_latin WHERE "clé" = 'café') <> 2 THEN
+    RAISE EXCEPTION 'COPY encoding mismatch';
+  END IF;
+END $$;
 \c regress_vpq_sqlascii
 SET client_encoding = 'UTF8';
 CREATE EXTENSION vexec_parquet;

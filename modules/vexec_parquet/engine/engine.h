@@ -687,6 +687,7 @@ typedef struct vpq_column_spec
 	int			key_field_id;	/* Iceberg map key */
 	int			value_field_id; /* Iceberg list element or map value */
 	bool		value_required;
+	bool		bloom;
 } vpq_column_spec;
 
 extern void vpq_iceberg_children(const vpq_iceberg *snapshot, vpq_column_spec *spec);
@@ -716,6 +717,8 @@ extern int	vpq_iceberg_split(vpq_iceberg *snapshot, int ncols, const vpq_column_
 							  const vpq_column_data *cols, int64_t nrows, int *count);
 extern vpq_partition vpq_iceberg_group(const vpq_iceberg *snapshot, int index);
 
+typedef struct vpq_writer vpq_writer;
+
 typedef struct vpq_write_options
 {
 	const char *codec;			/* NULL uses VPQ_DEFAULT_CODEC */
@@ -727,7 +730,14 @@ typedef struct vpq_write_options
 	bool		sync;			/* fsync a local file and its directory */
 	const vpq_partition *partition;
 	const vpq_grant *grant;
+	/* COPY TO can append successive batches to one open file. */
+	vpq_writer **stream;
 } vpq_write_options;
+
+/* With a NULL path the caller drains the output after each batch and finish. */
+extern int vpq_writer_finish(vpq_writer *writer, bool sync);
+extern const char *vpq_writer_output(vpq_writer *writer, size_t *len);
+extern void vpq_writer_free(vpq_writer *writer);
 
 /*
  * chunk_bytes, where given: each row group's columns' compressed bytes,

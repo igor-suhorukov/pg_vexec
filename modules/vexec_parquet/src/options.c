@@ -78,6 +78,7 @@
 #include "utils/syscache.h"
 
 #include "vexec_parquet.h"
+#include "vpq_copy.h"
 #include "vexec_object_access.h"
 
 #define VPQ_AM_NAME "vexec_parquet"
@@ -203,8 +204,8 @@ int_value(const char *option, const char *value, int lo, int hi)
 	return (int) v;
 }
 
-static void
-check_codec_value(const char *value)
+void
+vpq_check_codec(const char *value)
 {
 	static const char *const codecs[] = {"zstd", "lz4", "snappy", "gzip", "brotli", "none", NULL};
 
@@ -329,7 +330,7 @@ validate_options(List *defs, bool creating, bool *external)
 								   "pg_write_server_files")));
 		}
 		else if (strcmp(def->defname, "codec") == 0)
-			check_codec_value(def_string(def));
+			vpq_check_codec(def_string(def));
 		else if (strcmp(def->defname, "compression_level") == 0)
 			(void) int_value("compression_level", def_string(def), -131072, 22);
 		else if (strcmp(def->defname, "row_group_rows") == 0)
@@ -839,8 +840,8 @@ check_database_copy(Oid dboid, const char *what)
 				 errdetail("Their files are not relations, which the command copies.")));
 }
 
-static ResTarget *
-column_target(const char *name)
+ResTarget *
+vpq_column_target(const char *name)
 {
 	ResTarget  *target = makeNode(ResTarget);
 	ColumnRef  *ref = makeNode(ColumnRef);
@@ -885,7 +886,7 @@ external_copy_to(CopyStmt *stmt, Oid relid)
 	select = makeNode(SelectStmt);
 	if (stmt->attlist != NIL)
 		foreach(lc, stmt->attlist)
-			select->targetList = lappend(select->targetList, column_target(strVal(lfirst(lc))));
+			select->targetList = lappend(select->targetList, vpq_column_target(strVal(lfirst(lc))));
 	else
 	{
 		TupleDesc	desc = RelationGetDescr(rel);
@@ -896,7 +897,7 @@ external_copy_to(CopyStmt *stmt, Oid relid)
 
 			if (att->attisdropped || att->attgenerated)
 				continue;
-			select->targetList = lappend(select->targetList, column_target(NameStr(att->attname)));
+			select->targetList = lappend(select->targetList, vpq_column_target(NameStr(att->attname)));
 		}
 	}
 	RelationClose(rel);
@@ -935,6 +936,7 @@ vpq_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTre
 	List	   *after_strip = NIL;
 	List	   *external_checks = NIL;
 	RangeVar   *hive_check = NULL;
+	bool		columnar_copy = false;
 
 	if (IsA(parsetree, CreateStmt))
 	{
@@ -1150,7 +1152,8 @@ vpq_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTre
 	{
 		CopyStmt   *stmt = (CopyStmt *) parsetree;
 
-		if (!stmt->is_from && stmt->relation != NULL && stmt->query == NULL)
+		columnar_copy = vpq_handles_copy(stmt);
+		if (!columnar_copy && !stmt->is_from && stmt->relation != NULL && stmt->query == NULL)
 		{
 			Oid			relid = RangeVarGetRelid(stmt->relation, NoLock, true);
 			Node	   *query_form = OidIsValid(relid) ? external_copy_to(stmt, relid) : NULL;
@@ -1166,7 +1169,10 @@ vpq_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTre
 	utility_depth++;
 	PG_TRY();
 	{
-		run_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+		if (columnar_copy)
+			vpq_copy(pstmt, queryString, queryEnv, qc);
+		else
+			run_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 	}
 	PG_CATCH();
 	{

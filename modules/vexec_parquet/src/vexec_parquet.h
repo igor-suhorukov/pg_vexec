@@ -284,6 +284,7 @@ typedef struct VpqTable
 
 /* table.c */
 extern VpqTable *vpq_table(Relation rel);
+extern void vpq_describe_columns(VpqTable *t, TupleDesc desc);
 extern bool vpq_desc_matches(Relation rel, TupleDesc desc);
 extern VpqTable *vpq_table_for_desc(Relation rel, TupleDesc desc);
 extern void vpq_table_init(void);
@@ -732,6 +733,7 @@ extern void vpq_buffer_put_batch(Relation rel, CommandId cid, int nrows,
  */
 typedef struct VpqScanDescData *VpqScanDesc;
 
+extern TableScanDesc vpq_copy_scan_begin(VpqTable *t, TupleDesc desc);
 extern TableScanDesc vpq_scan_begin(Relation rel, Snapshot snapshot, int nkeys, ScanKeyData *key,
 									ParallelTableScanDesc pscan, uint32 flags);
 extern void vpq_scan_end(TableScanDesc scan);

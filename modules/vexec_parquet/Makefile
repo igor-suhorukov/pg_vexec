@@ -32,6 +32,7 @@ OBJS = \
 	src/am.o \
 	src/catalog.o \
 	src/convert.o \
+	src/copy.o \
 	src/dml.o \
 	src/filter.o \
 	src/footers.o \
@@ -58,7 +59,7 @@ PGFILEDESC = "vexec_parquet - Parquet tables through Apache Arrow C++"
 EXTENSION = vexec_parquet
 DATA = vexec_parquet--1.0.sql vexec_parquet--1.0--1.1.sql vexec_parquet--1.1--1.2.sql vexec_parquet--1.2--1.3.sql vexec_parquet--1.3--1.4.sql vexec_parquet--1.4--1.5.sql
 
-REGRESS = setup types dml mvcc options external vexec fetch footers cpu projection
+REGRESS = setup types dml mvcc options external copy vexec fetch footers cpu projection
 REGRESS_OPTS = --inputdir=test --outputdir=test
 ISOLATION = vpq_update vpq_locks vpq_upsert vpq_serializable vpq_compaction
 ISOLATION_OPTS = --inputdir=test --outputdir=test/isolation --load-extension=vexec_parquet
@@ -81,6 +82,7 @@ $(filter engine/%.o,$(OBJS)): engine/iceberg.h engine/engine.h
 engine/engine.o: engine/range_cost.h
 engine/engine.o engine/lakefs.o: engine/lakefs.h
 $(filter src/%.o,$(OBJS)): src/vexec_parquet.h engine/engine.h
+src/copy.o src/options.o src/write.o: src/vpq_copy.h
 src/vexec.o src/year.o: src/year.h $(VEXEC_INCLUDE)/vexec_source.h
 src/vexec.o: $(VEXEC_INCLUDE)/vexec_resource.h
 src/geo.o: $(VEXEC_INCLUDE)/vexec_geo_bounds.h

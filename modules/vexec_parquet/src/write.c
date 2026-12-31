@@ -52,13 +52,14 @@
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/fmgrprotos.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 #include "varatt.h"
 
-#include "vexec_parquet.h"
+#include "vpq_copy.h"
 #include "convert.h"
 #include "stats.h"
 #include "vexec_sink.h"
@@ -78,7 +79,7 @@ typedef struct ColBuf
 	int64		nulls;
 } ColBuf;
 
-typedef struct WriteBuffer
+struct WriteBuffer
 {
 	Oid			relid;
 	VpqStorage	storage;
@@ -114,7 +115,17 @@ typedef struct WriteBuffer
 	HTAB	   *deleted;
 	bool		finished;
 	bool		utf8;
-} WriteBuffer;
+
+	/* COPY TO has its own statement-local buffer, outside the table list. */
+	VpqCopyOptions *copy;
+	vpq_writer *stream;
+	MemoryContextCallback cleanup;
+	FmgrInfo   *output;
+	bool	   *bloom;
+	Size		row_bytes;
+	int64		file_bytes;
+	uint64		part;
+};
 
 typedef struct PendingDelete
 {
@@ -340,14 +351,14 @@ iceberg_begin(WriteBuffer *b, VpqTable *t, Relation rel)
 	 * same snapshot. Readers and writers can retry the whole transaction. */
 	/* A materialized destination publishes immutable generations. An
 	 * existing reader keeps its pinned descriptor through transaction end. */
-	if (!t->opts.iceberg_table &&
+	if (rel && !t->opts.iceberg_table &&
 		!ConditionalLockRelation(rel, rel->rd_rel->relkind == RELKIND_MATVIEW ?
 								 ExclusiveLock : AccessExclusiveLock))
 		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 						errmsg("Iceberg table is in use, retry the write")));
 	l = vpq_iceberg_listing(t);
 	b->iceberg = t->iceberg;
-	b->inventory = rel->rd_rel->relkind == RELKIND_MATVIEW;
+	b->inventory = rel && rel->rd_rel->relkind == RELKIND_MATVIEW;
 	b->grant = l->grant;
 	if (t->opts.iceberg_table)
 		b->rest = pstrdup(t->opts.location);
@@ -362,6 +373,47 @@ iceberg_begin(WriteBuffer *b, VpqTable *t, Relation rel)
 	vpq_listing_release(l);
 }
 
+static void
+init_columns(WriteBuffer *b, VpqTable *t)
+{
+	int n = 0;
+
+	b->s3 = vpq_is_s3(b->dir);
+	b->utf8 = t->utf8;
+	b->codec = pstrdup(t->opts.codec ? t->opts.codec : vpq_default_codec);
+	b->level = t->opts.compression_level;
+	b->row_group_rows = t->opts.row_group_rows > 0 ? t->opts.row_group_rows : vpq_default_row_group_rows;
+	b->page_bytes = t->opts.page_bytes > 0 ? t->opts.page_bytes : VPQ_PAGE_BYTES;
+	b->chunk = 1024;
+	b->cols = palloc0(sizeof(ColBuf) * Max(t->natts, 1));
+	for (int i = 0; i < t->natts; i++)
+	{
+		ColBuf	   *c;
+
+		if (t->cols[i].kind == VPQ_K_DROPPED)
+			continue;
+		c = &b->cols[n++];
+		c->col = t->cols[i];
+		c->col.name = pstrdup(t->cols[i].name);
+		if (b->iceberg)
+		{
+			const char *type = iceberg_type(&c->col);
+			const char *expected = vpq_iceberg_type(b->iceberg, c->col.iceberg_id, &c->col.notnull);
+
+			if ((c->col.kind == VPQ_K_INT2 || c->col.kind == VPQ_K_INT4 || c->col.kind == VPQ_K_INT8) &&
+				(strcmp(expected, "int") == 0 || strcmp(expected, "long") == 0))
+				c->iceberg_width = strcmp(expected, "int") == 0 ? 4 : 8;
+			else if (!type || (strcmp(type, expected) != 0 &&
+						  !(c->col.kind == VPQ_K_NUMERIC &&
+							strcmp(expected, psprintf("decimal(%d,%d)", c->col.precision, c->col.scale)) == 0)))
+				ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH),
+								errmsg("column \"%s\" cannot be written as Iceberg %s", c->col.name, expected)));
+		}
+		c->width = kind_width(&c->col);
+	}
+	b->ncols = n;
+}
+
 static WriteBuffer *
 make_buffer(Relation rel, CommandId cid)
 {
@@ -369,7 +421,6 @@ make_buffer(Relation rel, CommandId cid)
 	MemoryContext cxt;
 	MemoryContext old;
 	WriteBuffer *b;
-	int			n = 0;
 
 	if (t->external && !t->opts.iceberg_writable && !t->opts.lakefs_writable)
 		ereport(ERROR,
@@ -404,42 +455,9 @@ make_buffer(Relation rel, CommandId cid)
 	}
 	else
 		b->dir = pstrdup(t->dir);
-	b->s3 = vpq_is_s3(b->dir);
 	b->subid = GetCurrentSubTransactionId();
 	b->cid = cid;
-	b->utf8 = t->utf8;
-	b->codec = pstrdup(t->opts.codec ? t->opts.codec : vpq_default_codec);
-	b->level = t->opts.compression_level;
-	b->row_group_rows = t->opts.row_group_rows > 0 ? t->opts.row_group_rows : vpq_default_row_group_rows;
-	b->page_bytes = t->opts.page_bytes > 0 ? t->opts.page_bytes : VPQ_PAGE_BYTES;
-	b->chunk = 1024;
-	b->cols = palloc0(sizeof(ColBuf) * Max(t->natts, 1));
-	for (int i = 0; i < t->natts; i++)
-	{
-		ColBuf	   *c;
-
-		if (t->cols[i].kind == VPQ_K_DROPPED)
-			continue;
-		c = &b->cols[n++];
-		c->col = t->cols[i];
-		c->col.name = pstrdup(t->cols[i].name);
-		if (b->iceberg)
-		{
-			const char *type = iceberg_type(&c->col);
-			const char *expected = vpq_iceberg_type(b->iceberg, c->col.iceberg_id, &c->col.notnull);
-
-			if ((c->col.kind == VPQ_K_INT2 || c->col.kind == VPQ_K_INT4 || c->col.kind == VPQ_K_INT8) &&
-				(strcmp(expected, "int") == 0 || strcmp(expected, "long") == 0))
-				c->iceberg_width = strcmp(expected, "int") == 0 ? 4 : 8;
-			else if (!type || (strcmp(type, expected) != 0 &&
-						  !(c->col.kind == VPQ_K_NUMERIC &&
-							strcmp(expected, psprintf("decimal(%d,%d)", c->col.precision, c->col.scale)) == 0)))
-				ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH),
-								errmsg("column \"%s\" cannot be written as Iceberg %s", c->col.name, expected)));
-		}
-		c->width = kind_width(&c->col);
-	}
-	b->ncols = n;
+	init_columns(b, t);
 	MemoryContextSwitchTo(old);
 
 	old = MemoryContextSwitchTo(TopTransactionContext);
@@ -1073,10 +1091,9 @@ iceberg_path(WriteBuffer *b, const char *dir, const char *suffix)
 	return path;
 }
 
-char *
-vpq_create_iceberg(Relation rel, const char *location, const char *partition)
+static char *
+create_iceberg(VpqTable *t, const char *location, const char *partition)
 {
-	VpqTable   *t = vpq_table_for_desc(rel, RelationGetDescr(rel));
 	vpq_schema_field *fields = palloc_array(vpq_schema_field, t->natts);
 	char	   *root = pstrdup(location);
 	size_t		len = strlen(root);
@@ -1104,6 +1121,12 @@ vpq_create_iceberg(Relation rel, const char *location, const char *partition)
 	VPQ_CHECK(vpq_iceberg_init(root, path, uuid, (GetCurrentTimestamp() + VPQ_EPOCH_USECS) / 1000,
 							   fields, t->natts, partition, vpq_sync), "creating Iceberg table");
 	return path;
+}
+
+char *
+vpq_create_iceberg(Relation rel, const char *location, const char *partition)
+{
+	return create_iceberg(vpq_table_for_desc(rel, RelationGetDescr(rel)), location, partition);
 }
 
 static inline int64
@@ -1263,11 +1286,218 @@ iceberg_finish(WriteBuffer *b)
 	change.expire = b->expire;
 	change.sync = vpq_sync;
 	VPQ_CHECK(vpq_iceberg_commit(b->iceberg, &change), "writing Iceberg snapshot");
-	if (b->rest)
+	if (b->copy)
+		b->base = pstrdup(change.metadata);
+	else if (b->rest)
 		stage_rest(b, change.metadata);
 	else
 		vpq_publish_metadata(b->relid, b->base, change.metadata);
 	b->finished = true;
+}
+
+/* An export never puts a PostgreSQL memory image into an external file.
+ * Use type output for types without a portable mapping. */
+static void
+export_columns(WriteBuffer *b, VpqTable *t)
+{
+	b->output = palloc0_array(FmgrInfo, t->natts);
+	b->bloom = palloc0_array(bool, t->natts);
+	for (int i = 0; i < t->natts; i++)
+	{
+		VpqColumn *col = &t->cols[i];
+		bool as_text = t->opts.iceberg ? iceberg_type(col) == NULL :
+			col->kind == VPQ_K_FIXED || col->kind == VPQ_K_NUMERIC_ANY || col->kind == VPQ_K_VARLENA;
+
+		if (as_text)
+		{
+			Oid typoutput;
+			bool varlena;
+
+			getTypeOutputInfo(col->typid, &typoutput, &varlena);
+			fmgr_info(typoutput, &b->output[i]);
+			col->basetype = TEXTOID;
+			col->elemtype = InvalidOid;
+			col->hstore = false;
+			vpq_column_kind(col, true);
+		}
+		if (!t->utf8)
+		{
+			col->name = pg_server_to_any(col->name, strlen(col->name), PG_UTF8);
+			if (col->kind == VPQ_K_TEXT || col->kind == VPQ_K_BPCHAR || col->kind == VPQ_K_JSON)
+				vpq_column_kind(col, true);
+		}
+		b->row_bytes += kind_width(col) > 0 ? kind_width(col) :
+			col->kind == VPQ_K_BOOL ? 1 : sizeof(int32);
+	}
+	foreach_ptr(char, name, b->copy->bloom)
+	{
+		char *field = pg_server_to_any(name, strlen(name), PG_UTF8);
+		int i;
+
+		for (i = 0; i < t->natts; i++)
+			if (strcmp(t->cols[i].name, field) == 0)
+				break;
+		if (i == t->natts)
+			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN),
+							errmsg("Bloom filter column \"%s\" not found", name)));
+		if (t->cols[i].kind == VPQ_K_BOOL || t->cols[i].kind == VPQ_K_VARLENA)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("cannot write a Bloom filter for column \"%s\"", name)));
+		b->bloom[i] = true;
+	}
+}
+
+static void
+export_cleanup(void *arg)
+{
+	WriteBuffer *b = arg;
+
+	vpq_writer_free(b->stream);
+	b->stream = NULL;
+}
+
+WriteBuffer *
+vpq_export_begin(TupleDesc desc, VpqCopyOptions *opts)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext, "Parquet COPY writer", ALLOCSET_DEFAULT_SIZES);
+	MemoryContext old = MemoryContextSwitchTo(cxt);
+	WriteBuffer *b = palloc0(sizeof(WriteBuffer));
+	VpqTable *t = palloc0(sizeof(VpqTable));
+
+	b->cxt = t->cxt = cxt;
+	b->copy = opts;
+	t->opts = opts->table;
+	t->utf8 = GetDatabaseEncoding() == PG_UTF8;
+	if (!desc->natts)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("Parquet COPY requires at least one column")));
+	vpq_describe_columns(t, desc);
+	for (int i = 0; i < t->natts; i++)
+		for (int j = 0; j < i; j++)
+			if (strcmp(t->cols[i].name, t->cols[j].name) == 0)
+				ereport(ERROR, (errcode(ERRCODE_DUPLICATE_COLUMN),
+								errmsg("duplicate COPY output column \"%s\"", t->cols[i].name)));
+	export_columns(b, t);
+	vpq_engine_ready();
+	if (t->opts.iceberg)
+	{
+		t->opts.location = create_iceberg(t, t->opts.location, opts->partition);
+		t->opts.iceberg_writable = true;
+		iceberg_begin(b, t, NULL);
+	}
+	else
+	{
+		b->dir_made = true;
+		b->dir = t->opts.location;
+		if (opts->file_bytes)
+		{
+			vpq_entry *entries;
+			int64 n;
+
+			VPQ_CHECK(vpq_list_dir(b->dir, &entries, &n), "checking Parquet output directory");
+			vpq_list_free(entries, n);
+			if (n)
+				ereport(ERROR, (errcode(ERRCODE_DUPLICATE_FILE),
+								errmsg("Parquet output directory is not empty")));
+			VPQ_CHECK(vpq_make_dir(b->dir), "creating Parquet output directory");
+		}
+	}
+	init_columns(b, t);
+	b->cleanup.func = export_cleanup;
+	b->cleanup.arg = b;
+	MemoryContextRegisterResetCallback(cxt, &b->cleanup);
+	MemoryContextSwitchTo(old);
+	return b;
+}
+
+static void
+finish_stream(WriteBuffer *b)
+{
+	VPQ_CHECK(vpq_writer_finish(b->stream, vpq_sync), "finishing Parquet COPY");
+	if (!b->dir)
+		vpq_copy_send(b->stream);
+	export_cleanup(b);
+	b->file_bytes = 0;
+}
+
+void
+vpq_export_row(WriteBuffer *b, TupleTableSlot *slot)
+{
+	int64 row = b->nrows;
+
+	slot_getallattrs(slot);
+	grow(b, 1);
+	for (int i = 0; i < b->ncols; i++)
+	{
+		ColBuf *c = &b->cols[i];
+
+		if (slot->tts_isnull[i])
+			put_null(c, row);
+		else
+		{
+			Datum value = slot->tts_values[i];
+
+			if (OidIsValid(b->output[i].fn_oid))
+				value = CStringGetTextDatum(OutputFunctionCall(&b->output[i], value));
+			if (!b->utf8 && c->col.ftype.id == VPQ_T_STRING)
+			{
+				text *v = DatumGetTextPP(value);
+				char *bytes = VARDATA_ANY(v);
+				char *utf8 = pg_server_to_any(bytes, VARSIZE_ANY_EXHDR(v), PG_UTF8);
+
+				set_valid(c, row);
+				data_append(b, c, utf8, utf8 == bytes ? VARSIZE_ANY_EXHDR(v) : strlen(utf8));
+				check_data_size(c);
+				end_value(c, row);
+			}
+			else
+				put_datum(b, c, row, value);
+			if (c->image)
+				ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+								errmsg("cannot export a non-finite decimal in column \"%s\"", c->col.name)));
+		}
+	}
+	b->nrows++;
+	b->bytes += b->row_bytes;
+	if ((b->copy->file_bytes && b->file_bytes + b->bytes >= b->copy->file_bytes) ||
+		(!b->iceberg && b->copy->group_bytes && b->bytes >= b->copy->group_bytes))
+		buffer_flush(b);
+	else
+		after_rows(b);
+}
+
+void
+vpq_export_end(WriteBuffer *b)
+{
+	if (b->iceberg)
+	{
+		char *path;
+
+		buffer_flush(b);
+		iceberg_finish(b);
+		/* Only a complete snapshot gets the Hadoop catalog's first numbered
+		 * metadata file. Keep the initial metadata referenced by the log. */
+		path = psprintf("%smetadata/v1.metadata.json", vpq_iceberg_root(b->iceberg));
+		if (b->s3)
+			VPQ_CHECK(vpq_copy_file(b->base, path), "publishing Iceberg metadata");
+		else if (link(b->base, path) != 0)
+			ereport(ERROR, (errcode_for_file_access(),
+							errmsg("could not publish Iceberg metadata \"%s\": %m", path)));
+		vpq_pending_delete(path, false, false);
+		if (vpq_sync && !b->s3)
+			fsync_fname(psprintf("%smetadata", vpq_iceberg_root(b->iceberg)), true);
+		vpq_pending_delete(b->base, false, true);
+	}
+	else
+	{
+		/* Even an empty query must produce a readable schema and footer. */
+		if (!b->nrows && !b->stream && !b->part)
+			grow(b, 1);
+		buffer_flush(b);
+		if (b->stream)
+			finish_stream(b);
+	}
+	MemoryContextDelete(b->cxt);
 }
 
 /*
@@ -1278,6 +1508,7 @@ static void
 buffer_flush(WriteBuffer *b)
 {
 	int64		nrows = b->nrows;
+	bool		streaming = b->copy && !b->iceberg;
 	int			nrg;
 	int64	   *rg_rows;
 	int64	   *chunk_bytes;
@@ -1297,7 +1528,7 @@ buffer_flush(WriteBuffer *b)
 	MemoryContext old;
 	MemoryContext tmp;
 
-	if (nrows == 0)
+	if (!nrows && (!b->copy || b->iceberg || b->stream || b->part))
 		return;
 	tmp = AllocSetContextCreate(CurrentMemoryContext, "vexec_parquet flush", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(tmp);
@@ -1327,6 +1558,17 @@ buffer_flush(WriteBuffer *b)
 			VPQ_CHECK(vpq_make_dir(b->dir), "making Iceberg data directory");
 		b->dir_made = true;
 		path = NULL;
+	}
+	else if (b->copy)
+	{
+		path = b->dir;
+		if (!b->stream && b->copy->file_bytes)
+		{
+			path = psprintf("%s%spart-%08llu.parquet", b->dir,
+							b->dir[strlen(b->dir) - 1] == '/' ? "" : "/",
+							(unsigned long long) b->part++);
+			vpq_pending_delete(path, false, false);
+		}
 	}
 	else
 	{
@@ -1366,7 +1608,15 @@ buffer_flush(WriteBuffer *b)
 		b->dir_made = true;
 	}
 
-	nrg = (int) ((nrows + b->row_group_rows - 1) / b->row_group_rows);
+	if (b->iceberg && b->copy && b->copy->group_bytes)
+	{
+		/* Partition splits operate on the full buffer. Estimate rows per
+		 * group from this batch's average uncompressed row width. */
+		b->row_group_rows = Max(1, Min(nrows, b->copy->group_bytes / Max(1, b->bytes / nrows)));
+	}
+	/* Single-file COPY streams directly through Arrow and has no catalog
+	 * statistics. Avoid allocating a stats matrix for small row groups. */
+	nrg = streaming ? 0 : (int) ((nrows + b->row_group_rows - 1) / b->row_group_rows);
 	rg_rows = palloc(sizeof(int64) * nrg);
 	for (int g = 0; g < nrg; g++)
 		rg_rows[g] = Min((int64) b->row_group_rows, nrows - (int64) g * b->row_group_rows);
@@ -1379,6 +1629,7 @@ buffer_flush(WriteBuffer *b)
 		ColBuf	   *c = &b->cols[i];
 
 		specs[i].name = c->col.name;
+		specs[i].bloom = b->bloom && b->bloom[i];
 		specs[i].field_id = b->iceberg ? c->col.iceberg_id : c->col.attnum;
 		if (b->iceberg && (c->image || (c->col.notnull && c->nulls)))
 			ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
@@ -1395,7 +1646,7 @@ buffer_flush(WriteBuffer *b)
 		data[i].data_size = (int64) c->data_len;
 		if (b->iceberg)
 			iceberg_convert_integers(c, nrows, &specs[i], &data[i]);
-		if (vpq_write_nested || b->iceberg || b->lakefs)
+		if ((!b->copy && vpq_write_nested) || b->iceberg || b->lakefs)
 			vpq_nested_write(&c->col, nrows, &specs[i], &data[i]);
 		if (b->iceberg && c->col.kind == VPQ_K_VARLENA)
 		{
@@ -1439,9 +1690,22 @@ buffer_flush(WriteBuffer *b)
 	opts.level = b->level;
 	opts.row_group_rows = b->row_group_rows;
 	opts.page_bytes = b->page_bytes;
-	opts.dictionary = true;
+	opts.dictionary = b->copy ? b->copy->dictionary : true;
 	opts.page_index = true;
 	opts.sync = vpq_sync;
+
+	if (streaming)
+	{
+		opts.stream = &b->stream;
+		VPQ_CHECK(vpq_write_file(path, b->ncols, specs, data, nrows, &opts, &written,
+								 NULL, NULL, NULL), "writing Parquet COPY");
+		if (!b->dir)
+			vpq_copy_send(b->stream);
+		b->file_bytes += b->bytes;
+		if (b->copy->file_bytes && b->file_bytes >= b->copy->file_bytes)
+			finish_stream(b);
+		goto done;
+	}
 
 	if (b->lakefs)
 	{

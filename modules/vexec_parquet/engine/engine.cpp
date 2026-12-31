@@ -6411,6 +6411,89 @@ vpq::write_metadata(const std::string &path, const std::string &data, bool sync)
 		throw std::runtime_error(vpq_error());
 }
 
+// STDOUT is drained between calls. Never call PostgreSQL (which may longjmp)
+// while Arrow holds C++ objects on the stack.
+class CopyOutput final : public arrow::io::OutputStream
+{
+  public:
+	arrow::Status Close() override { done = true; return arrow::Status::OK(); }
+	bool closed() const override { return done; }
+	arrow::Result<int64_t> Tell() const override { return position; }
+	arrow::Status Write(const void *data, int64_t size) override
+	{
+		if (size)
+			bytes.append(static_cast<const char *>(data), size);
+		position += size;
+		return arrow::Status::OK();
+	}
+
+	std::string bytes;
+	int64_t position = 0;
+	bool done = false;
+};
+
+struct vpq_writer
+{
+	std::string target;
+	std::string temporary;
+	std::shared_ptr<CopyOutput> output;
+	std::shared_ptr<arrow::io::OutputStream> sink;
+	std::unique_ptr<parquet::arrow::FileWriter> writer;
+
+	~vpq_writer()
+	{
+		if (sink && !sink->closed())
+			(void) sink->Abort();
+		if (!temporary.empty())
+			unlink(temporary.c_str());
+	}
+};
+
+extern "C" void
+vpq_writer_free(vpq_writer *w)
+{
+	SignalBlock block;
+	delete w;
+}
+
+extern "C" const char *
+vpq_writer_output(vpq_writer *w, size_t *len)
+{
+	*len = w->output->bytes.size();
+	return w->output->bytes.data();
+}
+
+static int
+finish_sink(vpq_writer *w, bool sync)
+{
+	CHECK_OK(w->sink->Close());
+	if (!w->temporary.empty())
+	{
+		if (sync && sync_path(w->temporary, false) != VPQ_OK)
+			return VPQ_ERROR;
+		if (rename(w->temporary.c_str(), w->target.c_str()) != 0)
+			return fail("could not rename Parquet output to " + w->target + ": " + strerror(errno));
+		w->temporary.clear();
+		auto dir = w->target.substr(0, w->target.rfind('/'));
+		if (sync && sync_path(dir.empty() ? "/" : dir, true) != VPQ_OK)
+			return VPQ_ERROR;
+	}
+	return VPQ_OK;
+}
+
+extern "C" int
+vpq_writer_finish(vpq_writer *w, bool sync)
+{
+	ENGINE_TRY
+	{
+		if (w->output)
+			w->output->bytes.clear();
+		CHECK_OK(w->writer->Close());
+		return finish_sink(w, sync);
+	}
+	ENGINE_CATCH
+}
+
 extern "C" int
 vpq_write_file(const char *path, int ncols, const vpq_column_spec *specs,
 			   const vpq_column_data *cols, int64_t nrows, const vpq_write_options *options,
@@ -6503,6 +6586,15 @@ vpq_write_file(const char *path, int ncols, const vpq_column_spec *specs,
 			table = subset.table();
 		}
 
+		if (options->stream && *options->stream)
+		{
+			auto *w = *options->stream;
+			if (w->output)
+				w->output->bytes.clear();
+			CHECK_OK(w->writer->WriteTable(*table, options->row_group_rows));
+			return VPQ_OK;
+		}
+
 		parquet::WriterProperties::Builder wb;
 
 		wb.memory_pool(pool());
@@ -6519,6 +6611,14 @@ vpq_write_file(const char *path, int ncols, const vpq_column_spec *specs,
 			wb.disable_dictionary();
 		if (options->page_index)
 			wb.enable_write_page_index();
+		for (int i = 0; i < ncols; ++i)
+		{
+			if (specs[i].bloom)
+				wb.enable_bloom_filter(specs[i].name, parquet::BloomFilterOptions{});
+			if (!options->dictionary &&
+				(arrow::is_integer(*fields[i]->type()) || arrow::is_temporal(*fields[i]->type())))
+				wb.encoding(specs[i].name, parquet::Encoding::DELTA_BINARY_PACKED);
+		}
 		wb.enable_statistics();
 		wb.enable_store_decimal_as_integer();
 		wb.version(parquet::ParquetVersion::PARQUET_2_6);
@@ -6530,24 +6630,45 @@ vpq_write_file(const char *path, int ncols, const vpq_column_spec *specs,
 		ab.store_schema();
 		ab.set_use_threads(false);
 
-		ASSIGN_OR_FAIL(Located loc, locate(path));
-		std::string target = loc.path;
-		std::string written = loc.s3 ? target : target + ".tmp";
-		std::shared_ptr<arrow::io::OutputStream> sink;
-
-		if (loc.s3)
-		{
-			ASSIGN_OR_FAIL(sink, loc.fs->OpenOutputStream(written));
-		}
+		auto w = std::make_unique<vpq_writer>();
+		if (!path)
+			w->sink = w->output = std::make_shared<CopyOutput>();
 		else
 		{
-			ASSIGN_OR_FAIL(sink, arrow::io::FileOutputStream::Open(written));
+			ASSIGN_OR_FAIL(Located loc, locate(path));
+			if (loc.s3)
+			{
+				ASSIGN_OR_FAIL(w->sink, loc.fs->OpenOutputStream(loc.path));
+			}
+			else if (!options->stream)
+			{
+				// Managed files keep the .tmp name recognized by VACUUM.
+				w->target = loc.path;
+				w->temporary = loc.path + ".tmp";
+				ASSIGN_OR_FAIL(w->sink, arrow::io::FileOutputStream::Open(w->temporary));
+			}
+			else
+			{
+				w->target = loc.path;
+				// COPY destinations are caller-specified. Do not truncate an
+				// unrelated file or follow a symlink at a predictable .tmp path.
+				std::string name = loc.path + ".tmp.XXXXXX";
+				int fd = mkstemp(name.data());
+				if (fd < 0)
+					return fail("could not create temporary file for " + loc.path + ": " + strerror(errno));
+				w->temporary = std::move(name);
+				ASSIGN_OR_FAIL(w->sink, arrow::io::FileOutputStream::Open(fd));
+			}
 		}
-
-		std::unique_ptr<parquet::arrow::FileWriter> writer;
-
-		ASSIGN_OR_FAIL(writer, parquet::arrow::FileWriter::Open(*schema, pool(), sink, wb.build(), ab.build()));
-		CHECK_OK(writer->WriteTable(*table, std::max<int64_t>(options->row_group_rows, 1)));
+		ASSIGN_OR_FAIL(w->writer, parquet::arrow::FileWriter::Open(*schema, pool(), w->sink, wb.build(), ab.build()));
+		auto &writer = w->writer;
+		if (nrows)
+			CHECK_OK(writer->WriteTable(*table, std::max<int64_t>(options->row_group_rows, 1)));
+		if (options->stream)
+		{
+			*options->stream = w.release();
+			return VPQ_OK;
+		}
 		CHECK_OK(writer->Close());
 		if (chunk_bytes != nullptr)
 		{
@@ -6567,19 +6688,9 @@ vpq_write_file(const char *path, int ncols, const vpq_column_spec *specs,
 				}
 			}
 		}
-		ASSIGN_OR_FAIL(int64_t size, sink->Tell());
-		CHECK_OK(sink->Close());
-		if (!loc.s3)
-		{
-			std::string dir = target.substr(0, target.rfind('/'));
-
-			if (options->sync && sync_path(written, false) != VPQ_OK)
-				return VPQ_ERROR;
-			if (rename(written.c_str(), target.c_str()) != 0)
-				return fail("could not rename \"" + written + "\" to \"" + target + "\": " + strerror(errno));
-			if (options->sync && sync_path(dir.empty() ? "/" : dir, true) != VPQ_OK)
-				return VPQ_ERROR;
-		}
+		ASSIGN_OR_FAIL(int64_t size, w->sink->Tell());
+		if (finish_sink(w.get(), options->sync) != VPQ_OK)
+			return VPQ_ERROR;
 		*bytes_written = size;
 
 		/*

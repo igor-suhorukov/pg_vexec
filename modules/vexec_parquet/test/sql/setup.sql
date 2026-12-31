@@ -1,4 +1,9 @@
 -- vexec_parquet's suite: the extension, its access method, its settings
+-- Preloading alone must leave unknown COPY formats to PostgreSQL.
+\set VERBOSITY terse
+COPY (SELECT 1 AS id) TO 'disabled' (FORMAT parquet);
+COPY (SELECT 1 AS id) TO 'disabled' (FORMAT iceberg);
+\set VERBOSITY default
 CREATE EXTENSION vexec_parquet;
 SELECT amname, amtype, amhandler FROM pg_am WHERE amname = 'vexec_parquet';
 SELECT name, setting, unit, context, vartype FROM pg_settings

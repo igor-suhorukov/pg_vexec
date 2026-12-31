@@ -73,3 +73,17 @@ SELECT vpq_error('SELECT count(*) FROM s3ext');
 -- a glob that matches no file: no rows
 DROP TABLE s3t;
 SELECT count(*) FROM s3glob;
+
+-- Both COPY formats use the same configured S3 client as the access method.
+\pset format unaligned
+CREATE TEMP TABLE s3cp (id int, v text);
+INSERT INTO s3cp VALUES (1, 'a'), (2, NULL);
+COPY s3cp TO 's3://vpq-test/copy/data.parquet' (FORMAT parquet, compression 'brotli:4');
+COPY s3cp TO 's3://vpq-test/copy/parts/' (FORMAT parquet, compression 'zstd:4',
+    target_file_size 1, dictionary on);
+COPY s3cp TO 's3://vpq-test/copy/table' (FORMAT iceberg, compression 'gzip:3');
+TRUNCATE s3cp;
+COPY s3cp FROM 's3://vpq-test/copy/data.parquet' (FORMAT parquet);
+COPY s3cp FROM 's3://vpq-test/copy/parts/' (FORMAT parquet);
+COPY s3cp FROM 's3://vpq-test/copy/table' (FORMAT iceberg);
+SELECT count(*), sum(id), count(v) FROM s3cp;

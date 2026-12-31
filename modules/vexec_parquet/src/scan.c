@@ -171,9 +171,9 @@ unit_starts(VpqScanDesc s)
 	s->unit_start[l->nunits] = g;
 }
 
-TableScanDesc
-vpq_scan_begin(Relation rel, Snapshot snapshot, int nkeys, ScanKeyData *key,
-			   ParallelTableScanDesc pscan, uint32 flags)
+static TableScanDesc
+scan_begin(Relation rel, Snapshot snapshot, int nkeys, ScanKeyData *key,
+		   ParallelTableScanDesc pscan, uint32 flags, VpqTable *source)
 {
 	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext, "vexec_parquet scan",
 											  ALLOCSET_DEFAULT_SIZES);
@@ -194,7 +194,7 @@ vpq_scan_begin(Relation rel, Snapshot snapshot, int nkeys, ScanKeyData *key,
 	s->u.unit = -1;
 	s->pos_unit = -1;
 	s->pos_row = -1;
-	s->t = vpq_table(rel);
+	s->t = source ? source : vpq_table(rel);
 	s->pscan = (VpqParallelScanData *) pscan;
 
 	cb = palloc0(sizeof(MemoryContextCallback));
@@ -219,9 +219,28 @@ vpq_scan_begin(Relation rel, Snapshot snapshot, int nkeys, ScanKeyData *key,
 	/* a sequential scan counted as heap's initscan() counts one, a rescan too */
 	if (flags & SO_TYPE_SEQSCAN)
 		pgstat_count_heap_scan(rel);
-	MemoryContextSwitchTo(TopMemoryContext);
-	active_scans = lappend(active_scans, s);
+	if (rel)
+	{
+		MemoryContextSwitchTo(TopMemoryContext);
+		active_scans = lappend(active_scans, s);
+	}
 	MemoryContextSwitchTo(old);
+	return (TableScanDesc) s;
+}
+
+TableScanDesc
+vpq_scan_begin(Relation rel, Snapshot snapshot, int nkeys, ScanKeyData *key,
+			   ParallelTableScanDesc pscan, uint32 flags)
+{
+	return scan_begin(rel, snapshot, nkeys, key, pscan, flags, NULL);
+}
+
+TableScanDesc
+vpq_copy_scan_begin(VpqTable *t, TupleDesc desc)
+{
+	VpqScanDesc s = (VpqScanDesc) scan_begin(NULL, GetActiveSnapshot(), 0, NULL, NULL, 0, t);
+
+	s->slot_desc = desc;
 	return (TableScanDesc) s;
 }
 
@@ -526,7 +545,7 @@ store_row(VpqScanDesc s, TupleTableSlot *slot, int64 r)
 	MemoryContextSwitchTo(old);
 	ExecStoreVirtualTuple(slot);
 	vpq_set_tid(&slot->tts_tid, u->first_rowid + (uint64) r);
-	slot->tts_tableOid = RelationGetRelid(s->base.rs_rd);
+	slot->tts_tableOid = s->t->relid;
 	if (u->file >= 0)
 		vpq_slot_set_xmin(slot, s->listing->files[u->file].xmin);
 }
@@ -666,7 +685,8 @@ vpq_scan_getnextslot(TableScanDesc scan, ScanDirection direction, TupleTableSlot
 		if (u->ndead > 0 && row_dead(u, u->first_rowid + (uint64) s->pos_row))
 			continue;
 		store_row(s, slot, s->pos_row);
-		pgstat_count_heap_getnext(scan->rs_rd);
+		if (scan->rs_rd)
+			pgstat_count_heap_getnext(scan->rs_rd);
 		return true;
 	}
 }

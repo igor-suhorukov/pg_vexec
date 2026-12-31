@@ -394,29 +394,10 @@ hive_keys(VpqTable *t, Relation leaf)
 	}
 }
 
-static VpqTable *
-build_table(Relation rel, TupleDesc desc, MemoryContext parent)
+/* COPY uses the same type mapping without a catalog relation. */
+void
+vpq_describe_columns(VpqTable *t, TupleDesc desc)
 {
-	MemoryContext cxt;
-	MemoryContext old;
-	VpqTable   *t;
-
-	cxt = AllocSetContextCreate(parent, "vexec_parquet table", ALLOCSET_SMALL_SIZES);
-	old = MemoryContextSwitchTo(cxt);
-	t = palloc0(sizeof(VpqTable));
-	t->cxt = cxt;
-	t->relid = RelationGetRelid(rel);
-	vpq_relation_options(rel, &t->opts);
-	if (t->opts.iceberg_table)
-		t->staged = pstrdup(vpq_rest_staged(t->opts.location));
-	t->external = t->opts.location != NULL;
-	vpq_storage_of(rel, &rel->rd_locator, &t->storage);
-	t->utf8 = GetDatabaseEncoding() == PG_UTF8;
-	if (!t->external)
-	{
-		t->root = vpq_storage_root_of(&t->opts, &t->storage);
-		t->dir = vpq_storage_dir(&t->storage, t->root, MyDatabaseId);
-	}
 	t->natts = desc->natts;
 	t->cols = palloc0(sizeof(VpqColumn) * Max(desc->natts, 1));
 	for (int i = 0; i < desc->natts; i++)
@@ -450,6 +431,32 @@ build_table(Relation rel, TupleDesc desc, MemoryContext parent)
 			c->missing = isnull ? (Datum) 0 : datumCopy(missing, c->typbyval, c->typlen);
 		}
 	}
+}
+
+static VpqTable *
+build_table(Relation rel, TupleDesc desc, MemoryContext parent)
+{
+	MemoryContext cxt;
+	MemoryContext old;
+	VpqTable   *t;
+
+	cxt = AllocSetContextCreate(parent, "vexec_parquet table", ALLOCSET_SMALL_SIZES);
+	old = MemoryContextSwitchTo(cxt);
+	t = palloc0(sizeof(VpqTable));
+	t->cxt = cxt;
+	t->relid = RelationGetRelid(rel);
+	vpq_relation_options(rel, &t->opts);
+	if (t->opts.iceberg_table)
+		t->staged = pstrdup(vpq_rest_staged(t->opts.location));
+	t->external = t->opts.location != NULL;
+	vpq_storage_of(rel, &rel->rd_locator, &t->storage);
+	t->utf8 = GetDatabaseEncoding() == PG_UTF8;
+	if (!t->external)
+	{
+		t->root = vpq_storage_root_of(&t->opts, &t->storage);
+		t->dir = vpq_storage_dir(&t->storage, t->root, MyDatabaseId);
+	}
+	vpq_describe_columns(t, desc);
 	if (t->external && t->opts.hive_partitioning && rel->rd_rel->relispartition)
 		hive_keys(t, rel);
 	MemoryContextSwitchTo(old);

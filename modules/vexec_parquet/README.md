@@ -65,6 +65,118 @@ examples of querying Parquet directly. The [trace analysis example](../../doc/be
 shows how to query trace files by span ID, time window and plan node
 with a table that declares only the fields you need.
 
+## COPY with Parquet or Iceberg
+
+Build and install [the storage module](#standalone-on-vanilla-postgresql-19)
+from this checkout, preload `vexec_parquet`, restart PostgreSQL and run
+`CREATE EXTENSION IF NOT EXISTS vexec_parquet` in the database.
+Only then does the module handle explicit
+`FORMAT parquet` and `FORMAT iceberg` options on PostgreSQL 19's `COPY`.
+The vectorizer is optional. Other formats go through PostgreSQL as usual.
+File extensions never select a format.
+
+For example, export the readings from the quick start and load a subset
+into an ordinary PostgreSQL table. Use an existing writable directory
+on the database server.
+
+```sql
+COPY readings TO '/data/readings.parquet'
+  WITH (FORMAT parquet, compression 'zstd:3', dictionary on);
+CREATE TABLE warm_readings (LIKE readings);
+COPY warm_readings FROM '/data/readings.parquet'
+  WITH (FORMAT parquet) WHERE temperature_c >= 20;
+```
+
+Both formats accept absolute paths, `file:///...` and `s3://bucket/key`.
+S3 uses the module's [S3 settings](#options-and-settings). Server-side
+imports require `pg_read_server_files`. Exports require
+`pg_write_server_files`, plus `pg_read_server_files` for Iceberg.
+Table and column permissions still apply. Row security filters exports
+and prevents `COPY FROM` when active on the destination.
+
+```sql
+COPY (SELECT station, temperature_c FROM readings ORDER BY station)
+  TO 's3://my-bucket/exports/readings.parquet'
+  WITH (FORMAT parquet, compression snappy, row_group_size '32MB');
+COPY readings (station, temperature_c)
+  FROM 's3://my-bucket/exports/readings.parquet' WITH (FORMAT parquet);
+```
+
+Parquet input accepts a file, directory or glob. Input columns match by
+name using the external table reader. Use a column list to select fields.
+PostgreSQL applies defaults to omitted columns, computes generated
+columns, runs triggers, checks constraints and routes partitions.
+Export queries need unique column names. For types without a native
+mapping in the chosen format, including unconstrained `numeric`, the writer uses the
+PostgreSQL text representation. Cast to `numeric(p,s)` for a Parquet
+decimal with up to 38 digits.
+
+### Parquet on the client
+
+`COPY ... TO STDOUT` and `COPY ... FROM STDIN` transfer a single raw Parquet
+file through the binary COPY protocol. No server file privileges are
+needed. Use `\copy` in psql to read or write a path on the client.
+
+```psql
+\copy readings TO 'readings.parquet' WITH (FORMAT parquet, compression gzip, compression_level 5)
+\copy warm_readings FROM 'readings.parquet' WITH (FORMAT parquet)
+```
+
+STDOUT sends bytes as the writer flushes batches. For STDIN the backend
+spools the input to a PostgreSQL temporary file to read the footer and
+seek to row groups. Allow enough temporary disk space and check
+`temp_file_limit`. Server-side `PROGRAM` is unsupported for both formats.
+
+### Iceberg locations
+
+Use a fresh directory or S3 prefix for each export. Reserve it for one
+writer. The module creates an Iceberg v2 table with Parquet data files,
+Avro manifests and `metadata/v1.metadata.json`. A nonempty metadata
+directory is an error. Iceberg needs a location for these files, so
+STDIN and STDOUT are available only with Parquet.
+
+```sql
+COPY readings TO 's3://my-bucket/iceberg/readings'
+  WITH (FORMAT iceberg, partition_by 'bucket(4, station)', compression 'zstd:4');
+COPY warm_readings FROM 's3://my-bucket/iceberg/readings'
+  WITH (FORMAT iceberg, iceberg_ref 'main');
+```
+
+For input, specify a Hadoop table root with numbered metadata or a
+committed metadata JSON path. Select the current snapshot by default,
+or specify either `snapshot_id` or `iceberg_ref` (a branch or tag).
+Iceberg creation requires a UTF8 database. See the module's
+[Iceberg type and partition rules](#iceberg-snapshots).
+For appends or updates to an existing catalog table, use a writable
+Iceberg table registration. COPY exports do not update a REST catalog.
+
+### COPY TO options
+
+These writer settings apply to Parquet files in both formats. Size
+values accept bytes or quoted PostgreSQL sizes such as `'1MB'`.
+
+| Option | Meaning |
+|---|---|
+| `compression` | `none`, `snappy`, `lz4`, `gzip`, `zstd` or `brotli`. Defaults to `'zstd:1'`. |
+| `compression_level` | Supply separately or in `compression`, e.g. `'gzip:5'`. Gzip accepts 1–9, Brotli 0–11 and Zstandard −131072–22. |
+| `row_group_rows` | Maximum rows per group, default `vexec_parquet.row_group_rows`. |
+| `row_group_size` | Approximate uncompressed bytes per group. Mutually exclusive with `row_group_rows`. |
+| `page_size` | Target encoded data page size, default 1 MB. |
+| `dictionary` | Default `off` uses delta encoding for integer and temporal columns. Use `on` to enable dictionaries. |
+| `bloom_filter` | Comma-separated output column names, e.g. `'id,account_id'`. Repeatable. Excludes boolean and nested fields. |
+| `target_file_size` | Approximate uncompressed bytes per file. For Parquet, give an empty directory or S3 prefix to receive `part-*.parquet`. |
+| `partition_by` | Iceberg partition spec, e.g. `'month(day), bucket(8, id)'`. |
+
+When adapting a [pg_dump_parquet](../pg_dump_parquet/README.md) command,
+you can also use `compress`, `parquet_row_group_size`, `parquet_page_size`,
+`parquet_dictionary` and `parquet_bloom_filter` as COPY option names.
+
+Buffer limits, partition boundaries and variable-width values affect
+the actual sizes. A single Parquet export replaces the destination
+when the writer finishes and survives a subsequent SQL rollback.
+For split files and Iceberg, the module schedules new files for deletion
+on rollback. External readers can see exported files before SQL commit.
+
 ## Standalone on vanilla PostgreSQL 19
 
 `vexec_parquet` can read and write Parquet and Iceberg tables on unmodified
@@ -1293,8 +1405,9 @@ alone.
 - **Refused:** CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY (a
   concurrent build reads no consistent set of files), writes to plain
   `location` tables, indexes and partitions of external tables
-  (COPY TO of one returns no rows and
-  names the query form; TRUNCATE of one leaves its files).
+  (ordinary table-form COPY TO returns no rows to keep external data
+  out of pg_dump. Explicit Parquet and Iceberg exports read the rows.
+  TRUNCATE leaves the files in place).
 - **No pages.**  No TOAST table, `pg_relation_size()` 0, no buffer reads or
   hits in `pg_statio_*` or `pg_stat_io`; TABLESAMPLE SYSTEM samples blocks
   of 291 row ids.

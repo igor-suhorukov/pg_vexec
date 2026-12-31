@@ -727,6 +727,9 @@ list_external(Relation rel, VpqTable *t)
 	}
 	else
 		rc = vpq_list(t->opts.lakefs_ref ? vpq_lakefs_location(&t->opts) : t->opts.location, &entries, &n);
+	if (rc == VPQ_NOT_FOUND && !rel)
+		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_FILE),
+						errmsg("no file or directory at \"%s\"", t->opts.location)));
 	if (rc == VPQ_NOT_FOUND)
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_FILE),
@@ -904,6 +907,9 @@ vpq_listing(Relation rel, VpqTable *t, Snapshot snapshot)
 		vpq_catalog_snapshot_done(snapshot, registered);
 		return l;
 	}
+	/* A COPY source has no relation and must not reuse a statement cache entry. */
+	if (!rel)
+		return list_external(NULL, t);
 	if (cache.listing != NULL && cache.relid == RelationGetRelid(rel) &&
 		cache.lxid == MyProc->vxid.lxid && cache.stmt == GetCurrentStatementStartTimestamp() &&
 		cache.iceberg == t->iceberg && (!t->opts.iceberg || t->iceberg) &&
