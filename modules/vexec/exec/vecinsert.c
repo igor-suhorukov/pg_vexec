@@ -56,6 +56,7 @@
 #include "access/heapam.h"
 #include "access/tableam.h"
 #include "access/tupconvert.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_type.h"
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
@@ -64,6 +65,7 @@
 #include "executor/nodeModifyTable.h"
 #include "nodes/extensible.h"
 #include "port/pg_bitutils.h"
+#include "storage/bufmgr.h"
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
 #include "utils/rel.h"
@@ -113,6 +115,7 @@ typedef struct VexecInsertTarget
 	TupleTableSlot **slots;
 	int			nslots;
 	BulkInsertState bistate;
+	int			insert_options;
 
 	int64		batches_sink;	/* written through the sink */
 	int64		batches_multi;	/* through table_multi_insert() */
@@ -306,7 +309,7 @@ target_end(VexecInsertTarget *t)
 	if (t->bistate != NULL)
 	{
 		FreeBulkInsertState(t->bistate);
-		table_finish_bulk_insert(t->rel, 0);
+		table_finish_bulk_insert(t->rel, t->insert_options);
 	}
 	t->bistate = NULL;
 }
@@ -611,7 +614,20 @@ write_multi(VexecInsertState *s, VexecInsertTarget *t, VexecBatch *b)
 	int			start;
 
 	if (t->bistate == NULL)
+	{
+		/*
+		 * Load an empty temporary heap in scan order.  Recording the gaps
+		 * between batches in the free space map lets later, narrower rows
+		 * jump ahead of earlier rows when the cached target block is lost.
+		 * That changes the input order of equal keys in CLUSTER.  An
+		 * existing heap may have reusable space, so check only at startup.
+		 */
+		if (RelationUsesLocalBuffers(t->rel) &&
+			t->rel->rd_rel->relam == HEAP_TABLE_AM_OID &&
+			RelationGetNumberOfBlocks(t->rel) == 0)
+			t->insert_options = TABLE_INSERT_SKIP_FSM;
 		t->bistate = GetBulkInsertState();
+	}
 	if (t->slots == NULL)
 		t->slots = palloc0(sizeof(TupleTableSlot *) * VEXEC_INSERT_MULTI);
 	for (start = 0; start < b->nrows; start += VEXEC_INSERT_MULTI)
@@ -628,7 +644,8 @@ write_multi(VexecInsertState *s, VexecInsertTarget *t, VexecBatch *b)
 			vexec_batch_store_row(b, start + k, t->slots[k]);
 			t->slots[k]->tts_tableOid = t->relid;
 		}
-		table_multi_insert(t->rel, t->slots, n, estate->es_output_cid, 0, t->bistate);
+		table_multi_insert(t->rel, t->slots, n, estate->es_output_cid,
+						   t->insert_options, t->bistate);
 		for (k = 0; k < n; k++)
 		{
 			if (t->has_indexes)

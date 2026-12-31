@@ -162,6 +162,33 @@ END $$;
 NOTICE:  format postgres: 2600 rows, 0 differ
 NOTICE:  format arrow: 2600 rows, 0 differ
 RESET vexec.batch_format;
+-- PostgreSQL's tuplesort test loads a temp heap, then adds short rows
+-- before CLUSTER.  Drop the cached target block between statements, as
+-- can happen during parallel regression runs.  Check the input to CLUSTER
+-- rather than depending on its ordering of equal keys.
+CREATE TEMP TABLE ins_ties (id int, k int, pad text);
+INSERT INTO ins_ties SELECT i, i, repeat('x', 63) FROM generate_series(1, 20000) g(i);
+ALTER TABLE ins_ties ALTER COLUMN id SET STATISTICS 42;
+INSERT INTO ins_ties(id) VALUES (0);
+DO $$
+BEGIN
+	IF (SELECT id FROM ins_ties ORDER BY ctid DESC LIMIT 1) IS DISTINCT FROM 0 THEN
+		RAISE EXCEPTION 'narrow row backfilled the initial bulk load';
+	END IF;
+END $$;
+-- Subsequent loads can reuse space in the existing heap.
+DELETE FROM ins_ties WHERE id < 14001;
+VACUUM (TRUNCATE OFF) ins_ties;
+DO $$
+DECLARE
+	bytes_before bigint := pg_relation_size('ins_ties');
+BEGIN
+	INSERT INTO ins_ties(id) SELECT i FROM generate_series(20001, 30000) g(i);
+	IF pg_relation_size('ins_ties') > bytes_before THEN
+		RAISE EXCEPTION 'bulk insert ignored reusable pages';
+	END IF;
+END $$;
+DROP TABLE ins_ties;
 -- rows a row node gives, gathered into batches; the count in the tag
 EXPLAIN (COSTS OFF) INSERT INTO ins_vec SELECT * FROM corpus ORDER BY id LIMIT 10;
                                 QUERY PLAN                                
