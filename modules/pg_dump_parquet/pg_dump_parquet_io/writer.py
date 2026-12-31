@@ -40,6 +40,7 @@ def validate_catalog(opts):
 
 def options(fmt, codec, level, args):
     parser = argparse.ArgumentParser(prog="pg_dump_parquet", add_help=False, allow_abbrev=False)
+    parser.add_argument("--progress-json", action="store_true")
     parser.add_argument("--globals", choices=("all", "roles", "tablespaces"))
     parser.add_argument("--large-objects", choices=("table", "archive", "objects", "empty"))
     parser.add_argument("--parquet-codec")

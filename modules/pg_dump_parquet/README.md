@@ -1,7 +1,7 @@
 # pg_dump_parquet
 
 `pg_dump_parquet` builds PostgreSQL 19's `pg_dump` with two additional
-output formats and a recovery command. It connects to PostgreSQL as a
+output formats, verification and recovery commands. It connects to PostgreSQL as a
 client. The source and destination servers need no pg_vexec extension.
 
 | What you want to do | Command |
@@ -41,7 +41,7 @@ and its companion `pg_dump_parquet_io/` directory together in the PostgreSQL
 binary directory. Use `bindir=/another/directory` or `DESTDIR` for staging.
 Run `make clean-pg_dump_parquet` before changing PostgreSQL installations.
 
-Only the extra formats and recovery need Python. Use a virtual environment
+Only the extra formats, verification and recovery need Python. Use a virtual environment
 with Python 3.11 or later and keep its `python3` on `PATH` while running the
 client. The companion starts with `python3 -I`. PyArrow handles Parquet
 and S3, PyIceberg writes and reads snapshots, and Psycopg 3 streams rows
@@ -53,6 +53,7 @@ python3 -m venv /tmp/pg-dump-env
 python3 -m pip install -r modules/pg_dump_parquet/requirements.txt
 pg_dump_parquet --help
 pg_dump_parquet --restore --help
+pg_dump_parquet --verify --help
 ```
 
 ## Export a consistent snapshot
@@ -94,6 +95,32 @@ PostgreSQL's normal non-transactional semantics.
 - Use a new local path or S3 prefix with `-f` for a new export. Local writes
   are synced unless `--no-sync` is set. An Iceberg append or overwrite can
   update a previous export.
+
+### Machine-readable progress
+
+Add `--progress-json` to a Parquet or Iceberg export, verification or
+restore command to write one JSON object per line to stdout. Diagnostics
+stay on stderr.
+
+```sh
+pg_dump_parquet -Fparquet -j4 --progress-json -f shop-pq shop
+pg_dump_parquet --verify --progress-json -f shop-pq
+pg_dump_parquet --restore --progress-json -f shop-pq -d shop_copy
+```
+
+```jsonl
+{"event":"table","relation":["public","orders"],"rows":120}
+{"event":"complete","format":"parquet","tables":1,"rows":120,"large_objects":null}
+```
+
+The optional `large_objects` event reports the saved layout and size.
+Each `table` event identifies a source relation on export or a destination
+on restore. Parallel exports report tables in completion order. For an
+Iceberg append, row counts include the prior rows in the resulting snapshot.
+Individual events can precede a later error. Wait for `complete` and a zero
+process exit status before accepting the result. The final event follows
+export publication, successful verification or database commit. A lost
+connection or missing final event leaves the commit outcome uncertain.
 
 ### Parquet encoding and file sizes
 

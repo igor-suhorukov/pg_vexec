@@ -25,7 +25,7 @@
  	DataDirSyncMethod sync_method = DATA_DIR_SYNC_METHOD_FSYNC;
  	bool		data_only = false;
  	bool		schema_only = false;
-@@ -539,6 +543,27 @@
+@@ -539,6 +543,28 @@
  		{"exclude-extension", required_argument, NULL, 17},
  		{"sequence-data", no_argument, &dopt.sequence_data, 1},
  		{"restrict-key", required_argument, NULL, 25},
@@ -33,6 +33,7 @@
 +		{"include-roles", no_argument, NULL, 27},
 +		{"include-tablespaces", no_argument, NULL, 27},
 +		{"no-role-passwords", no_argument, NULL, 27},
++		{"progress-json", no_argument, NULL, 26},
 +		{"large-object-layout", required_argument, NULL, 26},
 +		{"parquet-row-group-size", required_argument, NULL, 26},
 +		{"parquet-page-size", required_argument, NULL, 26},
@@ -156,11 +157,12 @@
  	printf(_("  -j, --jobs=NUM               use this many parallel jobs to dump\n"));
  	printf(_("  -v, --verbose                verbose mode\n"));
  	printf(_("  -V, --version                output version information, then exit\n"));
-@@ -1314,6 +1390,30 @@
+@@ -1314,6 +1390,31 @@
  	printf(_("  --sync-method=METHOD         set method for syncing files to disk\n"));
  	printf(_("  -?, --help                   show this help, then exit\n"));
 
 +	printf(_("\nParquet and Iceberg options (sizes in bytes, KB, MB or GB):\n"));
++	printf(_("  --progress-json                   write JSON progress events to standard output\n"));
 +	printf(_("  -Z, --compress=METHOD[:LEVEL]  none, gzip, lz4, zstd, snappy or brotli\n"));
 +	printf(_("  --include-globals                save roles and tablespaces to globals.sql\n"));
 +	printf(_("  --include-roles                  save roles and memberships\n"));

@@ -642,6 +642,7 @@ col" text);
                CREATE TRIGGER deny_b BEFORE INSERT ON b FOR EACH ROW EXECUTE FUNCTION forbid()""", "gated_target")
         path = self.root / "gated"
         dump("-Fparquet", "-f", path, "-a", "--disable-triggers", "gated")
+        self.assertEqual(verify(path)["tables"], 2)
         info = json.loads((path / "_pg_dump.json").read_text())
         for entry in info["tables"]:
             self.assertIn("DISABLE TRIGGER ALL", (path / entry["before"]).read_text())
@@ -714,6 +715,43 @@ col" text);
                     self.assertEqual(pq.read_table(root / entry["file"]).to_pylist(), [{"i": 1}])
         dump("-Fparquet", "-f", self.root / "expired", "--snapshot", snapshot,
              error=f'snapshot "{snapshot}" does not exist')
+
+    def test_progress_json(self):
+        sql("CREATE DATABASE report_source")
+        sql("CREATE DATABASE report_copy")
+        sql("CREATE TABLE a AS SELECT 42 AS x; CREATE TABLE b AS SELECT 1 AS y; "
+            "SELECT lo_from_bytea(6000, 'abc')", "report_source")
+        path = self.root / "report"
+
+        def events(*args, error=None):
+            result = subprocess.run([PROGRAM, *args, "--progress-json", "-f", path],
+                                    text=True, capture_output=True, timeout=60)
+            messages = [json.loads(line) for line in result.stdout.splitlines()]
+            if error:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertNotIn("complete", [e["event"] for e in messages])
+                return
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([e["event"] for e in messages], ["large_objects", "table", "table", "complete"])
+            self.assertEqual({tuple(e["relation"]) for e in messages[1:-1]}, {("public", "a"), ("public", "b")})
+            self.assertEqual(messages[-1]["large_objects"], {"layout": "table", "count": 1, "bytes": 3})
+            self.assertEqual((messages[-1]["tables"], messages[-1]["rows"]), (2, 2))
+            return messages[-1]
+
+        with exported_snapshot("report_source") as snapshot:
+            sql("INSERT INTO a VALUES(17)", "report_source")
+            saved = events("-Fparquet", "-j2", "--snapshot", snapshot, "-dreport_source")
+        self.assertTrue(events("--verify")["verified"])
+        self.assertEqual(events("--restore", "-dreport_copy"), saved)
+        self.assertEqual(sql("SELECT x FROM a", "report_copy"), "42")
+        with (path / "post-data.sql").open("a") as out:
+            out.write("\nSELECT 1/0;\n")
+        events("--verify", error="SHA-256")
+        sql("CREATE DATABASE report_fail")
+        events("--restore", "-dreport_fail", error="division by zero")
+        self.assertEqual(sql("SELECT to_regclass('public.a') IS NULL", "report_fail"), "t")
+        dump("-Fc", "--progress-json", error="require -F")
 
     def test_verify(self):
         sql("CREATE DATABASE verification")

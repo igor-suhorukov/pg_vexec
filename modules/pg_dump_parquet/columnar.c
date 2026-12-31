@@ -48,7 +48,8 @@ columnar_option(const char *name, const char *value)
 		object_layout = strcmp(value, "auto") == 0 ? "table" : value;
 		return;
 	}
-	simple_string_list_append(&writer_options, psprintf("--%s=%s", name, value));
+	simple_string_list_append(&writer_options, value ? psprintf("--%s=%s", name, value) :
+							  psprintf("--%s", name));
 	option_count++;
 }
 

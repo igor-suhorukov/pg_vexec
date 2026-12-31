@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from .cluster_objects import read_globals, role_commands
-from .database import open_backup, process_database, restore_scripts
+from .database import open_backup, print_event, process_database, progress_option, restore_scripts
 from .writer import catalog_options
 
 
@@ -74,4 +74,11 @@ def verify_cli(args):
                                      description="Check a backup without a database and print JSON totals.")
     parser.add_argument("-f", "--file", dest="path", required=True, help="local path or s3://BUCKET/PREFIX")
     catalog_options(parser)
-    print(json.dumps(verify(**vars(parser.parse_args(args)))))
+    progress_option(parser)
+    options = vars(parser.parse_args(args))
+    progress = options.pop("progress_json")
+    result = verify(**options, progress=print_event if progress else None)
+    if progress:
+        print_event({"event": "complete", **result})
+    else:
+        print(json.dumps(result))

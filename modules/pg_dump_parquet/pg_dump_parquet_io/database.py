@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -23,6 +24,20 @@ from pyarrow import csv, fs, parquet
 from . import large_objects
 from .cluster_objects import restore_globals, restore_options, save_globals
 from .writer import DigestWriter, Writer, catalog_options, file_groups, options, validate_catalog
+
+
+_progress_lock = Lock()
+
+
+def print_event(event):
+    # Export workers can finish simultaneously. Keep each JSON line intact.
+    with _progress_lock:
+        print(json.dumps(event), flush=True)
+
+
+def progress_option(parser):
+    parser.add_argument("--progress-json", action="store_true",
+                        help="write JSON progress events to standard output")
 
 
 def block(stream):
@@ -367,6 +382,8 @@ class Destination(Storage):
                     from . import iceberg
                     cat = iceberg.catalog(self, self.opts)
                 self.write_table(root, entry, base, schema, tables, cat, pending)
+                if self.opts.progress_json:
+                    print_event({"event": "table", "relation": [namespace, name], "rows": entry["rows"]})
                 entries.append(entry)
         return entries, pending
 
@@ -421,6 +438,14 @@ def counted_batches(stream, schema, entry):
         yield schema.empty_table()
 
 
+def object_totals(item):
+    if item is None:
+        return None
+    if "layout" not in item:
+        return {"layout": "archive", "bytes": item["size"]}
+    return {"layout": item["layout"], "count": item.get("count", item.get("rows")), "bytes": item["bytes"]}
+
+
 def export(fmt, path, codec, level, count, sync, *args):
     split = next((i for i, arg in enumerate(args) if arg.startswith("--")), len(args))
     opts = options(fmt, codec, level, args[split:])
@@ -446,6 +471,10 @@ def export(fmt, path, codec, level, count, sync, *args):
         if not output.plan and "large_objects" not in output.extras and not opts.globals:
             # Distinguish intentional SQL-only backups from a lost table list.
             output.extras["schema_only"] = True
+        if opts.progress_json:
+            objects = object_totals(output.extras.get("large_objects"))
+            if objects:
+                print_event({"event": "large_objects", **objects})
         with ThreadPoolExecutor(max_workers=len(streams)) as pool:
             tasks = [pool.submit(output.consume, stream, root) for stream in streams]
             results = [task.result() for task in tasks]
@@ -458,6 +487,9 @@ def export(fmt, path, codec, level, count, sync, *args):
         for entry, tx in pending:
             entry["metadata"] = tx.commit_transaction().metadata_location
         output.publish(entries)
+    if opts.progress_json:
+        print_event({"event": "complete", "format": fmt, "tables": len(entries),
+                     "rows": sum(e["rows"] for e in entries), "large_objects": objects})
 
 
 def restore_source(storage, target):
@@ -649,6 +681,7 @@ def restore(executable, args):
     objects.add_argument("-b", "--large-objects", action="store_true", help="include large objects with -t")
     objects.add_argument("-B", "--no-large-objects", action="store_true", help="skip large objects")
     restore_options(parser)
+    progress_option(parser)
     catalog_options(parser)
     refs = parser.add_mutually_exclusive_group()
     refs.add_argument("--iceberg-branch", help="restore the named branch")
@@ -676,7 +709,10 @@ def restore(executable, args):
         params["dbname"] = opts.dbname
     with psycopg.connect(**params, client_encoding="UTF8") as conn:
         restore_globals(conn, storage, manifest, opts)
-        load_database(conn, storage, manifest, scripts, opts, executable, None)
+        result = load_database(conn, storage, manifest, scripts, opts, executable,
+                               print_event if opts.progress_json else None)
+    if opts.progress_json:
+        print_event({"event": "complete", **result})
 
 
 def open_backup(path, iceberg_catalog, catalog_uri, catalog_warehouse, catalog_namespace,
