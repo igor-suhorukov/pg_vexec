@@ -96,7 +96,7 @@
 +			pg_fatal("cannot specify both --large-objects and --no-large-objects");
 +		if (dopt.dump_inserts || dopt.binary_upgrade ||
 +			dopt.outputCreateDB || dopt.outputClean || dopt.restrict_key ||
-+			schema_only || no_data || statistics_only ||
++			statistics_only ||
 +			!(dopt.dumpSections & DUMP_DATA))
 +			pg_fatal("format %s supports only table data using COPY", format);
 +

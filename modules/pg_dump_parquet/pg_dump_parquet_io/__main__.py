@@ -416,8 +416,6 @@ def export(fmt, path, codec, level, count, sync, *args):
         if opts.large_objects == "empty":
             if output.previous_objects:
                 output.object_table(root, None, pending)
-            elif not output.plan and not opts.globals:
-                raise ValueError("no table data selected for export")
         elif opts.large_objects:
             with streams.pop() as archive:
                 if opts.large_objects == "table":
@@ -426,6 +424,9 @@ def export(fmt, path, codec, level, count, sync, *args):
                     large_objects.save_objects(output, archive, block)
                 else:
                     output.extras["large_objects"] = output.save_sidecar("large_objects.dump", archive)
+        if not output.plan and "large_objects" not in output.extras and not opts.globals:
+            # Distinguish intentional SQL-only backups from a lost table list.
+            output.extras["schema_only"] = True
         with ThreadPoolExecutor(max_workers=len(streams)) as pool:
             tasks = [pool.submit(output.consume, stream, root) for stream in streams]
             results = [task.result() for task in tasks]
@@ -460,7 +461,10 @@ def restore_source(storage, target):
             manifest = json.load(f)
     if manifest["version"] not in (1, 2, 3, 4, 5) or manifest["format"] not in ("parquet", "iceberg"):
         raise ValueError("unsupported dump manifest")
-    if not manifest["tables"] and "large_objects" not in manifest and "globals" not in manifest:
+    if manifest.get("schema_only") is True:
+        if manifest["version"] != 5 or manifest["tables"] or "large_objects" in manifest:
+            raise ValueError("invalid schema-only dump manifest")
+    elif not manifest["tables"] and "large_objects" not in manifest and "globals" not in manifest:
         raise ValueError("empty dump manifest")
     if target and len(manifest["tables"]) != 1:
         raise ValueError("expected one table for -t")

@@ -706,11 +706,34 @@ col" text);
         dump("-Fparquet", "-f", self.root / "expired", "--snapshot", snapshot,
              error=f'snapshot "{snapshot}" does not exist')
 
+    def test_schema_only(self):
+        sql("CREATE DATABASE definitions")
+        for fmt in ("parquet", "iceberg"):
+            db = "empty_" + fmt
+            sql(f"CREATE DATABASE {db}")
+            path = self.root / db
+            dump("-F", fmt, "-j2", "-f", path, "definitions")
+            manifest = json.loads((path / "_pg_dump.json").read_text())
+            self.assertTrue(manifest["schema_only"])
+            self.assertEqual(manifest["tables"], [])
+            dump("--restore", "-f", path, "-d", db)
+            del manifest["schema_only"]
+            (path / "_pg_dump.json").write_text(json.dumps(manifest))
+            dump("--restore", "-f", path, "-d", db, error="empty dump manifest")
+
+            path = self.root / ("schema_" + fmt)
+            dump("-F", fmt, "-f", path, "--schema-only", "-n", "src")
+            dump("--restore", "-f", path, "-d", db)
+            self.assertEqual(sql("SELECT count(*) FROM src.view", db), "0")
+            self.assertEqual(sql("SELECT count(*) FROM src.big", db), "0")
+
+        dump("-Fparquet", "-f", self.root / "no_rows", "-a", "definitions", error="no table data")
+
     def test_invalid_exports(self):
         path = self.root / "invalid.parquet"
         dump("-Ficeberg", error="requires a destination")
         dump("-Fparquet", "-f", path, "--inserts", error="only table data")
-        dump("-Fparquet", "-f", path, "-s", error="only table data")
+        dump("-Fparquet", "-f", path, "-s", error="exactly one")
         dump("-Fparquet", "-f", path, "-E", "LATIN1", error="requires UTF8")
         dump("-Fparquet", "-f", path, "-t", "*.mixed", error="exactly one")
         dump("-Fparquet", "-f", path, "-t", "src.view", error="no table data")

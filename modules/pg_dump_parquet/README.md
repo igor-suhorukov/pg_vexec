@@ -8,6 +8,7 @@ client. The source and destination servers need no pg_vexec extension.
 | --- | --- |
 | Write a regular PostgreSQL archive | `pg_dump_parquet -Fc -f shop.dump shop` |
 | Export the database as Parquet | `pg_dump_parquet -Fparquet -j4 -f shop-pq shop` |
+| Save just the database definitions | `pg_dump_parquet -Fparquet --schema-only -f shop-schema shop` |
 | Export the database as Iceberg to S3 | `pg_dump_parquet -Ficeberg -j4 -f s3://my-bucket/shop/2026-12-31 shop` |
 | Export one Parquet file with SQL companions | `pg_dump_parquet -Fparquet -t public.orders -f orders.parquet shop` |
 | Recover a columnar export | `pg_dump_parquet --restore -f shop-pq -d shop_copy` |
@@ -443,8 +444,14 @@ are independent of the PostgreSQL snapshot identifier passed to `--snapshot`.
 | Bytea | Binary |
 | Other types, including unconstrained numeric, arrays, JSON, enums and extension types | UTF-8 PostgreSQL text, parsed by the target type on recovery |
 
-The new formats require table data and UTF-8 conversion. They reject
-INSERT output, schema-only dumps, `--clean`, `--create` and tables with
+Full database exports also work for databases without tables. Use
+`--schema-only` or `--no-data` with a directory or S3 prefix to save just
+the definitions of a populated database. The manifest marks SQL-only
+exports with `schema_only` and an empty table list. Use the normal
+`--restore` command to apply the SQL scripts.
+
+The new formats require UTF-8 conversion. They reject
+INSERT output, `--clean`, `--create` and tables with
 no exportable columns. Values outside the native Arrow representations,
 such as infinite dates or NaN in fixed-precision decimals, can fail the
 export. Use the regular PostgreSQL formats for those databases.

@@ -372,7 +372,11 @@ export_tables(Archive *archive, const char *argv0, const char *format,
 			tables++;
 		}
 	}
-	if (!tables && !objects && !globals && !empty_objects)
+	/* A whole database can consist entirely of definitions. Preserve errors
+	 * for unintended empty table selections and data-only exports. */
+	if (!tables && !objects && !globals &&
+		!(archive->dopt->dumpSchema &&
+		  (archive->dopt->include_everything || !archive->dopt->dumpData)))
 		pg_fatal("no table data selected for export");
 	/* A COPY stream belongs to exactly one worker. */
 	archive->numWorkers = jobs = Min(jobs, Max(tables, 1));
