@@ -58,7 +58,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and test the base image without vexec_cluster
+      - name: Build the core image without vexec_cluster
         run: |
           git archive "$GITHUB_SHA" -- . ':(exclude)modules/vexec_cluster' | \
             docker build --pull --platform "linux/$ARCH" \
@@ -68,8 +68,31 @@ jobs:
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
-            --tag pg-vexec:ci -
+            --tag pg-vexec:ci-core -
+
+      - name: Check out the OpenTelemetry probe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: igor-suhorukov/pg_opentelemetry_probe
+          ref: b322c67df1df226c629f153b43ea2591ce0eddaf
+          token: ${{ secrets.OTEL_PROBE_TOKEN }}
+          persist-credentials: false
+          path: otel-probe
+
+      - name: Add the OpenTelemetry probe and agent and test the base image
+        run: |
+          docker build --platform "linux/$ARCH" \
+            --file otel-probe/docker/Dockerfile.image \
+            --build-arg BASE_IMAGE=pg-vexec:ci-core \
+            --target extension --tag pg-vexec:ci-probe otel-probe
+          # Install the probe without the upstream image's automatic preload.
+          docker build --platform "linux/$ARCH" --tag pg-vexec:ci - <<'EOF'
+          FROM pg-vexec:ci-core
+          COPY --from=pg-vexec:ci-probe /install/ /
+          RUN install -d -o postgres -g postgres /run/pg_otel_probe
+          EOF
           bash .github/scripts/test-image.sh pg-vexec:ci
+          bash .github/scripts/test-image.sh pg-vexec:ci '' probe
 
       - name: Build and test Parquet without vexec_cluster
         run: |

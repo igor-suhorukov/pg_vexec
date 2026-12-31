@@ -6,13 +6,17 @@ image=$1
 extra_extension=${2:-}
 profile=${3:-}
 expected_preload=vexec,vexec_pgvector,vexec_postgis,vexec_flight${extra_extension:+,$extra_extension}
+settings=(-c vexec.mode=auto)
 if [[ "$profile" == mobilitydb ]]; then
   expected_preload=postgis-3,$expected_preload
 elif [[ "$profile" == ml || "$profile" == vulkan ]]; then
   expected_preload+=,lance_tam
+elif [[ "$profile" == probe ]]; then
+  expected_preload+=,pg_otel_probe
+  settings+=(-c "shared_preload_libraries=$expected_preload")
 fi
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
-container=$(docker run -d --network none -e POSTGRES_HOST_AUTH_METHOD=trust "$image" -c vexec.mode=auto)
+container=$(docker run -d --network none -e POSTGRES_HOST_AUTH_METHOD=trust "$image" "${settings[@]}")
 trap 'docker rm -fv "$container" >/dev/null' EXIT
 test "$(docker exec "$container" cat /usr/share/postgresql/19/pg_vexec.commit)" = "$GITHUB_SHA"
 
@@ -31,6 +35,20 @@ psql=(docker exec "$container" psql -X -h 127.0.0.1 -U postgres -v ON_ERROR_STOP
 preload=$("${psql[@]}" -Atc 'SHOW shared_preload_libraries')
 if [[ "$preload" != "$expected_preload" ]]; then
   echo "$image: expected shared_preload_libraries=$expected_preload, got '$preload'" >&2
+  exit 1
+fi
+docker exec "$container" /usr/lib/postgresql/19/bin/pg_otel_probe_agent -V
+test "$("${psql[@]}" -Atc "SELECT count(*) FROM pg_available_extensions WHERE name='pg_otel_probe'")" = 1
+if [[ "$profile" == probe ]]; then
+  "${psql[@]}" -c 'CREATE EXTENSION pg_otel_probe'
+  for attempt in {1..30}; do
+    if [[ $("${psql[@]}" -Atc "SELECT value FROM otel_probe.stats() WHERE name='agent.pid'") -gt 0 ]]; then
+      exit 0
+    fi
+    sleep 1
+  done
+  echo "$image: pg_otel_probe_agent did not start" >&2
+  docker logs "$container"
   exit 1
 fi
 if [[ "$profile" == full || "$profile" == ml ]]; then

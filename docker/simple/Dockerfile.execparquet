@@ -94,5 +94,5 @@ RUN apt-get update \
 COPY --from=build /out/ /
 RUN ! ldd "/usr/lib/postgresql/$PG_MAJOR/lib/vexec_parquet.so" | grep 'not found'
 RUN sed -Ei --follow-symlinks \
-        "s/^#?shared_preload_libraries[[:space:]]*=.*/shared_preload_libraries = 'vexec,vexec_pgvector,vexec_postgis,vexec_flight,vexec_parquet'/" \
+        "/^shared_preload_libraries[[:space:]]*=/s/'$/,vexec_parquet'/" \
         "$(pg_config --sharedir)/postgresql.conf.sample"
