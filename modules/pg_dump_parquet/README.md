@@ -12,6 +12,7 @@ client. The source and destination servers need no pg_vexec extension.
 | Export the database as Iceberg to S3 | `pg_dump_parquet -Ficeberg -j4 -f s3://my-bucket/shop/2026-12-31 shop` |
 | Export one Parquet file with SQL companions | `pg_dump_parquet -Fparquet -t public.orders -f orders.parquet shop` |
 | Recover a columnar export | `pg_dump_parquet --restore -f shop-pq -d shop_copy` |
+| Verify a complete export without a PostgreSQL server | `pg_dump_parquet --verify -f shop-pq` |
 
 For normal plain, custom, tar and directory output, use the usual
 `pg_dump` options, `psql` and `pg_restore`. The default is plain SQL.
@@ -220,8 +221,8 @@ shop-pq/
 - With a file size target, Parquet writes `schema/table/part-*.parquet`.
   Iceberg stores data, Avro manifests and metadata JSON for each table.
 
-Both formats publish `_pg_dump.json` last. Version 5 contains only file
-references and data mappings, including original identifiers, column order,
+Both formats publish `_pg_dump.json` last. Version 5 contains file
+references, checksums and data mappings, including original identifiers, column order,
 row counts, optional partition targets and Iceberg snapshot references.
 The loader quotes the identifiers to build each `COPY` command. Recovery
 still reads versions 1–4 with embedded SQL. Iceberg updates give the new
@@ -374,6 +375,44 @@ When exporting roles, the default includes password hashes. Protect the
 entire backup, including access to the S3 prefix. Local sidecar files
 are created with owner-only permissions. Iceberg updates use a new
 filename for each globals script. Repeat the desired options on each dump.
+
+## Verify a backup
+
+Use `--verify` as the first argument. Verification reads the entire saved
+export without connecting to PostgreSQL or executing saved SQL. It accepts
+a directory, S3 prefix or single Parquet file with its SQL companions.
+For REST-managed Iceberg tables supply the same catalog options as on restore.
+
+```sh
+pg_dump_parquet --verify -f shop-pq
+pg_dump_parquet --verify -f s3://my-bucket/shop/ice-001
+```
+
+Success prints a JSON object with `verified`, `format`, `tables`, `rows`,
+`large_objects`, `globals` (whether globals are saved) and `checksums`
+(number of verified file digests). Errors go to stderr and return a nonzero
+exit status. From Python use `pg_dump_parquet_io.verify(path, progress=print)`.
+It returns the same dictionary and raises an exception on failure. Its
+callback and catalog arguments match `restore_into`.
+
+Verification checks the recovery scripts, globals index, table identifiers,
+column lists, file readability and row totals. It decodes large object
+archives or checks each indexed or table payload against its length and
+SHA-256 digest. For Iceberg it reads the exact saved snapshot and verifies
+the table UUID.
+
+New exports record SHA-256 digests for SQL scripts, large object indexes
+and archives, and the data files written under a directory or S3 prefix
+or by an Iceberg commit. Verification reads those files once for the digest
+and again for decoding. Standalone Parquet files use page checksums for
+their own data because their manifest is embedded in the footer. Older
+exports and inherited Iceberg files in an append may lack digests.
+They still undergo the applicable structural and row checks.
+
+Run verification separately before loading an immutable backup. Normal
+restore still accepts edited SQL companions. Checksums cannot authenticate
+an untrusted backup or establish that its SQL will run on the target.
+Use a test restore to check extension availability, ownership and SQL.
 
 ## Recover a database
 

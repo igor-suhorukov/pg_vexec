@@ -11,7 +11,10 @@ if not __package__:
 try:
     from pg_dump_parquet_io.database import export, restore
 
-    if sys.argv[1] == "--restore":
+    if sys.argv[1] == "--verify":
+        from pg_dump_parquet_io.verification import verify_cli
+        verify_cli(sys.argv[3:])
+    elif sys.argv[1] == "--restore":
         restore(sys.argv[2], sys.argv[3:])
     else:
         export(*sys.argv[1:])

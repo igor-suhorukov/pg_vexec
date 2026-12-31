@@ -78,18 +78,31 @@ def role_commands(script, roles, end, existing, skip_passwords):
     return result.decode("utf-8")
 
 
+def read_globals(storage, manifest):
+    item = manifest["globals"]
+    with storage.sidecar(item, "globals.sql") as source:
+        script = source.read()
+    if manifest["version"] == 5:
+        script, marker, trailer = script.rpartition(INDEX_MARKER)
+        if not marker:
+            raise ValueError("missing globals index")
+        item = json.loads(trailer)
+    if "roles" not in item and "tablespaces" not in item:
+        raise ValueError("empty globals index")
+    entries = item.get("tablespaces", [])
+    for i, (name, path, start, location, end) in enumerate(entries):
+        next_start = entries[i + 1][2] if i + 1 < len(entries) else len(script)
+        if not 0 <= start < location < end <= next_start <= len(script):
+            raise ValueError("invalid tablespace offsets in globals index")
+    return script, item
+
+
 def restore_globals(conn, storage, manifest, opts):
     from psycopg import sql
 
     item = manifest.get("globals", {})
     if item and (opts.include_roles or opts.include_tablespaces or opts.include_globals):
-        with storage.sidecar(item, "globals.sql") as source:
-            script = source.read()
-        if manifest["version"] == 5:
-            script, marker, trailer = script.rpartition(INDEX_MARKER)
-            if not marker:
-                raise ValueError("missing globals index")
-            item = json.loads(trailer)
+        script, item = read_globals(storage, manifest)
     roles = opts.include_roles or (opts.include_globals and "roles" in item)
     spaces = opts.include_tablespaces or (opts.include_globals and "tablespaces" in item)
     if opts.no_role_passwords and not roles:
@@ -115,8 +128,6 @@ def restore_globals(conn, storage, manifest, opts):
         existing = dict(conn.execute("SELECT spcname, pg_tablespace_location(oid) FROM pg_tablespace"))
         for i, (name, path, start, location, end) in enumerate(entries):
             next_start = entries[i + 1][2] if i + 1 < len(entries) else len(script)
-            if not 0 <= start < location < end <= next_start <= len(script):
-                raise ValueError("invalid tablespace offsets in globals index")
             command = None
             if name in existing:
                 if existing[name] != mapping.get(path, path):

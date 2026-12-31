@@ -22,7 +22,7 @@ from pyiceberg.transforms import (
 )
 from pyiceberg.typedef import Record
 
-from .writer import Writer, file_groups, sized
+from .writer import DigestWriter, Writer, file_groups, sized
 
 
 def catalog(storage, opts):
@@ -192,7 +192,9 @@ def stage(storage, cat, entry, base, schema, tables):
         path = locations.new_data_location(f"{uuid4()}.parquet", partition_key=key)
         output = table.io.new_output(path)
         with output.create() as stream:
-            footer = writer.write(stream, groups)
+            sink = DigestWriter(stream)
+            footer = writer.write(sink, groups)
+            storage.extras["sha256"][path] = sink.digest.hexdigest()
             length = stream.tell()
         statistics = data_file_statistics_from_parquet_metadata(
             parquet_metadata=footer, stats_columns=stats, parquet_column_mapping=mapping)
@@ -245,4 +247,15 @@ def scan_table(storage, entry, opts):
                 entry["rows"] = int(selected.summary["total-records"])
     if snapshot is not None and not table.snapshot_by_id(snapshot):
         raise ValueError(f"unknown Iceberg snapshot: {snapshot}")
-    return table.scan(snapshot_id=snapshot).to_arrow_batch_reader()
+    scan = table.scan(snapshot_id=snapshot)
+    if storage.checksums is not None:
+        # plan_files() skips zero-row files. Walk the pinned manifests so
+        # those files are verified too. Appends can also include older files
+        # without a saved digest, which are read by the scan below.
+        for manifest in table.snapshot_by_id(snapshot).manifests(table.io):
+            for record in manifest.fetch_manifest_entry(table.io, discard_deleted=True):
+                path = record.data_file.file_path
+                if path in storage.checksums:
+                    with table.io.new_input(path).open() as source:
+                        storage.check_file(path, source)
+    return scan.to_arrow_batch_reader()

@@ -5,6 +5,7 @@ from codecs import BOM_UTF8
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ from pyarrow import csv, fs, parquet
 
 from . import large_objects
 from .cluster_objects import restore_globals, restore_options, save_globals
-from .writer import Writer, catalog_options, file_groups, options, validate_catalog
+from .writer import DigestWriter, Writer, catalog_options, file_groups, options, validate_catalog
 
 
 def block(stream):
@@ -113,6 +114,19 @@ class Storage:
             self.root = os.path.abspath(path)
             self.fs = fs.LocalFileSystem()
         self.prefix = "s3://" if self.s3 else "file://"
+        self.checksums = None
+
+    def check_file(self, name, source):
+        """Only verify paths resolved by the reader, never open paths from the digest map."""
+        if self.checksums is None:
+            return
+        source.seek(0)
+        digest = sha256()
+        while chunk := source.read(1024**2):
+            digest.update(chunk)
+        if digest.hexdigest() != self.checksums.pop(name, None):
+            raise ValueError(f"SHA-256 mismatch for {name}")
+        source.seek(0)
 
     @contextmanager
     def sidecar(self, item, name):
@@ -121,6 +135,7 @@ class Storage:
         with self.fs.open_input_file(self.root + "/" + item["file"]) as source:
             if source.size() != item["size"]:
                 raise ValueError(f"incorrect size for {name}")
+            self.check_file(item["file"], source)
             yield source
 
     def script_path(self, relative):
@@ -131,6 +146,7 @@ class Storage:
         if not re.fullmatch(r"(?:[0-9a-f]{32}-)?" + re.escape(name), relative):
             raise ValueError(f"unexpected {name} path in manifest")
         with self.fs.open_input_file(self.script_path(relative)) as source:
+            self.check_file(relative, source)
             return source.read().decode("utf-8")
 
 
@@ -143,7 +159,7 @@ class Destination(Storage):
         self.updating = self.iceberg and opts.write_mode != "create"
         self.previous = {}
         self.previous_objects = None
-        self.extras = {}
+        self.extras = {"sha256": {}}
         self.scripts = {}
         self.plan = {}
         self.single = not self.iceberg and path.lower().endswith(".parquet")
@@ -266,7 +282,9 @@ class Destination(Storage):
     def save_scripts(self):
         for name, script in self.scripts.items():
             with self.open_sidecar(name) as out:
-                out.write(script.encode("utf-8"))
+                data = script.encode("utf-8")
+                self.extras["sha256"][name] = sha256(data).hexdigest()
+                out.write(data)
                 if self.single and self.sync:
                     out.flush()
                     os.fsync(out.fileno())
@@ -276,7 +294,9 @@ class Destination(Storage):
         # Updates must leave every file of the previous manifest intact.
         relative = f"{uuid4().hex}-{name}" if self.updating else name
         with self.open_sidecar(relative) as out:
-            shutil.copyfileobj(source, out, length=1024**2)
+            sink = DigestWriter(out)
+            shutil.copyfileobj(source, sink, length=1024**2)
+            self.extras["sha256"][relative] = sink.digest.hexdigest()
             size = out.tell()
         return {"file": relative, "size": size}
 
@@ -295,7 +315,9 @@ class Destination(Storage):
             if not self.s3:
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
             with self.fs.open_output_stream(path) as stream:
-                writer.write(stream, groups)
+                sink = DigestWriter(stream)
+                writer.write(sink, groups)
+                self.extras["sha256"][relative] = sink.digest.hexdigest()
             if limit:
                 entry["files"].append(relative)
             else:
@@ -493,7 +515,7 @@ def input_batches(storage, fmt, entry, opts, *, objects=False):
         return
 
     if storage.root.lower().endswith(".parquet"):
-        paths = [storage.root]
+        paths = [None]
     else:
         base = large_objects.TABLE if objects else component(entry["schema"]) + "/" + component(entry["table"])
         if "files" in entry:
@@ -504,7 +526,16 @@ def input_batches(storage, fmt, entry, opts, *, objects=False):
             expected = [base + ".parquet"]
             if entry["file"] != expected[0]:
                 raise ValueError("unexpected Parquet path in manifest")
-        paths = [storage.root + "/" + relative for relative in expected]
+        paths = expected
+
+    @contextmanager
+    def open_part(relative):
+        path = storage.root if relative is None else storage.root + "/" + relative
+        with storage.fs.open_input_file(path) as source:
+            if relative is not None:
+                storage.check_file(relative, source)
+            with parquet.ParquetFile(source, page_checksum_verification=True) as part:
+                yield part
 
     def read_part(part):
         if not objects:
@@ -519,12 +550,12 @@ def input_batches(storage, fmt, entry, opts, *, objects=False):
     def read_files(first):
         yield from read_part(first)
         for path in paths[1:]:
-            with parquet.ParquetFile(path, filesystem=storage.fs) as part:
+            with open_part(path) as part:
                 if not part.schema_arrow.equals(first.schema_arrow):
                     raise ValueError("Parquet file schemas differ")
                 yield from read_part(part)
 
-    with parquet.ParquetFile(paths[0], filesystem=storage.fs) as first:
+    with open_part(paths[0]) as first:
         yield first.schema_arrow, read_files(first)
 
 
@@ -544,10 +575,15 @@ def copy_batches(reader, schema):
 
 
 def load_table(cur, storage, fmt, entry, target, opts, encoder, command=None):
-    from psycopg import sql
     with input_batches(storage, fmt, entry, opts) as (schema, reader):
         if "columns" in entry and schema.names != entry["columns"]:
             raise ValueError("data file columns differ from the dump manifest")
+        if cur is None:
+            rows = sum(batch.num_rows for batch in reader)
+            if rows != entry["rows"]:
+                raise ValueError(f"row count mismatch verifying {entry['table']}")
+            return rows
+        from psycopg import sql
         if command is None:
             destination = target or entry.get("target") or [entry["schema"], entry["table"]]
             relation = sql.Identifier(*destination)
@@ -586,7 +622,9 @@ def restore_object_archive(cur, storage, item, executable):
         pending = pool.submit(feed, source, decoder.stdin)
         try:
             while commands := block(decoder.stdout):
-                cur.execute(commands.decode("utf-8"), prepare=False)
+                sql = commands.decode("utf-8")
+                if cur is not None:
+                    cur.execute(sql, prepare=False)
             pending.result()
             if decoder.wait():
                 raise ValueError("large object decoder failed")
@@ -641,6 +679,21 @@ def restore(executable, args):
         load_database(conn, storage, manifest, scripts, opts, executable, None)
 
 
+def open_backup(path, iceberg_catalog, catalog_uri, catalog_warehouse, catalog_namespace,
+                *, data_only=False, table=None, large_objects=None):
+    opts = argparse.Namespace(data_only=data_only, table=table, large_objects=large_objects,
+                              no_large_objects=large_objects is False, iceberg_catalog=iceberg_catalog,
+                              catalog_uri=catalog_uri, catalog_warehouse=catalog_warehouse,
+                              catalog_namespace=catalog_namespace, iceberg_branch=None,
+                              iceberg_tag=None, snapshot_id=None)
+    validate_catalog(opts)
+    storage = Storage(path)
+    manifest = restore_source(storage, table)
+    if iceberg_catalog and manifest["format"] != "iceberg":
+        raise ValueError("Iceberg options require an Iceberg dump")
+    return storage, manifest, opts
+
+
 def restore_into(conn, path, *, data_only=False, table=None, large_objects=None, progress=None,
                  iceberg_catalog=None, catalog_uri=None, catalog_warehouse=None, catalog_namespace=None):
     """Load a trusted backup on a caller-owned Psycopg 3 connection.
@@ -660,16 +713,9 @@ def restore_into(conn, path, *, data_only=False, table=None, large_objects=None,
         raise ValueError("large_objects must be True, False or None")
     if table is not None and (not isinstance(table, str) or not table.strip()):
         raise ValueError("expected a nonempty target table name")
-    opts = argparse.Namespace(data_only=data_only, table=table, large_objects=large_objects,
-                              no_large_objects=large_objects is False, iceberg_catalog=iceberg_catalog,
-                              catalog_uri=catalog_uri, catalog_warehouse=catalog_warehouse,
-                              catalog_namespace=catalog_namespace, iceberg_branch=None,
-                              iceberg_tag=None, snapshot_id=None)
-    validate_catalog(opts)
-    storage = Storage(path)
-    manifest = restore_source(storage, table)
-    if iceberg_catalog and manifest["format"] != "iceberg":
-        raise ValueError("Iceberg options require an Iceberg dump")
+    storage, manifest, opts = open_backup(path, iceberg_catalog, catalog_uri, catalog_warehouse,
+                                          catalog_namespace, data_only=data_only, table=table,
+                                          large_objects=large_objects)
     scripts = restore_scripts(storage, manifest, opts)
     executable = Path(__file__).resolve().parents[1] / "pg_dump_parquet"
     return load_database(conn, storage, manifest, scripts, opts, executable, progress)
@@ -678,44 +724,49 @@ def restore_into(conn, path, *, data_only=False, table=None, large_objects=None,
 def load_database(conn, storage, manifest, scripts, opts, executable, progress):
     from psycopg.rows import tuple_row
 
-    pre, loads, post = scripts
-    fmt = manifest["format"]
-    result = {"format": fmt, "tables": 0, "rows": 0, "large_objects": None}
     with conn.cursor(row_factory=tuple_row) as cur:
         cur.execute("SET LOCAL TIME ZONE 'UTC'; SET LOCAL DateStyle = ISO")
         target = None
         if opts.table:
             cur.execute("SELECT pg_catalog.parse_ident(%s)", [opts.table])
             target, = cur.fetchone()
-        if "large_objects" in manifest and not opts.no_large_objects and (not target or opts.large_objects):
-            item = manifest["large_objects"]
-            layout = item.get("layout", "archive")
-            if layout == "archive":
-                restore_object_archive(cur, storage, item, executable)
-                objects = {"layout": layout, "bytes": item["size"]}
-            elif layout == "objects":
-                objects = large_objects.restore_objects(cur, storage, item)
-            elif layout == "table":
-                with input_batches(storage, fmt, item, opts, objects=True) as (schema, reader):
-                    objects = large_objects.restore_table(cur, item, schema, reader)
-            else:
-                raise ValueError("unsupported large object layout")
-            result["large_objects"] = objects
+        return process_database(cur, storage, manifest, scripts, opts, executable, progress, target)
+
+
+def process_database(cur, storage, manifest, scripts, opts, executable, progress, target=None):
+    """Share file readers, row checks and reporting. A missing cursor means verification only."""
+    pre, loads, post = scripts
+    fmt = manifest["format"]
+    result = {"format": fmt, "tables": 0, "rows": 0, "large_objects": None}
+    if "large_objects" in manifest and not opts.no_large_objects and (not target or opts.large_objects):
+        item = manifest["large_objects"]
+        layout = item.get("layout", "archive")
+        if layout == "archive":
+            restore_object_archive(cur, storage, item, executable)
+            objects = {"layout": layout, "bytes": item["size"]}
+        elif layout == "objects":
+            objects = large_objects.restore_objects(cur, storage, item)
+        elif layout == "table":
+            with input_batches(storage, fmt, item, opts, objects=True) as (schema, reader):
+                objects = large_objects.restore_table(cur, item, schema, reader)
+        else:
+            raise ValueError("unsupported large object layout")
+        result["large_objects"] = objects
+        if progress:
+            progress({"event": "large_objects", **objects})
+    if cur is not None and pre:
+        cur.execute(pre, prepare=False)
+    with ThreadPoolExecutor(max_workers=1) as encoder:
+        for i, entry in enumerate(manifest["tables"]):
+            before, command = loads.get(i, (None, None))
+            if cur is not None and before:
+                cur.execute(before, prepare=False)
+            rows = load_table(cur, storage, fmt, entry, target, opts, encoder, command)
+            result["tables"] += 1
+            result["rows"] += rows
             if progress:
-                progress({"event": "large_objects", **objects})
-        if pre:
-            cur.execute(pre, prepare=False)
-        with ThreadPoolExecutor(max_workers=1) as encoder:
-            for i, entry in enumerate(manifest["tables"]):
-                before, command = loads.get(i, (None, None))
-                if before:
-                    cur.execute(before, prepare=False)
-                rows = load_table(cur, storage, fmt, entry, target, opts, encoder, command)
-                result["tables"] += 1
-                result["rows"] += rows
-                if progress:
-                    relation = target or entry.get("target") or [entry["schema"], entry["table"]]
-                    progress({"event": "table", "relation": relation, "rows": rows})
-        if post:
-            cur.execute(post, prepare=False)
+                relation = target or entry.get("target") or [entry["schema"], entry["table"]]
+                progress({"event": "table", "relation": relation, "rows": rows})
+    if cur is not None and post:
+        cur.execute(post, prepare=False)
     return result

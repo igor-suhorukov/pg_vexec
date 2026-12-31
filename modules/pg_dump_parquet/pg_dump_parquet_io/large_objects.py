@@ -11,6 +11,8 @@ from uuid import uuid4
 import pyarrow as pa
 from pyarrow import parquet
 
+from .writer import DigestWriter
+
 
 CHUNK = 1024 * 1024
 INDEX = "metadata/index.parquet"
@@ -146,18 +148,20 @@ def save_objects(output, stream, block):
     prefix = "large_objects/" + (uuid4().hex + "/" if output.updating else "")
     count = total = 0
     rows = []
-    with output.open_sidecar(prefix + INDEX) as target, parquet.ParquetWriter(
-            target, SCHEMA, write_page_checksum=True, use_dictionary=["owner", "acl"],
-            **output.opts.compression) as index:
-        for entry in uploads(output, stream, block, prefix):
-            count += 1
-            total += entry["size"]
-            rows.append(entry)
-            if len(rows) == 1024:
+    with output.open_sidecar(prefix + INDEX) as target:
+        sink = DigestWriter(target)
+        with parquet.ParquetWriter(sink, SCHEMA, write_page_checksum=True, use_dictionary=["owner", "acl"],
+                                   **output.opts.compression) as index:
+            for entry in uploads(output, stream, block, prefix):
+                count += 1
+                total += entry["size"]
+                rows.append(entry)
+                if len(rows) == 1024:
+                    index.write_table(pa.Table.from_pylist(rows, schema=SCHEMA))
+                    rows.clear()
+            if rows:
                 index.write_table(pa.Table.from_pylist(rows, schema=SCHEMA))
-                rows.clear()
-        if rows:
-            index.write_table(pa.Table.from_pylist(rows, schema=SCHEMA))
+    output.extras["sha256"][prefix + INDEX] = sink.digest.hexdigest()
     output.extras["large_objects"] = dict(layout="objects", index=prefix + INDEX, count=count, bytes=total)
 
 
@@ -187,8 +191,6 @@ def downloads(storage, prefix, entries):
 
 
 def load_payload(cur, entry, source):
-    from psycopg import sql
-
     oid = entry["oid"]
     digest = sha256()
     size = 0
@@ -196,16 +198,20 @@ def load_payload(cur, entry, source):
         # lo_from_bytea creates the requested OID, including for an empty file.
         # PostgreSQL rejects an OID collision instead of modifying a live object.
         data = source.read(CHUNK)
-        cur.execute("SELECT pg_catalog.lo_from_bytea(%s::oid, %s)", (oid, data))
+        if cur is not None:
+            cur.execute("SELECT pg_catalog.lo_from_bytea(%s::oid, %s)", (oid, data))
         while data:
             size += len(data)
             digest.update(data)
             data = source.read(CHUNK)
-            if data:
+            if data and cur is not None:
                 cur.execute("SELECT pg_catalog.lo_put(%s::oid, %s, %s)", (oid, size, data))
     if size != entry["size"] or digest.hexdigest() != entry["sha256"]:
         raise ValueError(f"large object {oid} failed size or SHA-256 verification")
+    if cur is None:
+        return size
 
+    from psycopg import sql
     # This is a validated PostgreSQL OID. Other values use the
     # driver's identifier and literal quoting. pg_dump supplies ACL commands.
     number = sql.SQL(str(oid))
@@ -222,7 +228,8 @@ def load_payload(cur, entry, source):
 
 
 def restore_table(cur, item, schema, reader):
-    if not schema.equals(table_schema()) and not schema.equals(table_schema(large=True)):
+    if (schema.names != item.get("columns", schema.names)
+            or not schema.equals(table_schema()) and not schema.equals(table_schema(large=True))):
         raise ValueError("unexpected large object table schema")
     count = total = 0
     for batch in reader:
@@ -245,7 +252,8 @@ def restore_objects(cur, storage, item):
         raise ValueError("unexpected large object index path")
     path = storage.root + "/" + item["index"]
     count = total = 0
-    with parquet.ParquetFile(path, filesystem=storage.fs, page_checksum_verification=True) as index:
+    with storage.fs.open_input_file(path) as file, parquet.ParquetFile(file, page_checksum_verification=True) as index:
+        storage.check_file(item["index"], file)
         if not index.schema_arrow.equals(SCHEMA) or index.metadata.num_rows != item["count"]:
             raise ValueError("large object index does not match the manifest")
         entries = (row for batch in index.iter_batches(batch_size=1024) for row in batch.to_pylist())

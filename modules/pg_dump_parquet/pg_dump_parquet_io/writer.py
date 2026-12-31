@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared Parquet encoding and bounded file/row group buffering."""
 import argparse
+from hashlib import sha256
 from itertools import groupby
 import re
 from urllib.parse import urlsplit
@@ -120,13 +121,31 @@ def sized(tables, limit):
         yield pa.concat_tables(list(parts))
 
 
+class DigestWriter:
+    """Hash sequential writes as they reach local or remote storage."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = sha256()
+
+    @property
+    def closed(self):
+        return self.stream.closed
+
+    def tell(self):
+        return self.stream.tell()
+
+    def write(self, data):
+        self.digest.update(data)
+        return self.stream.write(data)
+
+
 class Writer:
     def __init__(self, schema, opts, ordering=(), *, allow_missing=False):
         self.schema = schema
         self.group_size = opts.parquet_row_group_size
         self.ordering = ordering
         dictionary = opts.parquet_dictionary == "on"
-        self.kwargs = dict(opts.compression, use_dictionary=dictionary)
+        self.kwargs = dict(opts.compression, use_dictionary=dictionary, write_page_checksum=True)
         if not dictionary:
             # Delta encoding handles serial keys without building large dictionaries.
             self.kwargs["column_encoding"] = {

@@ -20,7 +20,7 @@ from pyiceberg.table import StaticTable
 from cluster import PROGRAM, cluster, exported_snapshot, sql
 
 sys.path.insert(0, str(PROGRAM.parent))
-from pg_dump_parquet_io import restore_into
+from pg_dump_parquet_io import restore_into, verify
 
 
 def dump(*args, error=None):
@@ -100,6 +100,7 @@ col" text);
         self.assertNotIn("copy", manifest["tables"][0])
         self.assertIn("CREATE TABLE src.mixed", (self.root / "mixed.parquet.pre-data.sql").read_text())
         self.assertTrue((self.root / "mixed.parquet.post-data.sql").exists())
+        self.assertEqual(verify(path)["rows"], 5)
         dump("--format=parquet", "-t", "src.mixed", "-f", path, error="already exists")
         self.check_mixed(pq.read_table(path))
 
@@ -110,6 +111,7 @@ col" text);
              "--parquet-dictionary=on", "--parquet-bloom-filter=i")
         entry, = json.loads((root / "_pg_dump.json").read_text())["tables"]
         self.assertGreater(len(entry["files"]), 1)
+        self.assertEqual(verify(root)["rows"], 150001)
         meta = pq.read_metadata(root / entry["files"][0])
         self.assertGreater(meta.num_row_groups, 3)
         col = meta.row_group(0).column(0)
@@ -166,6 +168,7 @@ col" text);
         self.assertEqual(path.read_bytes(), original)
         sql("UPDATE history SET i=2")
         dump(*args, "--write-mode=append", "--iceberg-branch=next", "--iceberg-tag=second")
+        self.assertEqual(verify(root)["rows"], 2)
         sql("UPDATE history SET i=3")
         dump(*args, "--write-mode=overwrite", "--iceberg-branch=next", "--iceberg-property=owner=test")
         updated = json.loads(path.read_text())
@@ -569,7 +572,7 @@ col" text);
                 path = self.root / db
                 dump("-dsource", "-F", fmt, "-j2", "-f", path, "--load-via-partition-root")
                 manifest = json.loads((path / "_pg_dump.json").read_text())
-                self.assertEqual(set(manifest), {"version", "format", "pre_data", "post_data", "tables"})
+                self.assertEqual(set(manifest), {"version", "format", "pre_data", "post_data", "tables", "sha256"})
                 self.assertEqual(manifest["pre_data"], "pre-data.sql")
                 self.assertEqual(manifest["post_data"], "post-data.sql")
                 for entry in manifest["tables"]:
@@ -662,6 +665,7 @@ col" text);
         file = self.root / "legacy.parquet"
         pq.write_table(table.replace_schema_metadata({"pg_dump": encoded}), file)
         for db, source in [("legacy_directory", path), ("legacy_file", file)]:
+            self.assertEqual(verify(source)["checksums"], 0)
             sql(f"CREATE DATABASE {db}")
             dump("--restore", "-f", source, "-d", db)
             self.assertEqual(sql("SELECT id FROM legacy", db), "1")
@@ -710,6 +714,50 @@ col" text);
                     self.assertEqual(pq.read_table(root / entry["file"]).to_pylist(), [{"i": 1}])
         dump("-Fparquet", "-f", self.root / "expired", "--snapshot", snapshot,
              error=f'snapshot "{snapshot}" does not exist')
+
+    def test_verify(self):
+        sql("CREATE DATABASE verification")
+        sql("CREATE TABLE a AS SELECT 42 AS x; CREATE TABLE b AS SELECT 1 AS y; "
+            "SELECT lo_from_bytea(6000, 'abc')", "verification")
+        for fmt, layout in (("parquet", "objects"), ("iceberg", "table"), ("parquet", "archive")):
+            path = self.root / ("verify_" + layout)
+            dump("-F", fmt, "-j2", "-f", path, "--include-globals", "--no-role-passwords",
+                 "--large-object-layout", layout, "verification")
+            events = []
+            result = verify(path, progress=events.append)
+            self.assertEqual((result["tables"], result["rows"]), (2, 2))
+            self.assertEqual(result["large_objects"]["layout"], layout)
+            self.assertTrue(result["verified"] and result["globals"])
+            self.assertEqual([e["event"] for e in events], ["large_objects", "table", "table"])
+            # Fail any attempt to connect, even to the default database.
+            report = subprocess.check_output([PROGRAM, "--verify", "-f", path],
+                                             env=dict(os.environ, PGHOST="/no-such-socket"))
+            self.assertEqual(json.loads(report), result)
+            manifest = path / "_pg_dump.json"
+            plan = json.loads(manifest.read_text())
+            first = plan["tables"][0]
+            first["rows"] += 1
+            manifest.write_text(json.dumps(plan))
+            with self.assertRaisesRegex(ValueError, "row count mismatch"):
+                verify(path)
+            first["rows"] -= 1
+            plan["tables"].append(first)
+            manifest.write_text(json.dumps(plan))
+            with self.assertRaisesRegex(ValueError, "duplicate table"):
+                verify(path)
+            plan["tables"].pop()
+            manifest.write_text(json.dumps(plan))
+            for filename in ["pre-data.sql", "post-data.sql", "globals.sql", first["file"],
+                             {"archive": "large_objects.dump", "objects": "large_objects/6000.bin",
+                              "table": plan["large_objects"].get("file")}[layout]]:
+                file = path / filename
+                data = file.read_bytes()
+                file.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    verify(path)
+                file.write_bytes(data)
+            (path / "post-data.sql").unlink()
+            dump("--verify", "-f", path, error="post-data.sql")
 
     def test_caller_transaction(self):
         sql("CREATE DATABASE caller_source")
@@ -781,6 +829,7 @@ col" text);
             dump("-F", fmt, "-j2", "-f", path, "definitions")
             manifest = json.loads((path / "_pg_dump.json").read_text())
             self.assertTrue(manifest["schema_only"])
+            self.assertEqual(verify(path)["tables"], 0)
             self.assertEqual(manifest["tables"], [])
             dump("--restore", "-f", path, "-d", db)
             del manifest["schema_only"]
@@ -830,6 +879,8 @@ col" text);
             self.assertEqual({f.name for f in path.iterdir()}, {"_pg_dump.json", "pre-data.sql", "post-data.sql"})
             sql("UPDATE remote SET i=2")
             dump(*export, "--iceberg-catalog=rest", "--write-mode=append")
+            self.assertEqual(verify(path, iceberg_catalog="rest", catalog_uri=uri,
+                                    catalog_warehouse="project/analytics")["rows"], 2)
             table = catalog.load_table(("exported", "remote"))
             self.assertEqual(sorted(table.scan().to_arrow()["i"].to_pylist()), [1, 2])
             dump("--restore", "-dpostgres", "-tremote_target", "--iceberg-catalog=lakekeeper",
@@ -1040,6 +1091,7 @@ col" text);
                 dump("-F", fmt, "-f", root, "-t", "src.mixed", "-t", "src.empty", "-j2")
                 manifest = json.loads(get(fmt + "/_pg_dump.json"))
                 self.assertEqual(len(manifest["tables"]), 2)
+                self.assertEqual(verify(root)["rows"], 5)
                 self.assertIn(b"CREATE TABLE src.mixed", get(fmt + "/pre-data.sql"))
                 self.assertIn(b"dump complete", get(fmt + "/post-data.sql"))
                 self.assertNotIn("post_sql", manifest)

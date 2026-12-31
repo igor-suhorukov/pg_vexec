@@ -59,7 +59,7 @@
  	{
 +		if (argc == 2 && strcmp(argv[1], "--decode-large-objects") == 0)
 +			return decode_large_objects();
-+		if (strcmp(argv[1], "--restore") == 0)
++		if (strcmp(argv[1], "--restore") == 0 || strcmp(argv[1], "--verify") == 0)
 +			restore_tables(argc, argv);
  		if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-?") == 0)
  		{
@@ -141,11 +141,12 @@
  		RestoreArchive(fout);
 
  	CloseArchive(fout);
-@@ -1299,11 +1373,13 @@
+@@ -1299,11 +1373,14 @@
  	printf(_("%s exports a PostgreSQL database as an SQL script or to other formats.\n\n"), progname);
  	printf(_("Usage:\n"));
  	printf(_("  %s [OPTION]... [DBNAME]\n"), progname);
 +	printf(_("  %s --restore -f PATH -d DBNAME [OPTION]... (see --restore --help)\n"), progname);
++	printf(_("  %s --verify -f PATH [OPTION]... (see --verify --help)\n"), progname);
 
  	printf(_("\nGeneral options:\n"));
  	printf(_("  -f, --file=FILENAME          output file or directory name\n"));
