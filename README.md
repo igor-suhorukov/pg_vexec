@@ -137,27 +137,32 @@ These local measurements compare the same workloads with pg_vexec disabled
 (`vexec.mode = auto`). Speedup is the ratio of `off` to `auto` time,
 calculated before rounding.
 
-| Workload | pg_vexec off | pg_vexec auto | Speedup |
-| --- | ---: | ---: | ---: |
-| TPC-DS, SF1 with ORCA, all 99 queries | 57.580 s | 30.722 s | **1.87×** |
-| TPC-H, SF1 with ORCA, all 22 queries | 8.029 s | 4.159 s | **1.93×** |
-| CH-benCHmark, 10 warehouses, all 22 analytical queries | 11.662 s | 10.361 s | **1.13×** |
-| Join Order Benchmark (JOB), IMDb 74.19 million rows, all 113 queries | 203.513 s | 92.804 s | **2.19×** |
-| PostgreSQL 19, 243 regression tests | 5.315 s | 5.308 s | **1.00×** |
-| PostGIS 3.7.0, 137 core tests and 2 uninstall checks | 8.887 s | 7.904 s | **1.12×** |
-| MobilityDB 1.4.0, 190 regression tests | 313.789 s | 161.213 s | **1.95×** |
-| BerlinMOD/R, all 17 range queries on 154 trips | 3.439 s | 2.370 s | **1.45×** |
-| Apache Sedona SpatialBench, SF1, all 12 queries, heap | 29.481 s | 10.660 s | **2.77×** |
-| Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 43.241 s | 13.524 s | **3.20×** |
-| ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 241.259 s | 2.081 s | **115.92×** |
-| NYC Taxi, direct Parquet, 41.17 million rows, all 4 queries, warm cache | 16.010 s | 0.120 s | **133.14×** |
-| TSBS, 4,000 hosts and 4,000 trucks over seven days, all 45 cases | 337.800 s | 129.063 s | **2.62×** |
-| TSBS, DevOps and IoT, all 29 distinct query types | 312.020 s | 120.048 s | **2.60×** |
-| Star Schema Benchmark, SF1, all 13 queries, serial | 3.251 s | 1.146 s | **2.84×** |
-| Star Schema Benchmark, SF1, all 13 queries, two local workers available | 1.423 s | 0.864 s | **1.65×** |
-| H2O.ai Database-like Ops, 10 million input rows, all 24 cases, serial | 38.213 s | 24.028 s | **1.59×** |
-| H2O.ai `GROUP BY`, 14 of the 24 cases | 20.189 s | 7.925 s | **2.55×** |
-| H2O.ai `JOIN`, 10 of the 24 cases | 18.025 s | 16.103 s | **1.12×** |
+| Workload | pg_vexec off | pg_vexec auto | Speedup | Speedup (under QEMU ARM64) |
+| --- | ---: | ---: | ---: | ---: |
+| TPC-DS, SF1 with ORCA, all 99 queries | 57.580 s | 30.722 s | **1.87×** | **1.54×** |
+| TPC-H, SF1 with ORCA, all 22 queries | 8.029 s | 4.159 s | **1.93×** | **1.34×** |
+| CH-benCHmark, 10 warehouses, all 22 analytical queries | 11.662 s | 10.361 s | **1.13×** | **0.99×** |
+| Join Order Benchmark (JOB), IMDb 74.19 million rows, all 113 queries | 203.513 s | 92.804 s | **2.19×** | **2.95×** |
+| PostgreSQL 19, 243 regression tests | 5.315 s | 5.308 s | **1.00×** | **1.11×** |
+| PostGIS 3.7.0, 137 core tests and 2 uninstall checks | 8.887 s | 7.904 s | **1.12×** | **1.32×** |
+| MobilityDB 1.4.0, 190 regression tests | 313.789 s | 161.213 s | **1.95×** | **1.87×** |
+| BerlinMOD/R, all 17 range queries on 154 trips | 3.439 s | 2.370 s | **1.45×** | **1.69×** |
+| Apache Sedona SpatialBench, SF1, all 12 queries, heap | 29.481 s | 10.660 s | **2.77×** | **4.85×** |
+| Apache Sedona SpatialBench, SF1, all 12 queries, GeoParquet | 43.241 s | 13.524 s | **3.20×** | **3.55×** |
+| ClickBench on Parquet, 10 million rows, all 43 queries, 16 workers requested | 241.259 s | 2.081 s | **115.92×** | **268.97×** |
+| NYC Taxi, direct Parquet, 41.17 million rows, all 4 queries, warm cache | 16.010 s | 0.120 s | **133.14×** | **125.54×** |
+| TSBS, 4,000 hosts and 4,000 trucks over seven days, all 45 cases | 337.800 s | 129.063 s | **2.62×** | **2.67×** |
+| TSBS, DevOps and IoT, all 29 distinct query types | 312.020 s | 120.048 s | **2.60×** | **2.80×** |
+| Star Schema Benchmark, SF1, all 13 queries, serial | 3.251 s | 1.146 s | **2.84×** | **7.08×** |
+| Star Schema Benchmark, SF1, all 13 queries, two local workers available | 1.423 s | 0.864 s | **1.65×** | **3.73×** |
+| H2O.ai Database-like Ops, 10 million input rows, all 24 cases, serial | 38.213 s | 24.028 s | **1.59×** | **1.78×** |
+| H2O.ai `GROUP BY`, 14 of the 24 cases | 20.189 s | 7.925 s | **2.55×** | **3.36×** |
+| H2O.ai `JOIN`, 10 of the 24 cases | 18.025 s | 16.103 s | **1.12×** | **1.01×** |
+
+The QEMU column compares `off` and `auto` on the same ARM64 build for each
+workload. Several suites ran concurrently on the x86-64 host. The emulated
+regression timings include failed tests. From `off` to `auto`, failures rose
+from 10 to 38 in PostgreSQL, from 0 to 3 in PostGIS and from 5 to 6 in MobilityDB.
 
 The [December 30 timings](doc/benchmarks/2026-12-30-readme.csv) used a
 Ryzen 9 9955HX3D with telemetry and work profiling disabled. The `off`
