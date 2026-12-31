@@ -7,7 +7,7 @@ FROM ${CLUSTER_IMAGE} AS cluster
 
 # pg_knowledge_base loads its Rust SPARQL engine on the first query.
 FROM rust:1.99-trixie AS kb-engine
-ARG PG_KNOWLEDGE_BASE_COMMIT=7ed1e4c115929f4e4fba6ee7b21a9cab022abf25
+ARG PG_KNOWLEDGE_BASE_COMMIT=0d63b71772a7b59ba3af427f1d17c56da8e74ee4
 WORKDIR /src
 RUN git init -q \
  && git fetch -q --depth 1 https://github.com/igor-suhorukov/pg_knowledge_base.git "$PG_KNOWLEDGE_BASE_COMMIT" \
