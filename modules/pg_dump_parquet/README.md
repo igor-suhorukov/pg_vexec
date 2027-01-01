@@ -600,3 +600,17 @@ These local results used PostgreSQL `29552d60514`, PyArrow 27.0.0 and
 PyIceberg 0.11.1. The generated keys compress well with delta encoding.
 Times include client startup, conversion and metadata generation. S3
 traffic and production storage latency were outside this benchmark.
+
+### External transaction managers
+
+Use `--restore --prepare-transaction=GID` to load an empty database and
+leave the transaction prepared. Provision roles and tablespaces separately
+with `--restore --globals-only --include-globals` on a maintenance database.
+The optional `--after-load-sql=PATH` executes trusted UTF-8 SQL in the load
+transaction after post-data. Keep transaction control out of that script.
+
+Enable prepared transactions and allocate a unique GID before starting.
+The transaction manager owns the durable decision and completion with
+`COMMIT PREPARED` or `ROLLBACK PREPARED`. The completion event includes
+`prepared` with the GID. Reconcile interrupted commands with
+`pg_prepared_xacts` and an application marker written by the hook.

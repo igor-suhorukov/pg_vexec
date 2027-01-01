@@ -834,6 +834,23 @@ col" text);
                         conn.tpc_rollback()
                 self.assertEqual(sql("SELECT sum(id) FROM tx_data", db), "15")
 
+    def test_prepare_cli(self):
+        path = self.root / "prepare"
+        sql("CREATE DATABASE prepare_cli")
+        dump("-Fparquet", "-tpublic.mixed", "--include-roles", "-f", path)
+        args = ["--restore", "-dprepare_cli", "-f", path]
+        dump(*args, "--globals-only", "--include-roles")
+        hook = self.root / "marker.sql"
+        hook.write_text("CREATE TABLE public.loaded AS SELECT count(*) FROM public.mixed")
+        for outcome in ("ROLLBACK", "COMMIT"):
+            dump(*args, "--after-load-sql", hook, "--prepare-transaction=load1")
+            self.assertEqual(sql("SELECT count(*) FROM pg_prepared_xacts WHERE gid='load1'"), "1")
+            sql(outcome + " PREPARED 'load1'", "prepare_cli")
+            if outcome == "ROLLBACK":
+                self.assertEqual(sql("SELECT to_regclass('public.loaded') IS NULL", "prepare_cli"), "t")
+        self.assertEqual(sql("SELECT count FROM public.loaded", "prepare_cli"), "1")
+        dump(*args, "--include-globals", "--prepare-transaction=test", error="provision globals separately")
+
     def test_caller_errors(self):
         sql("CREATE DATABASE caller_errors")
         path = self.root / "caller_errors"

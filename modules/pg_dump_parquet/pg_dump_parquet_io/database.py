@@ -680,6 +680,9 @@ def restore(executable, args):
     objects = parser.add_mutually_exclusive_group()
     objects.add_argument("-b", "--large-objects", action="store_true", help="include large objects with -t")
     objects.add_argument("-B", "--no-large-objects", action="store_true", help="skip large objects")
+    parser.add_argument("--globals-only", action="store_true", help="apply only saved roles and tablespaces")
+    parser.add_argument("--prepare-transaction", metavar="GID", help="leave the database transaction prepared")
+    parser.add_argument("--after-load-sql", metavar="PATH", help="execute a trusted SQL file before commit or prepare")
     restore_options(parser)
     progress_option(parser)
     catalog_options(parser)
@@ -690,6 +693,15 @@ def restore(executable, args):
     opts = parser.parse_args(args)
     import psycopg
 
+    globals_requested = opts.include_globals or opts.include_roles or opts.include_tablespaces
+    if opts.globals_only and (not globals_requested or opts.table or opts.after_load_sql):
+        parser.error("--globals-only requires a globals selection and excludes table loads and hooks")
+    if opts.prepare_transaction is not None:
+        if globals_requested:
+            parser.error("provision globals separately before preparing a restore")
+        if not opts.prepare_transaction or len(opts.prepare_transaction.encode()) >= 200:
+            parser.error("expected a transaction ID of 1 to 199 bytes")
+    after = Path(opts.after_load_sql).read_text(encoding="utf-8") if opts.after_load_sql else None
     storage = Storage(opts.file)
     manifest = restore_source(storage, opts.table)
     validate_catalog(opts)
@@ -709,8 +721,20 @@ def restore(executable, args):
         params["dbname"] = opts.dbname
     with psycopg.connect(**params, client_encoding="UTF8") as conn:
         restore_globals(conn, storage, manifest, opts)
-        result = load_database(conn, storage, manifest, scripts, opts, executable,
-                               print_event if opts.progress_json else None)
+        if opts.globals_only:
+            result = {"globals": True}
+        else:
+            if opts.prepare_transaction:
+                conn.autocommit = True
+                conn.execute("BEGIN")
+            result = load_database(conn, storage, manifest, scripts, opts, executable,
+                                   print_event if opts.progress_json else None)
+            if after:
+                conn.execute(after, prepare=False)
+            if opts.prepare_transaction:
+                from psycopg import sql
+                conn.execute(sql.SQL("PREPARE TRANSACTION {}").format(sql.Literal(opts.prepare_transaction)))
+                result["prepared"] = opts.prepare_transaction
     if opts.progress_json:
         print_event({"event": "complete", **result})
 
