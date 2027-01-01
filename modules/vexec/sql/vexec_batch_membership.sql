@@ -68,6 +68,13 @@ BEGIN
   IF p::text NOT LIKE '%max(%' THEN RAISE EXCEPTION 'missing distance aggregate: %',p; END IF;
   EXECUTE 'SELECT array_agg(k ORDER BY k) FROM ('||q||') s' INTO got;
   IF got IS DISTINCT FROM ARRAY[1,6] THEN RAISE EXCEPTION 'wrong keys: %',got; END IF;
+  -- The cardinality reduction should not switch a window's DISTINCT
+  -- input from sorted uniqueness to an unordered hash table.
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT k,row_number() OVER (ORDER BY k%2)
+           FROM ('||q||') s' INTO p;
+  IF p::text NOT LIKE '%"Node Type": "Unique"%' THEN
+    RAISE EXCEPTION 'lost sorted distinct: %',p;
+  END IF;
   FOREACH alt IN ARRAY ARRAY[
     replace(q,'DISTINCT ',''),
     replace(q,'DISTINCT d.k','DISTINCT d.k, a.id'),

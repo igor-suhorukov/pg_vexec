@@ -455,7 +455,7 @@ distance_edges(List *edges, Index a, Index b, Var **key, List **retained)
  * two different rows in a group are farther apart than the bound. Its
  * extrema witness that pair, including when some measures are NULL. */
 static void
-group_distance_witness(Query *q)
+group_distance_witness(Query *q, bool ordered_consumer)
 {
 	List *filters, *edges = NIL, *from = NIL, *keep = NIL;
 	ListCell *lc;
@@ -576,6 +576,14 @@ group_distance_witness(Query *q)
 											  (Expr *) makeVar(list_length(q->rtable), 1, INT4OID, -1, InvalidOid, 0),
 											  InvalidOid, InvalidOid));
 	q->jointree = makeFromExpr(keep, (Node *) make_ands_explicit(retained));
+	/* A window can observe the order of peers in the DISTINCT input.
+	 * Prefer sorted uniqueness where possible, even after reducing the
+	 * estimated cardinality makes a hash table look inexpensive. */
+	if (ordered_consumer && grouping_is_sortable(q->distinctClause))
+	{
+		foreach(lc, q->distinctClause)
+			lfirst_node(SortGroupClause, lc)->hashable = false;
+	}
 }
 
 static Query *
@@ -1000,13 +1008,13 @@ vexec_rewrite_membership(Query *root)
 		!root->hasModifyingCTE)
 	{
 		rewrite_absent_match(root);
-		group_distance_witness(root);
+		group_distance_witness(root, false);
 		if (list_length(root->rtable) == 1)
 		{
 			RangeTblEntry *rte = rt_fetch(1, root->rtable);
 
 			if (rte->rtekind == RTE_SUBQUERY && !rte->lateral && !rte->security_barrier)
-				group_distance_witness(rte->subquery);
+				group_distance_witness(rte->subquery, root->hasWindowFuncs);
 		}
 		foreach(lc, root->cteList)
 		{
