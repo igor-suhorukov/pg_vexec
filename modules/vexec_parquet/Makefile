@@ -33,6 +33,7 @@ OBJS = \
 	src/catalog.o \
 	src/convert.o \
 	src/copy.o \
+	src/split.o \
 	src/dml.o \
 	src/filter.o \
 	src/footers.o \
@@ -86,3 +87,6 @@ src/copy.o src/options.o src/write.o: src/vpq_copy.h
 src/vexec.o src/year.o: src/year.h $(VEXEC_INCLUDE)/vexec_source.h
 src/vexec.o: $(VEXEC_INCLUDE)/vexec_resource.h
 src/geo.o: $(VEXEC_INCLUDE)/vexec_geo_bounds.h
+
+engine/engine.o: engine/split_input.h
+src/split.o: $(VEXEC_INCLUDE)/vexec_copy.h

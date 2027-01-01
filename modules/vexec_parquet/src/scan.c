@@ -173,7 +173,7 @@ unit_starts(VpqScanDesc s)
 
 static TableScanDesc
 scan_begin(Relation rel, Snapshot snapshot, int nkeys, ScanKeyData *key,
-		   ParallelTableScanDesc pscan, uint32 flags, VpqTable *source)
+		   ParallelTableScanDesc pscan, uint32 flags, VpqTable *source, VpqListing *assigned)
 {
 	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext, "vexec_parquet scan",
 											  ALLOCSET_DEFAULT_SIZES);
@@ -204,7 +204,9 @@ scan_begin(Relation rel, Snapshot snapshot, int nkeys, ScanKeyData *key,
 
 	if (!s->t->external)
 		vpq_buffer_flush_visible(rel, snapshot);
-	if (s->pscan != NULL && s->t->external && s->pscan->listing_len > 0)
+	if (assigned)
+		s->listing = assigned;
+	else if (s->pscan != NULL && s->t->external && s->pscan->listing_len > 0)
 		s->listing = vpq_listing_deserialize(rel, s->t, s->pscan->listing, snapshot);
 	else if (s->t->opts.iceberg)
 		s->listing = vpq_iceberg_listing(s->t);	/* private unit array for this scan's quals */
@@ -232,13 +234,23 @@ TableScanDesc
 vpq_scan_begin(Relation rel, Snapshot snapshot, int nkeys, ScanKeyData *key,
 			   ParallelTableScanDesc pscan, uint32 flags)
 {
-	return scan_begin(rel, snapshot, nkeys, key, pscan, flags, NULL);
+	return scan_begin(rel, snapshot, nkeys, key, pscan, flags, NULL, NULL);
 }
 
 TableScanDesc
 vpq_copy_scan_begin(VpqTable *t, TupleDesc desc)
 {
-	VpqScanDesc s = (VpqScanDesc) scan_begin(NULL, GetActiveSnapshot(), 0, NULL, NULL, 0, t);
+	VpqScanDesc s = (VpqScanDesc) scan_begin(NULL, GetActiveSnapshot(), 0, NULL, NULL, 0, t, NULL);
+
+	s->slot_desc = desc;
+	return (TableScanDesc) s;
+}
+
+/* Take ownership of a private listing restricted to a single split. */
+TableScanDesc
+vpq_split_scan_begin(VpqTable *t, TupleDesc desc, VpqListing *assigned)
+{
+	VpqScanDesc s = (VpqScanDesc) scan_begin(NULL, GetActiveSnapshot(), 0, NULL, NULL, 0, t, assigned);
 
 	s->slot_desc = desc;
 	return (TableScanDesc) s;

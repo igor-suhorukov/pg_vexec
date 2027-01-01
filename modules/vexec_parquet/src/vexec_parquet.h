@@ -733,6 +733,10 @@ extern void vpq_buffer_put_batch(Relation rel, CommandId cid, int nrows,
  */
 typedef struct VpqScanDescData *VpqScanDesc;
 
+extern int64 *vpq_split_groups(VpqListing *l, VpqTable *t, VpqFileEntry *f);
+extern void vpq_split_init(void);
+extern VpqListing *vpq_split_listing(VpqTable *t, int64 size);
+extern TableScanDesc vpq_split_scan_begin(VpqTable *t, TupleDesc desc, VpqListing *assigned);
 extern TableScanDesc vpq_copy_scan_begin(VpqTable *t, TupleDesc desc);
 extern TableScanDesc vpq_scan_begin(Relation rel, Snapshot snapshot, int nkeys, ScanKeyData *key,
 									ParallelTableScanDesc pscan, uint32 flags);

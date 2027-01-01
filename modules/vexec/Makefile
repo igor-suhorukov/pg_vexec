@@ -145,7 +145,7 @@ DATA = vexec--1.0.sql vexec--1.0--1.1.sql vexec--1.1--1.2.sql vexec--1.2--1.3.sq
 # kernel packs' registry, for packs built elsewhere, and the egress API, for
 # an extension that serves Arrow to clients (V10): installed into the
 # server's include directory, under extension/vexec/.
-HEADERS = ../../include/vexec_fdw.h ../../include/vexec_fdw_writer.h ../../include/vexec_table.h ../../include/vexec_window.h batch/arrow_abi.h ../../include/vexec_vector.h ../../include/vexec_source.h ../../include/vexec_kernels.h ../../include/vexec_egress.h \
+HEADERS = ../../include/vexec_copy.h ../../include/vexec_fdw.h ../../include/vexec_fdw_writer.h ../../include/vexec_table.h ../../include/vexec_window.h batch/arrow_abi.h ../../include/vexec_vector.h ../../include/vexec_source.h ../../include/vexec_kernels.h ../../include/vexec_egress.h \
 	../../include/vexec_sink.h ../../include/vexec_device.h ../../include/vexec_device_format.h \
 	../../include/vexec_resource.h ../../include/vexec_kmeans.h ../../include/vexec_custom.h \
 	../../include/vexec_hashjoin.h

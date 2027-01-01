@@ -421,6 +421,32 @@ row_groups_of_footer(VpqFileEntry *f, vpq_file *h, bool iceberg)
 	f->rows = first;
 }
 
+/* A delegated input is exactly one file. Avoid directory expansion and
+ * ambient footer caches, even for an Iceberg file with an immutable URI. */
+VpqListing *
+vpq_split_listing(VpqTable *t, int64 size)
+{
+	VpqListing *l;
+	VpqFileEntry *f;
+
+	if (t->opts.iceberg)
+	{
+		l = vpq_iceberg_listing(t);
+		for (int i = 0; i < l->nfiles; ++i)
+			l->files[i].mtime = -1;
+		return l;
+	}
+	l = new_listing();
+	l->files = MemoryContextAllocZero(l->cxt, sizeof(VpqFileEntry));
+	l->nfiles = 1;
+	f = l->files;
+	f->path = MemoryContextStrdup(l->cxt, t->opts.location);
+	f->rows = -1;
+	f->mtime = -1;
+	f->size = size;
+	return l;
+}
+
 static vpq_file *open_from_facts(VpqFileEntry *f);
 static void keep_footer_facts(VpqFileEntry *f, vpq_file *h);
 static void check_listed_size(VpqFileEntry *f, vpq_file *h);
@@ -662,7 +688,7 @@ vpq_iceberg_fetch_groups(VpqListing *l, VpqFileEntry *f)
 
 	PG_TRY();
 	{
-		row_groups_of_footer(f, h, true);
+		row_groups_of_footer(f, h, f->rows >= 0);
 	}
 	PG_FINALLY();
 	{
@@ -670,6 +696,46 @@ vpq_iceberg_fetch_groups(VpqListing *l, VpqFileEntry *f)
 	}
 	PG_END_TRY();
 	MemoryContextSwitchTo(old);
+}
+
+/* Estimate the selected chunks using exactly the projection that will
+ * decode them. An absent optional Iceberg column costs no read. */
+int64 *
+vpq_split_groups(VpqListing *l, VpqTable *t, VpqFileEntry *f)
+{
+	vpq_file   *h = vpq_open_file(f);
+	int64	   *bytes = NULL;
+
+	PG_TRY();
+	{
+		MemoryContext old = MemoryContextSwitchTo(l->cxt);
+
+		row_groups_of_footer(f, h, t->opts.iceberg);
+		bytes = palloc0_array(int64, Max(f->nunits, 1));
+		for (int i = 0; i < t->natts; i++)
+		{
+			VpqReadCol col;
+
+			vpq_read_col_setup(t, &t->cols[i], h, &col, false);
+			if (col.fcol < 0)
+				continue;
+			for (int g = 0; g < f->nunits; g++)
+			{
+				int64 n = vpq_file_column_bytes(h, g, col.fcol);
+
+				if (n < 0 || n > f->size - bytes[g])
+					elog(ERROR, "invalid projected Parquet size");
+				bytes[g] += n;
+			}
+		}
+		MemoryContextSwitchTo(old);
+	}
+	PG_FINALLY();
+	{
+		vpq_file_close(h);
+	}
+	PG_END_TRY();
+	return bytes;
 }
 
 /* A scan's own unit array, built once its constant predicates are known.
