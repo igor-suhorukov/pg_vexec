@@ -64,6 +64,7 @@
 
 #include "flight.h"
 #include "h2.h"
+#include "session.h"
 
 #define H2_READ_CHUNK		(64 * 1024)
 #define H2_INBUF_MAX		(8 * 1024 * 1024)	/* read ahead while writing */
@@ -211,6 +212,7 @@ handle_interrupts(H2Wait mode)
 			QueryCancelPending = false;
 			if (catchupInterruptPending)
 				ProcessCatchupInterrupt();
+			flight_pg_idle();
 			CHECK_FOR_INTERRUPTS();
 			break;
 		case H2_WAIT_CALL:

@@ -543,7 +543,11 @@ log_in(FlightCall *call)
 	for (i = 0; i < 32; i++)
 		snprintf(hex + i * 2, 3, "%02x", token[i]);
 	snprintf(flight_session->bearer, sizeof(flight_session->bearer), "Bearer %s", hex);
+	/* A rejected login trigger must never leave a usable session. */
 	flight_session->logged_in = true;
+	flight_session->closing = true;
+	flight_pg_login();
+	flight_session->closing = false;
 	return true;
 }
 

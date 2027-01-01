@@ -10,6 +10,7 @@
 #include "access/printtup.h"
 #include "access/xact.h"
 #include "commands/async.h"
+#include "commands/event_trigger.h"
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
 #include "libpq/protocol.h"
@@ -42,6 +43,9 @@ static struct
 	Port	   *saved_port;
 } exchange;
 
+/* Notifications arriving between RPCs wait here for the next exchange. */
+static StringInfo pending;
+
 static void send_controls(FlightCall *call);
 static void receive_copy(FlightCall *call);
 static void finish_copy(void);
@@ -49,17 +53,21 @@ static void finish_copy(void);
 static int
 control_message(char type, const char *data, size_t len)
 {
-	StringInfo	buf = &exchange.messages;
+	StringInfo	buf = exchange.active ? &exchange.messages : pending;
+
+	if (!exchange.active && buf->len + len > 8 * 1024 * 1024)
+		ereport(FATAL, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						errmsg("pending Flight session messages exceed 8 MiB")));
 
 	pq_sendbyte(buf, type);
 	pq_sendint32(buf, len + 4);
 	appendBinaryStringInfo(buf, data, len);
-	if (type == PqMsg_CopyInResponse)
+	if (exchange.active && type == PqMsg_CopyInResponse)
 	{
 		send_controls(flight_session->call);
 		receive_copy(flight_session->call);
 	}
-	else if (type == PqMsg_CopyData && buf->len >= 65536)
+	else if (exchange.active && type == PqMsg_CopyData && buf->len >= 65536)
 		send_controls(flight_session->call);
 	return 0;
 }
@@ -82,6 +90,53 @@ static const PQcommMethods exchange_methods = {
 	.putmessage = control_message,
 	.putmessage_noblock = control_noblock
 };
+
+/* The worker can be idle without an open RPC. Keep draining PostgreSQL's
+ * shared notification queue on latch wakeups even in that state. */
+static void
+session_messages(bool login)
+{
+	const PQcommMethods *saved = PqCommMethods;
+	CommandDest dest = whereToSendOutput;
+	MemoryContext old = MemoryContextSwitchTo(flight_session->callcxt);
+
+	if (!pending)
+	{
+		MemoryContextSwitchTo(flight_session->mcxt);
+		pending = makeStringInfo();
+		MemoryContextSwitchTo(flight_session->callcxt);
+	}
+	PG_TRY();
+	{
+		PqCommMethods = &exchange_methods;
+		whereToSendOutput = DestRemote;
+		if (login)
+			EventTriggerOnLogin();
+		else
+			ProcessNotifyInterrupt(false);
+	}
+	PG_FINALLY();
+	{
+		PqCommMethods = saved;
+		whereToSendOutput = dest;
+		MemoryContextSwitchTo(old);
+	}
+	PG_END_TRY();
+}
+
+void
+flight_pg_login(void)
+{
+	SetCurrentStatementStartTimestamp();
+	session_messages(true);
+}
+
+void
+flight_pg_idle(void)
+{
+	if (notifyInterruptPending && pending && !IsTransactionOrTransactionBlock())
+		session_messages(false);
+}
 
 static void
 send_item(FlightCall *call, StringInfo buf)
@@ -230,10 +285,10 @@ flight_pg_error(FlightCall *call)
 		flight_session->pg_extended = false;
 		flight_session->pg_skip = true;
 	}
+	control_message(PqMsg_ReadyForQuery, (char[]) {TransactionBlockStatusCode()}, 1);
 	restore_output();
 	if (h2_call_gone(call))
 		return false;
-	control_message(PqMsg_ReadyForQuery, (char[]) {TransactionBlockStatusCode()}, 1);
 	send_controls(call);
 	return true;
 }
@@ -316,7 +371,7 @@ late_destroy(DestReceiver *self)
 	pfree(self);
 }
 
-DestReceiver *
+static DestReceiver *
 flight_pg_receiver(FlightCall *call, Portal portal, bool describe)
 {
 	LateReceiver *r;
@@ -333,6 +388,39 @@ flight_pg_receiver(FlightCall *call, Portal portal, bool describe)
 	return &r->pub;
 }
 
+/* PostgreSQL deliberately leaves LISTEN to custom background workers
+ * that can drain the notification queue. See T_ListenStmt in utility.c.
+ * Only handle top-level exchange commands and apply the same restrictions. */
+bool
+flight_pg_run(FlightCall *call, Portal portal, long limit, bool describe, QueryCompletion *qc)
+{
+	DestReceiver *dest;
+	bool		complete;
+
+	InitializeQueryCompletion(qc);
+	if (portal->commandTag == CMDTAG_LISTEN && list_length(portal->stmts) == 1)
+	{
+		Node	   *stmt = linitial_node(PlannedStmt, portal->stmts)->utilityStmt;
+
+		if (stmt && IsA(stmt, ListenStmt))
+		{
+			PreventCommandIfParallelMode("LISTEN");
+			PreventCommandDuringRecovery("LISTEN");
+			if (InSecurityRestrictedOperation())
+				ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+								errmsg("cannot execute %s within security-restricted operation", "LISTEN")));
+			Async_Listen(((ListenStmt *) stmt)->conditionname);
+			SetQueryCompletion(qc, CMDTAG_LISTEN, 0);
+			return true;
+		}
+	}
+	dest = flight_pg_receiver(call, portal, describe);
+	complete = PortalRun(portal, limit, true, dest, dest, qc);
+	dest->rDestroy(dest);
+	finish_copy();
+	return complete;
+}
+
 /* Plan after the preceding command has run, as in exec_simple_query. */
 static void
 execute_one(FlightCall *call, const char *sql, RawStmt *raw, QueryCompletion *qc)
@@ -340,7 +428,6 @@ execute_one(FlightCall *call, const char *sql, RawStmt *raw, QueryCompletion *qc
 	Portal		portal;
 	List	   *trees;
 	List	   *plans;
-	DestReceiver *dest;
 	bool		snapshot = analyze_requires_snapshot(raw);
 
 	if (IsAbortedTransactionBlockState() && !flight_pg_transaction_exit(raw->stmt))
@@ -358,11 +445,7 @@ execute_one(FlightCall *call, const char *sql, RawStmt *raw, QueryCompletion *qc
 	PortalDefineQuery(portal, NULL, sql, CreateCommandTag(raw->stmt), plans, NULL);
 	PortalStart(portal, NULL, 0, InvalidSnapshot);
 	PortalSetResultFormat(portal, 0, NULL);
-	dest = flight_pg_receiver(call, portal, true);
-	InitializeQueryCompletion(qc);
-	(void) PortalRun(portal, FETCH_ALL, true, dest, dest, qc);
-	dest->rDestroy(dest);
-	finish_copy();
+	(void) flight_pg_run(call, portal, FETCH_ALL, true, qc);
 	PortalDrop(portal, false);
 }
 
@@ -397,6 +480,11 @@ flight_pg_exchange(FlightCall *call)
 		flight_error(GRPC_INVALID_ARGUMENT, ERRCODE_PROTOCOL_VIOLATION, "invalid PostgreSQL query");
 	initStringInfo(&exchange.messages);
 	appendStringInfoChar(&exchange.messages, 'P');
+	if (pending && pending->len)
+	{
+		appendBinaryStringInfo(&exchange.messages, pending->data, pending->len);
+		resetStringInfo(pending);
+	}
 	exchange.methods = PqCommMethods;
 	exchange.dest = whereToSendOutput;
 	exchange.active = true;

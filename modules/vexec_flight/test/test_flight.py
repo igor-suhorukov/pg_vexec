@@ -413,6 +413,21 @@ def postgres_extended_pipeline():
 
 
 @test
+def postgres_session_notifications():
+    """Receive committed notifications from a different Flight session."""
+    listener, opts = flight_client()
+    try:
+        postgres_exchange(listener, opts, 'LISTEN flight_test_notify')
+        with adbc() as sender, sender.cursor() as cur:
+            cur.execute("NOTIFY flight_test_notify, 'hello'")
+        frames = postgres_exchange(listener, opts, 'SELECT 1')
+        assert any(b'flight_test_notify\0hello\0' in m for m in frames if m[:1] == b'P')
+        postgres_exchange(listener, opts, 'UNLISTEN *')
+    finally:
+        listener.close()
+
+
+@test
 def postgres_text_results():
     """The explicit result mode applies only to SQL results, including empty ones."""
     with adbc(session={'vexec_flight.result_format': 'postgres_text'}) as conn:

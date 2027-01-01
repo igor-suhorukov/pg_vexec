@@ -84,10 +84,12 @@ pg_noreturn extern void flight_error(int grpc_status, int sqlerrcode, const char
 			pg_attribute_printf(3, 4);
 
 /* postgres_query.c */
+extern void flight_pg_login(void);
+extern void flight_pg_idle(void);
+extern bool flight_pg_run(FlightCall *call, Portal portal, long limit, bool describe, QueryCompletion *qc);
 extern void flight_pg_exchange(FlightCall *call);
 extern bool flight_pg_error(FlightCall *call);
 extern bool flight_pg_transaction_exit(Node *stmt);
-extern DestReceiver *flight_pg_receiver(FlightCall *call, Portal portal, bool describe);
 extern void flight_pg_extended(FlightCall *call, char kind, StringInfo msg);
 extern void flight_pg_drop_unnamed(void);
 

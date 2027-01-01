@@ -69,6 +69,13 @@ changes transaction boundaries. Each result has its own schema and
 command completion. A failed statement stops the batch. The exchange also
 accepts F with a PostgreSQL v3 FunctionCall body for large object clients.
 
+Login event triggers run before the session accepts queries. The first
+exchange includes login notices and PostgreSQL parameter status messages.
+Top-level LISTEN uses the background worker notification API. While idle
+the worker drains PostgreSQL's shared queue, buffering up to 8 MiB of
+messages locally for the next exchange. A listener can poll with an empty
+query. Exceeding the pending message limit terminates the session.
+
 For prepared queries send one v3 message type and body per exchange,
 omitting the v3 length word. Parse, Bind, Describe, Execute, Close, Flush
 and Sync are supported. Parameters may be text or binary. Results must

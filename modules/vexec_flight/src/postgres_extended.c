@@ -303,7 +303,6 @@ execute_portal(FlightCall *call, StringInfo msg)
 	Node	   *utility = NULL;
 	bool		complete;
 	bool		transaction;
-	DestReceiver *dest;
 	QueryCompletion qc;
 
 	pq_getmsgend(msg);
@@ -317,10 +316,7 @@ execute_portal(FlightCall *call, StringInfo msg)
 	transaction = utility && IsA(utility, TransactionStmt);
 	check_aborted(transaction && flight_pg_transaction_exit(utility));
 	flight_statement_begins(pstrdup(portal->sourceText), 0);
-	dest = flight_pg_receiver(call, portal, false);
-	InitializeQueryCompletion(&qc);
-	complete = PortalRun(portal, limit <= 0 ? FETCH_ALL : limit, true, dest, dest, &qc);
-	dest->rDestroy(dest);
+	complete = flight_pg_run(call, portal, limit <= 0 ? FETCH_ALL : limit, false, &qc);
 	if (complete)
 	{
 		if (transaction || (MyXactFlags & XACT_FLAGS_NEEDIMMEDIATECOMMIT))
