@@ -225,6 +225,11 @@ flight_pg_error(FlightCall *call)
 {
 	if (!exchange.active)
 		return false;
+	if (flight_session->pg_extended)
+	{
+		flight_session->pg_extended = false;
+		flight_session->pg_skip = true;
+	}
 	restore_output();
 	if (h2_call_gone(call))
 		return false;
@@ -233,8 +238,8 @@ flight_pg_error(FlightCall *call)
 	return true;
 }
 
-static bool
-transaction_exit(Node *stmt)
+bool
+flight_pg_transaction_exit(Node *stmt)
 {
 	if (IsA(stmt, TransactionStmt))
 	{
@@ -311,8 +316,8 @@ late_destroy(DestReceiver *self)
 	pfree(self);
 }
 
-static DestReceiver *
-portal_receiver(FlightCall *call, Portal portal, bool describe)
+DestReceiver *
+flight_pg_receiver(FlightCall *call, Portal portal, bool describe)
 {
 	LateReceiver *r;
 
@@ -338,7 +343,7 @@ execute_one(FlightCall *call, const char *sql, RawStmt *raw, QueryCompletion *qc
 	DestReceiver *dest;
 	bool		snapshot = analyze_requires_snapshot(raw);
 
-	if (IsAbortedTransactionBlockState() && !transaction_exit(raw->stmt))
+	if (IsAbortedTransactionBlockState() && !flight_pg_transaction_exit(raw->stmt))
 		ereport(ERROR, (errcode(ERRCODE_IN_FAILED_SQL_TRANSACTION),
 						errmsg("current transaction is aborted, commands ignored until end of transaction block")));
 	if (snapshot)
@@ -353,7 +358,7 @@ execute_one(FlightCall *call, const char *sql, RawStmt *raw, QueryCompletion *qc
 	PortalDefineQuery(portal, NULL, sql, CreateCommandTag(raw->stmt), plans, NULL);
 	PortalStart(portal, NULL, 0, InvalidSnapshot);
 	PortalSetResultFormat(portal, 0, NULL);
-	dest = portal_receiver(call, portal, true);
+	dest = flight_pg_receiver(call, portal, true);
 	InitializeQueryCompletion(qc);
 	(void) PortalRun(portal, FETCH_ALL, true, dest, dest, qc);
 	dest->rDestroy(dest);
@@ -368,6 +373,7 @@ flight_pg_exchange(FlightCall *call)
 	StringInfoData input;
 	PgFlightData *frame;
 	char	   *sql;
+	char		kind;
 	List	   *list;
 	QueryCompletion qc;
 
@@ -387,8 +393,7 @@ flight_pg_exchange(FlightCall *call)
 	frame = arrow__flight__protocol__flight_data__unpack(flight_pb_allocator(),
 													   input.len, (uint8_t *) input.data);
 	if (!frame || !frame->app_metadata.len ||
-		(frame->app_metadata.data[0] != 'F' &&
-		 (frame->app_metadata.data[0] != 'Q' || memchr(frame->app_metadata.data, 0, frame->app_metadata.len))))
+		(frame->app_metadata.data[0] == 'Q' && memchr(frame->app_metadata.data, 0, frame->app_metadata.len)))
 		flight_error(GRPC_INVALID_ARGUMENT, ERRCODE_PROTOCOL_VIOLATION, "invalid PostgreSQL query");
 	initStringInfo(&exchange.messages);
 	appendStringInfoChar(&exchange.messages, 'P');
@@ -404,21 +409,32 @@ flight_pg_exchange(FlightCall *call)
 	}
 
 	SetCurrentStatementStartTimestamp();
-	flight_require_active();
-	if (frame->app_metadata.data[0] == 'F')
+	kind = frame->app_metadata.data[0];
+	if ((kind == PqMsg_Query || kind == PqMsg_FunctionCall) &&
+		(flight_session->xact_started || flight_session->pg_skip))
+		ereport(ERROR, (errcode(ERRCODE_PROTOCOL_VIOLATION), errmsg("expected Sync")));
+	if (kind != PqMsg_Query)
 	{
 		StringInfoData args;
 
 		initStringInfo(&args);
 		appendBinaryStringInfo(&args, (char *) frame->app_metadata.data + 1, frame->app_metadata.len - 1);
-		HandleFunctionRequest(&args);
-		flight_finish_xact();
+		if (kind == PqMsg_FunctionCall)
+		{
+			flight_require_active();
+			HandleFunctionRequest(&args);
+			flight_finish_xact();
+		}
+		else
+			flight_pg_extended(call, kind, &args);
 	}
 	else
 	{
 		ListCell   *lc;
 		bool		implicit;
 
+		flight_require_active();
+		flight_pg_drop_unnamed();
 		sql = pnstrdup((char *) frame->app_metadata.data + 1, frame->app_metadata.len - 1);
 		sql = pg_client_to_server(sql, strlen(sql));
 		flight_statement_begins(sql, 0);

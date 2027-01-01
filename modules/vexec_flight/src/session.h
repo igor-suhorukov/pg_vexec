@@ -13,6 +13,7 @@
 #include "nodes/params.h"
 #include "utils/hsearch.h"
 #include "utils/plancache.h"
+#include "utils/portal.h"
 
 #include <protobuf-c/protobuf-c.h>
 
@@ -60,6 +61,8 @@ typedef struct FlightSession
 	FlightCall *call;			/* the call being served */
 	HTAB	   *statements;
 	uint64		next_handle;
+	bool		pg_extended;	/* processing an extended query message */
+	bool		pg_skip;		/* ignore extended messages until Sync */
 	bool		xact_started;	/* a transaction command is open */
 	bool		in_transaction; /* a Flight transaction is open */
 	uint8		transaction_id[16];
@@ -83,6 +86,10 @@ pg_noreturn extern void flight_error(int grpc_status, int sqlerrcode, const char
 /* postgres_query.c */
 extern void flight_pg_exchange(FlightCall *call);
 extern bool flight_pg_error(FlightCall *call);
+extern bool flight_pg_transaction_exit(Node *stmt);
+extern DestReceiver *flight_pg_receiver(FlightCall *call, Portal portal, bool describe);
+extern void flight_pg_extended(FlightCall *call, char kind, StringInfo msg);
+extern void flight_pg_drop_unnamed(void);
 
 /* rpc.c */
 extern void flight_dispatch(FlightCall *call);

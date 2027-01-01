@@ -69,6 +69,15 @@ changes transaction boundaries. Each result has its own schema and
 command completion. A failed statement stops the batch. The exchange also
 accepts F with a PostgreSQL v3 FunctionCall body for large object clients.
 
+For prepared queries send one v3 message type and body per exchange,
+omitting the v3 length word. Parse, Bind, Describe, Execute, Close, Flush
+and Sync are supported. Parameters may be text or binary. Results must
+use text format. Named statements use PostgreSQL's prepared statement
+registry. Portals and the transaction command persist across calls until
+Sync. The final ReadyForQuery of each RPC is a transport delimiter. Only
+forward it to extended-query clients on Sync. Send Sync after an error
+to resume execution. Calls must be serialized on a single Flight session.
+
 For COPY TO STDOUT, consume the CopyOutResponse, CopyData and CopyDone
 control messages. For COPY FROM STDIN, keep the request stream open.
 Upon CopyInResponse, send one or more metadata items prefixed with d

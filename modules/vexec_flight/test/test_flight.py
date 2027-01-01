@@ -378,6 +378,41 @@ def postgres_batches_and_copy():
 
 
 @test
+def postgres_extended_pipeline():
+    """Bind values using cached types, roll back a pipeline and recover at Sync."""
+    client, opts = flight_client()
+    try:
+        def send(request):
+            writer, reader = client.do_exchange(fl.FlightDescriptor.for_command(b'vexec.postgresql.v1'), opts)
+            try:
+                writer.write_metadata(request)
+                writer.done_writing()
+                return b''.join(chunk.app_metadata.to_pybytes()[1:] for chunk in reader)
+            finally:
+                writer.close()
+
+        assert b'CREATE TABLE\0' in send(b'QCREATE TEMP TABLE ext(i int primary key)')
+        assert b'1\0\0\0\4' in send(b'Padd\0INSERT INTO ext VALUES($1)\0\0\0')
+        bind = b'B\0add\0\0\1\0\1\0\1\0\0\0\4\0\0\0\7\0\0'
+        execute = b'E\0\0\0\0\0'
+        assert b'2\0\0\0\4' in send(bind)
+        assert b'INSERT 0 1\0' in send(execute)
+        send(bind)
+        assert b'C23505\0' in send(execute)
+        assert b'2\0\0\0\4' not in send(bind)
+        assert send(b'S').endswith(b'I')
+        send(bind)
+        assert b'INSERT 0 1\0' in send(execute)
+        assert send(b'S').endswith(b'I')
+        assert b'C42601\0' in send(b'P\0SELECT 1; SELECT 2\0\0\0')
+        send(b'S')
+        assert b'3\0\0\0\4' in send(b'CSadd\0')
+        send(b'S')
+    finally:
+        client.close()
+
+
+@test
 def postgres_text_results():
     """The explicit result mode applies only to SQL results, including empty ones."""
     with adbc(session={'vexec_flight.result_format': 'postgres_text'}) as conn:
