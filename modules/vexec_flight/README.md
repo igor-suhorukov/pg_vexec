@@ -58,8 +58,13 @@ Each response uses FlightData application metadata. Byte P precedes one
 or more complete PostgreSQL v3 control messages, including the original
 RowDescription, NoticeResponse, ErrorResponse, CommandComplete and
 ReadyForQuery. Byte A precedes a single encapsulated Arrow IPC schema or
-record batch from the vexec receiver, using PostgreSQL text in UTF-8
-fields. Consume the whole response and check for ErrorResponse even when
+record batch from the vexec receiver. Ordinary results use the same typed
+Arrow columns as Flight SQL, including decimals, timestamps and embeddings.
+Read the IPC schema for each result, even when RowDescription specifies
+PostgreSQL text format. Clients expecting UTF-8 for every column can issue
+`SET vexec_flight.result_format = postgres_text` before the query. This also
+preserves display values outside Arrow's range, including infinite dates.
+Consume the whole response and check for ErrorResponse even when
 the RPC succeeds. Finish SQL transactions through the same exchange.
 A Flight transaction handle cannot be used with this operation.
 
@@ -80,7 +85,10 @@ For prepared queries send one v3 message type and body per exchange,
 omitting the v3 length word. Parse, Bind, Describe, Execute, Close, Flush
 and Sync are supported. Bind supports text and binary parameters and result
 formats. Binary fields including FETCH from binary cursors carry the
-PostgreSQL type's send representation in Arrow binary columns. Named statements use PostgreSQL's prepared statement
+PostgreSQL type's send representation in Arrow binary columns. Their
+`pg_format=binary` field metadata distinguishes explicit binary requests
+from a native Arrow binary column such as bytea. Binary requests take
+precedence over the session text setting. Named statements use PostgreSQL's prepared statement
 registry. Portals and the transaction command persist across calls until
 Sync. The final ReadyForQuery of each RPC is a transport delimiter. Only
 forward it to extended-query clients on Sync. Send Sync after an error

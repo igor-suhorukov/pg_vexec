@@ -330,9 +330,29 @@ result_receiver(FlightCall *call, TupleDesc desc, List *targetlist, int16 *forma
 		SendRowDescriptionMessage(&buf, desc, targetlist, formats);
 		pfree(buf.data);
 	}
+	/* RowDescription reports PostgreSQL wire formats. Use native Arrow
+	 * columns for ordinary results, preserving explicit binary Bind/FETCH
+	 * requests even when the session asks for PostgreSQL display text. */
 	fields = palloc0(sizeof(*fields) * Max(1, desc->natts));
 	for (int i = 0; i < desc->natts; i++)
-		fields[i].format = (formats && formats[i]) ? "z" : "u";
+	{
+		if (formats && formats[i])
+		{
+			/* Native bytea and binary Bind both use Arrow binary. An
+			 * Execute can arrive without a Describe in this RPC. */
+			static const char *const keys[] = {"pg_format"};
+			static const char *const values[] = {"binary"};
+
+			fields[i].format = "z";
+			fields[i].nmetadata = 1;
+			fields[i].keys = keys;
+			fields[i].values = values;
+		}
+		else if (flight_result_format)
+			fields[i].format = "u";
+	}
+	if (VEXEC_EGRESS_HAS(flight_session->egress, bind_formats))
+		flight_session->egress->bind_formats(desc, fields, false);
 	dest = flight_session->egress->receiver(send_arrow, call, fields, desc->natts);
 	pfree(fields);
 	return dest;

@@ -309,9 +309,13 @@ def values_arrow_cannot_hold_fail_closed():
 
 
 def postgres_exchange(client, opts, query):
+    return exchange_frames(client, opts, b'Q' + query.encode())
+
+
+def exchange_frames(client, opts, request):
     writer, reader = client.do_exchange(fl.FlightDescriptor.for_command(b'vexec.postgresql.v1'), opts)
     try:
-        writer.write_metadata(b'Q' + query.encode())
+        writer.write_metadata(request)
         writer.done_writing()
         return [chunk.app_metadata.to_pybytes() for chunk in reader]
     finally:
@@ -383,13 +387,7 @@ def postgres_extended_pipeline():
     client, opts = flight_client()
     try:
         def send(request):
-            writer, reader = client.do_exchange(fl.FlightDescriptor.for_command(b'vexec.postgresql.v1'), opts)
-            try:
-                writer.write_metadata(request)
-                writer.done_writing()
-                return b''.join(chunk.app_metadata.to_pybytes()[1:] for chunk in reader)
-            finally:
-                writer.close()
+            return b''.join(m[1:] for m in exchange_frames(client, opts, request))
 
         assert b'CREATE TABLE\0' in send(b'QCREATE TEMP TABLE ext(i int primary key)')
         assert b'1\0\0\0\4' in send(b'Padd\0INSERT INTO ext VALUES($1)\0\0\0')
@@ -425,6 +423,62 @@ def postgres_session_notifications():
         postgres_exchange(listener, opts, 'UNLISTEN *')
     finally:
         listener.close()
+
+
+@test
+def postgres_typed_exchange():
+    """DoExchange defaults to typed columns and sends a new schema for each result."""
+    client, opts = flight_client()
+    try:
+        items = postgres_exchange(client, opts, """
+            SELECT 42 AS n, NULL::bigint AS missing, true AS b, 'abc'::bytea AS bytes,
+                   1.23::numeric(8,2) AS amount, DATE '2000-01-01' AS day;
+            SELECT 1::smallint WHERE false;
+            SET vexec_flight.result_format = postgres_text;
+            SELECT 42 AS n, 'infinity'::date AS day;
+            BEGIN; DECLARE c BINARY CURSOR FOR SELECT 42 AS n; FETCH ALL FROM c; COMMIT
+        """)
+        messages = [pa.ipc.read_message(m[1:]) for m in items if m[:1] == b'A']
+        schemas = []
+        batches = []
+        for message in messages:
+            if message.type == 'schema':
+                schemas.append(pa.ipc.read_schema(message))
+            else:
+                batches.append(pa.ipc.read_record_batch(message, schemas[-1]))
+        assert schemas[0].types == [pa.int32(), pa.int64(), pa.bool_(), pa.binary(),
+                                    pa.decimal128(8, 2), pa.date32()]
+        assert schemas[0].field('bytes').metadata.get(b'pg_format') is None
+        assert schemas[1].types == [pa.int16()]
+        assert schemas[2].types == [pa.string(), pa.string()]
+        assert schemas[3].types == [pa.binary()]
+        assert schemas[3].field(0).metadata[b'pg_format'] == b'binary'
+        assert [c[0].as_py() for c in batches[0].columns[:5]] == [
+            42, None, True, b'abc', decimal.Decimal('1.23')]
+        assert batches[1].to_pydict() == {'n': ['42'], 'day': ['infinity']}
+        assert batches[2][0][0].as_py() == b'\x00\x00\x00*'
+    finally:
+        client.close()
+
+
+@test
+def postgres_mixed_exchange_formats():
+    """Extended Execute without Describe keeps native bytes and binary Bind distinct."""
+    client, opts = flight_client()
+    try:
+        exchange_frames(client, opts, b'P\0SELECT 5 AS i, 6 AS bin, \'abc\'::bytea AS bytes\0\0\0')
+        exchange_frames(client, opts, b'B\0\0\0\0\0\0\0\3\0\0\0\1\0\0')
+        frames = exchange_frames(client, opts, b'E\0\0\0\0\0')
+        exchange_frames(client, opts, b'S')
+        parts = [pa.ipc.read_message(x[1:]) for x in frames if x[:1] == b'A']
+        schema = pa.ipc.read_schema(parts[0])
+        assert schema.types == [pa.int32(), pa.binary(), pa.binary()]
+        assert schema.field(1).metadata[b'pg_format'] == b'binary'
+        assert b'pg_format' not in schema.field(2).metadata
+        assert pa.ipc.read_record_batch(parts[1], schema).to_pydict() == {
+            'i': [5], 'bin': [b'\x00\x00\x00\x06'], 'bytes': [b'abc']}
+    finally:
+        client.close()
 
 
 @test

@@ -139,7 +139,7 @@ static void
 define_settings(void)
 {
 	DefineCustomEnumVariable("vexec_flight.result_format",
-							 "Result format for new Flight SQL statements.",
+							 "Result format for new Flight SQL statements and PostgreSQL exchange results.",
 							 "postgres_text uses PostgreSQL output functions in Arrow UTF-8 fields.",
 							 &flight_result_format, 0, result_formats,
 							 PGC_USERSET, 0, NULL, NULL, NULL);
