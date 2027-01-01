@@ -47,6 +47,11 @@ vpq_handles_copy(const CopyStmt *stmt)
 {
 	if (!vpq_preloaded)
 		return false;
+	/* Distributed COPY owns discovery and the destination transaction.
+	 * The marker can follow FORMAT in the shared parse tree. */
+	foreach_ptr(DefElem, opt, stmt->options)
+		if (strcmp(opt->defname, "distributed") == 0)
+			return false;
 	foreach_ptr(DefElem, def, stmt->options)
 	{
 		if (strcmp(def->defname, "format") == 0 && def->arg && IsA(def->arg, String) &&
