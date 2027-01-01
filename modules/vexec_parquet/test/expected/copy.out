@@ -3,6 +3,14 @@
 -- enables the two formats. Native COPY must continue to pass through.
 CREATE TEMP TABLE cp_source (id int, v text, amount numeric(10,2), stamp timestamp,
                            doubled int GENERATED ALWAYS AS (id * 2) STORED);
+-- Give another utility hook the whole distributed command, even when the
+-- format precedes the marker. With core alone that format is unknown.
+\set VERBOSITY terse
+COPY cp_source FROM '/dev/null' WITH (FORMAT parquet, DISTRIBUTED true);
+ERROR:  COPY format "parquet" not recognized at character 39
+COPY cp_source FROM '/dev/null' WITH (DISTRIBUTED true, FORMAT iceberg);
+ERROR:  option "distributed" not recognized at character 39
+\set VERBOSITY default
 INSERT INTO cp_source SELECT i, CASE WHEN i%5 <> 0 THEN 'v'||i END, i*.01,
   timestamp '2020-01-01 10:00:00.7' FROM generate_series(1,3000) i;
 COPY (SELECT id,v FROM cp_source WHERE id<=2 ORDER BY id) TO STDOUT (FORMAT csv);
