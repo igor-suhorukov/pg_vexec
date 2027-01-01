@@ -317,7 +317,7 @@ typedef struct
 } LateReceiver;
 
 static DestReceiver *
-text_receiver(FlightCall *call, TupleDesc desc, List *targetlist, bool describe)
+result_receiver(FlightCall *call, TupleDesc desc, List *targetlist, int16 *formats, bool describe)
 {
 	VexecEgressField *fields;
 	DestReceiver *dest;
@@ -327,12 +327,12 @@ text_receiver(FlightCall *call, TupleDesc desc, List *targetlist, bool describe)
 		StringInfoData buf;
 
 		initStringInfo(&buf);
-		SendRowDescriptionMessage(&buf, desc, targetlist, NULL);
+		SendRowDescriptionMessage(&buf, desc, targetlist, formats);
 		pfree(buf.data);
 	}
 	fields = palloc0(sizeof(*fields) * Max(1, desc->natts));
 	for (int i = 0; i < desc->natts; i++)
-		fields[i].format = "u";
+		fields[i].format = (formats && formats[i]) ? "z" : "u";
 	dest = flight_session->egress->receiver(send_arrow, call, fields, desc->natts);
 	pfree(fields);
 	return dest;
@@ -343,7 +343,7 @@ late_start(DestReceiver *self, int operation, TupleDesc desc)
 {
 	LateReceiver *r = (LateReceiver *) self;
 
-	r->inner = text_receiver(r->call, desc, NIL, true);
+	r->inner = result_receiver(r->call, desc, NIL, NULL, true);
 	r->inner->rStartup(r->inner, operation, desc);
 }
 
@@ -377,7 +377,8 @@ flight_pg_receiver(FlightCall *call, Portal portal, bool describe)
 	LateReceiver *r;
 
 	if (portal->tupDesc)
-		return text_receiver(call, portal->tupDesc, FetchPortalTargetList(portal), describe);
+		return result_receiver(call, portal->tupDesc, FetchPortalTargetList(portal),
+							   portal->formats, describe);
 	r = palloc0(sizeof(*r));
 	r->pub.receiveSlot = late_slot;
 	r->pub.rStartup = late_start;
@@ -429,6 +430,7 @@ execute_one(FlightCall *call, const char *sql, RawStmt *raw, QueryCompletion *qc
 	List	   *trees;
 	List	   *plans;
 	bool		snapshot = analyze_requires_snapshot(raw);
+	int16		format = 0;
 
 	if (IsAbortedTransactionBlockState() && !flight_pg_transaction_exit(raw->stmt))
 		ereport(ERROR, (errcode(ERRCODE_IN_FAILED_SQL_TRANSACTION),
@@ -444,7 +446,16 @@ execute_one(FlightCall *call, const char *sql, RawStmt *raw, QueryCompletion *qc
 	portal->visible = false;
 	PortalDefineQuery(portal, NULL, sql, CreateCommandTag(raw->stmt), plans, NULL);
 	PortalStart(portal, NULL, 0, InvalidSnapshot);
-	PortalSetResultFormat(portal, 0, NULL);
+	/* Simple FETCH inherits the format of a DECLARE BINARY cursor. */
+	if (IsA(raw->stmt, FetchStmt))
+	{
+		FetchStmt  *fetch = (FetchStmt *) raw->stmt;
+		Portal		cursor = GetPortalByName(fetch->portalname);
+
+		if (!fetch->ismove && PortalIsValid(cursor) && (cursor->cursorOptions & CURSOR_OPT_BINARY))
+			format = 1;
+	}
+	PortalSetResultFormat(portal, 1, &format);
 	(void) flight_pg_run(call, portal, FETCH_ALL, true, qc);
 	PortalDrop(portal, false);
 }

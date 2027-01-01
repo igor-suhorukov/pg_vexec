@@ -428,6 +428,21 @@ def postgres_session_notifications():
 
 
 @test
+def postgres_binary_cursor():
+    """A binary cursor's type send function supplies the actual Arrow bytes."""
+    client, opts = flight_client()
+    try:
+        items = postgres_exchange(client, opts, "BEGIN; DECLARE c BINARY CURSOR FOR "
+                                  "SELECT 42 AS n, NULL::text AS t; FETCH ALL FROM c; COMMIT")
+        data = [pa.ipc.read_message(m[1:]) for m in items if m[:1] == b'A']
+        schema = pa.ipc.read_schema(data[0])
+        assert schema.types == [pa.binary(), pa.binary()]
+        assert pa.ipc.read_record_batch(data[1], schema).to_pydict() == {'n': [b'\0\0\0*'], 't': [None]}
+    finally:
+        client.close()
+
+
+@test
 def postgres_text_results():
     """The explicit result mode applies only to SQL results, including empty ones."""
     with adbc(session={'vexec_flight.result_format': 'postgres_text'}) as conn:

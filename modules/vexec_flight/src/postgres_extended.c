@@ -218,9 +218,9 @@ bind_portal(StringInfo msg)
 	for (int i = 0; i < nresults; i++)
 	{
 		results[i] = pq_getmsgint(msg, 2);
-		if (results[i] != 0)
-			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							errmsg("the PostgreSQL Flight exchange requires text results")));
+		if (results[i] != 0 && results[i] != 1)
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							errmsg("unsupported format code: %d", results[i])));
 	}
 	pq_getmsgend(msg);
 	plan = GetCachedPlan(source, params, NULL, NULL);
@@ -239,6 +239,7 @@ describe_or_close(StringInfo msg, bool close)
 	const char *name = pq_getmsgstring(msg);
 	TupleDesc	desc;
 	List	   *targets = NIL;
+	int16	   *formats = NULL;
 	StringInfoData buf;
 
 	pq_getmsgend(msg);
@@ -281,6 +282,7 @@ describe_or_close(StringInfo msg, bool close)
 		Portal		portal = lookup_portal(name);
 
 		desc = portal->tupDesc;
+		formats = portal->formats;
 		check_aborted(desc == NULL);
 		if (desc)
 			targets = FetchPortalTargetList(portal);
@@ -288,7 +290,7 @@ describe_or_close(StringInfo msg, bool close)
 	if (desc)
 	{
 		initStringInfo(&buf);
-		SendRowDescriptionMessage(&buf, desc, targets, NULL);
+		SendRowDescriptionMessage(&buf, desc, targets, formats);
 		pfree(buf.data);
 	}
 	else

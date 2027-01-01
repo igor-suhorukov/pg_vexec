@@ -183,6 +183,7 @@ typedef struct VexecIngestColumn
  * int4, int8, oid -- to any integer format ("c", "C", "s", "S", "i", "I",
  * "l", "L"), a value out of the format's range failing the statement.
  * A requested "u" renders the PostgreSQL output function in UTF-8.
+ * A requested "z" uses the PostgreSQL binary send function.
  * For embeddings it can also select native nested output.
  */
 typedef struct VexecEgressField
