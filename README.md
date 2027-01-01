@@ -139,8 +139,8 @@ calculated before rounding.
 
 | Workload | pg_vexec off | pg_vexec auto | Speedup | Speedup (under QEMU ARM64) |
 | --- | ---: | ---: | ---: | ---: |
-| TPC-DS, SF1, heap, 99/99 completed pairs | 217.88 s | 44.71 s | **4.87×** | — |
-| TPC-H, SF1, indexed heap, 22/22 completed pairs | 14.91 s | 8.80 s | **1.69×** | — |
+| TPC-DS, SF1, heap, 99/99 completed pairs | 217.88 s | 44.71 s | **4.87×** | **12.54×** |
+| TPC-H, SF1, indexed heap, 22/22 completed pairs | 14.91 s | 8.80 s | **1.69×** | **2.76×** |
 | CH-benCHmark, 10 warehouses, all 22 analytical queries | 11.662 s | 10.361 s | **1.13×** | **0.99×** |
 | Join Order Benchmark (JOB), IMDb 74.19 million rows, all 113 queries | 203.513 s | 92.804 s | **2.19×** | **2.95×** |
 | PostgreSQL 19, 243 regression tests | 5.315 s | 5.308 s | **1.00×** | **1.11×** |
@@ -159,11 +159,13 @@ calculated before rounding.
 | H2O.ai `GROUP BY`, 14 of the 24 cases | 20.189 s | 7.925 s | **2.55×** | **3.36×** |
 | H2O.ai `JOIN`, 10 of the 24 cases | 18.025 s | 16.103 s | **1.12×** | **1.01×** |
 
-TPC-DS and TPC-H used PostgreSQL 19's native planner. In both modes,
-TPC-DS ran with `enable_nestloop = off` and TPC-H used three supporting
-indexes. All 121 queries ran once per mode and matched DuckDB's reference
-answers. [Run details](doc/benchmarks/README.md#tpc-ds-and-tpc-h) ·
-[Per-query timings (CSV)](doc/benchmarks/2027-01-01-tpc-sf1-complete.csv)
+TPC-DS and TPC-H used PostgreSQL 19's native planner. The QEMU runs explicitly
+set `vexec.orca = off` in both modes. TPC-DS ran with `enable_nestloop = off`
+and TPC-H used three supporting indexes. All 121 queries ran once per mode
+on each platform and matched DuckDB's reference answers.
+[Run details](doc/benchmarks/README.md#tpc-ds-and-tpc-h) ·
+[x86-64 timings (CSV)](doc/benchmarks/2027-01-01-tpc-sf1-complete.csv) ·
+[QEMU ARM64 timings (CSV)](doc/benchmarks/2027-01-01-tpc-sf1-qemu-arm64.csv)
 
 The QEMU column compares `off` and `auto` on the same ARM64 build for each
 workload. Several suites ran concurrently on the x86-64 host. The emulated

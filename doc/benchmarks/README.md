@@ -77,14 +77,14 @@ one CPU with temporary tables, 8 MB `temp_buffers` and 32 MB `work_mem`.
 
 ## TPC-DS and TPC-H
 
-The [README totals](../../README.md#benchmark-totals) use the native planner
-on a single PostgreSQL 19.0 server with pg_vexec `67f0456`. The
+The [README totals](../../README.md#benchmark-totals) use PostgreSQL 19.0's
+native planner. The x86-64 run used pg_vexec `67f0456`. The
 [TPC generator](../../test/tpc/tpc.py) supplied the SF1 data, original SQL
 and DuckDB reference answers. Each query ran once per mode, alternating
 which mode ran first. Totals sum the times reported by `psql`. Both modes
 used 64 MB `work_mem`, JIT off and no parallel query workers.
 
-| Suite | Setup for both modes | Statement timeout |
+| Suite | Setup for both modes | x86-64 statement timeout |
 | --- | --- | ---: |
 | TPC-DS | Unindexed heap tables, `enable_nestloop = off` | 210 s |
 | TPC-H | Heap tables with three B-tree indexes, `enable_nestloop = on` | 180 s |
@@ -96,6 +96,23 @@ The [earlier unindexed run](2027-01-01-tpc-sf1.csv) used the default join
 settings. Six queries timed out in `off` at 120 seconds. The
 [full-suite run](2027-01-01-tpc-sf1-complete.csv) reran every query in both
 modes with the settings above.
+
+The [ARM64 run](2027-01-01-tpc-sf1-qemu-arm64.csv) used QEMU 10.0.2 on
+x86-64 and the local ARM64 image `pg-vexec:probe-arm64-c16f4de` (image ID
+`780dcddcfaf9`). PostgreSQL preloaded pg_vexec. Each session set
+`vexec.orca = off` and verified it alongside `vexec.mode` before timing
+the query. Eight clients ran query pairs concurrently on one server with
+4 GB of shared buffers and no statement timeout. The totals sum individual
+query times, so they include time spent sharing the host.
+
+| QEMU ARM64, SF1 | Completed pairs | pg_vexec off | pg_vexec auto | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| TPC-DS | 99/99 | 5,116.739 s | 408.173 s | **12.54×** |
+| TPC-H | 22/22 | 199.251 s | 72.135 s | **2.76×** |
+
+All 242 results matched the DuckDB reference answers. TPC-DS Q1 accounted
+for 50.8% of the suite's `off` time under QEMU. It took 2,597.324 s in
+`off` and 1.046 s in `auto`.
 
 ## ClickBench on Parquet
 
