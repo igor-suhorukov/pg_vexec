@@ -111,6 +111,32 @@ mapping in the chosen format, including unconstrained `numeric`, the writer uses
 PostgreSQL text representation. Cast to `numeric(p,s)` for a Parquet
 decimal with up to 38 digits.
 
+### Distributed COPY consumers
+
+The utility hook delegates a COPY with a `distributed` option in either
+option order. An extension that coordinates worker execution can also use
+the [v1 split API](../../include/vexec_copy.h). Install the vexec development
+headers, rebuild the consumer and preload `vexec_parquet` on every reader.
+The consumer discovers the provider through `VEXEC_COPY_API` and checks
+its version before planning.
+
+Call `plan` once per immutable Parquet file or Iceberg metadata location.
+It emits file numbers and contiguous row-group intervals weighted by the
+projected compressed column sizes. Preserve the emitted snapshot, field
+selection, metadata version and original snapshot selector for each
+`scan` call. A branch uses the current schema and a snapshot ID uses the
+historical schema. The scan verifies the snapshot, opens the assigned data
+file and applies its delete files using absolute row offsets. Copy or consume
+the typed slots before returning from the batch callback.
+
+The caller supplies a range reader for every input, including manifests and
+delete files. Pin the metadata dependencies before `begin_file`, add the
+applicable data and delete objects until the next file boundary, and bind
+those versions to the emitted work. Executors must reject unplanned inputs.
+Range callbacks return a negative result on failure so the Arrow stack can
+unwind before PostgreSQL reports an error. The provider releases scan
+resources and resets its storage binding at the end of each call.
+
 ### Parquet on the client
 
 `COPY ... TO STDOUT` and `COPY ... FROM STDIN` transfer a single raw Parquet
