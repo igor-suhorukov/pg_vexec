@@ -718,7 +718,10 @@ vexec_flight_session_main(Datum arg)
 		FlushErrorState();
 		if (s->call)
 		{
-			h2_call_finish(s->call, status, error_text(edata), unpack_sql_state(edata->sqlerrcode));
+			if (flight_pg_error(s->call))
+				h2_call_finish(s->call, GRPC_OK, NULL, NULL);
+			else
+				h2_call_finish(s->call, status, error_text(edata), unpack_sql_state(edata->sqlerrcode));
 			s->call = NULL;
 		}
 		FreeErrorData(edata);

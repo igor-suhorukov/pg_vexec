@@ -80,6 +80,10 @@ extern bool flight_is_bearer(FlightCall *call);
 pg_noreturn extern void flight_error(int grpc_status, int sqlerrcode, const char *fmt,...)
 			pg_attribute_printf(3, 4);
 
+/* postgres_query.c */
+extern void flight_pg_exchange(FlightCall *call);
+extern bool flight_pg_error(FlightCall *call);
+
 /* rpc.c */
 extern void flight_dispatch(FlightCall *call);
 extern void flight_send_message(FlightCall *call, const ProtobufCMessage *msg);

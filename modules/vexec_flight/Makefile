@@ -23,6 +23,7 @@ OBJS = \
 	src/hba.o \
 	src/login.o \
 	src/ingest.o \
+	src/postgres_query.o \
 	src/rpc.o \
 	src/session.o \
 	src/sql.o \

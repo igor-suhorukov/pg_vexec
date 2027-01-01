@@ -308,6 +308,38 @@ def values_arrow_cannot_hold_fail_closed():
     assert t.num_rows > 0
 
 
+def postgres_exchange(client, opts, query):
+    writer, reader = client.do_exchange(fl.FlightDescriptor.for_command(b'vexec.postgresql.v1'), opts)
+    try:
+        writer.write_metadata(b'Q' + query.encode())
+        writer.done_writing()
+        return [chunk.app_metadata.to_pybytes() for chunk in reader]
+    finally:
+        writer.close()
+
+
+@test
+def postgres_query_diagnostics():
+    """Only PostgreSQL client fields are exposed. Transactions survive across calls."""
+    client, opts = flight_client()
+    try:
+        def run(sql):
+            return b''.join(m[1:] for m in postgres_exchange(client, opts, sql) if m[:1] == b'P')
+
+        assert b'NOTICE\x00' in run('DROP TABLE IF EXISTS no_such_table')
+        assert run('BEGIN').endswith(b'Z\x00\x00\x00\x05T')
+        error = run('SELECT missing_column')
+        assert b'C42703\x00' in error and b'P8\x00' in error and error.endswith(b'E')
+        assert b'C25P02\x00' in run('SELECT 1')
+        assert run('ROLLBACK').endswith(b'Z\x00\x00\x00\x05I')
+        assert b'C22012\x00' in run('SELECT 1 / 0')
+        assert b'WPL/pgSQL' in run("DO $$BEGIN RAISE EXCEPTION 'failure'; END$$")
+        _, table = raw_command(client, opts, any_cmd('CommandStatementQuery', fstr(1, 'SELECT 1')))
+        assert table.schema.types == [pa.int32()]
+    finally:
+        client.close()
+
+
 @test
 def postgres_text_results():
     """The explicit result mode applies only to SQL results, including empty ones."""

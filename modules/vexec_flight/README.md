@@ -43,7 +43,25 @@ vanilla PostgreSQL 19 and on the port's coordinator.
 | `CommandGetSqlInfo`, `CommandGetXdbcTypeInfo` | arrays of the endpoint's own |
 | `SetSessionOptions`, `GetSessionOptions`, `CloseSession` | `SET`, the settings, the session's end |
 | `CancelFlightInfo`, `CancelQuery` | the statement's session signalled, as `pg_cancel_backend()` does |
-| `CommandStatementSubstraitPlan`, `DoExchange` | not served |
+| DoExchange | PostgreSQL query exchange described below |
+| CommandStatementSubstraitPlan | not served |
+
+## PostgreSQL query exchange
+
+Clients needing PostgreSQL diagnostics can request the Flight DoExchange
+command **vexec.postgresql.v1**. Send a FlightData application metadata
+message with byte Q and the SQL in the database encoding, without a
+trailing zero. The worker executes the query on the authenticated session.
+This extension to Flight is separate from standard ADBC statement queries.
+
+Each response uses FlightData application metadata. Byte P precedes one
+or more complete PostgreSQL v3 control messages, including the original
+RowDescription, NoticeResponse, ErrorResponse, CommandComplete and
+ReadyForQuery. Byte A precedes a single encapsulated Arrow IPC schema or
+record batch from the vexec receiver, using PostgreSQL text in UTF-8
+fields. Consume the whole response and check for ErrorResponse even when
+the RPC succeeds. Finish SQL transactions through the same exchange.
+A Flight transaction handle cannot be used with this operation.
 
 ## PostgreSQL text in Arrow columns
 

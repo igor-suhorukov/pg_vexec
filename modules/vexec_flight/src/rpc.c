@@ -1177,7 +1177,12 @@ flight_dispatch(FlightCall *call)
 		return;
 	}
 	method = path + strlen(FLIGHT_SERVICE);
-	if (strcmp(method, "Handshake") == 0)
+	if (strcmp(method, "DoExchange") == 0)
+		flight_pg_exchange(call);
+	else if (!flight_session->in_transaction && IsTransactionBlock())
+		flight_error(GRPC_FAILED_PRECONDITION, ERRCODE_ACTIVE_SQL_TRANSACTION,
+					 "finish the PostgreSQL exchange transaction first");
+	else if (strcmp(method, "Handshake") == 0)
 		handshake(call);
 	else if (strcmp(method, "GetFlightInfo") == 0)
 		get_flight_info(call, false);
