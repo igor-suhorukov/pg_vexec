@@ -8,6 +8,7 @@
 #include "access/transam.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_constraint.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace_d.h"
 #include "catalog/pg_operator_d.h"
@@ -19,6 +20,7 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/tlist.h"
 #include "parser/analyze.h"
 #include "parser/parse_relation.h"
 #include "parser/parser.h"
@@ -362,6 +364,218 @@ group_permitted(Var *key, Var *value)
 		object_aclcheck(ProcedureRelationId, eq, user, ACL_EXECUTE) == ACLCHECK_OK &&
 		object_aclcheck(ProcedureRelationId, minfn, user, ACL_EXECUTE) == ACLCHECK_OK &&
 		object_aclcheck(ProcedureRelationId, maxfn, user, ACL_EXECUTE) == ACLCHECK_OK;
+}
+
+/*
+ * A validated CHECK on the measure must rule out negative int4 values.
+ * Otherwise even two rows that never join could raise an overflow in the
+ * new aggregate. Weak refutation admits NULL, just as CHECK does.
+ */
+static bool
+nonnegative_measure(Oid relid, AttrNumber attno)
+{
+	Relation	rel = table_open(relid, NoLock);
+	TupleDesc	desc = RelationGetDescr(rel);
+	TupleConstr *checks = desc->constr;
+	bool		safe = false;
+
+	if (checks && !TupleDescAttr(desc, attno - 1)->attgenerated)
+	{
+		Var		   *measure = makeVar(1, attno, INT4OID, -1, InvalidOid, 0);
+		Const	   *zero = shape_integer_const(INT4OID, 0);
+		Expr	   *negative = make_opclause(Int4LessOperator, BOOLOID, false,
+										  (Expr *) measure, (Expr *) zero,
+										  InvalidOid, InvalidOid);
+
+		for (int i = 0; i < checks->num_check; i++)
+		{
+			ConstrCheck *check = &checks->check[i];
+
+			if (check->ccvalid && check->ccenforced &&
+				predicate_refuted_by(list_make1(negative),
+									 list_make1(stringToNode(check->ccbin)), true))
+			{
+				safe = true;
+				break;
+			}
+		}
+	}
+	table_close(rel, NoLock);
+	return safe;
+}
+
+/* Both aliases must be leaves joined once, by the same key to the
+ * same outside column. Keep the other inner join conditions verbatim. */
+static Var *
+distance_edges(List *edges, Index a, Index b, Var **key, List **retained)
+{
+	Var		   *anchor = NULL;
+	ListCell   *lc;
+	bool		seen_a = false;
+	bool		seen_b = false;
+
+	foreach(lc, edges)
+	{
+		OpExpr	   *edge = lfirst(lc);
+		Var		   *x, *y;
+
+		if (!comparison((Node *) edge, true) || !local_column(linitial(edge->args)) ||
+			!local_column(lsecond(edge->args)))
+			return NULL;
+		x = linitial(edge->args);
+		y = lsecond(edge->args);
+		if (y->varno == a || y->varno == b)
+		{
+			Var *tmp = x;
+
+			x = y;
+			y = tmp;
+		}
+		if (x->varno != a && x->varno != b)
+		{
+			*retained = lappend(*retained, edge);
+			continue;
+		}
+		if (x->vartype != INT4OID || y->vartype != INT4OID ||
+			y->varno == a || y->varno == b ||
+			(x->varno == a ? seen_a : seen_b) ||
+			(anchor && (!equal(anchor, y) || (*key)->varattno != x->varattno)))
+			return NULL;
+		seen_a |= x->varno == a;
+		seen_b |= x->varno == b;
+		/* Project key and measure from alias a, independent of join order. */
+		if (!*key || x->varno == a)
+			*key = x;
+		anchor = y;
+	}
+	return seen_a && seen_b ? anchor : NULL;
+}
+
+/* A DISTINCT projection of the other inputs only needs to know whether
+ * two different rows in a group are farther apart than the bound. Its
+ * extrema witness that pair, including when some measures are NULL. */
+static void
+group_distance_witness(Query *q)
+{
+	List *filters, *edges = NIL, *from = NIL, *keep = NIL;
+	ListCell *lc;
+	OpExpr *ne, *gt, *absop, *diff;
+	Var *a, *b, *key = NULL, *value, *other;
+	Const *bound;
+	RangeTblEntry *left, *right;
+	Query *input, *groups;
+	StringInfoData sql;
+	List *retained = NIL;
+	Var *anchor;
+	Bitmapset *pk;
+	Oid constraint;
+	int member;
+
+	if (!q->distinctClause || !shape_plain(q) || q->hasDistinctOn || q->hasAggs ||
+		q->hasWindowFuncs || q->hasSubLinks || q->cteList || q->groupClause ||
+		q->setOperations || q->limitCount || q->limitOffset ||
+		list_length(q->jointree->fromlist) != 1 || vexec_gp_core())
+		return;
+	filters = make_ands_implicit((Expr *) q->jointree->quals);
+	if (list_length(filters) != 2)
+		return;
+	ne = linitial(filters);
+	gt = lsecond(filters);
+	if (comparison((Node *) gt, false))
+	{
+		OpExpr *tmp = ne;
+		ne = gt;
+		gt = tmp;
+	}
+	if (!comparison((Node *) ne, false) || !IsA(gt, OpExpr) ||
+		gt->opno >= FirstNormalObjectId || get_opcode(gt->opno) != F_INT4GT)
+		return;
+	a = linitial(ne->args);
+	b = lsecond(ne->args);
+	absop = linitial(gt->args);
+	bound = lsecond(gt->args);
+	if (!local_column((Node *) a) || !local_column((Node *) b) ||
+		a->varno == b->varno || a->varattno != b->varattno || a->vartype != b->vartype ||
+		!IsA(bound, Const) || bound->constisnull || DatumGetInt32(bound->constvalue) < 0 ||
+		!IsA(absop, OpExpr) || absop->opno >= FirstNormalObjectId ||
+		list_length(absop->args) != 1 || get_opcode(absop->opno) != F_INT4ABS)
+		return;
+	diff = linitial(absop->args);
+	if (!IsA(diff, OpExpr) || diff->opno >= FirstNormalObjectId ||
+		get_opcode(diff->opno) != F_INT4MI)
+		return;
+	value = linitial(diff->args);
+	other = lsecond(diff->args);
+	if (!local_column((Node *) value) || !local_column((Node *) other) ||
+		value->vartype != INT4OID || other->vartype != INT4OID ||
+		value->varattno != other->varattno ||
+		!((value->varno == a->varno && other->varno == b->varno) ||
+		  (value->varno == b->varno && other->varno == a->varno)))
+		return;
+	foreach(lc, q->targetList)
+	{
+		Var *v = (Var *) lfirst_node(TargetEntry, lc)->expr;
+		if (!local_column((Node *) v) || v->varno == a->varno || v->varno == b->varno)
+			return;
+	}
+	if (!vexec_inner_from(linitial(q->jointree->fromlist), NULL, &from, &edges))
+		return;
+	foreach(lc, from)
+	{
+		RangeTblRef *ref = lfirst_node(RangeTblRef, lc);
+		if (!shape_base_input(q, rt_fetch(ref->rtindex, q->rtable)))
+			return;
+		if (ref->rtindex != a->varno && ref->rtindex != b->varno)
+			keep = lappend(keep, ref);
+	}
+	left = rt_fetch(value->varno, q->rtable);
+	right = rt_fetch(other->varno, q->rtable);
+	if (left->relid != right->relid || !base_table(left) || !base_table(right) ||
+		left->inh != right->inh)
+		return;
+	anchor = distance_edges(edges, value->varno, other->varno, &key, &retained);
+
+	/* The extrema have distinct values and so belong to distinct rows.
+	 * Prove that they also have distinct, non-NULL identifiers. */
+	if (!anchor || !group_permitted(key, value) ||
+		vexec_missing_execute((Node *) q, NULL))
+		return;
+	pk = get_primary_key_attnos(left->relid, false, &constraint);
+	if (!bms_get_singleton_member(pk, &member) ||
+		member != a->varattno - FirstLowInvalidHeapAttributeNumber ||
+		!nonnegative_measure(left->relid, value->varattno))
+		return;
+
+	/* Use the normal aggregate planner. Preserve both original permission
+	 * records, even though the physical scan now needs just one alias. */
+	input = makeNode(Query);
+	input->commandType = CMD_SELECT;
+	input->jointree = makeFromExpr(list_make1(shape_ref(1)), NULL);
+	input->rteperminfos = list_make1(copyObject(getRTEPermissionInfo(q->rteperminfos, left)));
+	left = copyObject(left);
+	left->perminfoindex = 1;
+	input->rtable = list_make1(left);
+	shape_column(input, (Expr *) key);
+	shape_column(input, (Expr *) value);
+	ChangeVarNodes((Node *) input->targetList, key->varno, 1, 0);
+
+	initStringInfo(&sql);
+	appendStringInfoString(&sql, "SELECT c1 FROM ");
+	shape_placeholder(&sql, input);
+	appendStringInfo(&sql, " src GROUP BY c1 HAVING pg_catalog.max(c2) "
+					 "OPERATOR(pg_catalog.-) pg_catalog.min(c2) OPERATOR(pg_catalog.>) %d",
+					 DatumGetInt32(bound->constvalue));
+	groups = shape_parse(&sql);
+	if (!groups)
+		return;
+	rt_fetch(1, groups->rtable)->subquery = input;
+	q->rtable = lappend(q->rtable, shape_subquery(groups, "vexec_witness"));
+	keep = lappend(keep, shape_ref(list_length(q->rtable)));
+	retained = lappend(retained, make_opclause(Int4EqualOperator, BOOLOID, false,
+											  (Expr *) anchor,
+											  (Expr *) makeVar(list_length(q->rtable), 1, INT4OID, -1, InvalidOid, 0),
+											  InvalidOid, InvalidOid));
+	q->jointree = makeFromExpr(keep, (Node *) make_ands_explicit(retained));
 }
 
 static Query *
@@ -786,6 +1000,14 @@ vexec_rewrite_membership(Query *root)
 		!root->hasModifyingCTE)
 	{
 		rewrite_absent_match(root);
+		group_distance_witness(root);
+		if (list_length(root->rtable) == 1)
+		{
+			RangeTblEntry *rte = rt_fetch(1, root->rtable);
+
+			if (rte->rtekind == RTE_SUBQUERY && !rte->lateral && !rte->security_barrier)
+				group_distance_witness(rte->subquery);
+		}
 		foreach(lc, root->cteList)
 		{
 			CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
