@@ -215,6 +215,26 @@ load_delete(vpq_iceberg &snapshot, DeleteFile &file)
 }
 } // namespace
 
+static bool
+applies(const DeleteFile &file, const IcebergFile &data)
+{
+	bool global = file.content == 2 && file.partition.empty();
+	if (!global && (file.spec != data.spec || file.partition != data.partition))
+		return false;
+	return data.sequence < file.sequence || (file.content == 1 && data.sequence == file.sequence);
+}
+
+// Bind precisely the files whose contents may affect this data file.
+extern "C" int
+vpq_split_deletes(const vpq_iceberg *snapshot, int index, const vpq_split_io *io)
+{
+	for (const auto &file : snapshot->deletes)
+		if (applies(file, snapshot->files.at(index)) &&
+			io->read_at(io->context, file.path.c_str(), 0, 0, nullptr) != file.size)
+			return VPQ_ERROR;
+	return VPQ_OK;
+}
+
 void
 vpq::apply_deletes(vpq_iceberg &snapshot, IcebergFile &data)
 {
@@ -222,10 +242,7 @@ vpq::apply_deletes(vpq_iceberg &snapshot, IcebergFile &data)
 	std::vector<int64_t> dead;
 	for (auto &file : snapshot.deletes)
 	{
-		bool global = file.content == 2 && file.partition.empty();
-		if (!global && (file.spec != data.spec || file.partition != data.partition))
-			continue;
-		if (data.sequence > file.sequence || (file.content == 2 && data.sequence == file.sequence))
+		if (!applies(file, data))
 			continue;
 		load_delete(snapshot, file);
 		if (file.content == 1)

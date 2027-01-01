@@ -266,10 +266,12 @@ class WaitedFile : public arrow::io::RandomAccessFile
 };
 
 // A file opened for reading, its reads waited on as such
+#include "split_input.h"
+
 arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>>
 open_input(const std::shared_ptr<fs::FileSystem> &filesystem, const fs::FileInfo &info)
 {
-	ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::io::RandomAccessFile> file, filesystem->OpenInputFile(info));
+	ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::io::RandomAccessFile> file, split_io ? split_input(info) : filesystem->OpenInputFile(info));
 	return std::make_shared<WaitedFile>(std::move(file));
 }
 
@@ -787,6 +789,8 @@ locate_s3(const std::string &location)
 arrow::Result<Located>
 locate(const std::string &location)
 {
+	if (split_io)
+		return arrow::Status::Invalid("filesystem access inside a delegated columnar scan");
 	if (starts_with(location, "s3://"))
 		return locate_s3(location);
 	if (active_grant)
@@ -803,6 +807,19 @@ locate(const std::string &location)
 		local_fs = std::make_shared<fs::LocalFileSystem>();
 	out.fs = local_fs;
 	out.path = path;
+	return out;
+}
+
+// Only the pinned reader entry points may delegate. Keep other filesystem
+// operations fail-closed while the caller owns the storage scope.
+arrow::Result<Located>
+locate_input(const std::string &location)
+{
+	if (!split_io)
+		return locate(location);
+
+	Located out;
+	out.path = location;
 	return out;
 }
 
@@ -2234,6 +2251,12 @@ load_footer(const vpq_file *f)
 arrow::Status
 read_footer(vpq_file *f)
 {
+	if (split_io)
+	{
+		ARROW_ASSIGN_OR_RAISE(f->footer, load_footer(f));
+		++counters.footers_read;
+		return arrow::Status::OK();
+	}
 	std::string key = footer_key(f->location, f->size, f->mtime);
 
 	f->footer = footer_find(key);
@@ -2307,6 +2330,12 @@ extern "C" const char *
 vpq_error(void)
 {
 	return last_error.c_str();
+}
+
+extern "C" void
+vpq_set_split_io(const vpq_split_io *io)
+{
+	split_io = io;
 }
 
 extern "C" void
@@ -2420,7 +2449,7 @@ vpq::read_metadata(MetadataFile *files, int count, const vpq_grant *grant)
 	std::vector<Located> locations;
 	for (int i = 0; i < count; ++i)
 	{
-		auto loc = locate(files[i].path);
+		auto loc = locate_input(files[i].path);
 		if (!loc.ok())
 			throw std::runtime_error(loc.status().ToString());
 		locations.push_back(std::move(loc).ValueUnsafe());
@@ -2434,7 +2463,7 @@ vpq::read_metadata(MetadataFile *files, int count, const vpq_grant *grant)
 			fs::FileInfo info(loc.path, fs::FileType::File);
 			if (file.size >= 0)
 				info.set_size(file.size);
-			ARROW_ASSIGN_OR_RAISE(auto in, loc.fs->OpenInputFile(info));
+			ARROW_ASSIGN_OR_RAISE(auto in, split_io ? split_input(info) : loc.fs->OpenInputFile(info));
 			ARROW_ASSIGN_OR_RAISE(auto size, in->GetSize());
 			if (size <= 0 || size > max_metadata_bytes || (file.size >= 0 && file.size != size))
 				return arrow::Status::Invalid("invalid Iceberg metadata file size");
@@ -2452,7 +2481,13 @@ vpq::read_metadata(MetadataFile *files, int count, const vpq_grant *grant)
 
 	WaitScope wait(VPQ_WAIT_READ);
 	arrow::Status status;
-	if (count == 1)
+	if (split_io)
+	{
+		status = arrow::Status::OK();
+		for (int i = 0; i < count && status.ok(); ++i)
+			status = read(i);
+	}
+	else if (count == 1)
 		status = read(0);
 	else
 	{
@@ -2860,8 +2895,16 @@ vpq_file_open(const vpq_grant *grant, const char *path, int64_t size, int64_t mt
 
 		*file = nullptr;
 		f->location = path;
-		ASSIGN_OR_FAIL(f->loc, locate(f->location));
-		if (size < 0)
+		ASSIGN_OR_FAIL(f->loc, locate_input(f->location));
+		if (split_io)
+		{
+			auto pinned = split_io->read_at(split_io->context, path, 0, 0, nullptr);
+			if (pinned < 0 || (size >= 0 && size != pinned))
+				return fail("invalid pinned file length");
+			size = pinned;
+			mtime_ns_ = -1;
+		}
+		else if (size < 0)
 		{
 			ASSIGN_OR_FAIL(fs::FileInfo info, f->loc.fs->GetFileInfo(f->loc.path));
 
@@ -2899,7 +2942,7 @@ vpq_file_open_listed(const vpq_grant *grant, const vpq_entry *entries, int n, vp
 			f->location = entries[i].path;
 			f->size = entries[i].size;
 			f->mtime = entries[i].mtime_ns;
-			ASSIGN_OR_FAIL(f->loc, locate(f->location));
+			ASSIGN_OR_FAIL(f->loc, locate_input(f->location));
 			f->footer = footer_find(footer_key(f->location, f->size, f->mtime));
 			if (!f->footer)
 				misses.push_back(i);
@@ -2961,7 +3004,7 @@ vpq_file_open_facts(const vpq_grant *grant, const char *path, int64_t size, int6
 		if (size < 0 || facts == nullptr || len < 8)
 			return VPQ_NOT_FOUND;
 		f->location = path;
-		ASSIGN_OR_FAIL(f->loc, locate(f->location));
+		ASSIGN_OR_FAIL(f->loc, locate_input(f->location));
 		f->size = size;
 		f->mtime = mtime_ns_;
 

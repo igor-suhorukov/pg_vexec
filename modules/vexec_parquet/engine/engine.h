@@ -89,6 +89,14 @@ typedef void (*vpq_wait_hook) (int what);
 
 extern void vpq_set_wait_hook(vpq_wait_hook hook);
 
+typedef struct vpq_split_io
+{
+	void       *context;
+	int64_t   (*read_at) (void *, const char *, int64_t, size_t, void *);
+} vpq_split_io;
+
+extern void vpq_set_split_io(const vpq_split_io *io);
+
 /* Whether a location names S3 ("s3://...") */
 extern bool vpq_is_s3(const char *location);
 
@@ -237,6 +245,7 @@ extern int	vpq_iceberg_open(const vpq_grant *grant, const char *metadata, const 
 extern void vpq_iceberg_close(vpq_iceberg *snapshot);
 extern const char *vpq_iceberg_identity(const vpq_iceberg *snapshot, int64_t *schema_id);
 extern int64_t vpq_snapshot_id(const vpq_iceberg *snapshot);
+extern int vpq_split_deletes(const vpq_iceberg *snapshot, int index, const vpq_split_io *io);
 extern int	vpq_iceberg_count(const vpq_iceberg *snapshot);
 extern bool vpq_iceberg_has_deletes(const vpq_iceberg *snapshot);
 extern int	vpq_iceberg_dead(vpq_iceberg *snapshot, int index, int64_t lo, int64_t hi,
