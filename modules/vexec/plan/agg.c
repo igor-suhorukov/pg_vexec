@@ -4068,7 +4068,7 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 	rowpath = create_agg_path(root, output_rel, input, output_rel->reltarget, strategy,
 							  AGGSPLIT_SIMPLE, groupclause, having, &agg_costs,
 							  strategy == AGG_PLAIN ? 1 : input_groups);
-	nvec = count_vector_aggs(as.aggrefs, AGGSPLIT_SIMPLE, &names);
+	nvec = count_vector_aggs(as.aggrefs, AGGSPLIT_SIMPLE, alt ? &names : NULL);
 	nkeys_kernel = count_kernel_keys(vgroupclause, vgroupexprs);
 	vexec_cost_agg(root, &rowpath->path, input, aggregate_batch_input(input),
 				   list_length(vgroupclause), nkeys_kernel, nvec,
@@ -4086,6 +4086,7 @@ vexec_consider_agg(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output_
 		cost.startup = input->startup_cost + units * cpu_tuple_cost;
 		cost.total = cost.startup + cpu_tuple_cost;
 	}
+	if (alt != NULL)
 	{
 		StringInfoData buf;
 

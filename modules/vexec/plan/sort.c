@@ -1336,13 +1336,14 @@ vexec_consider_sort(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output
 		rpcost.startup += fetches;
 		rpcost.total += fetches;
 	}
-	vexec_alt_costed(ps, alt, input != NULL ? &cost : &pcost,
-					 psprintf("%s%s%s%s%s", count_of(list_length(root->sort_pathkeys), "sort key", "sort keys"),
-							  bound > 0 ? psprintf(", bounded at " INT64_FORMAT, bound) : "",
-							  input != NULL ? "" : "; in each participant alone",
-							  linput != NULL || lpinput != NULL ?
-							  "; also over the relation's VecScan, its keys alone read" : "",
-							  dinput != NULL ? "; also over the device's grouping, ranked there" : ""));
+	if (alt != NULL)
+		vexec_alt_costed(ps, alt, input != NULL ? &cost : &pcost,
+						 psprintf("%s%s%s%s%s", count_of(list_length(root->sort_pathkeys), "sort key", "sort keys"),
+								  bound > 0 ? psprintf(", bounded at " INT64_FORMAT, bound) : "",
+								  input != NULL ? "" : "; in each participant alone",
+								  linput != NULL || lpinput != NULL ?
+								  "; also over the relation's VecScan, its keys alone read" : "",
+								  dinput != NULL ? "; also over the device's grouping, ranked there" : ""));
 	if (dinput != NULL)
 		vexec_alt_costed(ps, alt, &dcost, "over the device's grouping, its groups ranked there");
 	if (rpinput != NULL)

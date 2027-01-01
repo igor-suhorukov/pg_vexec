@@ -1521,15 +1521,16 @@ consider_scan(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 					bms_num_members(attrs), list_length(rel->reltarget->exprs),
 					est.rows, est.bytes, &cost);
 	cost.total += copy_cost * rel->tuples;
-	vexec_alt_costed(ps, alt, &cost,
-					 psprintf("source: %s; quals: %s, %s%s; target: %s, %s%s",
-							  how,
-							  count_of(quals.kernel, "kernel step", "kernel steps"),
-							  count_of(quals.fallback, "fallback step", "fallback steps"),
-							  declared_of(quals.declared),
-							  count_of(target.kernel, "kernel step", "kernel steps"),
-							  count_of(target.fallback, "fallback step", "fallback steps"),
-							  declared_of(target.declared)));
+	if (alt != NULL)
+		vexec_alt_costed(ps, alt, &cost,
+						 psprintf("source: %s; quals: %s, %s%s; target: %s, %s%s",
+								  how,
+								  count_of(quals.kernel, "kernel step", "kernel steps"),
+								  count_of(quals.fallback, "fallback step", "fallback steps"),
+								  declared_of(quals.declared),
+								  count_of(target.kernel, "kernel step", "kernel steps"),
+								  count_of(target.fallback, "fallback step", "fallback steps"),
+								  declared_of(target.declared)));
 	if (add)
 	{
 		Path	   *path = vexec_scan_path(root, rel, rowpath, &cost, quals.lazy != 0);

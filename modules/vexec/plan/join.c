@@ -353,11 +353,6 @@ hashjoin_path(RelOptInfo *joinrel, JoinType jointype, bool inner_unique, List *r
 			  Path *outer, Path *inner, List *hashrinfos, double rows, const VexecCost *cost)
 {
 	CustomPath *cp = makeNode(CustomPath);
-	List	   *ops = NIL;
-	ListCell   *lc;
-
-	foreach(lc, hashrinfos)
-		ops = lappend(ops, lfirst_node(RestrictInfo, lc)->clause);
 
 	cp->path.pathtype = T_CustomScan;
 	cp->path.parent = joinrel;
@@ -376,7 +371,7 @@ hashjoin_path(RelOptInfo *joinrel, JoinType jointype, bool inner_unique, List *r
 	cp->custom_paths = list_make2(outer, inner);
 	cp->custom_private = list_make5(makeInteger(jointype), makeBoolean(inner_unique),
 									list_copy(hashrinfos), list_copy(restrictlist),
-									makeBoolean(vexec_join_device(jointype, ops, outer->rows,
+									makeBoolean(vexec_join_device(jointype, hashrinfos, outer->rows,
 																  inner->rows)));
 	cp->methods = &vechashjoin_path_methods;
 	return &cp->path;
@@ -424,11 +419,18 @@ vexec_join_device(JoinType jointype, List *hashclauses, double outer_rows, doubl
 		return false;
 	foreach(lc, hashclauses)
 	{
-		OpExpr	   *op = (OpExpr *) lfirst(lc);
+		/* Paths carry RestrictInfos, while finalized plans carry expressions. */
+		Node	   *clause = lfirst(lc);
+		OpExpr	   *op;
 		Oid			l,
 					r;
 
-		if (!IsA(op, OpExpr) || list_length(op->args) != 2)
+		if (IsA(clause, RestrictInfo))
+			clause = (Node *) ((RestrictInfo *) clause)->clause;
+		if (!IsA(clause, OpExpr))
+			return false;
+		op = (OpExpr *) clause;
+		if (list_length(op->args) != 2)
 			return false;
 		l = exprType(linitial(op->args));
 		r = exprType(lsecond(op->args));
@@ -1072,13 +1074,14 @@ vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *oute
 		heap_credit = heap_join_filter_credit(root, outer, inner, clauses, rowpath->jpath.path.rows);
 	if (heap_credit > 0.0 && vexec_is_scan_path(outer))
 		credit_heap_join_filter(outer, &cost, heap_credit);
-	vexec_alt_costed(ps, alt, &cost,
-					 psprintf("%s join, outer %s, inner %s; %s, %d with kernels",
-							  join_type_name(jointype),
-							  vexec_relids_names(root, outerrel->relids),
-							  vexec_relids_names(root, innerrel->relids),
-							  count_of(list_length(clauses), "hash clause", "hash clauses"),
-							  nkernel));
+	if (alt != NULL)
+		vexec_alt_costed(ps, alt, &cost,
+						 psprintf("%s join, outer %s, inner %s; %s, %d with kernels",
+								  join_type_name(jointype),
+								  vexec_relids_names(root, outerrel->relids),
+								  vexec_relids_names(root, innerrel->relids),
+								  count_of(list_length(clauses), "hash clause", "hash clauses"),
+								  nkernel));
 	if (add)
 	{
 		added = hashjoin_path(joinrel, jointype, extra->inner_unique, extra->restrictlist,
