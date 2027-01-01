@@ -382,6 +382,22 @@ hashjoin_path(RelOptInfo *joinrel, JoinType jointype, bool inner_unique, List *r
 	return &cp->path;
 }
 
+/* The slot-probe variant shares the same hash RestrictInfos. */
+List *
+vexec_hash_path_clauses(Path *path)
+{
+	if (IsA(path, HashPath))
+		return ((HashPath *) path)->path_hashclauses;
+	if (IsA(path, CustomPath))
+	{
+		CustomPath *cp = (CustomPath *) path;
+
+		if (cp->methods == &vechashjoin_path_methods || cp->methods == &slot_hashjoin_path_methods)
+			return lthird(cp->custom_private);
+	}
+	return NIL;
+}
+
 /*
  * V8c: whether a VecHashJoin takes the device's probes (exec/vechashjoin.c)
  * where the node can take them as it begins: an inner, left, semi or anti

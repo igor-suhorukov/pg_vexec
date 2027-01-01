@@ -348,3 +348,38 @@ BEGIN
   END IF;
 END $$;
 ROLLBACK;
+-- A revision key depends on the shared foreign key. Avoid one index
+-- lookup per detail row when the two equalities look independent.
+BEGIN;
+SET LOCAL vexec.mode=off;
+SET LOCAL max_parallel_workers_per_gather=0;
+SET LOCAL join_collapse_limit=1;
+SET LOCAL work_mem='4MB';
+CREATE TEMP TABLE probe_dim(id int PRIMARY KEY, label text);
+CREATE TEMP TABLE probe_version(id int REFERENCES probe_dim, rev int);
+CREATE TEMP TABLE probe_detail(id int REFERENCES probe_dim, rev int, pos int);
+INSERT INTO probe_dim SELECT i,md5(i::text) FROM generate_series(1,2000) i;
+INSERT INTO probe_version SELECT id,id FROM probe_dim;
+INSERT INTO probe_detail SELECT id,id,g FROM probe_dim CROSS JOIN generate_series(1,10) g;
+ANALYZE probe_dim,probe_version,probe_detail;
+DO $$
+DECLARE
+  q text := 'SELECT d.label,t.pos FROM probe_detail t
+    JOIN probe_version v ON t.id=v.id AND t.rev=v.rev
+    JOIN probe_dim d ON d.id=t.id ORDER BY d.label,t.pos LIMIT 20';
+  p jsonb;
+  expected_rows jsonb;
+  actual_rows jsonb;
+BEGIN
+  EXECUTE 'SELECT jsonb_agg(r) FROM ('||q||') r' INTO expected_rows;
+  SET LOCAL vexec.mode=auto;
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF p::text LIKE '%Nested Loop%' THEN RAISE EXCEPTION 'repeated dimension lookup: %',p; END IF;
+  EXECUTE 'SELECT jsonb_agg(r) FROM ('||q||') r' INTO actual_rows;
+  IF expected_rows IS DISTINCT FROM actual_rows THEN RAISE EXCEPTION 'wrong dimension rows'; END IF;
+  -- A small filtered input still deserves an indexed probe.
+  q := replace(q,'ORDER BY','WHERE t.id=123 ORDER BY');
+  EXECUTE 'EXPLAIN (FORMAT JSON) '||q INTO p;
+  IF p::text NOT LIKE '%probe_dim_pkey%' THEN RAISE EXCEPTION 'lost selective lookup: %',p; END IF;
+END $$;
+ROLLBACK;

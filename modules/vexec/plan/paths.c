@@ -2074,6 +2074,58 @@ repeated_append_probe(PlannerInfo *root, Path *probe, RelOptInfo *dim, Path *bui
 }
 
 /*
+ * Two inputs can reference the same dimension and join on both its key
+ * and a dependent key (e.g. the current revision). Independent selectivity
+ * estimates then make a full stream of probes look like a handful. Prefer
+ * a small in-memory build for a blocking sort, where LIMIT cannot stop
+ * the probes early. This is a costing preference, never a row bound.
+ */
+static bool
+repeated_dimension_probe(PlannerInfo *root, Path *probe, Path *build)
+{
+	RelOptInfo *dim = build->parent;
+	Relids inputs = probe->parent->relids;
+	ListCell *lc;
+	List *keys;
+
+	if (!IS_JOIN_REL(probe->parent) || bms_num_members(inputs) != 2 ||
+		dim->reloptkind != RELOPT_BASEREL || dim->rtekind != RTE_RELATION ||
+		!IsA(build, Path) || build->pathtype != T_SeqScan ||
+		build->total_cost > probe->total_cost || probe->rows > 32 ||
+		build->rows < 32 || build->rows * (build->pathtarget->width + 64.0) >
+		get_hash_memory_limit() / 4.0)
+		return false;
+	keys = vexec_hash_path_clauses(probe);
+	if (list_length(keys) < 2)
+		return false;
+	foreach(lc, keys)
+	{
+		EquivalenceClass *ec = lfirst_node(RestrictInfo, lc)->parent_ec;
+		ListCell *cell;
+		Index first = 0;
+
+		if (!ec || ec->ec_has_const)
+			continue;
+		foreach(cell, root->fkey_list)
+		{
+			ForeignKeyOptInfo *fk = lfirst_node(ForeignKeyOptInfo, cell);
+			RelOptInfo *rel;
+
+			if (fk->ref_relid != dim->relid || fk->nkeys != 1 ||
+				fk->eclass[0] != ec || !bms_is_member(fk->con_relid, inputs))
+				continue;
+			rel = root->simple_rel_array[fk->con_relid];
+			if (rel->rows < probe->rows * 32 || rel->rows < 1024)
+				continue;
+			if (first && first != fk->con_relid)
+				return true;
+			first = fk->con_relid;
+		}
+	}
+	return false;
+}
+
+/*
  * Apply the preference to either join orientation and to joins of CTE
  * references that are already part of larger join inputs. The core
  * planner can still choose a merge join or fall back to a nested loop.
@@ -2089,6 +2141,7 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 	bool ordinary = root->parse->hasAggs || root->parse->sortClause != NIL;
 	bool repeated;
 	bool learned;
+	bool dimension;
 	ListCell *lc;
 
 	if (prev_join_path_setup)
@@ -2119,7 +2172,9 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 		innerrel->reloptkind == RELOPT_BASEREL && innerrel->relid < 32 &&
 		(ps->avoid_probes & (1U << innerrel->relid)) && IS_JOIN_REL(outerrel) &&
 		inner->rows * (inner->pathtarget->width + 64.0) <= get_hash_memory_limit();
-	if (!learned && !repeated && (!ordinary || jointype != JOIN_INNER || !root->parse->cteList))
+	dimension = jointype == JOIN_INNER && root->parse->sortClause && !outer->pathkeys &&
+		!inner->pathkeys && repeated_dimension_probe(root, outer, inner);
+	if (!learned && !repeated && !dimension && (!ordinary || jointype != JOIN_INNER || !root->parse->cteList))
 		return;
 
 	/* An indexed or otherwise parameterized probe can avoid the rescan. */
@@ -2146,7 +2201,7 @@ vexec_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerr
 			rinfo->hashjoinoperator < FirstNormalObjectId &&
 			clause_sides_match_join(rinfo, outerrel->relids, innerrel->relids) &&
 			(jointype == JOIN_INNER || !RINFO_IS_PUSHED_DOWN(rinfo, joinrel->relids)) &&
-			(repeated || learned || (ordinary && jointype == JOIN_INNER && root->parse->cteList &&
+			(repeated || learned || dimension || (ordinary && jointype == JOIN_INNER && root->parse->cteList &&
 						  same_cte_hash_key(root, rinfo))))
 		{
 			extra->pgs_mask &= ~PGS_NESTLOOP_ANY;

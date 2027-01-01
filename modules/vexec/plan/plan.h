@@ -297,6 +297,7 @@ extern void vexec_consider_spatial(PlannerInfo *root, RelOptInfo *join, RelOptIn
 								   VexecPlanState *ps);
 extern void vexec_consider_interval(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer,
 									RelOptInfo *inner, JoinType type, JoinPathExtraData *extra, VexecPlanState *ps);
+extern List *vexec_hash_path_clauses(Path *path);
 extern void vexec_consider_hashjoin(PlannerInfo *root, RelOptInfo *joinrel,
 									RelOptInfo *outerrel, RelOptInfo *innerrel,
 									JoinType jointype, JoinPathExtraData *extra,
