@@ -16,6 +16,8 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "parser/analyze.h"
+#include "pgstat.h"
+#include "tcop/fastpath.h"
 #include "tcop/pquery.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
@@ -36,19 +38,29 @@ static struct
 	CommandDest dest;
 	StringInfoData messages;
 	bool		active;
+	bool		reporting;
+	Port	   *saved_port;
 } exchange;
+
+static void send_controls(FlightCall *call);
+static void receive_copy(FlightCall *call);
+static void finish_copy(void);
 
 static int
 control_message(char type, const char *data, size_t len)
 {
 	StringInfo	buf = &exchange.messages;
 
-	if (type == PqMsg_CopyInResponse)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("COPY FROM STDIN is not supported in this exchange")));
 	pq_sendbyte(buf, type);
 	pq_sendint32(buf, len + 4);
 	appendBinaryStringInfo(buf, data, len);
+	if (type == PqMsg_CopyInResponse)
+	{
+		send_controls(flight_session->call);
+		receive_copy(flight_session->call);
+	}
+	else if (type == PqMsg_CopyData && buf->len >= 65536)
+		send_controls(flight_session->call);
 	return 0;
 }
 
@@ -100,6 +112,86 @@ send_controls(FlightCall *call)
 	}
 }
 
+/*
+ * COPY FROM reads frontend frames via pq_getmessage. Supply a bounded,
+ * already decrypted input buffer on a temporary Port. Never allow PQ to
+ * read Flight's HTTP/2 socket, even on malformed or incomplete input.
+ * Frame lengths are constructed locally. Retain only the payloads.
+ */
+#define PG_EXCHANGE_COPY_LIMIT (64 * 1024 * 1024)
+
+static void
+receive_copy(FlightCall *call)
+{
+	StringInfoData input;
+	StringInfoData wire;
+	MemoryContext old = MemoryContextSwitchTo(flight_session->callcxt);
+	Port	   *port;
+
+	initStringInfo(&input);
+	initStringInfo(&wire);
+	for (;;)
+	{
+		PgFlightData *frame;
+		ProtobufCBinaryData data;
+		char		type;
+
+		if (!h2_call_read(call, &input))
+			flight_error(GRPC_INVALID_ARGUMENT, ERRCODE_PROTOCOL_VIOLATION, "COPY ended without CopyDone");
+		frame = arrow__flight__protocol__flight_data__unpack(flight_pb_allocator(),
+														   input.len, (uint8_t *) input.data);
+		if (!frame || frame->app_metadata.len == 0)
+			flight_error(GRPC_INVALID_ARGUMENT, ERRCODE_PROTOCOL_VIOLATION, "invalid COPY frame");
+		data = frame->app_metadata;
+		type = data.data[0];
+		if (type == PqMsg_CopyFail)
+			ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("COPY from stdin failed: client aborted")));
+		if (type != PqMsg_CopyData && (type != PqMsg_CopyDone || data.len != 1))
+			flight_error(GRPC_INVALID_ARGUMENT, ERRCODE_PROTOCOL_VIOLATION, "expected CopyData or CopyDone");
+		if (data.len + 4 + wire.len > PG_EXCHANGE_COPY_LIMIT)
+			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							errmsg("Flight COPY input exceeds 64 MiB")));
+		pq_sendbyte(&wire, type);
+		pq_sendint32(&wire, data.len + 3);
+		appendBinaryStringInfo(&wire, (char *) data.data + 1, data.len - 1);
+		arrow__flight__protocol__flight_data__free_unpacked(frame, flight_pb_allocator());
+		if (type == PqMsg_CopyDone)
+			break;
+	}
+	pfree(input.data);
+	port = palloc(sizeof(Port));
+	*port = *MyProcPort;
+	port->sock = PGINVALID_SOCKET;
+	port->ssl_in_use = false;
+	port->raw_buf = wire.data;
+	port->raw_buf_remaining = wire.len;
+	port->raw_buf_consumed = 0;
+	exchange.saved_port = MyProcPort;
+	MyProcPort = port;
+	MemoryContextSwitchTo(old);
+}
+
+/* An early type conversion error can leave a partial COPY in pqcomm's
+ * read-ahead buffer. Drain only bytes already there before the next call. */
+static void
+finish_copy(void)
+{
+	if (exchange.saved_port)
+	{
+		char		discard[1024];
+
+		pfree(MyProcPort->raw_buf);
+		pfree(MyProcPort);
+		MyProcPort = exchange.saved_port;
+		exchange.saved_port = NULL;
+		if (!pq_is_reading_msg())
+			pq_startmsgread();
+		while (pq_buffer_remaining_data() > 0)
+			pq_getbytes(discard, Min(pq_buffer_remaining_data(), sizeof(discard)));
+		pq_endmsgread();
+	}
+}
+
 static void
 send_arrow(void *arg, const VexecEgressMessage *msg)
 {
@@ -120,6 +212,7 @@ send_arrow(void *arg, const VexecEgressMessage *msg)
 static void
 restore_output(void)
 {
+	finish_copy();
 	PqCommMethods = exchange.methods;
 	whereToSendOutput = exchange.dest;
 	exchange.active = false;
@@ -153,6 +246,88 @@ transaction_exit(Node *stmt)
 	return false;
 }
 
+/* A rewrite rule can return rows even for a portal without a known
+ * descriptor. In that case the executor supplies it at receiver startup.
+ * Use a fresh Arrow schema for each such result. */
+typedef struct
+{
+	DestReceiver pub;
+	DestReceiver *inner;
+	FlightCall *call;
+} LateReceiver;
+
+static DestReceiver *
+text_receiver(FlightCall *call, TupleDesc desc, List *targetlist, bool describe)
+{
+	VexecEgressField *fields;
+	DestReceiver *dest;
+
+	if (describe)
+	{
+		StringInfoData buf;
+
+		initStringInfo(&buf);
+		SendRowDescriptionMessage(&buf, desc, targetlist, NULL);
+		pfree(buf.data);
+	}
+	fields = palloc0(sizeof(*fields) * Max(1, desc->natts));
+	for (int i = 0; i < desc->natts; i++)
+		fields[i].format = "u";
+	dest = flight_session->egress->receiver(send_arrow, call, fields, desc->natts);
+	pfree(fields);
+	return dest;
+}
+
+static void
+late_start(DestReceiver *self, int operation, TupleDesc desc)
+{
+	LateReceiver *r = (LateReceiver *) self;
+
+	r->inner = text_receiver(r->call, desc, NIL, true);
+	r->inner->rStartup(r->inner, operation, desc);
+}
+
+static bool
+late_slot(TupleTableSlot *slot, DestReceiver *self)
+{
+	LateReceiver *r = (LateReceiver *) self;
+
+	return r->inner->receiveSlot(slot, r->inner);
+}
+
+static void
+late_shutdown(DestReceiver *self)
+{
+	LateReceiver *r = (LateReceiver *) self;
+
+	r->inner->rShutdown(r->inner);
+	r->inner->rDestroy(r->inner);
+	r->inner = NULL;
+}
+
+static void
+late_destroy(DestReceiver *self)
+{
+	pfree(self);
+}
+
+static DestReceiver *
+portal_receiver(FlightCall *call, Portal portal, bool describe)
+{
+	LateReceiver *r;
+
+	if (portal->tupDesc)
+		return text_receiver(call, portal->tupDesc, FetchPortalTargetList(portal), describe);
+	r = palloc0(sizeof(*r));
+	r->pub.receiveSlot = late_slot;
+	r->pub.rStartup = late_start;
+	r->pub.rShutdown = late_shutdown;
+	r->pub.rDestroy = late_destroy;
+	r->pub.mydest = DestNone;
+	r->call = call;
+	return &r->pub;
+}
+
 /* Plan after the preceding command has run, as in exec_simple_query. */
 static void
 execute_one(FlightCall *call, const char *sql, RawStmt *raw, QueryCompletion *qc)
@@ -162,8 +337,6 @@ execute_one(FlightCall *call, const char *sql, RawStmt *raw, QueryCompletion *qc
 	List	   *plans;
 	DestReceiver *dest;
 	bool		snapshot = analyze_requires_snapshot(raw);
-	VexecEgressField *fields = NULL;
-	int			natts = 0;
 
 	if (IsAbortedTransactionBlockState() && !transaction_exit(raw->stmt))
 		ereport(ERROR, (errcode(ERRCODE_IN_FAILED_SQL_TRANSACTION),
@@ -180,22 +353,11 @@ execute_one(FlightCall *call, const char *sql, RawStmt *raw, QueryCompletion *qc
 	PortalDefineQuery(portal, NULL, sql, CreateCommandTag(raw->stmt), plans, NULL);
 	PortalStart(portal, NULL, 0, InvalidSnapshot);
 	PortalSetResultFormat(portal, 0, NULL);
-	if (portal->tupDesc)
-	{
-		StringInfoData buf;
-
-		initStringInfo(&buf);
-		SendRowDescriptionMessage(&buf, portal->tupDesc, FetchPortalTargetList(portal), NULL);
-		pfree(buf.data);
-		natts = portal->tupDesc->natts;
-		fields = palloc0(sizeof(*fields) * Max(1, natts));
-		for (int i = 0; i < natts; i++)
-			fields[i].format = "u";
-	}
-	dest = flight_session->egress->receiver(send_arrow, call, fields, natts);
+	dest = portal_receiver(call, portal, true);
 	InitializeQueryCompletion(qc);
 	(void) PortalRun(portal, FETCH_ALL, true, dest, dest, qc);
 	dest->rDestroy(dest);
+	finish_copy();
 	PortalDrop(portal, false);
 }
 
@@ -224,8 +386,9 @@ flight_pg_exchange(FlightCall *call)
 		flight_error(GRPC_INVALID_ARGUMENT, ERRCODE_PROTOCOL_VIOLATION, "missing PostgreSQL query");
 	frame = arrow__flight__protocol__flight_data__unpack(flight_pb_allocator(),
 													   input.len, (uint8_t *) input.data);
-	if (!frame || !frame->app_metadata.len || frame->app_metadata.data[0] != 'Q' ||
-		memchr(frame->app_metadata.data, 0, frame->app_metadata.len))
+	if (!frame || !frame->app_metadata.len ||
+		(frame->app_metadata.data[0] != 'F' &&
+		 (frame->app_metadata.data[0] != 'Q' || memchr(frame->app_metadata.data, 0, frame->app_metadata.len))))
 		flight_error(GRPC_INVALID_ARGUMENT, ERRCODE_PROTOCOL_VIOLATION, "invalid PostgreSQL query");
 	initStringInfo(&exchange.messages);
 	appendStringInfoChar(&exchange.messages, 'P');
@@ -234,28 +397,71 @@ flight_pg_exchange(FlightCall *call)
 	exchange.active = true;
 	PqCommMethods = &exchange_methods;
 	whereToSendOutput = DestRemote;
-
-	flight_require_active();
-	sql = pnstrdup((char *) frame->app_metadata.data + 1, frame->app_metadata.len - 1);
-	pg_verifymbstr(sql, strlen(sql), false);
-	flight_statement_begins(sql, 0);
-	list = pg_parse_query(sql);
-	if (list_length(list) > 1)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("expected one PostgreSQL query")));
-	if (list)
+	if (!exchange.reporting)
 	{
-		execute_one(call, sql, linitial_node(RawStmt, list), &qc);
+		BeginReportingGUCOptions();
+		exchange.reporting = true;
+	}
+
+	SetCurrentStatementStartTimestamp();
+	flight_require_active();
+	if (frame->app_metadata.data[0] == 'F')
+	{
+		StringInfoData args;
+
+		initStringInfo(&args);
+		appendBinaryStringInfo(&args, (char *) frame->app_metadata.data + 1, frame->app_metadata.len - 1);
+		HandleFunctionRequest(&args);
 		flight_finish_xact();
-		EndCommand(&qc, DestRemote, false);
 	}
 	else
 	{
-		flight_finish_xact();
-		NullCommand(DestRemote);
+		ListCell   *lc;
+		bool		implicit;
+
+		sql = pnstrdup((char *) frame->app_metadata.data + 1, frame->app_metadata.len - 1);
+		sql = pg_client_to_server(sql, strlen(sql));
+		flight_statement_begins(sql, 0);
+		list = pg_parse_query(sql);
+		implicit = list_length(list) > 1;
+		foreach(lc, list)
+		{
+			RawStmt    *raw = lfirst_node(RawStmt, lc);
+			bool		last = lnext(list, lc) == NULL;
+
+			/* An explicit transaction boundary can start another implicit
+			 * block inside the same simple query. */
+			flight_require_active();
+			if (implicit)
+				BeginImplicitTransactionBlock();
+			execute_one(call, sql, raw, &qc);
+			if (last || IsA(raw->stmt, TransactionStmt))
+			{
+				if (last && implicit)
+					EndImplicitTransactionBlock();
+				flight_finish_xact();
+			}
+			else
+			{
+				CommandCounterIncrement();
+				if (get_timeout_active(STATEMENT_TIMEOUT))
+					disable_timeout(STATEMENT_TIMEOUT, false);
+			}
+			EndCommand(&qc, DestRemote, false);
+			send_controls(call);
+		}
+		if (list == NIL)
+		{
+			flight_finish_xact();
+			NullCommand(DestRemote);
+		}
 	}
 	flight_statement_ends();
-	ProcessNotifyInterrupt(false);
+	if (!IsTransactionOrTransactionBlock())
+	{
+		ProcessNotifyInterrupt(false);
+		(void) pgstat_report_stat(false);
+	}
 	ReportChangedGUCOptions();
 	ReadyForQuery(DestRemote);
 	restore_output();

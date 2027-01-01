@@ -50,7 +50,7 @@ vanilla PostgreSQL 19 and on the port's coordinator.
 
 Clients needing PostgreSQL diagnostics can request the Flight DoExchange
 command **vexec.postgresql.v1**. Send a FlightData application metadata
-message with byte Q and the SQL in the database encoding, without a
+message with byte Q and the SQL in the client encoding, without a
 trailing zero. The worker executes the query on the authenticated session.
 This extension to Flight is separate from standard ADBC statement queries.
 
@@ -62,6 +62,19 @@ record batch from the vexec receiver, using PostgreSQL text in UTF-8
 fields. Consume the whole response and check for ErrorResponse even when
 the RPC succeeds. Finish SQL transactions through the same exchange.
 A Flight transaction handle cannot be used with this operation.
+
+The server parses a complete simple query, including quoted semicolons.
+Multiple statements share an implicit transaction unless SQL explicitly
+changes transaction boundaries. Each result has its own schema and
+command completion. A failed statement stops the batch. The exchange also
+accepts F with a PostgreSQL v3 FunctionCall body for large object clients.
+
+For COPY TO STDOUT, consume the CopyOutResponse, CopyData and CopyDone
+control messages. For COPY FROM STDIN, keep the request stream open.
+Upon CopyInResponse, send one or more metadata items prefixed with d
+followed by c alone to finish, or f to abort. Binary COPY is supported.
+Input is buffered per COPY and limited to 64 MiB including the five
+bytes of framing per chunk. No shared file path is needed.
 
 ## PostgreSQL text in Arrow columns
 

@@ -341,6 +341,43 @@ def postgres_query_diagnostics():
 
 
 @test
+def postgres_batches_and_copy():
+    """Server parsing, implicit rollback, native COPY and error recovery."""
+    client, opts = flight_client()
+    try:
+        def run(sql, *input_frames):
+            writer, reader = client.do_exchange(fl.FlightDescriptor.for_command(b'vexec.postgresql.v1'), opts)
+            try:
+                writer.write_metadata(b'Q' + sql.encode())
+                output = []
+                for chunk in reader:
+                    item = chunk.app_metadata.to_pybytes()
+                    if item[:1] == b'P':
+                        output.append(item[1:])
+                        if item[1:2] == b'G':
+                            for data in input_frames:
+                                writer.write_metadata(b'd' + data)
+                            writer.write_metadata(b'c')
+                return b''.join(output)
+            finally:
+                writer.close()
+
+        sql = "CREATE TEMP TABLE cp(i int, t text); INSERT INTO cp VALUES (1, $$;$$); SELECT * FROM cp"
+        out = run(sql)
+        assert b'CREATE TABLE\0' in out and b'INSERT 0 1\0' in out and b'SELECT 1\0' in out
+        assert b'C22012\0' in run("INSERT INTO cp VALUES (2); SELECT 1/0; DELETE FROM cp")
+        assert b'COPY 1\0' in run("COPY cp TO STDOUT")
+        assert b'COPY 2\0' in run("COPY cp FROM STDIN", b'2\ta\n3\t', b'\\N\n')
+        assert b'C22P02\0' in run("COPY cp FROM STDIN", b'x\tbad\n', b'7\tb\n' * 5000)
+        assert b'COPY 1\0' in run("COPY cp FROM STDIN", b'4\tok\n')
+        out = run("COPY cp TO STDOUT")
+        assert b'1\t;\n' in out and b'3\t\\N\n' in out and b'COPY 4\0' in out
+        assert b'COPY 4\0' in run("COPY cp TO STDOUT (FORMAT binary)")
+    finally:
+        client.close()
+
+
+@test
 def postgres_text_results():
     """The explicit result mode applies only to SQL results, including empty ones."""
     with adbc(session={'vexec_flight.result_format': 'postgres_text'}) as conn:
