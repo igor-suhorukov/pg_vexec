@@ -25,9 +25,9 @@ sum those medians. The regression rows already cover whole suites.
   typed inserts and subdivision](#postgis-single-row-inserts-and-subdivision).
   The PostgreSQL regression archive labels the `eb5709b` extension code
   `c7a7fed`. The TSBS run used pg_vexec `27f309f`.
-- TPC totals sum one timed sweep per mode on the project's Apache Cloudberry
-  port with ORCA, a coordinator, four segments and heap tables. The December
-  22 run used pg_vexec `eb5709b` on PostgreSQL `64306823bd3`. All 121 answers
+- The December 22 TPC totals sum one timed sweep per mode on the project's
+  Apache Cloudberry port with ORCA, a coordinator, four segments and heap
+  tables. That run used pg_vexec `eb5709b` on PostgreSQL `64306823bd3`. All 121 answers
   in both modes matched DuckDB 1.5.5. [TPC runner](../../test/tpc/run.sh)
 - PostgreSQL reports median suite wall time over three runs per mode after
   a warmup. The [December 22 archive](2026-12-22-route-minimum/measurements.zip)
@@ -77,9 +77,25 @@ one CPU with temporary tables, 8 MB `temp_buffers` and 32 MB `work_mem`.
 
 ## TPC-DS and TPC-H
 
-The TPC totals use the project's distributed Apache Cloudberry port with
-ORCA. For queries on a single PostgreSQL server with ordinary tables, see
-the [single-node TPC measurements](2026-12-15-local-batches/README.md).
+The [README totals](../../README.md#benchmark-totals) use the native planner
+on a single PostgreSQL 19.0 server with pg_vexec `67f0456`. The
+[TPC generator](../../test/tpc/tpc.py) supplied the SF1 data, original SQL
+and DuckDB reference answers. Each query ran once per mode, alternating
+which mode ran first. Totals sum the times reported by `psql`. Both modes
+used 64 MB `work_mem`, JIT off and no parallel query workers.
+
+| Suite | Setup for both modes | Statement timeout |
+| --- | --- | ---: |
+| TPC-DS | Unindexed heap tables, `enable_nestloop = off` | 210 s |
+| TPC-H | Heap tables with three B-tree indexes, `enable_nestloop = on` | 180 s |
+
+TPC-H used indexes on `lineitem (l_partkey, l_suppkey) INCLUDE (l_quantity, l_shipdate)`,
+`lineitem (l_orderkey, l_suppkey)` and `partsupp (ps_partkey)`.
+
+The [earlier unindexed run](2027-01-01-tpc-sf1.csv) used the default join
+settings. Six queries timed out in `off` at 120 seconds. The
+[full-suite run](2027-01-01-tpc-sf1-complete.csv) reran every query in both
+modes with the settings above.
 
 ## ClickBench on Parquet
 

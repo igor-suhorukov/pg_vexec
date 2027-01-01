@@ -139,8 +139,8 @@ calculated before rounding.
 
 | Workload | pg_vexec off | pg_vexec auto | Speedup | Speedup (under QEMU ARM64) |
 | --- | ---: | ---: | ---: | ---: |
-| TPC-DS, SF1 with ORCA, all 99 queries | 57.580 s | 30.722 s | **1.87×** | **1.54×** |
-| TPC-H, SF1 with ORCA, all 22 queries | 8.029 s | 4.159 s | **1.93×** | **1.34×** |
+| TPC-DS, SF1, heap, 99/99 completed pairs | 217.88 s | 44.71 s | **4.87×** | — |
+| TPC-H, SF1, indexed heap, 22/22 completed pairs | 14.91 s | 8.80 s | **1.69×** | — |
 | CH-benCHmark, 10 warehouses, all 22 analytical queries | 11.662 s | 10.361 s | **1.13×** | **0.99×** |
 | Join Order Benchmark (JOB), IMDb 74.19 million rows, all 113 queries | 203.513 s | 92.804 s | **2.19×** | **2.95×** |
 | PostgreSQL 19, 243 regression tests | 5.315 s | 5.308 s | **1.00×** | **1.11×** |
@@ -159,25 +159,29 @@ calculated before rounding.
 | H2O.ai `GROUP BY`, 14 of the 24 cases | 20.189 s | 7.925 s | **2.55×** | **3.36×** |
 | H2O.ai `JOIN`, 10 of the 24 cases | 18.025 s | 16.103 s | **1.12×** | **1.01×** |
 
+TPC-DS and TPC-H used PostgreSQL 19's native planner. In both modes,
+TPC-DS ran with `enable_nestloop = off` and TPC-H used three supporting
+indexes. All 121 queries ran once per mode and matched DuckDB's reference
+answers. [Run details](doc/benchmarks/README.md#tpc-ds-and-tpc-h) ·
+[Per-query timings (CSV)](doc/benchmarks/2027-01-01-tpc-sf1-complete.csv)
+
 The QEMU column compares `off` and `auto` on the same ARM64 build for each
 workload. Several suites ran concurrently on the x86-64 host. The emulated
 regression timings include failed tests. From `off` to `auto`, failures rose
 from 10 to 38 in PostgreSQL, from 0 to 3 in PostGIS and from 5 to 6 in MobilityDB.
 
-The [December 30 timings](doc/benchmarks/2026-12-30-readme.csv) used a
-Ryzen 9 9955HX3D with telemetry and work profiling disabled. The `off`
-runs used `5f0f514` and the `auto` runs used `e889884`. Single-server
-tests ran on PostgreSQL 19 (`29552d6`). The TPC suites used the Apache
-Cloudberry port with ORCA and four segments. Some suites shared the
+The [December 30 runs](doc/benchmarks/2026-12-30-readme.csv) for the other
+workloads used a Ryzen 9 9955HX3D with telemetry and work profiling disabled.
+The `off` runs used `5f0f514` and the `auto` runs used `e889884`. Single-server
+tests ran on PostgreSQL 19 (`29552d6`). Some suites shared the
 machine, so cache and I/O contention affected the totals. ClickBench
 and Taxi ran separately. Some individual queries were slower in `auto`.
 
 The CSV gives milliseconds per run. PostgreSQL and PostGIS use the
 median suite time over six runs per mode. ClickBench uses the median
-of three `auto` totals with the worker pool enabled. Taxi and the TPC
-suites sum each query's median over three `auto` runs. Other timings
-use one sweep. The TSBS fixture includes the four measurement tables
-read by the 45 cases.
+of three `auto` totals with the worker pool enabled. Taxi sums each
+query's median over three `auto` runs. Other timings use one sweep.
+The TSBS fixture includes the four measurement tables read by the 45 cases.
 
 In `auto`, 31 PostgreSQL tests, three PostGIS tests and one MobilityDB
 test differed from upstream expectations. These differences were also
