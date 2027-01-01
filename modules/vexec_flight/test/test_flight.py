@@ -309,6 +309,23 @@ def values_arrow_cannot_hold_fail_closed():
 
 
 @test
+def postgres_text_results():
+    """The explicit result mode applies only to SQL results, including empty ones."""
+    with adbc(session={'vexec_flight.result_format': 'postgres_text'}) as conn:
+        sql = """SELECT 'infinity'::date AS d, '-infinity'::timestamp AS ts,
+                        '24:00'::time AS t, 'infinity'::interval AS iv,
+                        'NaN'::numeric(5,2) AS n, NULL::int AS i, true AS b"""
+        t = fetch(conn, sql)
+        assert t.schema.types == [pa.string()] * 7
+        assert t.schema.field(0).metadata[b'pg_type'] == b'pg_catalog.date'
+        assert [c[0].as_py() for c in t.columns] == [
+            'infinity', '-infinity', '24:00:00', 'infinity', 'NaN', None, 't']
+        assert fetch(conn, sql + ' WHERE false').schema == t.schema
+    with adbc() as conn:
+        assert fetch(conn, 'SELECT 1').schema.types == [pa.int32()]
+
+
+@test
 def batches_and_rows_alike():
     """a vector node's batches and a row node's rows give the same stream"""
     q = 'SELECT id, i4, i8, f8, d, ts, tstz, n10_2, n38_5, tx, bt FROM corpus WHERE %s AND i4 > 0' % REPRESENTABLE

@@ -45,6 +45,18 @@ vanilla PostgreSQL 19 and on the port's coordinator.
 | `CancelFlightInfo`, `CancelQuery` | the statement's session signalled, as `pg_cancel_backend()` does |
 | `CommandStatementSubstraitPlan`, `DoExchange` | not served |
 
+## PostgreSQL text in Arrow columns
+
+For a client that needs PostgreSQL display values, set
+`vexec_flight.result_format = 'postgres_text'` before requesting a ticket
+or preparing a statement. Each SQL result field uses Arrow UTF-8 and the
+PostgreSQL type's output function. SQL NULL stays null. This preserves
+values such as infinite dates, `24:00:00` and numeric NaN, and follows
+the session's formatting settings. Field metadata still includes
+`pg_type` and `pg_typmod`. Parameter types and catalog schemas are unchanged.
+The default `arrow` preserves typed columns and rejects unrepresentable
+values. Install matching builds of vexec and vexec_flight for the text option.
+
 ## Embeddings and real arrays
 
 With pgvector installed, `SELECT embedding FROM items` returns a numeric

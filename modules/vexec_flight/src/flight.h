@@ -73,6 +73,7 @@ typedef enum GrpcStatus
 /* vexec_flight.c: the settings */
 extern char *flight_listen_addresses;
 extern int	flight_port;
+extern int	flight_result_format;
 extern char *flight_ssl_cert_file;
 extern char *flight_ssl_key_file;
 extern int	flight_max_sessions;

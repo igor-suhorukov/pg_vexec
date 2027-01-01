@@ -275,7 +275,11 @@ column_init(EgressColumn *c, Form_pg_attribute att, const VexecEgressField *fiel
 	c->not_null = field && field->not_null;
 	basetype = c->type->basetype;
 
-	switch (basetype)
+	/* An explicit UTF-8 result is fixed before we advertise the schema.
+	 * Always use typoutput, including for dates, decimals and bytea. */
+	if (field && field->format && strcmp(field->format, "u") == 0)
+		c->kind = EGRESS_OUTPUT;
+	else switch (basetype)
 	{
 		case BOOLOID:
 			c->kind = EGRESS_BOOL;

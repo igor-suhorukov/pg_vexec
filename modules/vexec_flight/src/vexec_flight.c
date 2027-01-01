@@ -42,6 +42,13 @@ PG_MODULE_MAGIC_EXT(
 
 char	   *flight_listen_addresses = NULL;
 int			flight_port = 32010;
+int			flight_result_format = 0;
+
+static const struct config_enum_entry result_formats[] = {
+	{"arrow", 0, false},
+	{"postgres_text", 1, false},
+	{NULL, 0, false}
+};
 char	   *flight_ssl_cert_file = NULL;
 char	   *flight_ssl_key_file = NULL;
 int			flight_max_sessions = 16;
@@ -131,6 +138,11 @@ flight_percent_encode(const char *s)
 static void
 define_settings(void)
 {
+	DefineCustomEnumVariable("vexec_flight.result_format",
+							 "Result format for new Flight SQL statements.",
+							 "postgres_text uses PostgreSQL output functions in Arrow UTF-8 fields.",
+							 &flight_result_format, 0, result_formats,
+							 PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomStringVariable("vexec_flight.listen_addresses",
 							   "The addresses the Flight SQL endpoint listens on.",
 							   "A comma-separated list of host names or numeric addresses, "

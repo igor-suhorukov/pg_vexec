@@ -208,6 +208,11 @@ flight_statement_create(const char *query, bool prepared)
 
 		stmt->result = CreateTupleDescCopy(psrc->resultDesc);
 		stmt->result_fields = result_fields(stmt->result, CachedPlanGetTargetList(psrc, NULL));
+		/* Pin on the ticket, just like embedding formats. Catalog results,
+		 * parameter schemas and existing prepared statements stay unchanged. */
+		if (flight_result_format)
+			for (i = 0; i < stmt->result->natts; i++)
+				stmt->result_fields[i].format = "u";
 		if (VEXEC_EGRESS_HAS(flight_session->egress, bind_formats))
 			flight_session->egress->bind_formats(stmt->result, stmt->result_fields, false);
 		MemoryContextSwitchTo(old);

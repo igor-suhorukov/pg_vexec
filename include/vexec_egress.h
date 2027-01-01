@@ -182,7 +182,8 @@ typedef struct VexecIngestColumn
  * type.  format, when set, converts the column: an integer column -- int2,
  * int4, int8, oid -- to any integer format ("c", "C", "s", "S", "i", "I",
  * "l", "L"), a value out of the format's range failing the statement.
- * For embeddings it selects native nested output or UTF-8 ("u").
+ * A requested "u" renders the PostgreSQL output function in UTF-8.
+ * For embeddings it can also select native nested output.
  */
 typedef struct VexecEgressField
 {
