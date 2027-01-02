@@ -706,8 +706,11 @@ typedef struct VexecNodeFigures
 	int64		buckets;
 	const char *sort_method;
 	int64		sort_space_kb;
-	/* OT3: a vector scan's pruning */
+	/* Join input from a row child, including direct probe rejections. */
+	int64		outer_rows_one;
+	bool		read_ahead_blocked;
 	int64		join_rejected;
+	/* OT3: a vector scan's pruning */
 	int64		rows_prefiltered;
 	int64		granules_passed_over;
 	int64		units_not_searched;

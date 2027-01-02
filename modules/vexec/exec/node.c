@@ -1849,6 +1849,14 @@ report_profile(VexecNode *node, PgOtelProbeAttrs *attrs, const VexecNodeFigures 
 		REPORT(hash_probes);
 		REPORT(hash_collisions);
 		attrs->add_int(attrs, "vexec.join_rejected", f->join_rejected);
+		attrs->add_int(attrs, "vexec.outer_rows_one", f->outer_rows_one);
+		if (f->read_ahead_blocked)
+			attrs->add_string(attrs, "vexec.read_ahead_reason", "outer_plan_safety");
+	}
+	if (node->kind == VEXEC_NODE_AGG)
+	{
+		attrs->add_int(attrs, "vexec.input_columns", node->ninput);
+		attrs->add_bool(attrs, "vexec.row_input", node->vec_child == NULL);
 	}
 #undef REPORT
 }

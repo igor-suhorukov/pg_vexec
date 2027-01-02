@@ -13,10 +13,12 @@
 #include "miscadmin.h"
 #include "optimizer/optimizer.h"
 #include "pgstat.h"
+#include "portability/instr_time.h"
 #include "storage/predicate.h"
 #include "storage/ipc.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
+#include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rls.h"
@@ -49,6 +51,13 @@ typedef struct VDPoint
 	char		header[16];		/* varlena header through point count */
 } VDPoint;
 
+/* One record per profiled source scan, shared by all projection steps. */
+typedef struct VDReaderProfile
+{
+	int64		opens;
+	instr_time	elapsed;
+} VDReaderProfile;
+
 typedef struct VDScan
 {
 	TableScanDescData base;
@@ -76,6 +85,7 @@ typedef struct VDScan
 	VDColumn   *cols;
 	VDFile	   *file;
 	VDReader   *reader;
+	VDReaderProfile *profile;
 	int64		vector_start;
 	int			vector_rows;
 	int			nsteps;
@@ -352,9 +362,22 @@ load_vector(VDScan *s, int64 pos, bool point)
 			elog(ERROR, "missing vexec_duckdb file for row " INT64_FORMAT, pos);
 		if (s->ncols)
 		{
+			VDReaderProfile *profile = s->profile;
+			instr_time	start;
+
 			register_cleanup();
 			path = vd_path(s->base.rs_rd, f->id);
+			if (profile)
+				INSTR_TIME_SET_CURRENT(start);
 			vd_check(vd_open(&s->reader, path, f->rows, s->ncols, s->attrs, s->types));
+			if (profile)
+			{
+				instr_time	end;
+
+				INSTR_TIME_SET_CURRENT(end);
+				INSTR_TIME_ACCUM_DIFF(profile->elapsed, end, start);
+				profile->opens++;
+			}
 			pfree(path);
 		}
 	}
@@ -1175,12 +1198,15 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 {
 	VDScan	   *s = (VDScan *) scan;
 	MemoryContext old = MemoryContextSwitchTo(s->context);
+	const char *profile = GetConfigOption("vexec.profile_work", true, false);
 
 	/* An old snapshot may still see a reclaimed manifest entry. Its
 	 * deletion records hide all rows, so never open the corresponding file. */
 	for (int i = 0; i < s->list.count; i++)
 		s->list.files[i].all_dead = vd_file_all_dead(&s->list, &s->list.files[i]);
 	prune_groups(scan->rs_rd, &s->list, spec->quals);
+	if (profile && strcmp(profile, "on") == 0)
+		s->profile = palloc0(sizeof(VDReaderProfile));
 	MemoryContextSwitchTo(old);
 	s->total_cols = spec->ncolumns;
 	s->nsteps = (spec->flags & VEXEC_SRC_STEPS) ? spec->nsteps : 1;
@@ -1194,6 +1220,7 @@ src_begin(TableScanDesc scan, const VexecSourceSpec *spec)
 		{
 			step = MemoryContextAllocZero(s->context, sizeof(VDScan));
 			step->context = s->context;
+			step->profile = s->profile;
 			step->base.rs_rd = scan->rs_rd;
 			step->list = s->list;
 			step->cleanup.func = cleanup_reader;
@@ -1506,6 +1533,18 @@ src_end(void *state)
 	/* table_endscan owns the reader and any outstanding batches. */
 }
 
+static int
+src_scan_figures(void *state, VexecSourceFigure *figures)
+{
+	const VDReaderProfile *p = ((VDScan *) state)->profile;
+
+	if (!p)
+		return 0;
+	figures[0] = (VexecSourceFigure) {"vexec_duckdb.reader_opens", p->opens};
+	figures[1] = (VexecSourceFigure) {"vexec_duckdb.reader_init_us", INSTR_TIME_GET_MICROSEC(p->elapsed)};
+	return 2;
+}
+
 static bool
 aggregate(void *state, int n, const VexecSourceAgg *reqs, VexecSourceAggAnswer *answers, int64 *rows)
 {
@@ -1582,6 +1621,7 @@ vd_scan_init(void)
 		.release = src_release,
 		.rescan = src_rescan,
 		.end = src_end,
+		.scan_figures = src_scan_figures,
 		.estimate = estimate_basic,
 		.estimate_ex = estimate,
 		.aggregate = aggregate,

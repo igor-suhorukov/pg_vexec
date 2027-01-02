@@ -6931,6 +6931,8 @@ vexec_hashjoin_figures(VexecNode *node, VexecNodeFigures *f, bool on_error)
 	int64		rows = hj_spilled_rows(s);
 
 	f->join_rejected = s->join_filtered;
+	f->outer_rows_one = s->outer_rows_one;
+	f->read_ahead_blocked = s->side[0].ps != NULL && !s->side[0].read_ahead;
 	if (rows > 0)
 		f->spilled_rows = rows;
 	if (!node->ran)

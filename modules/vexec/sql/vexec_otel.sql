@@ -99,8 +99,14 @@ BEGIN
   SELECT jsonb_object_agg(key, value) INTO attrs
     FROM vexec_test.otel_report('SELECT count(*) FROM ot JOIN ot2 USING (k)') WHERE name = 'VecHashJoin';
   IF attrs IS NULL OR NOT (attrs ?& ARRAY['vexec.hash_probes', 'vexec.hash_collisions',
-                                          'vexec.join_rejected']) THEN
+                                          'vexec.join_rejected', 'vexec.outer_rows_one']) THEN
     RAISE EXCEPTION 'missing hash join counters: %', attrs;
+  END IF;
+  SELECT jsonb_object_agg(key, value) INTO attrs
+    FROM vexec_test.otel_report('SELECT k, sum(v) FROM ot GROUP BY k') WHERE name = 'VecAgg';
+  IF attrs IS NULL OR NOT (attrs ?& ARRAY['vexec.input_columns', 'vexec.row_input'])
+     OR (attrs->>'vexec.input_columns')::int < 2 THEN
+    RAISE EXCEPTION 'missing aggregate input description: %', attrs;
   END IF;
 END $$;
 
