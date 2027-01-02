@@ -4297,7 +4297,11 @@ scan_rescan(CustomScanState *css)
 /*
  * W13 in a parallel plan: the owner's device figures copied from the DSM
  * before the Gather lets it go, where another participant was the owner --
- * or this one, the leader, did not run the plan
+ * or this one, the leader, did not run the plan.
+ *
+ * Core and vector expressions can register separate SubPlanStates for
+ * the same plan tree. Shutdown can therefore visit this scan again after
+ * Gather detached the DSM. Keep only local figures for subsequent visits.
  */
 static void
 scan_shutdown(CustomScanState *css)
@@ -4313,6 +4317,8 @@ scan_shutdown(CustomScanState *css)
 		memcpy(&s->dev_copy, s->dev_shared, sizeof(ScanDevShared));
 		s->dev_copied = true;
 	}
+	s->spatial_shared = NULL;
+	s->dev_shared = NULL;
 }
 
 static void
