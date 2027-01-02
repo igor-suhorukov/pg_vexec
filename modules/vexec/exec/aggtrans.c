@@ -1468,6 +1468,9 @@ fmgr_advance(VexecAggTrans *t, AggState *aggstate, AggStatePerGroup pergroup,
 			return;
 	}
 
+	/* Count actual scalar dispatches, after strictness and first-value checks. */
+	if (unlikely(t->scalar_calls != NULL))
+		(*t->scalar_calls)++;
 	vexec_agg_invoke(aggstate, pertrans, pergroup, fcinfo);
 }
 

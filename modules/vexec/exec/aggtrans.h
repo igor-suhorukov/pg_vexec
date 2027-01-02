@@ -125,6 +125,7 @@ typedef struct VexecAggTrans
 	VexecType  *decoded_type;	/* internal, when combining serialized states */
 	int64		deserial_calls;
 	FunctionCallInfo batchfn;	/* optional batch implementation of SFUNC */
+	int64	   *scalar_calls;	/* optional counter owned by VecAgg */
 	int64		batch_calls;
 	int64		batch_rows;
 	const char *kindname;		/* for EXPLAIN */

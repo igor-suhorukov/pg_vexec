@@ -1139,7 +1139,7 @@ dev_lose(VexecSortState *s, const char *why)
 		{
 			if (k->selection != NULL && !vexec_bit(k->selection, row))
 				continue;
-			vexec_batch_store_row(k, row, s->put_slot);
+			vexec_node_store_row(&s->node, k, row, s->put_slot);
 			tuplesort_puttupleslot(s->sort, s->put_slot);
 			d->poured++;
 		}
@@ -1817,7 +1817,7 @@ put_batch(VexecSortState *s, VexecNode *child, VexecBatch *b)
 		}
 		else if (b->selection == NULL || vexec_bit(b->selection, row))
 		{
-			vexec_batch_store_row(b, row, s->put_slot);
+			vexec_node_store_row(&s->node, b, row, s->put_slot);
 			slot = s->put_slot;
 		}
 		else
@@ -1927,6 +1927,8 @@ do_sort(VexecSortState *s)
 	if (s->bound != NULL)
 		s->bound->active = false;
 	estate->es_direction = dir;
+	if (unlikely(s->node.profile != NULL))
+		s->node.profile->sort_rows += s->rows_sorted;
 	s->sorted = true;
 }
 
@@ -2293,6 +2295,8 @@ sort_fetch(VexecNode *node)
 	if (ntids > 0)
 		add_late_rows(s, in, tids, ntids);
 	ExecClearTuple(s->get_slot);
+	if (unlikely(node->profile != NULL) && !s->late_rel)
+		node->profile->slot_to_batch_rows += in->nrows;
 	if (in->nrows == 0)
 		return false;
 	vexec_batch_apply_config(in, &node->layout);

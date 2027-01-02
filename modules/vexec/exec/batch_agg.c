@@ -351,6 +351,8 @@ advance_vector_row(VexecAggTrans *t, AggState *aggstate, AggStatePerGroup group,
 		FunctionCallInfo call = t->pertrans->transfn_fcinfo;
 
 		call->args[1] = (NullableDatum) {values[0], nulls[0]};
+		if (unlikely(t->scalar_calls != NULL))
+			(*t->scalar_calls)++;
 		vexec_agg_invoke(aggstate, t->pertrans, group, call);
 	}
 	else

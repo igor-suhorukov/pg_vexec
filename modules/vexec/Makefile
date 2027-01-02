@@ -217,6 +217,12 @@ batch/batch.o egress/run.o exec/vecagg.o exec/vechashjoin.o exec/vecsort.o \
 exec/vecsort.o plan/sort.o plan/check.o plan/join.o \
 	exec/vecsort.bc plan/sort.bc plan/check.bc plan/join.bc: $(srcdir)/exec/exec.h
 
+# These callers share transition arrays and participant-local counter layouts.
+exec/aggtrans.o exec/batch_agg.o exec/vecagg.o exec/window_aggregate.o \
+exec/aggtrans.bc exec/batch_agg.bc exec/vecagg.bc exec/window_aggregate.bc: $(srcdir)/exec/aggtrans.h
+profile_users = batch/batch batch/rows exec/node exec/vecagg exec/vecscan exec/vecsort exec/vecwindow source/heap
+$(addsuffix .o,$(profile_users)) $(addsuffix .bc,$(profile_users)): $(srcdir)/exec/profile.h
+
 # Let the compiler vectorize reductions and integer series fills, using
 # the same optional flags as PostgreSQL's numeric.o.
 exec/aggtrans.o exec/series.o: CFLAGS += $(CFLAGS_VECTORIZE)

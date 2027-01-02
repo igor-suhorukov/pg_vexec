@@ -621,7 +621,7 @@ spill_begin(VexecWindowState *s)
 
 				MemoryContextReset(s->tmpcxt);
 				old = MemoryContextSwitchTo(s->tmpcxt);
-				vexec_batch_store_row(ref->batch, ref->index, s->put_slot);
+				vexec_node_store_row(&s->node, ref->batch, ref->index, s->put_slot);
 				tup = heap_form_minimal_tuple(s->desc, s->put_slot->tts_values, s->put_slot->tts_isnull, 0);
 				spill_tuple(s, e->part->hash, tup);
 				ExecClearTuple(s->put_slot);
@@ -740,6 +740,8 @@ add_row(VexecWindowState *s, TupleTableSlot *slot)
 		return;
 	}
 
+	if (unlikely(s->node.profile != NULL))
+		s->node.profile->partition_probes++;
 	s->probe_part.hash = hash;
 	e = vwin_insert_hash(s->table, &s->probe_part, hash, &found);
 	if (!found)
@@ -802,13 +804,15 @@ own_columns(VexecWindowState *s, VexecNode *child, VexecBatch *b)
 		}
 		else if (!b->selection || vexec_bit(b->selection, row))
 		{
-			vexec_batch_store_row(b, row, s->put_slot);
+			vexec_node_store_row(&s->node, b, row, s->put_slot);
 			slot = s->put_slot;
 		}
 		else
 			continue;
 		vexec_batch_add_slot(copy, slot, NULL);
 	}
+	if (unlikely(s->node.profile != NULL))
+		s->node.profile->slot_to_batch_rows += copy->nrows;
 	return copy;
 }
 
@@ -837,6 +841,8 @@ add_columns(VexecWindowState *s, VexecBatch *b)
 		part = direct ? cache[hash & 255] : NULL;
 		if (!part || (s->nkeys && !part_equal(s, part)))
 		{
+			if (unlikely(s->node.profile != NULL))
+				s->node.profile->partition_probes++;
 			s->probe_part.hash = hash;
 			e = vwin_insert_hash(s->table, &s->probe_part, hash, &found);
 			if (!found)
@@ -845,6 +851,8 @@ add_columns(VexecWindowState *s, VexecBatch *b)
 			if (direct)
 				cache[hash & 255] = part;
 		}
+		else if (unlikely(s->node.profile != NULL))
+			s->node.profile->partition_cache_hits++;
 		if (part->nrows == part->maxrows)
 		{
 			part->maxrows *= 2;
@@ -881,7 +889,7 @@ add_batch(VexecWindowState *s, VexecNode *child, VexecBatch *b)
 		}
 		else if (b->selection == NULL || vexec_bit(b->selection, row))
 		{
-			vexec_batch_store_row(b, row, s->put_slot);
+			vexec_node_store_row(&s->node, b, row, s->put_slot);
 			slot = s->put_slot;
 		}
 		else
@@ -899,6 +907,7 @@ fill(VexecWindowState *s)
 {
 	EState	   *estate = s->node.css.ss.ps.state;
 	ScanDirection dir = estate->es_direction;
+	int64		prior_sort_rows = s->lastsort_rows;
 
 	estate->es_direction = ForwardScanDirection;
 	if (s->reading != NULL)
@@ -932,6 +941,7 @@ fill(VexecWindowState *s)
 
 		while ((b = vexec_next_batch(s->child)) != NULL)
 		{
+			s->node.stats.batches++;
 			if (s->columnar)
 				add_columns(s, own_columns(s, child, b));
 			else
@@ -950,11 +960,15 @@ fill(VexecWindowState *s)
 		}
 	}
 	estate->es_direction = dir;
+	/* This node reads its child directly, bypassing next_input_batch(). */
+	s->node.stats.rows_in = s->rows_in;
 	s->filled = true;
 
 	if (s->lastsort != NULL)
 	{
 		tuplesort_performsort(s->lastsort);
+		if (unlikely(s->node.profile != NULL))
+			s->node.profile->sort_rows += s->lastsort_rows - prior_sort_rows;
 		return;
 	}
 	if (s->spilling)
@@ -1108,6 +1122,8 @@ sort_part(VexecWindowState *s, WinPart *part)
 	int64		r;
 	int			i;
 
+	if (unlikely(s->node.profile != NULL))
+		s->node.profile->sort_rows += part->nrows;
 	if (sort_smallint_lanes(s, part))
 	{
 		part->sorted = true;
@@ -1210,10 +1226,10 @@ next_row(VexecWindowState *s)
 
 					if (s->nord)
 					{
-						vexec_batch_store_row(lane->batch, lane->index, s->put_slot);
+						vexec_node_store_row(&s->node, lane->batch, lane->index, s->put_slot);
 						return ExecCopySlot(s->scan_slot, s->put_slot);
 					}
-					vexec_batch_store_row(lane->batch, lane->index, s->scan_slot);
+					vexec_node_store_row(&s->node, lane->batch, lane->index, s->scan_slot);
 					return s->scan_slot;
 				}
 				ExecForceStoreMinimalTuple(part->rows[s->cur_row++], s->scan_slot, false);
@@ -1308,6 +1324,8 @@ window_output(VexecNode *node)
 				break;
 			vexec_batch_add_slot(out, slot, s->project);
 		}
+		if (unlikely(node->profile != NULL))
+			node->profile->slot_to_batch_rows += out->nrows;
 	}
 	if (!out->nrows)
 		return NULL;

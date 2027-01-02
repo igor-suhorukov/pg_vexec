@@ -21,6 +21,12 @@ typedef struct VexecWorkProfile
 	int64		rejected[9];	/* indexed by VexecHeapCheckKind */
 	int64		hash_probes;
 	int64		hash_collisions;
+	int64		sort_rows;
+	int64		partition_probes;
+	int64		partition_cache_hits;
+	int64		batch_to_slot_rows;
+	int64		slot_to_batch_rows;
+	int64		agg_scalar_calls;
 	bool		heap_read;
 	bool		sampled;
 } VexecWorkProfile;

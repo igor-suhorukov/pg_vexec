@@ -108,6 +108,37 @@ BEGIN
      OR (attrs->>'vexec.input_columns')::int < 2 THEN
     RAISE EXCEPTION 'missing aggregate input description: %', attrs;
   END IF;
+  SET LOCAL work_mem = '128MB';
+  SELECT jsonb_object_agg(key, value) INTO attrs
+    FROM vexec_test.otel_report('SELECT id FROM ot WHERE id <= 1000 ORDER BY v, id') WHERE name = 'VecSort';
+  IF attrs->>'vexec.sort_rows' IS DISTINCT FROM '1000'
+     OR attrs->>'vexec.batch_to_slot_rows' IS DISTINCT FROM '1000'
+     OR attrs->>'vexec.slot_to_batch_rows' IS DISTINCT FROM '1000' THEN
+    RAISE EXCEPTION 'incorrect sort work: %', attrs;
+  END IF;
+  SELECT jsonb_object_agg(key, value) INTO attrs
+    FROM vexec_test.otel_report('SELECT row_number() OVER (PARTITION BY s ORDER BY id) FROM ot')
+    WHERE name = 'VecWindowHashAgg';
+  IF attrs->>'vexec.rows_in' IS DISTINCT FROM '200000'
+     OR attrs->>'vexec.sort_rows' IS DISTINCT FROM '200000'
+     OR (attrs->>'vexec.partition_probes')::int + (attrs->>'vexec.partition_cache_hits')::int
+        IS DISTINCT FROM 200000
+     OR (attrs->>'vexec.partition_cache_hits')::int <= 0
+     OR attrs->>'vexec.batch_to_slot_rows' IS DISTINCT FROM '0' THEN
+    RAISE EXCEPTION 'incorrect streaming window work: %', attrs;
+  END IF;
+  SELECT jsonb_object_agg(key, value) INTO attrs
+    FROM vexec_test.otel_report('SELECT sum(v) OVER (PARTITION BY s) FROM ot') WHERE name = 'VecWindowHashAgg';
+  IF attrs->>'vexec.sort_rows' IS DISTINCT FROM '0'
+     OR attrs->>'vexec.batch_to_slot_rows' IS DISTINCT FROM '200000' THEN
+    RAISE EXCEPTION 'incorrect unordered window work: %', attrs;
+  END IF;
+  -- The first non-null argument initializes this strict transition.
+  SELECT jsonb_object_agg(key, value) INTO attrs
+    FROM vexec_test.otel_report('SELECT bit_or(id) FROM ot') WHERE name = 'VecAgg';
+  IF attrs->>'vexec.agg_scalar_calls' IS DISTINCT FROM '199999' THEN
+    RAISE EXCEPTION 'incorrect scalar transition work: %', attrs;
+  END IF;
 END $$;
 
 -- a source's figures (OT5): the test source's batches and rows on its scan's

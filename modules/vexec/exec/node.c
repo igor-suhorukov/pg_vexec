@@ -1854,8 +1854,22 @@ report_profile(VexecNode *node, PgOtelProbeAttrs *attrs, const VexecNodeFigures 
 		if (f->read_ahead_blocked)
 			attrs->add_string(attrs, "vexec.read_ahead_reason", "outer_plan_safety");
 	}
+	if (node->kind == VEXEC_NODE_WINDOW || node->kind == VEXEC_NODE_SORT ||
+		node->kind == VEXEC_NODE_AGG)
+	{
+		REPORT(batch_to_slot_rows);
+		REPORT(slot_to_batch_rows);
+	}
+	if (node->kind == VEXEC_NODE_WINDOW || node->kind == VEXEC_NODE_SORT)
+		REPORT(sort_rows);
+	if (node->kind == VEXEC_NODE_WINDOW)
+	{
+		REPORT(partition_probes);
+		REPORT(partition_cache_hits);
+	}
 	if (node->kind == VEXEC_NODE_AGG)
 	{
+		REPORT(agg_scalar_calls);
 		attrs->add_int(attrs, "vexec.input_columns", node->ninput);
 		attrs->add_bool(attrs, "vexec.row_input", node->vec_child == NULL);
 	}

@@ -584,6 +584,16 @@ struct VexecNode
 	VexecNodeStats segment_stats;
 };
 
+/* Explicit conversions by a blocking operator can run outside profile_batch,
+ * including while a parent node owns the active batch scope. */
+static inline void
+vexec_node_store_row(VexecNode *node, VexecBatch *batch, int row, TupleTableSlot *slot)
+{
+	vexec_batch_store_row(batch, row, slot);
+	if (unlikely(node->profile != NULL))
+		node->profile->batch_to_slot_rows++;
+}
+
 /* methods.c */
 extern void vexec_exec_install(void);
 extern bool vexec_is_vector_node(Plan *plan);

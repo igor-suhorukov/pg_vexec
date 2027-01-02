@@ -22,6 +22,10 @@ node row counts already include worker contributions.
 | `toast_fetches`, `toast_decompressions` | On-disk values fetched and compressed values decompressed in batch conversion, export and numeric decoding. A compressed external value can count in both. |
 | `hash_probes`, `hash_collisions` | Bucket probes and rejected chain entries from hash mismatches or failed simple key comparisons, including the text slot path. Direct and dense lookups bypass these counters. |
 | `join_rejected` | The hash join's join-filter rejection count. |
+| `sort_rows` | Input rows in each VecSort build and each actual window sort, including the final tuplesort after spilling. Rewinding retained results does not sort them again. |
+| `partition_probes`, `partition_cache_hits` | Window partition table lookups and lookups avoided by the batch cache. Rebuilding spilled partitions can revisit rows. Rows routed directly to a file bypass the table. |
+| `batch_to_slot_rows`, `slot_to_batch_rows` | Explicit conversions in VecSort, VecWindowHashAgg and VecAgg, in either direction. Includes spill processing and output conversions. Direct vector transfers, zero-column counts and plain slot copies do not count. |
+| `agg_scalar_calls` | Calls through VecAgg's scalar transition or combine path after strictness and initialization checks. Several aggregates can contribute calls on one row. Specialized batch paths and expression fallback are separate. |
 | `cpu_us` | Backend user and system CPU microseconds inside batch production. Nested profiled batches are subtracted. Native descendants and other work inside the scope are included. |
 | `allocated_bytes` | Cumulative requested batch vector and buffer bytes and arena backing chunks. This does not track peak memory or every backend allocation. |
 

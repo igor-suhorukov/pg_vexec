@@ -2362,7 +2362,11 @@ fill_rows(VexecAggState *s)
 	if (s->reading == NULL && in->ncols == 0)
 		in->nrows = fill_empty_rows(s, in->room);
 	else
+	{
 		fill_row_values(s, in);
+		if (unlikely(s->node.profile != NULL) && !(s->reading && s->int4_spill_size))
+			s->node.profile->slot_to_batch_rows += in->nrows;
+	}
 	if (in->nrows == 0)
 		return false;
 	vexec_batch_apply_config(in, &s->node.layout);
@@ -9836,7 +9840,7 @@ next_state_output_row(VexecAggState *s)
 		s->final_row = 0;
 	}
 	s->last_hash = s->outhash[s->final_row];
-	vexec_batch_store_row(s->outb, s->final_row++, slot);
+	vexec_node_store_row(&s->node, s->outb, s->final_row++, slot);
 	return slot;
 }
 
@@ -10225,6 +10229,8 @@ agg_next_batch(VexecNode *node)
 		}
 		vexec_batch_add_values(out, slot->tts_values, slot->tts_isnull);
 	}
+	if (unlikely(s->node.profile != NULL))
+		s->node.profile->slot_to_batch_rows += out->nrows;
 	if (out->nrows == 0)
 		return NULL;
 	return out;
@@ -10915,6 +10921,8 @@ agg_begin(CustomScanState *css, EState *estate, int eflags)
 		Expr	   *cond;
 		int64		offset;
 
+		if (node->profile)
+			t->scalar_calls = &node->profile->agg_scalar_calls;
 		if (aggref == NULL)
 			elog(ERROR, "vexec: transition %d has no aggregate", i);
 		if (sum_offset(t, &x, &offset))
