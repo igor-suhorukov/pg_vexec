@@ -1,0 +1,20 @@
+self_ms	operator	node	runs	inputs	loops	rules	app	port	source	implementation
+406.145	VecInsert	0	1	300000	1.0	E05,E08	du_optimizer_25_546	optimizer_25.sql:546	test/sql/optimizer/test_rowid_vector_pruning_results_scale.test_slow:L12	modules/vexec/exec/vecinsert.c
+346.467	VecInsert	0	1	300000	1.0	E05,E08	du_optimizer_25_577	optimizer_25.sql:577	test/sql/optimizer/test_rowid_vector_pruning_scale.test_slow:L19	modules/vexec/exec/vecinsert.c
+134.422	VecScan	4	1	50015	5.0	E05,E06,E10	du_optimizer_14_1165	optimizer_14.sql:1165	test/optimizer/runtime_key_domain.test:L50	modules/vexec/exec/vecscan.c
+127.68	VecScan	2	1	50015	5.0	E05,E06,E10	du_optimizer_14_1165	optimizer_14.sql:1165	test/optimizer/runtime_key_domain.test:L50	modules/vexec/exec/vecscan.c
+114.88	VecHashJoin	1	1	142858	1.0	E02	du_optimizer_06_1245	optimizer_06.sql:1245	test/optimizer/joins/aggregate_key_join_ce.test:L54	modules/vexec/exec/vechashjoin.c
+95.875	VecInsert	0	1	1000000	1.0	E08	du_optimizer_10_1424	optimizer_10.sql:1424	test/optimizer/prefer_final_projected_columns_on_probe_side.test:L8	modules/vexec/exec/vecinsert.c
+93.646	VecAgg	2	1	934475	1.0	E01	du_optimizer_10_1217	optimizer_10.sql:1217	test/optimizer/partial_aggregate_uncertain_domain.test:L126	modules/vexec/exec/vecagg.c
+83.239	VecScan	4	1	30009	3.0	E05,E06,E10	du_optimizer_04_618	optimizer_04.sql:618	test/optimizer/fixed_key_domain.test:L106	modules/vexec/exec/vecscan.c
+81.372	VecAgg	0	1	10000000	1.0	E07	du_optimizer_07_580	optimizer_07.sql:580	test/optimizer/joins/fkpk_composite_key_ce.test:L100	modules/vexec/exec/vecagg.c
+81.223	VecScan	1	1	310004	1.0	E06	du_optimizer_16_448	optimizer_16.sql:448	test/optimizer/statistics/statistics_all_null_operand_matrix.test_slow:L797	modules/vexec/exec/vecscan.c
+32.336	VecAgg	0	1	4000000	1.0	E07	cl_joins_04_663	joins_04.sql:663	tests/queries/0_stateless/04648_pr_plan_based_join_kinds.sql:L128	modules/vexec/exec/vecagg.c
+12.551	VecAgg	0	1	1466000	1.0	E07	cl_joins_04_157	joins_04.sql:157	tests/queries/0_stateless/04524_inequality_join_read_in_order.sql:L53	modules/vexec/exec/vecagg.c
+8.093	VecAgg	0	1	1000000	1.0	E07	cl_joins_01_660	joins_01.sql:660	tests/queries/0_stateless/01062_pm_multiple_all_join_same_value.sql:L4	modules/vexec/exec/vecagg.c
+5.664	VecAgg	2	1	16384	1.0		cl_rewrites_06_697	rewrites_06.sql:697	tests/queries/0_stateless/05816_cascades_partial_aggregation_through_union.sql:L64	modules/vexec/exec/vecagg.c
+5.488	VecAgg	0	1	173702	1.0	E03,E07	cl_joins_03_830	joins_03.sql:830	tests/queries/0_stateless/04241_join_runtime_filter_shared_fixed_hash_table.sql:L23	modules/vexec/exec/vecagg.c
+5.448	VecHashJoin	1	1	8201	1.0	E02	cl_joins_07_20	joins_07.sql:20	tests/queries/0_stateless/06070_join_bloom_filter_built_by_join_pushed_down.sql:L38	modules/vexec/exec/vechashjoin.c
+0.772	VecAgg	0	1	63741	1.0		qu_queries_3695	queries.sql:3695	engine/SqlCompilerImplTest.java:L5315	modules/vexec/exec/vecagg.c
+0.66	VecAgg	0	1	63636	1.0		qu_queries_3693	queries.sql:3693	engine/SqlCompilerImplTest.java:L5304	modules/vexec/exec/vecagg.c
+0.275	VecAgg	0	1	31200	1.0		qu_joins_2069	joins.sql:2069	engine/join/JoinTest.java:L8005	modules/vexec/exec/vecagg.c

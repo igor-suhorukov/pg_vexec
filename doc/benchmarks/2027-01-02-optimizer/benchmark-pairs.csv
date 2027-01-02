@@ -1,0 +1,144 @@
+workload,phase,pair,baseline_ms,candidate_ms,delta_pct
+PostgreSQL REL_19_STABLE (243),repeat,alone-0,4454.09,4342.078,-2.515
+PostgreSQL REL_19_STABLE (243),repeat,alone-1,4286.617,4421.772,3.153
+PostgreSQL REL_19_STABLE (243),repeat,alone-2,4330.826,4419.727,2.053
+PostgreSQL REL_19_STABLE (243),repeat,alone-3,4374.738,4382.471,0.177
+PostgreSQL REL_19_STABLE (243),repeat,alone-4,4370.318,4364.063,-0.143
+PostgreSQL REL_19_STABLE (243),repeat,alone-5,4332.105,4396.035,1.476
+PostgreSQL REL_19_STABLE (243),repeat,alone-6,4340.666,4396.409,1.284
+PostgreSQL REL_19_STABLE (243),repeat,alone-7,4323.844,4388.902,1.505
+PostgreSQL REL_19_STABLE (243),loading,check-0,12470.204,10611.598,-14.904
+PostgreSQL REL_19_STABLE (243),loading,check-1,11320.246,10816.399,-4.451
+PostgreSQL REL_19_STABLE (243),loading,check-2,8485.853,9974.714,17.545
+PostgreSQL REL_19_STABLE (243),loading,check-3,8348.836,11453.978,37.193
+PostgreSQL REL_19_STABLE (243),loading,check-4,8551.122,8717.976,1.951
+PostgreSQL REL_19_STABLE (243),loading,check-5,7152.192,7521.256,5.16
+PostgreSQL REL_19_STABLE (243),memory,steady-0,5440.122,5050.445,-7.163
+PostgreSQL REL_19_STABLE (243),memory,steady-1,5255.354,5565.587,5.903
+PostgreSQL REL_19_STABLE (243),memory,steady-2,5553.499,6439.624,15.956
+PostgreSQL REL_19_STABLE (243),memory,steady-3,5395.55,5173.26,-4.12
+PostgreSQL REL_19_STABLE (243),memory,steady-4,5183.16,5577.534,7.609
+PostgreSQL REL_19_STABLE (243),memory,steady-5,4946.963,5008.598,1.246
+PostGIS 3.7.0 (137 + 2),loading,check-0,23140.221,21616.315,-6.586
+PostGIS 3.7.0 (137 + 2),loading,check-1,23082.234,22964.976,-0.508
+PostGIS 3.7.0 (137 + 2),loading,check-2,21124.721,23137.49,9.528
+PostGIS 3.7.0 (137 + 2),loading,check-3,15182.81,19019.937,25.273
+PostGIS 3.7.0 (137 + 2),loading,check-4,14242.406,13681.455,-3.939
+PostGIS 3.7.0 (137 + 2),loading,check-5,11544.165,12331.058,6.816
+PostGIS 3.7.0 (137 + 2),repeat,steady-0,12066.949,10538.823,-12.664
+PostGIS 3.7.0 (137 + 2),repeat,steady-1,10507.346,10677.899,1.623
+PostGIS 3.7.0 (137 + 2),repeat,steady-2,8819.096,8116.855,-7.963
+PostGIS 3.7.0 (137 + 2),repeat,steady-3,8567.586,8912.513,4.026
+PostGIS 3.7.0 (137 + 2),repeat,steady-4,8432.485,8156.037,-3.278
+PostGIS 3.7.0 (137 + 2),repeat,steady-5,7986.003,8063.243,0.967
+ClickBench 10M (43),isolated,parquet-0,1905.898,1920.062,0.743
+ClickBench 10M (43),isolated,parquet-1,2105.38,2008.785,-4.588
+ClickBench 10M (43),isolated,parquet-2,2193.58,2079.109,-5.218
+ClickBench 10M (43),isolated,parquet-3,2120.595,2123.633,0.143
+ClickBench 10M (43),isolated,parquet-4,2131.621,2139.047,0.348
+ClickBench 10M (43),isolated,parquet-5,2087.99,2143.954,2.68
+ClickBench 10M (43),isolated,parquet-6,2092.441,2052.045,-1.931
+ClickBench 10M (43),isolated,parquet-7,2110.835,2102.878,-0.377
+NYC Taxi direct Parquet (4),isolated,parquet-0,118.342,125.756,6.265
+NYC Taxi direct Parquet (4),isolated,parquet-1,118.214,121.236,2.556
+NYC Taxi direct Parquet (4),isolated,parquet-2,117.065,116.139,-0.791
+NYC Taxi direct Parquet (4),isolated,parquet-3,119.499,118.575,-0.773
+NYC Taxi direct Parquet (4),isolated,parquet-4,114.428,117.644,2.811
+NYC Taxi direct Parquet (4),isolated,parquet-5,127.067,115.515,-9.091
+NYC Taxi direct Parquet (4),isolated,parquet-6,134.421,117.093,-12.891
+NYC Taxi direct Parquet (4),isolated,parquet-7,116.933,125.92,7.686
+TPC-DS SF1 (99),concurrent,tpc-0,38487.323,38556.724,0.18
+TPC-DS SF1 (99),concurrent,tpc-1,40513.59,39426.52,-2.683
+TPC-DS SF1 (99),concurrent,tpc-2,38035.559,38595.119,1.471
+TPC-DS SF1 (99),concurrent,tpc-3,36871.754,37597.637,1.969
+TPC-H SF1 (22),concurrent,tpc-0,6906.787,7199.654,4.24
+TPC-H SF1 (22),concurrent,tpc-1,8538.153,8054.061,-5.67
+TPC-H SF1 (22),concurrent,tpc-2,7029.035,6992.558,-0.519
+TPC-H SF1 (22),concurrent,tpc-3,8584.466,7953.774,-7.347
+BerlinMOD/R (17),concurrent,1,2799.045,1948.789,-30.377
+BerlinMOD/R (17),concurrent,2,1919.622,1914.126,-0.286
+BerlinMOD/R (17),concurrent,3,1949.608,1984.309,1.78
+BerlinMOD/R (17),concurrent,4,2014.818,1948.913,-3.271
+CH-benCHmark 10 warehouses (22),concurrent,1,9467.178,15512.355,63.854
+CH-benCHmark 10 warehouses (22),repeat,10,6017.987,6236.704,3.634
+CH-benCHmark 10 warehouses (22),repeat,11,6216.837,6092.537,-1.999
+CH-benCHmark 10 warehouses (22),repeat,12,6213.248,6213.013,-0.004
+CH-benCHmark 10 warehouses (22),repeat,13,6109.435,6270.596,2.638
+CH-benCHmark 10 warehouses (22),repeat,14,6032.828,6133.492,1.669
+CH-benCHmark 10 warehouses (22),concurrent,2,6794.452,7020.038,3.32
+CH-benCHmark 10 warehouses (22),concurrent,3,6885.739,6800.289,-1.241
+CH-benCHmark 10 warehouses (22),concurrent,4,6938.623,12662.126,82.488
+CH-benCHmark 10 warehouses (22),concurrent,5,7260.503,8018.931,10.446
+CH-benCHmark 10 warehouses (22),concurrent,6,7139.751,7633.579,6.917
+CH-benCHmark 10 warehouses (22),concurrent,7,7146.293,7672.0,7.356
+CH-benCHmark 10 warehouses (22),concurrent,8,6892.431,6917.426,0.363
+CH-benCHmark 10 warehouses (22),repeat,9,6949.308,6129.72,-11.794
+SpatialBench SF1 GeoParquet (12),concurrent,1,11908.805,14845.838,24.663
+SpatialBench SF1 GeoParquet (12),concurrent,2,16891.556,19030.419,12.662
+SpatialBench SF1 GeoParquet (12),concurrent,3,23198.82,13090.306,-43.573
+SpatialBench SF1 GeoParquet (12),repeat,4,9614.47,10047.446,4.503
+SpatialBench SF1 GeoParquet (12),repeat,5,9261.414,9467.579,2.226
+SpatialBench SF1 GeoParquet (12),repeat,6,8997.554,9083.945,0.96
+SpatialBench SF1 GeoParquet (12),repeat,7,8875.927,8669.339,-2.328
+SpatialBench SF1 GeoParquet (12),repeat,8,9074.667,9161.301,0.955
+SpatialBench SF1 GeoParquet (12),repeat,9,9076.946,8893.98,-2.016
+H2O 10M (24),concurrent,1,59069.571,46600.843,-21.109
+H2O 10M (24),concurrent,2,38673.365,57653.987,49.079
+H2O 10M (24),concurrent,3,33846.359,31738.059,-6.229
+H2O 10M (24),repeat,4,26078.377,28203.288,8.148
+H2O 10M (24),repeat,5,25323.949,25089.144,-0.927
+H2O 10M (24),repeat,6,30017.978,24691.111,-17.746
+H2O 10M (24),repeat,7,31360.857,33254.725,6.039
+H2O group by (14),concurrent,1,23297.145,22571.482,-3.115
+H2O group by (14),concurrent,2,17366.888,23606.125,35.926
+H2O group by (14),concurrent,3,13489.919,11739.781,-12.974
+H2O group by (14),repeat,4,9118.316,10811.774,18.572
+H2O group by (14),repeat,5,9034.434,8758.345,-3.056
+H2O group by (14),repeat,6,9539.765,8787.764,-7.883
+H2O group by (14),repeat,7,11412.433,12425.503,8.877
+H2O joins (10),concurrent,1,35772.426,24029.361,-32.827
+H2O joins (10),concurrent,2,21306.477,34047.862,59.801
+H2O joins (10),concurrent,3,20356.44,19998.278,-1.759
+H2O joins (10),repeat,4,16960.061,17391.514,2.544
+H2O joins (10),repeat,5,16289.515,16330.799,0.253
+H2O joins (10),repeat,6,20478.213,15903.347,-22.34
+H2O joins (10),repeat,7,19948.424,20829.222,4.415
+SpatialBench SF1 heap (12),concurrent,1,11177.803,11213.939,0.323
+SpatialBench SF1 heap (12),concurrent,2,16304.085,16178.153,-0.772
+JOB on IMDb (113),overlap,1,275926.585,82211.812,-70.205
+JOB on IMDb (113),warm,2,70397.465,73725.606,4.728
+JOB on IMDb (113),warm,3,74052.999,73935.071,-0.159
+MobilityDB 1.4.0 (190),concurrent,1,168882.96,172899.055,2.378
+MobilityDB 1.4.0 (190),concurrent,2,176759.802,182425.827,3.205
+SSB SF1 serial (13),concurrent,1,7853.008,2324.394,-70.401
+SSB SF1 serial (13),repeat,10,2157.659,2281.128,5.722
+SSB SF1 serial (13),repeat,11,2146.489,2313.036,7.759
+SSB SF1 serial (13),repeat,12,2278.529,2334.169,2.442
+SSB SF1 serial (13),repeat,13,2320.367,2236.169,-3.629
+SSB SF1 serial (13),repeat,14,2292.235,2244.311,-2.091
+SSB SF1 serial (13),repeat,15,2331.497,2299.705,-1.364
+SSB SF1 serial (13),repeat,16,2325.649,2291.304,-1.477
+SSB SF1 serial (13),concurrent,2,2721.052,2430.688,-10.671
+SSB SF1 serial (13),concurrent,3,2575.309,2544.129,-1.211
+SSB SF1 serial (13),concurrent,4,2622.38,2607.847,-0.554
+SSB SF1 serial (13),repeat,5,2468.306,2560.071,3.718
+SSB SF1 serial (13),repeat,6,2444.584,2491.197,1.907
+SSB SF1 serial (13),repeat,7,2434.434,2498.644,2.638
+SSB SF1 serial (13),repeat,8,2432.895,2479.289,1.907
+SSB SF1 serial (13),repeat,9,2401.982,2279.805,-5.087
+SSB SF1 two workers (13),concurrent,1,1183.889,1273.168,7.541
+SSB SF1 two workers (13),repeat,10,959.571,992.175,3.398
+SSB SF1 two workers (13),repeat,11,1007.499,1018.766,1.118
+SSB SF1 two workers (13),repeat,12,1127.302,1065.162,-5.512
+SSB SF1 two workers (13),concurrent,2,1074.975,1305.679,21.461
+SSB SF1 two workers (13),concurrent,3,1212.629,1222.649,0.826
+SSB SF1 two workers (13),concurrent,4,1091.817,1179.494,8.03
+SSB SF1 two workers (13),repeat,5,1251.121,984.676,-21.297
+SSB SF1 two workers (13),repeat,6,965.057,970.158,0.529
+SSB SF1 two workers (13),repeat,7,1003.737,947.256,-5.627
+SSB SF1 two workers (13),repeat,8,1031.164,953.125,-7.568
+SSB SF1 two workers (13),repeat,9,955.742,943.364,-1.295
+TSBS (45),concurrent,1,105342.037,103261.942,-1.975
+TSBS (45),concurrent,2,78196.789,81780.101,4.582
+TSBS DevOps and IoT (29),concurrent,1,96907.352,95609.437,-1.339
+TSBS DevOps and IoT (29),concurrent,2,70374.774,73474.938,4.405

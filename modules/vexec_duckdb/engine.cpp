@@ -118,6 +118,9 @@ std::unique_ptr<DuckDB> database(const char *path, bool writing) {
 	}
 	DBConfig config;
 	config.options.maximum_threads = 1;
+	// Direct local file scans and appends need no asynchronous I/O pool.
+	// DuckDB sizes it independently of maximum_threads for every file open.
+	config.options.async_threads = 0;
 	config.options.maximum_memory = (writing ? 1024ULL : 128ULL) << 20;
 	config.options.access_mode = writing ? AccessMode::READ_WRITE : AccessMode::READ_ONLY;
 	config.SetOptionByName("autoload_known_extensions", Value::BOOLEAN(false));

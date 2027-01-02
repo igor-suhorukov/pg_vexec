@@ -105,7 +105,9 @@ files also include the owning backend's number in their names.
 * Parallel scans with fewer than 32 row groups assign workers one
   2,048-row vector at a time. Larger scans use 122,880-row groups.
   Each DuckDB reader runs single-threaded and projects just the requested
-  columns. Later filter and output columns can skip entire vectors. Fixed
+  columns. Readers and writers disable DuckDB's separate asynchronous I/O
+  pool because the adapter accesses local files directly. Later filter
+  and output columns can skip entire vectors. Fixed
   values and validity masks are borrowed from DuckDB where possible. Strings
   use offsets, dates are converted to PostgreSQL's epoch, and timestamps
   retain PostgreSQL's microseconds.

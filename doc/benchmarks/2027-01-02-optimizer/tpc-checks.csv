@@ -1,0 +1,10 @@
+suite,query,pairs,median_baseline_ms,median_candidate_ms,paired_delta_pct,lower_pct,upper_pct,candidate_wins,matching_plans,matching_references
+h,q07,12,336.624,363.149,4.882,-2.894,14.113,4,True,True
+h,q10,12,465.827,442.258,-1.649,-12.1,8.439,6,True,True
+h,q12,12,450.688,440.994,-4.734,-10.428,6.797,9,True,True
+h,q22,12,110.755,108.929,-1.393,-4.281,3.114,8,True,True
+ds,23,10,2138.811,2006.97,1.583,-13.798,12.754,4,True,True
+ds,57,10,624.983,613.355,-2.488,-5.539,11.417,7,True,True
+ds,64,10,1066.01,1067.21,-0.337,-6.475,4.971,5,True,True
+ds,66,10,236.229,246.053,1.204,-15.233,4.721,4,True,True
+ds,74,10,693.31,670.086,2.138,-7.441,12.557,4,True,True

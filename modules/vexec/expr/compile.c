@@ -26,7 +26,8 @@
  * on its rows nor have a side effect.  Every function in it is not volatile
  * and is leakproof, which by PostgreSQL's definition reveals nothing of its
  * arguments through errors (CREATE FUNCTION's LEAKPROOF), or is declared
- * never to raise by a kernel pack; and it holds nothing PostgreSQL's
+ * never to raise by a kernel pack, or an integer remainder with a known
+ * nonzero divisor (see safe_remainder); and it holds nothing PostgreSQL's
  * evaluator may raise on of its own accord: a SubPlan, a coercion through
  * I/O, a domain's check, an array built of arrays.  Its calls with kernels
  * count for nothing there, since the fallback runs them through
@@ -156,6 +157,38 @@ usable_kernel(Expr *expr, Oid funcid, List *args, Oid inputcollid, void **extra)
 }
 
 /*
+ * PostgreSQL's int2mod, int4mod and int8mod only raise for a zero divisor.
+ * They return zero directly for -1, even for the most negative dividend.
+ * The walker must still check the dividend before allowing read-ahead.
+ */
+static bool
+safe_remainder(OpExpr *op)
+{
+	Const	   *d;
+
+	if ((op->opfuncid != F_INT2MOD && op->opfuncid != F_INT4MOD &&
+		 op->opfuncid != F_INT8MOD) ||
+		!IsA(op, OpExpr) || list_length(op->args) != 2 ||
+		!IsA(lsecond(op->args), Const))
+		return false;
+	d = (Const *) lsecond(op->args);
+	if (d->constisnull || func_volatile(op->opfuncid) != PROVOLATILE_IMMUTABLE ||
+		!vexec_kernel_permitted(op->opfuncid))
+		return false;
+	switch (op->opfuncid)
+	{
+		case F_INT2MOD:
+			return d->consttype == INT2OID && DatumGetInt16(d->constvalue) != 0;
+		case F_INT4MOD:
+			return d->consttype == INT4OID && DatumGetInt32(d->constvalue) != 0;
+		case F_INT8MOD:
+			return d->consttype == INT8OID && DatumGetInt64(d->constvalue) != 0;
+		default:
+			return false;
+	}
+}
+
+/*
  * Why a subtree cannot run ahead through PostgreSQL's evaluator.  A target
  * list's entry computes nothing itself (pg_vector_executor.md §3.22's T1):
  * without it, a plan's every target list read as one that may raise.
@@ -224,7 +257,7 @@ impurity_walker(Node *node, const char **why)
 					*why = "a set-returning operator";
 					return true;
 				}
-				if (!func_pure(op->opfuncid))
+				if (!func_pure(op->opfuncid) && !safe_remainder(op))
 				{
 					*why = psprintf("%s(), which may raise", get_func_name(op->opfuncid));
 					return true;

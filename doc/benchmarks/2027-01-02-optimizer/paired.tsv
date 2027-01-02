@@ -1,0 +1,19 @@
+app	operator	node	metric	pairs	baseline	candidate	delta_pct	low95_pct	high95_pct	signal
+du_optimizer_06_1245			median_ms	5	200.619	82.957	-58.80633	-63.59923	-55.51812	faster
+du_optimizer_06_1245	VecHashJoin	1	self_ms	5	122.99043	21.43322	-82.75888	-85.1172	-79.67723	faster
+du_optimizer_06_1245	VecAgg	0	self_ms	5	14.76974	0.03939	-99.73898	-99.76876	-99.69305	faster
+du_optimizer_06_1245	VecAgg	3	self_ms	5	38.19518	35.47408	-11.02789	-15.22801	-0.98213	inconclusive
+du_optimizer_06_1245	VecAgg	6	self_ms	5	13.35927	13.70271	-2.27574	-4.73931	13.05899	inconclusive
+du_optimizer_06_1245	VecScan	7	self_ms	5	0.97894	0.96468	-5.02907	-8.87889	8.008	inconclusive
+du_optimizer_06_1245	VecScan	4	self_ms	5	0.66585	0.63426	-0.52009	-10.46638	11.4916	inconclusive
+du_optimizer_14_1165			median_ms	5	283.697	212.688	-26.10687	-32.0098	-19.83511	faster
+du_optimizer_14_1165	VecScan	4	self_ms	5	131.33468	98.00038	-26.04227	-29.24986	-15.79206	faster
+du_optimizer_14_1165	VecScan	2	self_ms	5	127.36835	97.55993	-23.22745	-33.13237	-19.09922	faster
+cl_joins_04_663			median_ms	5	130.709	129.869	-2.65159	-5.87715	2.14945	inconclusive
+cl_joins_04_663	VecAgg	0	self_ms	5	32.51278	32.68951	-1.97707	-4.14594	0.54357	inconclusive
+du_optimizer_07_580			median_ms	5	769.668	748.011	-3.58303	-4.76166	0.09942	inconclusive
+du_optimizer_07_580	VecScan	3	self_ms	5	14.89961	11.38274	-22.52666	-31.03309	-10.03537	faster
+du_optimizer_07_580	VecScan	5	self_ms	5	12.72287	9.5711	-23.10709	-29.57947	-14.86534	faster
+du_optimizer_07_580	VecAgg	0	self_ms	5	84.37218	83.42365	-2.25903	-2.77387	0.9991	inconclusive
+cl_joins_04_157			median_ms	5	213.195	222.367	2.20387	-0.39447	7.1688	inconclusive
+cl_joins_04_157	VecAgg	0	self_ms	5	12.74869	12.79459	-1.26017	-5.38177	1.80456	inconclusive

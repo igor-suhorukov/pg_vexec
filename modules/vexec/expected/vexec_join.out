@@ -778,6 +778,26 @@ SELECT join_explain('SELECT a.af, ji.k FROM (SELECT avg(f) > 0 AS af, id FROM jo
    Outer Rows One at a Time: N
 (2 rows)
 
+-- A nonzero literal divisor lets a join read groups ahead. A variable
+-- divisor or a dividend that can overflow still needs row order.
+DO $$
+DECLARE expr text; q text; input text; expected text;
+BEGIN
+  FOR expr, expected IN VALUES
+    ('s % 7::smallint', 'rows'), ('id % 1000', 'rows'), ('b % (-1)::bigint', 'rows'),
+    ('id % nullif(k,0)', 'rows, one at a time'), ('(id + k) % 1000', 'rows, one at a time')
+  LOOP
+    q := format('SELECT count(*) FROM (SELECT %s AS z FROM jo GROUP BY id,s,k,b) a
+                 JOIN ji ON a.z=ji.id WHERE ji.k=7', expr);
+    SELECT btrim(l) INTO STRICT input FROM join_explain(q, 'Outer Input') l;
+    IF input IS DISTINCT FROM 'Outer Input: ' || expected OR join_check(q) <> 'same, VecHashJoin' THEN
+      RAISE EXCEPTION 'unexpected remainder join for %: %', expr, input;
+    END IF;
+  END LOOP;
+  IF join_error('SELECT id % 0 FROM jo') <> 'both ERROR 22012: division by zero' THEN
+    RAISE EXCEPTION 'wrong remainder error';
+  END IF;
+END $$;
 -- volatile functions, row by row in PostgreSQL's order: once a pair the
 -- hash clauses pass, and once a row that comes out
 CREATE SEQUENCE jseq;

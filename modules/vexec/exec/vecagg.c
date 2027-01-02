@@ -2281,15 +2281,36 @@ read_int4_spills(BufFile *file, VexecBatch *in, int width)
 		in->cols[i].nvalues = n;
 }
 
-/* Rows into the row batch, from the child or from a partition. */
-static bool
-fill_rows(VexecAggState *s)
+/* A row plan under count(*) can have an empty target list. Keep the
+ * usual batch boundaries, but only count the slots the child produces. */
+static int
+fill_empty_rows(VexecAggState *s, int room)
 {
-	VexecBatch *in = s->rowbatch;
+	PlanState  *child = s->child;
+	int			n = 0;
+
+	if (s->child_done)
+		return 0;
+	while (n < room)
+	{
+		TupleTableSlot *slot = ExecProcNode(child);
+
+		if (TupIsNull(slot))
+		{
+			s->child_done = true;
+			break;
+		}
+		n++;
+	}
+	return n;
+}
+
+/* Copy values from the child or from a spill partition. */
+static void
+fill_row_values(VexecAggState *s, VexecBatch *in)
+{
 	TupleDesc	desc = s->indesc;
 
-	vexec_batch_reset(in);
-	vexec_batch_begin_scaled_rows(in, vexec_batch_rows, &s->node.layout);
 	while (in->nrows < in->room)
 	{
 		TupleTableSlot *slot;
@@ -2328,6 +2349,19 @@ fill_rows(VexecAggState *s)
 		slot_getsomeattrs(slot, desc->natts);
 		vexec_batch_add_values(in, slot->tts_values, slot->tts_isnull);
 	}
+}
+
+static bool
+fill_rows(VexecAggState *s)
+{
+	VexecBatch *in = s->rowbatch;
+
+	vexec_batch_reset(in);
+	vexec_batch_begin_scaled_rows(in, vexec_batch_rows, &s->node.layout);
+	if (s->reading == NULL && in->ncols == 0)
+		in->nrows = fill_empty_rows(s, in->room);
+	else
+		fill_row_values(s, in);
 	if (in->nrows == 0)
 		return false;
 	vexec_batch_apply_config(in, &s->node.layout);

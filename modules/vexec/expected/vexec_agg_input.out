@@ -85,4 +85,32 @@ BEGIN
   PERFORM pg_temp.assert_input('SELECT sum(a+b) FILTER (WHERE a>1) sa,sum(c*d) sc FROM agg_input',false);
 END $$;
 DROP TABLE agg_input;
+-- A cross join under count(*) supplies slots with no attributes. Exercise
+-- empty, full and partial input batches in both layouts.
+CREATE TEMP TABLE agg_cross AS SELECT i FROM generate_series(1,65) i;
+ANALYZE agg_cross;
+DO $$
+DECLARE layout text; n int; q text; p jsonb; got bigint;
+BEGIN
+  SET LOCAL vexec.mode=force;
+  SET LOCAL vexec.batch_rows=1024;
+  SET LOCAL max_parallel_workers_per_gather=0;
+  FOREACH layout IN ARRAY ARRAY['postgres','arrow'] LOOP
+    PERFORM set_config('vexec.batch_format',layout,true);
+    FOREACH n IN ARRAY ARRAY[0,64,65] LOOP
+      q := format('SELECT count(*) FROM agg_cross a CROSS JOIN agg_cross b WHERE a.i<=%s AND b.i<=64',n);
+      EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON, TIMING OFF) '||q INTO p;
+      IF p #>> '{0,Plan,Custom Plan Provider}' IS DISTINCT FROM 'VecAgg' OR
+         p #>> '{0,Plan,Input}' IS DISTINCT FROM 'rows' OR
+         (p #>> '{0,Plan,Batches}')::int IS DISTINCT FROM (64*n+1023)/1024 THEN
+        RAISE EXCEPTION 'unexpected count plan for %: %',q,p;
+      END IF;
+      EXECUTE q INTO got;
+      IF got IS DISTINCT FROM 64*n THEN
+        RAISE EXCEPTION 'wrong count for %: %',q,got;
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;
+DROP TABLE agg_cross;
 RESET vexec.mode;
