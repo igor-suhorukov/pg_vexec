@@ -15,13 +15,25 @@ SOURCE = re.compile(r'-- (tests?/.*|.*\.java)$')
 MARKER = re.compile(r'-- ([LQ]\d+(?:\.\d+)?)$')
 
 
+def statement_role(line):
+    """Classify marker lines using the result-query conventions of these packs."""
+    command = re.match(r'[\s(]*([a-z]+)\b', line, re.I)
+    keyword = command[1].upper() if command else ''
+    if keyword in ('SELECT', 'WITH', 'EXECUTE'):
+        return 'query'
+    if keyword in ('CREATE', 'INSERT', 'DROP', 'ANALYZE', 'DELETE', 'PREPARE',
+                   'UPDATE', 'ALTER', 'DEALLOCATE', 'TRUNCATE'):
+        return 'setup'
+    return 'unknown'
+
+
 def generate(args):
     """Keep each selected source's entire transaction, including unmarked setup."""
     selected = set(args.source)
     found = set()
     total = 0
     writer = csv.writer(sys.stdout, lineterminator='\n')
-    writer.writerow(('app', 'source', 'file', 'line'))
+    writer.writerow(('app', 'source', 'file', 'line', 'role'))
     for pack in args.packs:
         root = args.tests / (pack + '_optimizer')
         paths = sorted((root / 'sql').glob('*.sql'))
@@ -32,7 +44,8 @@ def generate(args):
             commands = []
             source = None
             before = total
-            for number, line in enumerate(path.read_text().splitlines(), 1):
+            lines = path.read_text().splitlines()
+            for number, line in enumerate(lines, 1):
                 header = SOURCE.fullmatch(line)
                 if header:
                     source = header[1]
@@ -49,7 +62,10 @@ def generate(args):
                     if not re.fullmatch(r'[a-z0-9_]{1,63}', app):
                         sys.exit(f'Invalid application_name for {path}:{number}')
                     commands.append(f"SET LOCAL application_name = '{app}';")
-                    writer.writerow((app, source + ':' + marker[1], path.name, number + 1))
+                    if number == len(lines):
+                        sys.exit(f'Missing statement at {path}:{number}')
+                    writer.writerow((app, source + ':' + marker[1], path.name, number + 1,
+                                     statement_role(lines[number])))
                     found.add(source)
                     total += 1
                 commands.append(line)

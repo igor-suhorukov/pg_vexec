@@ -10,6 +10,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ "$#" -ge 3 ] || { echo "usage: $0 OUTPUT off|auto|force PACK... [--source PATH] [--tests DIR]" >&2; exit 2; }
 mode=$2
 case "$mode" in off|auto|force) ;; *) echo "unknown vexec.mode $mode" >&2; exit 2 ;; esac
+profile=${VEXEC_PROFILE_WORK:-on}
+case "$profile" in on|off) ;; *) echo "VEXEC_PROFILE_WORK must be on or off" >&2; exit 2 ;; esac
 mkdir "$1"
 out="$(cd "$1" && pwd)"
 shift 2
@@ -32,7 +34,7 @@ unset PGHOSTADDR PGSERVICE PGOPTIONS
 export PATH="$BINDIR:$PATH" PGHOST="$dir/sock" PGUSER=postgres PGDATABASE=ports PGPORT=5432
 mkdir "$out/parquet"
 server_init "$dir" "shared_preload_libraries='$preload,pg_otel_probe'" \
-    "vexec.mode=$mode" "max_parallel_workers_per_gather=0" "jit=off" "compute_query_id=on" \
+    "vexec.mode=$mode" "vexec.profile_work=$profile" "max_parallel_workers_per_gather=0" "jit=off" "compute_query_id=on" \
     "track_io_timing=on" "pg_otel_probe.profile=development" "pg_otel_probe.enable_otlp=off" \
     "pg_otel_probe.query_records=off" "pg_otel_probe.ring_size='256MB'" \
     "pg_otel_probe.host_metrics_lock_path='$dir/host.lock'" \
@@ -43,11 +45,15 @@ PGDATABASE=postgres sql 'CREATE DATABASE ports'
 sql 'CREATE EXTENSION pg_otel_probe; CREATE EXTENSION vexec'
 if [[ $preload == *,vexec_duckdb ]]; then sql 'CREATE EXTENSION vexec_duckdb'; fi
 for i in {1..100}; do
-    if [ "$(sql "SELECT value FROM otel_probe.stats() WHERE name='ring.consumers'")" -gt 0 ]; then break; fi
+    if [ "$(sql "SELECT count(*) FROM otel_probe.stats() WHERE name='ring.consumer.parquet.lag'")" -gt 0 ]; then break; fi
     if [ "$i" -eq 100 ]; then echo "Probe agent unavailable" >&2; exit 1; fi
     sleep 0.1
 done
-python3 "$PROBE_SRC/tools/capture.py" begin "$out/parquet" --workload optimizer --run "$(basename "$out")"
+metadata=()
+if [[ -n ${PROBE_REVISION:-} ]]; then metadata+=(--probe-revision "$PROBE_REVISION"); fi
+if [[ -n ${VEXEC_REVISION:-} ]]; then metadata+=(--engine-revision "$VEXEC_REVISION"); fi
+python3 "$PROBE_SRC/tools/capture.py" begin "$out/parquet" --require-drain \
+    --workload optimizer --run "$(basename "$out")" "${metadata[@]}"
 for path in "$dir"/*.sql; do
     echo "Running $(basename "$path")"
     psql -XqAt -v ON_ERROR_STOP=1 -c "SET statement_timeout='30s'" -f "$path" > /dev/null
