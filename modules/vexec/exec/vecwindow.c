@@ -271,8 +271,10 @@ vexec_create_window_state(CustomScan *cscan)
 
 	NodeSetTag(s, T_CustomScanState);
 	s->node.css.methods = &window_exec_methods;
-	/* the scan tuple holds the rows as they are kept */
-	s->node.css.slotOps = &TTSOpsMinimalTuple;
+	/* Whole partitions retain the source batches through output. Moving
+	 * frames benefit from a minimal tuple which core can spool directly. */
+	vexec_window_plan_decode(cscan, &s->plan);
+	s->node.css.slotOps = s->plan.ordcols ? &TTSOpsMinimalTuple : &TTSOpsVirtual;
 	s->node.kind = VEXEC_NODE_WINDOW;
 	return (Node *) s;
 }
@@ -333,7 +335,7 @@ vexec_window_plan_decode(CustomScan *cscan, VexecWindowPlan *plan)
 	plan->sortops = lsecond(sort);
 	plan->sortcollations = lthird(sort);
 	plan->sortnullsfirst = lfourth(sort);
-	if (list_length(plan->partcols) == 0 ||
+	if ((!plan->partcols && list_length(plan->ordcols) != 1) ||
 		list_length(plan->parteqops) != list_length(plan->partcols) ||
 		list_length(plan->partcollations) != list_length(plan->partcols) ||
 		list_length(plan->ordops) != list_length(plan->ordcols) ||
@@ -767,7 +769,7 @@ add_row(VexecWindowState *s, TupleTableSlot *slot)
 	s->memlimit = vexec_spill_limit(s->memlimit);
 	if (table_memory(s) > s->memlimit)
 	{
-		if (s->depth < VEXEC_WINDOW_MAX_DEPTH)
+		if (s->nkeys > 0 && s->depth < VEXEC_WINDOW_MAX_DEPTH)
 			spill_begin(s);
 		else
 			lastsort_begin(s);
@@ -810,9 +812,14 @@ own_columns(VexecWindowState *s, VexecNode *child, VexecBatch *b)
 	return copy;
 }
 
+/* Cache only exact bit keys. Entries point at separately allocated
+ * partitions and are discarded before a spill can reset the table. */
 static void
 add_columns(VexecWindowState *s, VexecBatch *b)
 {
+	WinPart    *cache[256] = {0};
+	bool		direct = !s->nkeys || (s->nkeys == 1 && s->keys[0].kind == WKEY_BITS);
+
 	if (!b)
 		return;
 	for (int row = 0; row < b->nrows; row++)
@@ -824,13 +831,20 @@ add_columns(VexecWindowState *s, VexecBatch *b)
 
 		if (b->selection && !vexec_bit(b->selection, row))
 			continue;
-		MemoryContextReset(s->tmpcxt);
-		hash = probe_row(s, NULL, b, row);
-		s->probe_part.hash = hash;
-		e = vwin_insert_hash(s->table, &s->probe_part, hash, &found);
-		if (!found)
-			e->part = part_create(s, hash);
-		part = e->part;
+		if (!direct)
+			MemoryContextReset(s->tmpcxt);
+		hash = s->nkeys ? probe_row(s, NULL, b, row) : murmurhash32(0);
+		part = direct ? cache[hash & 255] : NULL;
+		if (!part || (s->nkeys && !part_equal(s, part)))
+		{
+			s->probe_part.hash = hash;
+			e = vwin_insert_hash(s->table, &s->probe_part, hash, &found);
+			if (!found)
+				e->part = part_create(s, hash);
+			part = e->part;
+			if (direct)
+				cache[hash & 255] = part;
+		}
 		if (part->nrows == part->maxrows)
 		{
 			part->maxrows *= 2;
@@ -980,9 +994,27 @@ typedef struct WinSortRow
 		MinimalTuple tup;
 		WinLane		lane;
 	};
-	Datum	   *values;
-	bool	   *nulls;
+	/* A single key travels with the row, without two extra arrays. */
+	union
+	{
+		Datum		key;
+		Datum	   *values;
+	};
+	union
+	{
+		bool		isnull;
+		bool	   *nulls;
+	};
 } WinSortRow;
+
+static int
+sort_one_compare(const void *a, const void *b, void *arg)
+{
+	const WinSortRow *x = a;
+	const WinSortRow *y = b;
+
+	return ApplySortComparator(x->key, x->isnull, y->key, y->isnull, (SortSupport) arg);
+}
 
 static int
 sort_row_compare(const void *a, const void *b, void *arg)
@@ -1003,6 +1035,64 @@ sort_row_compare(const void *a, const void *b, void *arg)
 	return 0;
 }
 
+/* A smallint has 65536 values and one NULL bucket. Scatter lane
+ * references in input order, leaving tuples and pass-by-reference
+ * values in their owning batches. */
+static bool
+sort_smallint_lanes(VexecWindowState *s, WinPart *part)
+{
+	SortSupport key = s->ord;
+	Oid			fn;
+	int64	   *offset;
+	uint32	   *bucket;
+	WinLane    *sorted;
+	int64		next = 0;
+
+	if (!s->columnar || s->nord != 1 || part->nrows < 131072 ||
+		part->nrows > MaxAllocSize / sizeof(WinLane))
+		return false;
+	fn = get_opcode(linitial_oid(s->plan.ordops));
+	if (fn != F_INT2LT && fn != F_INT2GT)
+		return false;
+
+	offset = palloc0_array(int64, 65537);
+	bucket = palloc_array(uint32, part->nrows);
+	sorted = palloc_array(WinLane, part->nrows);
+	for (int64 i = 0; i < part->nrows; i++)
+	{
+		WinLane    *lane = &part->lanes[i];
+		bool		missing;
+		Datum		d = vexec_vec_datum(lane->batch, &lane->batch->cols[key->ssup_attno - 1],
+										lane->index, &missing);
+		int			bin;
+
+		if (missing)
+			bin = key->ssup_nulls_first ? 0 : 65536;
+		else
+		{
+			bin = (int) DatumGetInt16(d) - PG_INT16_MIN;
+			if (fn == F_INT2GT)
+				bin = 65535 - bin;
+			bin += key->ssup_nulls_first;
+		}
+		if ((i & 8191) == 0)
+			CHECK_FOR_INTERRUPTS();
+		bucket[i] = bin;
+		offset[bin]++;
+	}
+	for (int i = 0; i <= 65536; i++)
+	{
+		int64		n = offset[i];
+
+		offset[i] = next;
+		next += n;
+	}
+	for (int64 i = 0; i < part->nrows; i++)
+		sorted[offset[bucket[i]]++] = part->lanes[i];
+	memcpy(part->lanes, sorted, sizeof(WinLane) * part->nrows);
+	return true;
+}
+
 /*
  * A partition's rows sorted by the window's order, in place.  Its keys are
  * read once a row; a by-reference value points into the row, which lives
@@ -1012,25 +1102,44 @@ static void
 sort_part(VexecWindowState *s, WinPart *part)
 {
 	MemoryContext old = MemoryContextSwitchTo(s->tmpcxt);
-	WinSortRow *rows = palloc_array(WinSortRow, part->nrows);
-	Datum	   *values = palloc_array(Datum, (Size) part->nrows * s->nord);
-	bool	   *nulls = palloc_array(bool, (Size) part->nrows * s->nord);
+	WinSortRow *rows;
+	Datum	   *values = s->nord == 1 ? NULL : palloc_array(Datum, (Size) part->nrows * s->nord);
+	bool	   *nulls = s->nord == 1 ? NULL : palloc_array(bool, (Size) part->nrows * s->nord);
 	int64		r;
 	int			i;
 
+	if (sort_smallint_lanes(s, part))
+	{
+		part->sorted = true;
+		MemoryContextSwitchTo(old);
+		MemoryContextReset(s->tmpcxt);
+		return;
+	}
+	rows = palloc_array(WinSortRow, part->nrows);
 	for (r = 0; r < part->nrows; r++)
 	{
-		rows[r].values = &values[r * s->nord];
-		rows[r].nulls = &nulls[r * s->nord];
+		Datum	   *keys;
+		bool	   *missing;
+
+		if (s->nord == 1)
+		{
+			keys = &rows[r].key;
+			missing = &rows[r].isnull;
+		}
+		else
+		{
+			keys = rows[r].values = &values[r * s->nord];
+			missing = rows[r].nulls = &nulls[r * s->nord];
+		}
 		if (s->columnar)
 		{
 			WinLane		lane = part->lanes[r];
 
 			rows[r].lane = lane;
 			for (i = 0; i < s->nord; i++)
-				rows[r].values[i] = vexec_vec_datum(lane.batch,
+				keys[i] = vexec_vec_datum(lane.batch,
 													&lane.batch->cols[s->ord[i].ssup_attno - 1],
-													lane.index, &rows[r].nulls[i]);
+													lane.index, &missing[i]);
 			continue;
 		}
 		rows[r].tup = part->rows[r];
@@ -1040,12 +1149,15 @@ sort_part(VexecWindowState *s, WinPart *part)
 		{
 			AttrNumber	col = s->ord[i].ssup_attno;
 
-			rows[r].values[i] = s->read_slot->tts_values[col - 1];
-			rows[r].nulls[i] = s->read_slot->tts_isnull[col - 1];
+			keys[i] = s->read_slot->tts_values[col - 1];
+			missing[i] = s->read_slot->tts_isnull[col - 1];
 		}
 		ExecClearTuple(s->read_slot);
 	}
-	qsort_arg(rows, part->nrows, sizeof(WinSortRow), sort_row_compare, s);
+	if (s->nord == 1)
+		qsort_arg(rows, part->nrows, sizeof(WinSortRow), sort_one_compare, s->ord);
+	else
+		qsort_arg(rows, part->nrows, sizeof(WinSortRow), sort_row_compare, s);
 	for (r = 0; r < part->nrows; r++)
 	{
 		if (s->columnar)
@@ -1078,8 +1190,8 @@ next_row(VexecWindowState *s)
 		if (s->lastsort != NULL)
 		{
 			if (!s->lastsort_done &&
-				tuplesort_gettupleslot(s->lastsort, true, false, s->scan_slot, NULL))
-				return s->scan_slot;
+				tuplesort_gettupleslot(s->lastsort, true, false, s->read_slot, NULL))
+				return s->nord ? s->read_slot : ExecCopySlot(s->scan_slot, s->read_slot);
 			s->lastsort_done = true;
 			tuplesort_end(s->lastsort);
 			s->lastsort = NULL;
@@ -1096,10 +1208,16 @@ next_row(VexecWindowState *s)
 				{
 					WinLane    *lane = &part->lanes[s->cur_row++];
 
-					vexec_batch_store_row(lane->batch, lane->index, s->put_slot);
-					return ExecCopySlot(s->scan_slot, s->put_slot);
+					if (s->nord)
+					{
+						vexec_batch_store_row(lane->batch, lane->index, s->put_slot);
+						return ExecCopySlot(s->scan_slot, s->put_slot);
+					}
+					vexec_batch_store_row(lane->batch, lane->index, s->scan_slot);
+					return s->scan_slot;
 				}
-				return ExecStoreMinimalTuple(part->rows[s->cur_row++], s->scan_slot, false);
+				ExecForceStoreMinimalTuple(part->rows[s->cur_row++], s->scan_slot, false);
+				return s->scan_slot;
 			}
 			s->cur_part++;
 			s->cur_row = 0;
@@ -1263,7 +1381,6 @@ window_begin(CustomScanState *css, EState *estate, int eflags)
 
 	vexec_node_begin(node, estate);
 	node->label = "Vec Window Hash Agg";
-	vexec_window_plan_decode(cscan, &s->plan);
 
 	/* the child, read once to its end: it needs neither to rewind nor to mark */
 	s->child = ExecInitNode(outerPlan(cscan), estate,
@@ -1484,7 +1601,8 @@ window_explain(CustomScanState *css, List *ancestors, ExplainState *es)
 	CbExplainRelabel(css, es, "Vec Window Hash Agg", NULL);
 	for (i = 0; i < list_length(s->plan.partcols); i++)
 		keys = lappend(keys, column_name(s, context, es, list_nth_int(s->plan.partcols, i)));
-	ExplainPropertyList("Partition Key", keys, es);
+	if (keys)
+		ExplainPropertyList("Partition Key", keys, es);
 	if (s->nord > 0)
 	{
 		keys = NIL;

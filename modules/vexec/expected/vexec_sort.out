@@ -128,6 +128,12 @@ SELECT sort_check('SELECT id, f FROM so ORDER BY f DESC, id');
  same, VecSort
 (1 row)
 
+\pset format unaligned
+SELECT sort_check('SELECT id, t, t, k FROM so ORDER BY k, id LIMIT 6 OFFSET 2', 'auto');
+sort_check
+same, bounded VecSort
+(1 row)
+\pset format aligned
 SELECT sort_check('SELECT id, f FROM so ORDER BY f NULLS FIRST, id DESC');
   sort_check   
 ---------------

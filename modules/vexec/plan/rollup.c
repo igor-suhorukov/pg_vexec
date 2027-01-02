@@ -79,7 +79,8 @@ cascade_keys(Query *q, RangeTblEntry *group, Expr **keys, int *positions)
 	int count = list_length(roll->content);
 	ListCell *lc;
 
-	if (roll->kind != GROUPING_SET_ROLLUP || count < 2 || count > MAX_CASCADE_KEYS ||
+	if ((roll->kind != GROUPING_SET_ROLLUP && roll->kind != GROUPING_SET_CUBE) ||
+		count < 2 || count > MAX_CASCADE_KEYS ||
 		count != list_length(group->groupexprs))
 		return 0;
 	foreach(lc, roll->content)
@@ -210,10 +211,166 @@ merge_prefixes(StringInfo sql, Expr **keys, int count, int levels, bool average)
 }
 
 static void
+finish_cascade(Query *q, Expr **keys, int *positions, int count, Expr *arg,
+			   StringInfo sql, bool cte)
+{
+	RangeTblEntry *result;
+	RangeTblRef *ref;
+	List *names = NIL;
+	ListCell *lc;
+	ParseState *state;
+	Query *rolled, *finest, *input;
+
+	state = make_parsestate(NULL);
+	state->p_sourcetext = sql->data;
+	rolled = transformStmt(state, linitial_node(RawStmt, raw_parser(sql->data, RAW_PARSE_DEFAULT))->stmt);
+	free_parsestate(state);
+	if (vexec_missing_execute((Node *) rolled, NULL))
+		return;
+
+	if (cte)
+		finest = castNode(Query, linitial_node(CommonTableExpr, rolled->cteList)->ctequery);
+	else
+		finest = rt_fetch(1, rolled->rtable)->subquery;
+	input = rt_fetch(1, finest->rtable)->subquery;
+	input->rtable = list_copy_head(q->rtable, list_length(q->rtable) - 1);
+	input->rteperminfos = q->rteperminfos;
+	input->jointree = q->jointree;
+	for (int k = 0; k < count; k++)
+		list_nth_node(TargetEntry, input->targetList, k)->expr = keys[k];
+	llast_node(TargetEntry, input->targetList)->expr = arg;
+
+	result = makeNode(RangeTblEntry);
+	result->rtekind = RTE_SUBQUERY;
+	result->subquery = rolled;
+	result->inFromCl = true;
+	foreach(lc, rolled->targetList)
+		names = lappend(names, makeString(lfirst_node(TargetEntry, lc)->resname));
+	result->eref = makeAlias("__vexec_rollup", names);
+	foreach(lc, q->targetList)
+	{
+		TargetEntry *t = lfirst_node(TargetEntry, lc);
+		Node *old = (Node *) t->expr;
+		int att = cte ? (IsA(old, Aggref) ? count + 1 : positions[((Var *) old)->varattno - 1]) :
+			foreach_current_index(lc) + 1;
+
+		t->expr = (Expr *) makeVar(1, att, exprType(old), exprTypmod(old), exprCollation(old), 0);
+	}
+	ref = makeNode(RangeTblRef);
+	ref->rtindex = 1;
+	q->jointree = makeFromExpr(list_make1(ref), NULL);
+	q->rtable = list_make1(result);
+	q->rteperminfos = NIL;
+	q->hasAggs = q->hasGroupRTE = false;
+	q->groupClause = q->groupingSets = NIL;
+}
+
+/*
+ * A two-key cube over a low-cardinality pair can accumulate once per
+ * detail group, then feed those states to core's grouping sets. Keep the
+ * original grouping sets above the reduction: NULL keys must form their
+ * own detail groups, and the empty set produces a row even on empty input.
+ * Restrict this to a single smallint measure and built-in aggregates. No
+ * floating sums, aggregate filters, expressions or distinct inputs move.
+ */
+static void
+reduce_cube(Query *q, Expr **keys, int count, int *positions, double rows)
+{
+	StringInfoData sql;
+	ListCell   *lc;
+	Expr	   *arg = NULL;
+	double		groups = 1;
+	bool		average = false;
+
+	if (count != 2 || list_length(q->rtable) != 2 || rows < vexec_min_rows ||
+		q->jointree->quals || !vexec_enable_agg)
+		return;
+	for (int k = 0; k < count; k++)
+	{
+		Var		   *v = (Var *) keys[k];
+		HeapTuple	stats;
+		double		n;
+
+		if (v->varno != 1 || v->varattno <= 0)
+			return;
+		stats = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(rt_fetch(1, q->rtable)->relid),
+								Int16GetDatum(v->varattno), BoolGetDatum(false));
+		if (!HeapTupleIsValid(stats))
+			return;
+		n = ((Form_pg_statistic) GETSTRUCT(stats))->stadistinct;
+		ReleaseSysCache(stats);
+		if (n <= 0)
+			return;
+		groups *= n + 1;
+	}
+	if (groups * 4 > rows)
+		return;
+
+	initStringInfo(&sql);
+	appendStringInfoString(&sql, "SELECT ");
+	foreach(lc, q->targetList)
+	{
+		TargetEntry *te = lfirst_node(TargetEntry, lc);
+		Var		   *v = (Var *) te->expr;
+		Aggref	   *a;
+		Expr	   *x;
+
+		if (foreach_current_index(lc))
+			appendStringInfoChar(&sql, ',');
+		if (IsA(v, Var) && v->varno == list_length(q->rtable) &&
+			v->varattno >= 1 && v->varattno <= count)
+		{
+			appendStringInfo(&sql, "k%d", positions[v->varattno - 1]);
+			continue;
+		}
+		if (!IsA(te->expr, Aggref))
+			return;
+		a = (Aggref *) te->expr;
+		if (a->aggfilter || a->aggdistinct || a->aggorder || a->agglevelsup ||
+			list_length(a->args) != 1)
+			return;
+		x = linitial_node(TargetEntry, a->args)->expr;
+		if (!IsA(x, Var) || exprType((Node *) x) != INT2OID || (arg && !equal(x, arg)))
+			return;
+		arg = x;
+		switch (a->aggfnoid)
+		{
+			case F_AVG_INT2:
+				average = true;
+				appendStringInfoString(&sql, "pg_catalog.sum(s) OPERATOR(pg_catalog./) "
+									   "NULLIF(pg_catalog.sum(n),0::pg_catalog.numeric)");
+				break;
+			case F_SUM_INT2:
+				appendStringInfoString(&sql, "pg_catalog.sum(s)::pg_catalog.int8");
+				break;
+			case F_COUNT_ANY:
+				appendStringInfoString(&sql, "COALESCE(pg_catalog.sum(n)::pg_catalog.int8,0)");
+				break;
+			case F_MAX_INT2:
+				appendStringInfoString(&sql, "pg_catalog.max(hi)");
+				break;
+			case F_MIN_INT2:
+				appendStringInfoString(&sql, "pg_catalog.min(lo)");
+				break;
+			default:
+				return;
+		}
+		appendStringInfo(&sql, " AS a%d", foreach_current_index(lc));
+	}
+	if (!average)
+		return;
+	appendStringInfo(&sql, " FROM (SELECT k1,k2,pg_catalog.sum(x) s,pg_catalog.count(x) n,"
+					 "pg_catalog.max(x) hi,pg_catalog.min(x) lo FROM "
+					 "(SELECT %s AS k1,%s AS k2,NULL::pg_catalog.int2 AS x) raw "
+					 "GROUP BY k1,k2) detail GROUP BY CUBE(k1,k2)",
+					 typed_null(keys[0]), typed_null(keys[1]));
+	finish_cascade(q, keys, positions, count, arg, &sql, false);
+}
+
+static void
 cascade_rollup(Query *q)
 {
-	RangeTblEntry *group, *result;
-	RangeTblRef *ref;
+	RangeTblEntry *group;
 	Expr *keys[MAX_CASCADE_KEYS];
 	int positions[MAX_CASCADE_KEYS] = {0};
 	int count;
@@ -224,10 +381,9 @@ cascade_rollup(Query *q)
 	double largest = 0;
 	Bitmapset *key_relations = NULL;
 	StringInfoData sql;
-	List *names = NIL;
+
 	ListCell *lc;
-	ParseState *state;
-	Query *rolled, *finest, *input;
+
 
 	if (!cascade_input(q, &largest))
 		return;
@@ -235,6 +391,11 @@ cascade_rollup(Query *q)
 	count = cascade_keys(q, group, keys, positions);
 	if (!count)
 		return;
+	if (linitial_node(GroupingSet, q->groupingSets)->kind == GROUPING_SET_CUBE)
+	{
+		reduce_cube(q, keys, count, positions, largest);
+		return;
+	}
 	for (int i = 0; i < count; i++)
 	{
 		Var *v = (Var *) keys[i];
@@ -341,44 +502,7 @@ cascade_rollup(Query *q)
 		appendStringInfo(&sql, " FROM l%d", level);
 	}
 	merge_prefixes(&sql, keys, count, levels, average);
-	state = make_parsestate(NULL);
-	state->p_sourcetext = sql.data;
-	rolled = transformStmt(state, linitial_node(RawStmt, raw_parser(sql.data, RAW_PARSE_DEFAULT))->stmt);
-	free_parsestate(state);
-	if (vexec_missing_execute((Node *) rolled, NULL))
-		return;
-
-	finest = castNode(Query, linitial_node(CommonTableExpr, rolled->cteList)->ctequery);
-	input = rt_fetch(1, finest->rtable)->subquery;
-	input->rtable = list_copy_head(q->rtable, list_length(q->rtable) - 1);
-	input->rteperminfos = q->rteperminfos;
-	input->jointree = q->jointree;
-	for (int k = 0; k < count; k++)
-		list_nth_node(TargetEntry, input->targetList, k)->expr = keys[k];
-	llast_node(TargetEntry, input->targetList)->expr = arg;
-
-	result = makeNode(RangeTblEntry);
-	result->rtekind = RTE_SUBQUERY;
-	result->subquery = rolled;
-	result->inFromCl = true;
-	foreach(lc, rolled->targetList)
-		names = lappend(names, makeString(lfirst_node(TargetEntry, lc)->resname));
-	result->eref = makeAlias("__vexec_rollup", names);
-	foreach(lc, q->targetList)
-	{
-		TargetEntry *t = lfirst_node(TargetEntry, lc);
-		Node *old = (Node *) t->expr;
-		int att = IsA(old, Aggref) ? count + 1 : positions[((Var *) old)->varattno - 1];
-
-		t->expr = (Expr *) makeVar(1, att, exprType(old), exprTypmod(old), exprCollation(old), 0);
-	}
-	ref = makeNode(RangeTblRef);
-	ref->rtindex = 1;
-	q->jointree = makeFromExpr(list_make1(ref), NULL);
-	q->rtable = list_make1(result);
-	q->rteperminfos = NIL;
-	q->hasAggs = q->hasGroupRTE = false;
-	q->groupClause = q->groupingSets = NIL;
+	finish_cascade(q, keys, positions, count, arg, &sql, true);
 }
 
 void

@@ -107,4 +107,31 @@ BEGIN
     END LOOP;
   END LOOP;
 END $$;
+-- A single run with both endpoints of the smallint range and a NULL bucket.
+SET LOCAL work_mem='64MB';
+CREATE TEMP TABLE hw_short AS
+  SELECT CASE WHEN i%13 <> 0 THEN (i%65536 - 32768)::int2 END AS v
+  FROM generate_series(1,140000) i;
+ANALYZE hw_short;
+DO $$
+DECLARE
+  q text;
+  ordering text;
+  p json;
+BEGIN
+  FOREACH ordering IN ARRAY ARRAY['ASC NULLS LAST','DESC NULLS FIRST'] LOOP
+    q := 'SELECT v,sum(v) OVER w,avg(v) OVER w,count(*) OVER w FROM hw_short ' ||
+         'WINDOW w AS (ORDER BY v ' || ordering || ' ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)';
+    SET LOCAL vexec.mode=off;
+    EXECUTE 'CREATE TEMP TABLE hw_ref AS ' || q;
+    SET LOCAL vexec.mode=force;
+    EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO p;
+    IF p::text NOT LIKE '%VecWindowHashAgg%' THEN RAISE EXCEPTION 'missing window sort %',p; END IF;
+    EXECUTE 'CREATE TEMP TABLE hw_got AS ' || q;
+    SET LOCAL vexec.mode=off;
+    IF EXISTS ((TABLE hw_ref EXCEPT ALL TABLE hw_got) UNION ALL (TABLE hw_got EXCEPT ALL TABLE hw_ref))
+      THEN RAISE EXCEPTION 'smallint window mismatch for %', ordering; END IF;
+    DROP TABLE hw_ref,hw_got;
+  END LOOP;
+END $$;
 ROLLBACK;

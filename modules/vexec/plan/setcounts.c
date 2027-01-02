@@ -138,6 +138,78 @@ membership_case(TargetEntry *t, int *col, int *mask)
 	return seen == 3 ? when : NULL;
 }
 
+/*
+ * COUNT(*) needs only the length of each lateral series. For the two
+ * argument int4 overload starting at one, NULL and nonpositive bounds
+ * contribute zero. Keep the original table and its permission records.
+ */
+static void
+count_series(Query *q)
+{
+	RangeTblEntry *r;
+	RangeTblFunction *rf;
+	FuncExpr   *f;
+	Const	   *start;
+	Var		   *stop;
+	TargetEntry *t;
+	Aggref	   *count;
+	Query	   *replacement;
+	CoalesceExpr *result;
+	Aggref	   *sum;
+	MinMaxExpr *length;
+	StringInfoData sql;
+
+	if (!shape_plain(q) || !q->hasAggs || q->hasSubLinks || q->groupClause ||
+		q->havingQual || q->windowClause || q->setOperations || q->cteList ||
+		q->jointree->quals || list_length(q->rtable) != 3 ||
+		list_length(q->targetList) != 1 || list_length(q->jointree->fromlist) != 1 ||
+		!shape_base_input(q, rt_fetch(1, q->rtable)))
+		return;
+	{
+		JoinExpr   *j = linitial(q->jointree->fromlist);
+
+		if (!IsA(j, JoinExpr) || j->jointype != JOIN_INNER || j->quals ||
+			!IsA(j->larg, RangeTblRef) || ((RangeTblRef *) j->larg)->rtindex != 1 ||
+			!IsA(j->rarg, RangeTblRef) || ((RangeTblRef *) j->rarg)->rtindex != 2 ||
+			j->rtindex != 3)
+			return;
+	}
+	t = linitial_node(TargetEntry, q->targetList);
+	count = (Aggref *) t->expr;
+	if (!IsA(count, Aggref) || count->aggfnoid != F_COUNT_ || !count->aggstar ||
+		count->aggfilter || count->agglevelsup)
+		return;
+	r = rt_fetch(2, q->rtable);
+	if (r->rtekind != RTE_FUNCTION || !r->lateral || r->securityQuals ||
+		list_length(r->functions) != 1)
+		return;
+	rf = linitial_node(RangeTblFunction, r->functions);
+	f = (FuncExpr *) rf->funcexpr;
+	if (!IsA(f, FuncExpr) || f->funcid != F_GENERATE_SERIES_INT4_INT4 ||
+		!IsA(linitial(f->args), Const) || !IsA(lsecond(f->args), Var))
+		return;
+	start = linitial_node(Const, f->args);
+	stop = lsecond_node(Var, f->args);
+	if (start->constisnull || DatumGetInt32(start->constvalue) != 1 ||
+		stop->varno != 1 || stop->varattno <= 0 || stop->varlevelsup ||
+		vexec_missing_execute((Node *) q, NULL))
+		return;
+
+	initStringInfo(&sql);
+	appendStringInfoString(&sql, "SELECT coalesce(pg_catalog.sum(greatest("
+						   "NULL::pg_catalog.int4,0)),0)");
+	replacement = shape_parse(&sql);
+	if (!replacement)
+		return;
+	result = castNode(CoalesceExpr, linitial_node(TargetEntry, replacement->targetList)->expr);
+	sum = linitial_node(Aggref, result->args);
+	length = castNode(MinMaxExpr, linitial_node(TargetEntry, sum->args)->expr);
+	linitial(length->args) = stop;
+	t->expr = (Expr *) result;
+	q->jointree = makeFromExpr(list_make1(shape_ref(1)), NULL);
+	q->rtable = list_make1(rt_fetch(1, q->rtable));
+}
+
 void
 vexec_count_membership(Query *q)
 {
@@ -153,6 +225,11 @@ vexec_count_membership(Query *q)
 	ListCell   *lc;
 	int			n;
 
+	if (list_length(q->rtable) == 3 && rt_fetch(2, q->rtable)->rtekind == RTE_FUNCTION)
+	{
+		count_series(q);
+		return;
+	}
 	if (!shape_plain(q) || !q->hasAggs || q->hasSubLinks || q->groupClause || q->havingQual ||
 		q->setOperations || q->windowClause || q->rteperminfos || q->jointree->quals ||
 		list_length(q->rtable) != 3 || list_length(q->jointree->fromlist) != 1 ||

@@ -1397,6 +1397,52 @@ coerce_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
 static const VexecKernelDef bpchar_coerce_def = {"bpchar", true, coerce_bind, coerce_variant};
 static const VexecKernelDef varchar_coerce_def = {"varchar", true, coerce_bind, coerce_variant};
 
+/* name_text() reads a NUL-terminated NameData. Emit the bytes directly
+ * into the offsets vector so length and other consumers avoid a varlena
+ * allocation and a scalar function call for every row. */
+static void
+name_text_kernel(VexecKernelCall *kc)
+{
+	const VexecVec *src = kc->args[0];
+	VexecVec   *out = kc->result;
+	int32	   *offsets = out->values;
+	Size		size = (Size) kc->nrows * NAMEDATALEN;
+	char	   *data = vexec_batch_alloc(kc->work, size);
+	int32		used = 0;
+
+	out->nbuffers = 1;
+	out->buffers = vexec_batch_alloc0(kc->work, sizeof(char *));
+	out->buffer_sizes = vexec_batch_alloc0(kc->work, sizeof(int64));
+	out->buffers[0] = data;
+	out->buffer_sizes[0] = size;
+	offsets[0] = 0;
+	for (int i = 0; i < kc->nrows; i++)
+	{
+		if (vexec_bit(kc->active, i))
+		{
+			bool		isnull;
+			Datum		d = vexec_vec_datum(kc->work, src, vexec_arg_row(src, i), &isnull);
+			const char *name = NameStr(*DatumGetName(d));
+			int			len = strlen(name);
+
+			memcpy(data + used, name, len);
+			used += len;
+		}
+		offsets[i + 1] = used;
+	}
+}
+
+static bool
+name_text_variant(VexecKernelCall *kc, VexecVec **args, VexecVariant *v)
+{
+	memset(&v->result, 0, sizeof(VexecShape));
+	v->result.layout = VEXEC_OFFSETS;
+	v->fn = name_text_kernel;
+	return true;
+}
+
+static const VexecKernelDef name_text_def = {"name to text", false, NULL, name_text_variant};
+
 /* ---- the table ---- */
 
 static const struct
@@ -1434,6 +1480,7 @@ vexec_kernels_text(void (*add) (Oid, const VexecKernelDef *, const void *))
 	add(F_BPCHARNLIKE, &like_def, &like_neg);
 	add(F_LIKE_TEXT_TEXT, &like_def, &like_pos);
 	add(F_NOTLIKE_TEXT_TEXT, &like_def, &like_neg);
+	add(F_TEXT_NAME, &name_text_def, NULL);
 	add(F_LENGTH_TEXT, &len_def, &len_chars);
 	add(F_CHAR_LENGTH_TEXT, &len_def, &len_chars);
 	add(F_CHARACTER_LENGTH_TEXT, &len_def, &len_chars);

@@ -2954,6 +2954,21 @@ consider_distinct_pair(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *out
 	gexprs = lappend(list_copy(as->groupexprs), x);
 	lgroups = Min(estimate_num_groups(root, gexprs, input->rows, NULL, NULL), input->rows);
 
+	/*
+	 * A key estimated to be unique leaves the upper count a full input after building
+	 * a hash table of the same size. Core can count the sorted stream in
+	 * one pass. Keep the alternatives for grouped counts, shared partial
+	 * states, devices and forced plans.
+	 */
+	if (ps->mode == VEXEC_MODE_AUTO && single == NULL && groupclause == NIL &&
+		list_length(as->aggrefs) == 1 && IsA(x, Var) && exprType((Node *) x) == INT8OID &&
+		lgroups >= input->rows && input->rows >= vexec_min_rows &&
+		vexec_gpu == VEXEC_GPU_OFF)
+	{
+		vexec_alt_refuse(ps, alt, "the DISTINCT grouping would emit every input row");
+		return;
+	}
+
 	if (single)
 		input = vexec_branch_scan(root, input, lt);
 	stage_costs(root, others, AGGSPLIT_INITIAL_SERIAL, &pcosts);
@@ -3232,7 +3247,13 @@ multi_distinct(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output,
 		SortGroupClause *g = lfirst(lc);
 		Expr	   *expr = list_nth(as->groupexprs, foreach_current_index(lc));
 
-		if (!IsA(expr, Var) || !g->hashable)
+		/* Each branch groups by the same input target. A stored, immutable
+		 * grouping expression is as repeatable as a column. The join looks
+		 * up the projected key by position, including NULL keys. */
+		if (!g->hashable ||
+			(!IsA(expr, Var) &&
+			 (!list_member(input->cheapest_total_path->pathtarget->exprs, expr) ||
+			  contain_mutable_functions((Node *) expr) || contain_subplans((Node *) expr))))
 			return false;
 		add_column_to_pathtarget(keys, expr, g->tleSortGroupRef);
 		eqops = lappend_oid(eqops, g->eqop);
@@ -3708,6 +3729,27 @@ direct_batch_aggregate(Aggref *agg)
 	{
 		case F_COUNT_ANY:
 			return batch_numeric_column((Node *) arg);
+		case F_BIT_AND_INT2:
+		case F_BIT_AND_INT4:
+		case F_BIT_AND_INT8:
+		case F_VAR_POP_INT2:
+		case F_VAR_POP_INT4:
+		case F_VAR_POP_INT8:
+		case F_VAR_SAMP_INT2:
+		case F_VAR_SAMP_INT4:
+		case F_VAR_SAMP_INT8:
+		case F_STDDEV_POP_INT2:
+		case F_STDDEV_POP_INT4:
+		case F_STDDEV_POP_INT8:
+		case F_STDDEV_SAMP_INT2:
+		case F_STDDEV_SAMP_INT4:
+		case F_STDDEV_SAMP_INT8:
+		case F_VARIANCE_INT2:
+		case F_VARIANCE_INT4:
+		case F_VARIANCE_INT8:
+		case F_STDDEV_INT2:
+		case F_STDDEV_INT4:
+		case F_STDDEV_INT8:
 		case F_SUM_INT2:
 		case F_SUM_INT4:
 		case F_SUM_INT8:

@@ -435,7 +435,10 @@ vexec_cost_hash_window(SortPath *sort, WindowClause *wc, double groups, VexecCos
 
 	memset(cost, 0, sizeof(*cost));
 	/* sort_part() also deforms each stored tuple and extracts its keys. */
-	if (norder > 0)
+	if (!nkeys)
+		/* Two linear passes over a single int2 key and its bucket offsets. */
+		order = cpu_operator_cost * (2 * rows + 65537);
+	else if (norder > 0)
 		order = cpu_operator_cost * rows * (1 + norder + 2 * log2(rows / groups));
 	if (memory > limit)
 	{

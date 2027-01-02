@@ -491,6 +491,16 @@ typedef struct NumericState
 								 * when none */
 } NumericState;
 
+/* int2 and int4 use PostgreSQL's polynomial state. Only bigint can
+ * overflow the sum of squares within an int64 row count. */
+typedef struct IntegerMoments
+{
+	int64		n;
+	int128		sum;
+	NumericState squares;
+	bool		called;
+} IntegerMoments;
+
 /* A final group stays compact until it needs PostgreSQL's full accumulator. */
 typedef struct NumericCombineState
 {
@@ -901,6 +911,46 @@ custom_wire(AggSplit split, Oid serial, Oid deserial)
 		(DO_AGGSPLIT_DESERIALIZE(split) && deserial >= FirstNormalObjectId);
 }
 
+/* Match on the aggregate as well as its transition. A user aggregate
+ * can reuse the same built-in function with a different initial state. */
+static bool
+choose_builtin(VexecAggTrans *t, Oid aggfnoid, Oid fn, AggSplit split, Oid argtype)
+{
+	/* The combine step of bit_and reads the same signed integer type. */
+	if ((aggfnoid == F_BIT_AND_INT2 && argtype == INT2OID) ||
+		(aggfnoid == F_BIT_AND_INT4 && argtype == INT4OID) ||
+		(aggfnoid == F_BIT_AND_INT8 && argtype == INT8OID))
+	{
+		t->width = argtype == INT2OID ? 2 : argtype == INT4OID ? 4 : 8;
+		set_kind(t, VEXEC_AGG_BIT_AND, "bit_and", sizeof(SumIntState));
+		return true;
+	}
+	if (aggfnoid >= FirstNormalObjectId || DO_AGGSPLIT_COMBINE(split) ||
+		(DO_AGGSPLIT_SKIPFINAL(split) && !DO_AGGSPLIT_SERIALIZE(split)))
+		return false;
+	if (fn == F_FLOAT8_REGR_ACCUM && argtype == FLOAT8OID)
+	{
+		set_kind(t, VEXEC_AGG_REGR, "float regression", sizeof(AggStatePerGroupData));
+		t->may_raise = true;
+		t->order_dependent = true;
+		return true;
+	}
+	if (fn == F_INT2_ACCUM && argtype == INT2OID)
+		t->width = 2;
+	else if (fn == F_INT4_ACCUM && argtype == INT4OID)
+		t->width = 4;
+	else if (fn == F_INT8_ACCUM && argtype == INT8OID)
+		t->width = 8;
+	else
+		return false;
+
+	if (!vexec_kernel_permitted(t->width == 8 ? F_NUMERIC_DESERIALIZE :
+								F_NUMERIC_POLY_DESERIALIZE))
+		return false;
+	set_kind(t, VEXEC_AGG_VAR_INT, "integer moments", sizeof(IntegerMoments));
+	return true;
+}
+
 /* A combining stage's kind (C1), by the function that created its states. */
 static void
 choose_combine_kind(VexecAggTrans *t, Oid aggfnoid, Oid transfn, Oid combinefn, Oid transtype,
@@ -1135,6 +1185,8 @@ vexec_aggtrans_choose(VexecAggTrans *t, AggSplit split, Oid argtype, int32 argty
 	 * the actual PostgreSQL state for a user serializer or deserializer. */
 	if (custom_wire(split, t->pertrans->serialfn_oid, t->pertrans->deserialfn_oid))
 		return;
+	if (choose_builtin(t, t->aggref->aggfnoid, t->pertrans->transfn_oid, split, argtype))
+		return;
 	if (DO_AGGSPLIT_COMBINE(split))
 		choose_combine_kind(t, t->aggref->aggfnoid, aggregate_transfn(t->aggref->aggfnoid),
 							t->pertrans->transfn_oid, t->pertrans->aggtranstype,
@@ -1167,6 +1219,8 @@ vexec_agg_vectorized(Oid aggfnoid, AggSplit split, Oid argtype, const char **nam
 			*name = t.kindname;
 		return false;
 	}
+	if (choose_builtin(&t, aggfnoid, aggform->aggtransfn, split, argtype))
+		goto chosen;
 	if (DO_AGGSPLIT_COMBINE(split))
 	{
 		/* its input is the state, serialized where it is internal */
@@ -1178,6 +1232,7 @@ vexec_agg_vectorized(Oid aggfnoid, AggSplit split, Oid argtype, const char **nam
 	}
 	else
 		choose_kind(&t, aggform->aggtransfn, aggform->aggtranstype, InvalidOid, split, argtype);
+chosen:
 	ReleaseSysCache(tup);
 	if (name)
 		*name = t.kindname;
@@ -1314,7 +1369,7 @@ vexec_aggtrans_name(VexecAggTrans *t, StringInfo buf)
 void
 vexec_aggtrans_init(VexecAggTrans *t, AggState *aggstate, void *state)
 {
-	if (t->kind == VEXEC_AGG_FMGR)
+	if (t->kind == VEXEC_AGG_FMGR || t->kind == VEXEC_AGG_REGR)
 	{
 		AggStatePerTrans pertrans = t->pertrans;
 		AggStatePerGroup pergroup = (AggStatePerGroup) state;
@@ -1930,6 +1985,29 @@ combine_numeric(VexecAggTrans *t, AggState *aggstate, NumericCombineState *s, Da
 	fmgr_advance(t, aggstate, &s->pg, &d, &isnull);
 }
 
+static inline void
+integer_moment(AggState *aggstate, IntegerMoments *s, int64 x)
+{
+	int128		square = (int128) x * x;
+	int128		total;
+
+	s->n++;
+	s->sum += x;
+	if (unlikely(__builtin_add_overflow(s->squares.sum, square, &total)))
+	{
+		numeric_spill_acc(aggstate, &s->squares);
+		total = square;
+	}
+	s->squares.sum = total;
+}
+
+static inline void
+and_integer(SumIntState *s, int64 value)
+{
+	s->sum = s->any ? s->sum & value : value;
+	s->any = true;
+}
+
 void
 vexec_aggtrans_advance(VexecAggTrans *t, AggState *aggstate, void *state,
 					   const Datum *args, const bool *nulls)
@@ -1940,6 +2018,7 @@ vexec_aggtrans_advance(VexecAggTrans *t, AggState *aggstate, void *state,
 			if (!nulls[0])
 				combine_numeric(t, aggstate, state, args[0]);
 			break;
+		case VEXEC_AGG_REGR:
 		case VEXEC_AGG_FMGR:
 			fmgr_advance(t, aggstate, (AggStatePerGroup) state, args, nulls);
 			break;
@@ -1977,6 +2056,17 @@ vexec_aggtrans_advance(VexecAggTrans *t, AggState *aggstate, void *state,
 		case VEXEC_AGG_COUNT:
 			if (!nulls[0])
 				count_one((CountState *) state);
+			break;
+		case VEXEC_AGG_VAR_INT:
+			((IntegerMoments *) state)->called = true;
+			if (!nulls[0])
+				integer_moment(aggstate, state, t->width == 2 ? DatumGetInt16(args[0]) :
+							   t->width == 4 ? DatumGetInt32(args[0]) : DatumGetInt64(args[0]));
+			break;
+		case VEXEC_AGG_BIT_AND:
+			if (!nulls[0])
+				and_integer(state, t->width == 2 ? DatumGetInt16(args[0]) :
+							t->width == 4 ? DatumGetInt32(args[0]) : DatumGetInt64(args[0]));
 			break;
 		case VEXEC_AGG_SUM_INT:
 			if (!nulls[0])
@@ -2983,6 +3073,46 @@ batch_combine_bytes(VexecAggTrans *t, char **groups, Size off, char *plain,
 	}
 }
 
+/*
+ * PostgreSQL updates the regression array in place in aggregate context.
+ * Keep its row order, overflow checks and handling of constant inputs and
+ * infinities. Enter the transition context once per batch. The two inputs
+ * are a pair, so a NULL in either removes the row from both series.
+ */
+static void
+batch_regression(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
+				 char **groups, Size off, char *plain, uint64 *rows, int nrows,
+				 VexecVec **args)
+{
+	AggStatePerTrans trans = t->pertrans;
+	FunctionCallInfo fcinfo = trans->transfn_fcinfo;
+	MemoryContext old;
+	VexecVec   *y = flat_arg(work, args[0], false);
+	VexecVec   *x = flat_arg(work, args[1], false);
+
+	drop_nulls(rows, nrows, args[0]);
+	drop_nulls(rows, nrows, args[1]);
+	aggstate->curpertrans = trans;
+	aggstate->current_set = 0;
+	old = MemoryContextSwitchTo(aggstate->tmpcontext->ecxt_per_tuple_memory);
+	VEXEC_FOREACH_ROW(rows, nrows, i)
+	{
+		AggStatePerGroup group = STATE(AggStatePerGroupData);
+		bool		isnull;
+
+		fcinfo->args[0] = (NullableDatum) {group->transValue, false};
+		fcinfo->args[1].value = y ? Float8GetDatum(((const double *) y->values)[i]) :
+			vexec_vec_datum(work, args[0], i, &isnull);
+		fcinfo->args[2].value = x ? Float8GetDatum(((const double *) x->values)[i]) :
+			vexec_vec_datum(work, args[1], i, &isnull);
+		fcinfo->args[1].isnull = fcinfo->args[2].isnull = false;
+		fcinfo->isnull = false;
+		group->transValue = FunctionCallInvoke(fcinfo);
+	}
+	MemoryContextSwitchTo(old);
+	aggstate->curpertrans = NULL;
+}
+
 void
 vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 					 char **groups, Size off, char *plain,
@@ -2998,6 +3128,11 @@ vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 	if (t->batchfn)
 	{
 		vexec_agg_batch_advance(t, aggstate, work, groups, off, plain, take, nrows, args);
+		return;
+	}
+	if (t->kind == VEXEC_AGG_REGR)
+	{
+		batch_regression(t, aggstate, work, groups, off, plain, take, nrows, args);
 		return;
 	}
 	if (t->kind == VEXEC_AGG_COUNT_STAR)
@@ -3016,7 +3151,8 @@ vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 
 	/* the non-strict ones run for NULLs too: their state is made */
 	called = take;
-	if (t->kind == VEXEC_AGG_SUM_INT128 || t->kind == VEXEC_AGG_SUM_NUMERIC)
+	if (t->kind == VEXEC_AGG_SUM_INT128 || t->kind == VEXEC_AGG_SUM_NUMERIC ||
+		t->kind == VEXEC_AGG_VAR_INT)
 		take = vexec_bits_copy(work, called, nrows);
 	drop_nulls(take, nrows, arg);
 
@@ -3086,7 +3222,8 @@ vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 	v = flat_arg(work, arg, t->kind == VEXEC_AGG_SUM_NUMERIC);
 	if (v == NULL || (t->kind == VEXEC_AGG_SUM_NUMERIC && v->shape.layout != VEXEC_SCALED))
 	{
-		if (t->kind == VEXEC_AGG_SUM_INT128 || t->kind == VEXEC_AGG_SUM_NUMERIC)
+		if (t->kind == VEXEC_AGG_SUM_INT128 || t->kind == VEXEC_AGG_SUM_NUMERIC ||
+			t->kind == VEXEC_AGG_VAR_INT)
 			batch_by_datum(t, aggstate, work, groups, off, plain, called, nrows, arg);
 		else
 			batch_by_datum(t, aggstate, work, groups, off, plain, take, nrows, arg);
@@ -3095,6 +3232,37 @@ vexec_aggtrans_batch(VexecAggTrans *t, AggState *aggstate, VexecBatch *work,
 
 	switch (t->kind)
 	{
+		case VEXEC_AGG_VAR_INT:
+			if (groups == NULL)
+				((IntegerMoments *) plain)->called = true;
+			else
+			{
+				VEXEC_FOREACH_ROW(called, nrows, i)
+					STATE(IntegerMoments)->called = true;
+			}
+			VEXEC_FOREACH_ROW(take, nrows, i)
+				integer_moment(aggstate, STATE(IntegerMoments), int_at(v, t->width, i));
+			break;
+		case VEXEC_AGG_BIT_AND:
+			if (groups == NULL)
+			{
+				SumIntState *s = (SumIntState *) plain;
+				int64		bits = s->any ? s->sum : -1;
+				int			width = t->width;
+
+				VEXEC_FOREACH_ROW(take, nrows, i)
+				{
+					bits &= int_at(v, width, i);
+					s->any = true;
+				}
+				s->sum = bits;
+			}
+			else
+			{
+				VEXEC_FOREACH_ROW(take, nrows, i)
+					and_integer(STATE(SumIntState), int_at(v, t->width, i));
+			}
+			break;
 		case VEXEC_AGG_SUM_INT:
 			batch_sum_int(t, groups, off, plain, take, nrows, v);
 			break;
@@ -3309,35 +3477,72 @@ int128_serialized(const Int128State *s)
 	return pq_endtypsend(&buf);
 }
 
-/* numeric_avg_serialize()'s bytes (numeric.c:5184-5232). */
-static bytea *
-numeric_serialized(const NumericState *s)
+/* numericvar_serialize() for a finite accumulator. */
+static void
+send_accumulator(StringInfo buf, const NumericState *s)
 {
-	StringInfoData buf;
-	Datum		sum;
+	Datum		sum = vexec_scaled_to_numeric(NULL, s->sum, s->accscale);
 	VexecNumericParts parts;
 	int			i;
 
-	/* sumX, at the largest display scale of the values summed */
-	sum = vexec_scaled_to_numeric(NULL, s->sum, s->accscale);
 	if (s->overflow != (Datum) 0)
 		sum = DirectFunctionCall2(numeric_add, sum, s->overflow);
 	if (!vexec_numeric_parts(sum, &parts))
 		elog(ERROR, "vexec: a numeric sum of finite values is not finite");
-
-	pq_begintypsend(&buf);
-	pq_sendint64(&buf, s->n);
-	pq_sendint32(&buf, parts.ndigits);
-	pq_sendint32(&buf, parts.weight);
-	pq_sendint32(&buf, parts.sign);
-	pq_sendint32(&buf, parts.dscale);
+	pq_sendint32(buf, parts.ndigits);
+	pq_sendint32(buf, parts.weight);
+	pq_sendint32(buf, parts.sign);
+	pq_sendint32(buf, parts.dscale);
 	for (i = 0; i < parts.ndigits; i++)
 	{
 		int16		d;
 
 		memcpy(&d, parts.digits + i * sizeof(int16), sizeof(int16));
-		pq_sendint16(&buf, d);
+		pq_sendint16(buf, d);
 	}
+}
+
+/* numeric_poly_serialize() and numeric_serialize() include sumX2.
+ * Integer inputs have scale zero and no special values. */
+static bytea *
+moments_serialized(const IntegerMoments *s, bool wide)
+{
+	StringInfoData buf;
+
+	pq_begintypsend(&buf);
+	pq_sendint64(&buf, s->n);
+	if (wide)
+	{
+		NumericState total = {0};
+
+		total.sum = s->sum;
+		send_accumulator(&buf, &total);
+		send_accumulator(&buf, &s->squares);
+		pq_sendint32(&buf, 0);
+		pq_sendint64(&buf, s->n);
+		pq_sendint64(&buf, 0);
+		pq_sendint64(&buf, 0);
+		pq_sendint64(&buf, 0);
+	}
+	else
+	{
+		pq_sendint64(&buf, (int64) (s->sum >> 64));
+		pq_sendint64(&buf, (uint64) s->sum);
+		pq_sendint64(&buf, (int64) (s->squares.sum >> 64));
+		pq_sendint64(&buf, (uint64) s->squares.sum);
+	}
+	return pq_endtypsend(&buf);
+}
+
+/* numeric_avg_serialize()'s bytes (numeric.c:5184-5232). */
+static bytea *
+numeric_serialized(const NumericState *s)
+{
+	StringInfoData buf;
+
+	pq_begintypsend(&buf);
+	pq_sendint64(&buf, s->n);
+	send_accumulator(&buf, s);
 	pq_sendint32(&buf, s->maxscale);
 	pq_sendint64(&buf, s->maxscalecount);
 	pq_sendint64(&buf, s->nan);
@@ -3380,6 +3585,7 @@ pg_state(VexecAggTrans *t, AggState *aggstate, void *state, bool internal,
 	*bytes = NULL;
 	switch (t->kind)
 	{
+		case VEXEC_AGG_REGR:
 		case VEXEC_AGG_FMGR:
 			{
 				AggStatePerGroup pergroup = (AggStatePerGroup) state;
@@ -3425,6 +3631,26 @@ pg_state(VexecAggTrans *t, AggState *aggstate, void *state, bool internal,
 		case VEXEC_AGG_COMBINE_COUNT:
 			*value = Int64GetDatum(((CountState *) state)->n);
 			*isnull = false;
+			break;
+		case VEXEC_AGG_VAR_INT:
+			if (((IntegerMoments *) state)->called)
+			{
+				*bytes = moments_serialized(state, t->width == 8);
+				if (internal)
+					*value = internal_state(aggstate, t->width == 8 ?
+											F_NUMERIC_DESERIALIZE : F_NUMERIC_POLY_DESERIALIZE, *bytes);
+				*isnull = false;
+			}
+			break;
+		case VEXEC_AGG_BIT_AND:
+			if (((SumIntState *) state)->any)
+			{
+				int64		bits = ((SumIntState *) state)->sum;
+
+				*value = t->width == 2 ? Int16GetDatum((int16) bits) :
+					t->width == 4 ? Int32GetDatum((int32) bits) : Int64GetDatum(bits);
+				*isnull = false;
+			}
 			break;
 		case VEXEC_AGG_SUM_INT:
 		case VEXEC_AGG_COMBINE_SUM_INT:
@@ -3618,7 +3844,8 @@ vexec_aggtrans_result(VexecAggTrans *t, AggState *aggstate, int aggno, void *sta
 					bytea	   *theirs;
 
 					fcinfo->args[0].value =
-						internal_state(aggstate,
+						internal_state(aggstate, t->kind == VEXEC_AGG_VAR_INT ?
+									   (t->width == 8 ? F_NUMERIC_DESERIALIZE : F_NUMERIC_POLY_DESERIALIZE) :
 									   t->kind == VEXEC_AGG_SUM_INT128 ||
 									   t->kind == VEXEC_AGG_COMBINE_INT128 ?
 									   F_INT8_AVG_DESERIALIZE : F_NUMERIC_AVG_DESERIALIZE,

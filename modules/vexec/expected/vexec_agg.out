@@ -121,6 +121,40 @@ SELECT agg_check($$SELECT variance(f), stddev(f), var_pop(r), stddev_samp(r), su
  same, VecAgg
 (1 row)
 
+\pset format unaligned
+SELECT agg_check($$SELECT k, bit_and(s), bit_and(id), bit_and(b), bit_and(id) FILTER (WHERE false),
+       var_pop(s), variance(id), stddev_samp(b), var_pop(b) FILTER (WHERE false),
+       covar_pop(f, r), covar_samp(f, r), regr_count(f, r), corr(f, r)
+FROM at GROUP BY k$$);
+agg_check
+same, VecAgg
+(1 row)
+SELECT agg_check($$SELECT bit_and(NULL::int), var_pop(NULL::int),
+       var_samp(CASE WHEN k = 0 THEN '-9223372036854775808'::bigint
+                     WHEN k = 1 THEN 9223372036854775807::bigint END),
+       stddev_pop(id), covar_pop(f, NULL::float8),
+       regr_slope(f, CASE WHEN k <> 3 THEN r::float8 END)
+FROM at$$);
+agg_check
+same, VecAgg
+(1 row)
+SELECT agg_check($$SELECT t::name::text, length(t::name), count(*) FROM at GROUP BY 1,2$$);
+agg_check
+same, VecAgg
+(1 row)
+SELECT agg_check($$SELECT s,k,sum(s),avg(s),count(s),min(s),max(s) FROM at GROUP BY CUBE(k,s)$$);
+agg_check
+same, VecAgg
+(1 row)
+SELECT agg_check($$SELECT CASE WHEN k < 3 THEN NULL ELSE k * 2 END, count(DISTINCT s), count(DISTINCT k) FROM at GROUP BY 1$$);
+agg_check
+same, VecAgg
+(1 row)
+SELECT agg_check($$SELECT count(*) FROM at CROSS JOIN LATERAL generate_series(1,k) g$$);
+agg_check
+same, VecAgg
+(1 row)
+\pset format aligned
 -- keys of each kind: bits, bytes, and through the type's functions
 SELECT agg_check('SELECT s, d, bo, count(*), sum(id) FROM at GROUP BY s, d, bo');
   agg_check   

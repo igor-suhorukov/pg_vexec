@@ -48,9 +48,11 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/cost.h"
+#include "utils/memutils.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/selfuncs.h"
 
@@ -157,9 +159,9 @@ hash_window_path(PlannerInfo *root, WindowAggPath *top, VexecPlanState *ps, Vexe
 		stack = lcons(bottom, stack);
 	}
 	wc = bottom->winclause;
-	if (!wc->partitionClause || !IsA(bottom->subpath, SortPath))
+	if (!IsA(bottom->subpath, SortPath))
 	{
-		vexec_alt_refuse(ps, alt, !wc->partitionClause ? "no window partition keys" : "no full window sort");
+		vexec_alt_refuse(ps, alt, "no full window sort");
 		return NULL;
 	}
 	sort = (SortPath *) bottom->subpath;
@@ -188,7 +190,27 @@ hash_window_path(PlannerInfo *root, WindowAggPath *top, VexecPlanState *ps, Vexe
 		}
 		exprs = lappend(exprs, expr);
 	}
-	groups = estimate_num_groups(root, exprs, input->rows, NULL, NULL);
+	/* With no PARTITION BY the whole input is one run. Only replace
+	 * core's full sort when the columnar counting sort is available. */
+	if (!wc->partitionClause)
+	{
+		SortGroupClause *key;
+		Oid			op;
+
+		/* Core's tuplesort is competitive on moving frames. Keep the
+		 * single-run path opt-in until its crossover is established. */
+		if (ps->mode != VEXEC_MODE_FORCE ||
+			list_length(wc->orderClause) != 1 || input->rows < 131072 ||
+			!vexec_is_scan_path(input) || vexec_scan_path_row_output(input) ||
+			input->rows * (input->pathtarget->width + 64) > get_hash_memory_limit())
+			return NULL;
+		key = linitial_node(SortGroupClause, wc->orderClause);
+		op = get_opcode(key->sortop);
+		if ((op != F_INT2LT && op != F_INT2GT) ||
+			exprType(get_sortgroupclause_expr(key, root->processed_tlist)) != INT2OID)
+			return NULL;
+	}
+	groups = exprs ? estimate_num_groups(root, exprs, input->rows, NULL, NULL) : 1;
 	groups = Max(1.0, Min(groups, input->rows));
 	/*
 	 * With very few rows per key, allocating a WinPart, copying its keys

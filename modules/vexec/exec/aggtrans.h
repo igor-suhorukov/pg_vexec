@@ -85,6 +85,9 @@ typedef enum VexecAggKind
 	VEXEC_AGG_MINMAX,			/* larger and smaller over a by-value type */
 	VEXEC_AGG_MINMAX_TEXT,		/* text_larger, text_smaller, by the
 								 * collation */
+	VEXEC_AGG_REGR,			/* float8_regr_accum */
+	VEXEC_AGG_VAR_INT,			/* exact integer moments */
+	VEXEC_AGG_BIT_AND,			/* integer bit_and */
 	VEXEC_AGG_BOOL,				/* booland_statefunc, boolor_statefunc */
 	VEXEC_AGG_SUM_OFFSET,		/* int4_sum of x + k, an int2 x: SUM(x) and
 								 * COUNT(x), and k * COUNT(x) added (H8) */

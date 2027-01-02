@@ -776,6 +776,46 @@ kept_late_input(PlannerInfo *root, Path *kept, PathTarget *target, int64 bound, 
 }
 
 /*
+ * Repeated output columns can leave a dummy ProjectionPath above the scan.
+ * Core folds that projection into the scan when it builds the plan. Keep
+ * the same projection for the bounded sort's key and late-column checks.
+ * Use a private path copy because other consumers still need the original
+ * target, including its sortgrouprefs.
+ */
+static Path *
+bounded_scan_input(Path *path, int64 bound)
+{
+	ProjectionPath *projection;
+	CustomPath *scan;
+	ListCell   *lc;
+
+	if (bound <= 0 || bound > VEXEC_LATE_ROWS || !IsA(path, ProjectionPath))
+		return path;
+	projection = (ProjectionPath *) path;
+	if (!projection->dummypp || !vexec_is_scan_path(projection->subpath) ||
+		list_length(path->pathtarget->exprs) <= list_length(projection->subpath->pathtarget->exprs) ||
+		vexec_scan_path_row_output(projection->subpath))
+		return path;
+	foreach(lc, path->pathtarget->exprs)
+	{
+		Node	   *expr = lfirst(lc);
+
+		if (!IsA(expr, Var) || !list_member(projection->subpath->pathtarget->exprs, expr))
+			return path;
+	}
+
+	scan = palloc(sizeof(CustomPath));
+	memcpy(scan, projection->subpath, sizeof(CustomPath));
+	scan->path.pathtarget = path->pathtarget;
+	/* The child was priced for its original output columns. Charge the
+	 * additional output slots before input_conversion refunds them. */
+	scan->path.startup_cost = path->startup_cost;
+	scan->path.total_cost = path->total_cost +
+		vexec_cost_rowout(&scan->path) - vexec_cost_rowout(projection->subpath);
+	return &scan->path;
+}
+
+/*
  * The input relation's cheapest path, where the ordered relation's paths
  * still hold it -- as it is, or under the Sort, the incremental sort or the
  * projection create_ordered_paths() put over it -- and NULL elsewhere.  A
@@ -1178,6 +1218,10 @@ vexec_consider_sort(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output
 	}
 	base = input != NULL ? input : pinput;
 	rows = input != NULL ? input->rows : pinput->rows * vexec_parallel_divisor(pinput);
+	if (input != NULL)
+		input = bounded_scan_input(input, bound);
+	if (pinput != NULL)
+		pinput = bounded_scan_input(pinput, bound);
 	saving = input != NULL ? late_saving(root, input, bound, &priced) : 0;
 	psaving = pinput != NULL ? late_saving(root, pinput, bound, &priced) : 0;
 

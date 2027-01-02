@@ -87,6 +87,9 @@ EXPLAIN (COSTS OFF, VERBOSE) SELECT id, f, t FROM so ORDER BY f NULLS FIRST, t C
 SELECT sort_check('SELECT id, k FROM so ORDER BY k, id');
 SELECT sort_check('SELECT id, f FROM so ORDER BY f, id');
 SELECT sort_check('SELECT id, f FROM so ORDER BY f DESC, id');
+\pset format unaligned
+SELECT sort_check('SELECT id, t, t, k FROM so ORDER BY k, id LIMIT 6 OFFSET 2', 'auto');
+\pset format aligned
 SELECT sort_check('SELECT id, f FROM so ORDER BY f NULLS FIRST, id DESC');
 SELECT sort_check('SELECT id, f FROM so ORDER BY f DESC NULLS LAST, id');
 SELECT sort_check('SELECT id, t FROM so ORDER BY t, id');
