@@ -1117,6 +1117,18 @@ vexec_consider_sort(PlannerInfo *root, RelOptInfo *input_rel, RelOptInfo *output
 		return;
 	}
 	/*
+	 * Constant folding can make two grouping keys equal while their
+	 * grouping sets still null them independently.  Matching VecSort's
+	 * projection by expression would read both from the first slot.
+	 * Keep core Sort's positional projection for this case.
+	 */
+	if (root->parse->groupingSets != NIL &&
+		list_length(list_union(NIL, target->exprs)) < list_length(target->exprs))
+	{
+		vexec_alt_refuse(ps, alt, "duplicate grouping set expressions");
+		return;
+	}
+	/*
 	 * The input's cheapest path, where the planner's ordered paths still hold
 	 * it (live_input()).  Where they do not -- its Sort lost to the Gather
 	 * Merge of a parallel plan, or it was in the order already and lost --
