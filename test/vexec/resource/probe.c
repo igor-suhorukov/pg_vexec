@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Installed-header consumer. Retain exactly n bytes in the expression
  * context so that a suspended portal keeps its allocation across FETCH. */
 #include "postgres.h"

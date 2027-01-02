@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- Tables that read the files of another writer, pyarrow's
 -- (test/data/make_files.py, written into VPQ_TEST_DATA before the test)
 \getenv data VPQ_TEST_DATA

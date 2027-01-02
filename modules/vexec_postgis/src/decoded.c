@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Batch kernels over the reader's owned values. No PostGIS headers or code. */
 #include "postgres.h"
 #include <float.h>

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 // lakeFS repository references are resolved before listing Parquet objects.
 // The API and the S3 gateway have independent endpoints and credentials.
 #include "lakefs.h"

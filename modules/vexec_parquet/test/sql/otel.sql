@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- pg_otel_probe's spans of scans of tables of Parquet files
 -- (pg_vector_executor.md §3.41, OT4, OT5): the access method's reporter of a
 -- scan vexec does not take, the source's figures of one it does, and what a

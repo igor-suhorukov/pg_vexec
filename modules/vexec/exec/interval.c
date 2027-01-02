@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* A two-inequality join. Sort the probe once by its upper endpoint. Within
  * each bounded build block, visit starts in ascending order to activate bits
  * in descending end order. Both comparisons are strict, even at ties. */

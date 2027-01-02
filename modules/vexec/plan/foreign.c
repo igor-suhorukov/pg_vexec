@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Adapt the FDW's chosen scan after remote path selection. Keep the
  * wrapper's remote expressions, restrictions and cursor intact. */
 #include "postgres.h"

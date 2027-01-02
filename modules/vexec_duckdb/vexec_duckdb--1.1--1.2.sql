@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 -- PostgreSQL resets these manifests after crash recovery, together with
 -- the unlogged table's reservation fork and indexes.
 CREATE UNLOGGED TABLE vexec_duckdb.files_unlogged

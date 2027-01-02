@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Share a narrow, bounded inner-join input between a grouped SUM and an
  * independent scalar SUM used in HAVING. Keep both aggregate transitions
  * and the comparison unchanged, including NULL and integer overflow behavior. */

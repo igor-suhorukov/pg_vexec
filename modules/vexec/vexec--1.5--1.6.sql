@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- Maintain one integer grouping and nullable integer measure per local
 -- heap. Both tables belong to the writer. No privilege elevation.
 CREATE FUNCTION maintain_rollup() RETURNS trigger

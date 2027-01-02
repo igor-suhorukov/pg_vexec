@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- Explicit approximate aggregates. Exact SQL plans never use a sketch.
 CREATE FUNCTION frequent_step(internal, text, integer) RETURNS internal
 AS 'MODULE_PATHNAME', 'vexec_frequent_step'

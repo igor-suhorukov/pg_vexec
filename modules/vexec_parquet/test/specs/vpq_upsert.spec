@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Upserts racing for a key, and a foreign key's parent deleted while a child
 # that names it is inserted, in tables of their own files
 

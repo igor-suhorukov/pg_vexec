@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Constant MultiPoint -> dump path[1], AsText(precision) -> geometry.
  * Emit final typed columns in batches. Retain the native WKT formatter for
  * exact decimal rounding; parse its finite POINT output directly. Other

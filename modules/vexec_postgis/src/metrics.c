@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Owned, demand-driven geometry metrics. Count vertices from the documented
  * serialization, without constructing LWGEOM objects. Area retains PostGIS's
  * robust arithmetic, using the bound native frame on validated linear

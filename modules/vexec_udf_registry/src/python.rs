@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 //! Use uv's command layer in-process. Each invocation owns its runtime and
 //! initializes uv once, including its process-global caches and logging.
 use std::collections::HashMap;

@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026-2027 Igor Suhorukov (pg_vexec) */
 #include "pgvexec.h"
+#include "../../include/vexec_project.h"
 #include <errno.h>
 #include <locale.h>
 #include <stdlib.h>
@@ -117,7 +119,12 @@ int main(int argc, char **argv)
             const char *value = NULL;
             if (eq) { *eq = 0; value = eq + 1; }
             if (!strcmp(name, "help") || !strcmp(name, "h")) { print_help(stdout); free(name); goto done; }
-            if (!strcmp(name, "version")) { printf("pgvexec %s (PostgreSQL SQL)\n", PGVEXEC_VERSION); free(name); goto done; }
+            if (!strcmp(name, "version")) {
+                printf("pgvexec %s (PostgreSQL SQL)\npg_vexec by %s\n%s\n",
+                       PGVEXEC_VERSION, VEXEC_AUTHOR, VEXEC_HOMEPAGE);
+                free(name);
+                goto done;
+            }
             if (takes_value(name)) {
                 if (!value && i + 1 < argc) value = argv[++i];
                 if (!value) { fprintf(stderr, "pgvexec: -%s requires an argument\n", name); free(name); result=2; goto done; }

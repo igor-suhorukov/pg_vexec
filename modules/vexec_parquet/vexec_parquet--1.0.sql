@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* vexec_parquet--1.0.sql: the access method, its catalogs, its functions */
 
 \echo Use "CREATE EXTENSION vexec_parquet" to load this file. \quit

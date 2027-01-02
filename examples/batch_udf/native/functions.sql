@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 CREATE FUNCTION bit_counts(integer[]) RETURNS integer[]
 AS '$libdir/vexec_bits', 'bit_counts'
 LANGUAGE C STRICT STABLE PARALLEL RESTRICTED;

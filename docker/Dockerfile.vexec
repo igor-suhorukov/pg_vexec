@@ -20,6 +20,8 @@
 ARG BASE_IMAGE=pg_accel/pg19-vanilla:19.0
 
 FROM ${BASE_IMAGE}
+LABEL org.opencontainers.image.authors="Igor Suhorukov" \
+      org.opencontainers.image.source="https://github.com/igor-suhorukov/pg_vexec"
 USER root
 
 # gcc and make for PGXS; gdb for cores; perl and diffutils for pg_regress;

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 #ifndef VEXEC_FDW_ADAPTER_H
 #define VEXEC_FDW_ADAPTER_H
 #include "vexec_fdw.h"

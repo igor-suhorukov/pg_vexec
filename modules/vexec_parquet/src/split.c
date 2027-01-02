@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2027 Igor Suhorukov (pg_vexec) */
 /* Native columnar COPY provider. A planner sees one object or one committed
  * Iceberg table. An executor opens the assigned data file and keeps the
  * original row numbers for position and equality delete processing. */

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 #include "parquet_api.h"
 #include <arrow/api.h>
 #include <arrow/extension/json.h>

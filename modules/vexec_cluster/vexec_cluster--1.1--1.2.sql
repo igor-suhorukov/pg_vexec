@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- Aggregate options are a single value so named defaults work in GROUP BY.
 CREATE TYPE hdbscan_config AS (
     min_cluster_size integer, min_samples integer, backend text, device text, metric text,

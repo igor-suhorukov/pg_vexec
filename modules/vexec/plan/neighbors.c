@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* A grouped producer has one row per partition and ordering tuple. Its
  * consecutive ranks are therefore adjacent rows, even across calendar gaps. */
 #include "postgres.h"

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2027 Igor Suhorukov (pg_vexec) */
 /* Included only in engine.cpp. A COPY source addresses immutable objects
  * through the caller's range API, even when an Iceberg manifest names S3. */
 class SplitInput final : public arrow::io::RandomAccessFile

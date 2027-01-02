@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- Fused decimal integer patterns preserve integer output and LIKE semantics.
 CREATE TABLE prefix_input AS
 SELECT n AS i8, CASE WHEN n BETWEEN -2147483648 AND 2147483647 THEN n::int END i4,

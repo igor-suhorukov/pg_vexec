@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Called by PL/Python with its interpreter initialized and the GIL held. */
 #include <Python.h>
 #include "postgres.h"

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* A fixed-width column and its Arrow-style validity bitmap share a bytea.
  * PL/Python exposes bytea as bytes, which NumPy and Arrow can borrow safely. */
 #include "postgres.h"

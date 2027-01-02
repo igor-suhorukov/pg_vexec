@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Share the scan and inner joins of independent scalar COUNT(*) branches. */
 #include "postgres.h"
 

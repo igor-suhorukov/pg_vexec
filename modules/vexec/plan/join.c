@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: Apache-2.0 AND PostgreSQL */
+/* SPDX-FileCopyrightText: 2026-2027 Igor Suhorukov (pg_vexec) */
 /*-------------------------------------------------------------------------
  *
  * join.c
@@ -6,6 +7,12 @@
  *	  §3.8): what the oracle accepts of a hash join, VecHashJoin's path in
  *	  PostgreSQL's planner, and its plan, built from a path or from the
  *	  HashJoin ORCA's translator built.
+ *
+ * switched_clause() adapts get_switched_clauses() from PostgreSQL 19's
+ * createplan.c.
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1994, Regents of the University of California
+ * See NOTICE for the PostgreSQL License.
  *
  * PostgreSQL's planner calls set_join_pathlist_hook for every pair of
  * relations it joins, once per orientation, after its own paths of the

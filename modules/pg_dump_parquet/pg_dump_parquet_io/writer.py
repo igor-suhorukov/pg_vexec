@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 """Shared Parquet encoding and bounded file/row group buffering."""
 import argparse
 from hashlib import sha256

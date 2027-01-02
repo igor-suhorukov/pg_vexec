@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 """Entry point for the isolated Python interpreter started by pg_dump_parquet."""
 from pathlib import Path
 import sys

@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- Tables of their own files on S3, and tables that read files there: an
 -- S3 server on the loopback, moto's, its bucket vpq-test made before
 -- (test/vexec/parquet.sh)

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 //! Read exact blobs from a commit. No checkout, hooks, filters or submodules.
 use std::env;
 use std::fs;

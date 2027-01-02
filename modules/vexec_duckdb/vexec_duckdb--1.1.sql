@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 \echo Use "CREATE EXTENSION vexec_duckdb" to load this file. \quit
 
 -- Create the manifest before the AM so DROP EXTENSION CASCADE visits

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 #ifndef VEXEC_OBJECT_ACCESS_H
 #define VEXEC_OBJECT_ACCESS_H
 

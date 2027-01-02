@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 SET client_min_messages = warning;
 CREATE EXTENSION IF NOT EXISTS vexec;
 CREATE EXTENSION IF NOT EXISTS vexec_test;

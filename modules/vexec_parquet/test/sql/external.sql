@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- Tables that read files: a file, a directory, a glob; columns by name;
 -- the files a statement finds as it starts.  The files here are the
 -- access method's own, written by tables of their own files; those of

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Direct UDF ABI fixtures. No vexec executor structures are used here. */
 #include "postgres.h"
 #include "fmgr.h"

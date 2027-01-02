@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- A file's nested columns read as PostgreSQL's arrays, hstore and jsonb
 -- (pg_vector_executor.md §3.40's PQ19 and PQ20): a list of flat elements as
 -- an array of the elements' type, a map of strings to strings as hstore, any

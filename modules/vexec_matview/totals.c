@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Exact integer deltas for incremental aggregate maintenance.
  * Rows from OLD have direction -1, rows from NEW have direction +1.
  * A zero net count can still have a nonzero sum after an UPDATE. */

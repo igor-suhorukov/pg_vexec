@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 // Read the immutable metadata chain of one Iceberg snapshot. The Avro
 // projection below understands the writer schemas used by Iceberg v1/v2.
 // Compile a schema once per container, skip unused values in place and

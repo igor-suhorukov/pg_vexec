@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Offer the MobilityDB time index before checking a trip's exact value. */
 #include "postgres.h"
 

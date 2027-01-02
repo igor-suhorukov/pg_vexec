@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*
  * A serial, streaming alternative for a parameterized unique int4 lookup.
  * Each outer row is consumed once. Switch only BETWEEN probes, so no

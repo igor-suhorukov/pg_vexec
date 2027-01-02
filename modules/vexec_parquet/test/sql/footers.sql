@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- What scans read of their files' footers (pg_vector_executor.md §3.34,
 -- PQ1 to PQ4): an own file's facts in its catalog row -- the same as its
 -- footer's read again, every data page of version 1 -- so that a plan of an

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 // Uses the same session device and teardown path as HDBSCAN.
 #ifdef HDBSCAN_HAVE_VULKAN
 static const uint32_t kmeans32[] = {

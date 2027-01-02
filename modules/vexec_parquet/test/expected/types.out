@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- Every type class a table of its own files keeps, through the plain scan:
 -- the Arrow type each column is written as, and each value read back as it
 -- was written

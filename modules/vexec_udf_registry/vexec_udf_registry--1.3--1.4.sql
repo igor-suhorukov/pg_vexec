@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 \echo Use "ALTER EXTENSION vexec_udf_registry UPDATE TO '1.4'" to load this file. \quit
 
 CREATE FUNCTION vexec_udf_registry.create_ddl(script text, target_schema text)

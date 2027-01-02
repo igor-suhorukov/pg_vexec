@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Ordered foreign windows. Retain only the rows needed by navigation.
  * The child can reuse its borrowed buffers after each batch. */
 #include "postgres.h"

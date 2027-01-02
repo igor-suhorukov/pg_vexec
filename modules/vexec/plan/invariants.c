@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Cache row-independent STABLE expressions in lazy, execution-local InitPlans. */
 #include "postgres.h"
 

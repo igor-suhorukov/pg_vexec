@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 CREATE FUNCTION vexec_parquet.compaction_stats(regclass,
     OUT files bigint, OUT file_bytes bigint, OUT live_rows bigint, OUT dead_rows bigint)
 RETURNS SETOF record AS 'MODULE_PATHNAME', 'vexec_parquet_compaction_stats'

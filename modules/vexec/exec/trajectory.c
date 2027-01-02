@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Reuse MobilityDB trajectory projections, timestamp lookup bounds and
  * repeated temporal predicates during nested loops. The native plan still
  * owns evaluation order. */

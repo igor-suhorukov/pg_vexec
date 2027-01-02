@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 \echo Use "CREATE EXTENSION vexec_cluster" to load this file. \quit
 
 CREATE FUNCTION hdbscan(source regclass, id_column name, embedding_column name,

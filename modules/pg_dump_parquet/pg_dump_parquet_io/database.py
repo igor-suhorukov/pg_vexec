@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 """Stream COPY batches between PostgreSQL and local or S3 table files."""
 import argparse
 from codecs import BOM_UTF8

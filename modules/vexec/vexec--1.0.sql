@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 --
 -- vexec's SQL objects: what a person asks of it.  vexec stores no data, so
 -- none of these holds any; each reads the running server.  Calling one where

@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- vexec over tables of Parquet files: the batch source (scans, answers from
 -- statistics, row groups passed over) and the sink (VecInsert), in both
 -- batch formats, each answer the plain executor's

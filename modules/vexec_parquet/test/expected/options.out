@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- A table's options: its codec, its row groups, its storage; who may name
 -- files; tables moved between access methods; what COPY TO does with a
 -- table that reads files

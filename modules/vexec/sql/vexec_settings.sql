@@ -6,12 +6,31 @@
 -- every level by default (§3.11).  vexec.exchange_memory's is its default:
 -- the suite's server has an area (test/vexec/suite.sh).
 
+-- Preloading publishes the library identity before installing SQL objects.
+\pset format unaligned
+SHOW vexec.version;
+SHOW vexec.author;
+SHOW vexec.homepage;
+SET vexec.version = 'other';
+SET vexec.author = 'other';
+SET vexec.homepage = 'other';
+BEGIN;
+CREATE EXTENSION vexec VERSION '1.9';
+COMMENT ON EXTENSION vexec IS 'A vectorized planner and executor, on the hooks PostgreSQL 19 has';
+ALTER EXTENSION vexec UPDATE;
+SELECT obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'vexec';
+SELECT * FROM vexec.about();
+ROLLBACK;
+\pset format aligned
+
 SELECT name,
        CASE WHEN name = 'vexec.debug_check_plans' THEN '(on where assertions are)'
             WHEN name = 'vexec.exchange_memory' THEN boot_val ELSE setting END AS setting,
        unit, context, vartype, min_val, max_val, enumvals,
        (pg_settings_get_flags(name) @> ARRAY['EXPLAIN']) AS explain
-FROM pg_settings WHERE name LIKE 'vexec.%' ORDER BY name;
+FROM pg_settings WHERE name LIKE 'vexec.%'
+  AND name NOT IN ('vexec.version', 'vexec.author', 'vexec.homepage')
+ORDER BY name;
 
 -- the modes
 SET vexec.mode = explain;

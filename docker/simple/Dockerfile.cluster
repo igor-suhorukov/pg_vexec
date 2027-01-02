@@ -19,4 +19,7 @@ RUN pg_config="/usr/lib/postgresql/$PG_MAJOR/bin/pg_config" \
  && make PG_CONFIG="$pg_config" DESTDIR=/cluster install
 
 FROM scratch
+LABEL org.opencontainers.image.title="pg_vexec cluster extension" \
+      org.opencontainers.image.authors="Igor Suhorukov" \
+      org.opencontainers.image.source="https://github.com/igor-suhorukov/pg_vexec"
 COPY --from=build /cluster/ /cluster/

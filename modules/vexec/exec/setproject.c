@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* A literal SRF and its pure projection, certified by a kernel pack.
  * Keep the native input plan for dependencies and execution-time fallback. */
 #include "postgres.h"

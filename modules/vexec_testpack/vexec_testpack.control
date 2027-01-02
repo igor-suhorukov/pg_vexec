@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 # vexec_testpack: a kernel pack of vexec's tests (pg_accel's tests only)
 comment = 'A kernel pack of vexec''s tests: functions of its own, and their declarations'
 default_version = '1.0'

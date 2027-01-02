@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Route disjoint scalar aggregate inputs into groups in one base scan.
  * A final scalar aggregate restores one result even for an empty range. */
 #include "postgres.h"

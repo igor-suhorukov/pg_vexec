@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Share a fact/date join between three consumers: a distinct intersection,
  * a weighted average over a UNION ALL, and grouped sums and row counts.
  * Materialize one row per item key, including items absent from dimensions. */

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* The administrator owns the hierarchy and limits. Only migrate the calling
  * backend, and only between sibling leaves in a delegated cgroup v2 tree. */
 #include "postgres.h"

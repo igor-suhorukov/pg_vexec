@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Execute an ordinary catalog aggregate over ordered batches of a window
  * frame. Resolve and validate the SQL signature before building fmgr calls. */
 #include "postgres.h"

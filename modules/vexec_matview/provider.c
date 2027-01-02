@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* External providers use an identity tied to the scan, independent of DML
  * barriers. Recheck at executor startup for prepared statements. */
 #include "postgres.h"

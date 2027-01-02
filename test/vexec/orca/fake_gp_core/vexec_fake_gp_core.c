@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*
  * vexec_fake_gp_core: a module of V6's tests alone (test/vexec/orca.sh).
  * Preloaded, it publishes gp_core's rendezvous variable, as gp_core's

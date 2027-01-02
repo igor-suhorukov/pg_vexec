@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 // Exact k-nearest neighbors and Boruvka on a complete or bipartite block.
 // No PostgreSQL calls that can longjmp while C++ objects own storage.
 #include "hdbscan.h"

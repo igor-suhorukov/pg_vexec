@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 comment = 'DuckDB columnar tables with a pg_vexec batch source and sink'
 default_version = '1.4'
 module_pathname = '$libdir/vexec_duckdb'

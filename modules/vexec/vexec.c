@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026-2027 Igor Suhorukov (pg_vexec) */
 /*-------------------------------------------------------------------------
  *
  * vexec.c
@@ -27,11 +28,14 @@
 
 #include "cb_module.h"
 #include "fmgr.h"
+#include "funcapi.h"
 #include "miscadmin.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/plancache.h"
 
 #include "vexec.h"
+#include "vexec_project.h"
 #include "exec/vector_udf.h"
 #include "egress/egress.h"
 #include "exec/exec.h"
@@ -41,6 +45,26 @@ PG_MODULE_MAGIC_EXT(
 					.name = "vexec",
 					.version = VEXEC_VERSION
 );
+
+/* Read the library's own identity, never session placeholders on a server
+ * that was restarted without vexec in shared_preload_libraries. */
+PG_FUNCTION_INFO_V1(vexec_about);
+Datum
+vexec_about(PG_FUNCTION_ARGS)
+{
+	TupleDesc	desc;
+	Datum		values[5];
+	bool		nulls[5] = {false};
+
+	if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+	values[0] = CStringGetTextDatum("pg_vexec");
+	values[1] = CStringGetTextDatum(VEXEC_VERSION);
+	values[2] = CStringGetTextDatum(VEXEC_AUTHOR);
+	values[3] = CStringGetTextDatum(VEXEC_HOMEPAGE);
+	values[4] = CStringGetTextDatum("Apache-2.0");
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), values, nulls)));
+}
 
 /* Zero preserves look-ahead on platforms without an L2 size query. */
 Size vexec_l2_cache_bytes;
@@ -335,6 +359,25 @@ _PG_init(void)
 static void
 define_settings(void)
 {
+	static char *version;
+	static char *author;
+	static char *homepage;
+	const int	metadata_flags = GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE;
+
+	/* Available before CREATE EXTENSION, even when vexec.mode is off. */
+	DefineCustomStringVariable("vexec.version",
+							   "Version of the loaded pg_vexec library.",
+							   NULL, &version, VEXEC_VERSION,
+							   PGC_INTERNAL, metadata_flags, NULL, NULL, NULL);
+	DefineCustomStringVariable("vexec.author",
+							   "Creator of pg_vexec.",
+							   NULL, &author, VEXEC_AUTHOR,
+							   PGC_INTERNAL, metadata_flags, NULL, NULL, NULL);
+	DefineCustomStringVariable("vexec.homepage",
+							   "Project URL for pg_vexec.",
+							   NULL, &homepage, VEXEC_HOMEPAGE,
+							   PGC_INTERNAL, metadata_flags, NULL, NULL, NULL);
+
 	DefineCustomEnumVariable("vexec.mode",
 							 "Whether vector plans are considered, and how.",
 							 "off builds no vector alternative; explain costs and records them but never "

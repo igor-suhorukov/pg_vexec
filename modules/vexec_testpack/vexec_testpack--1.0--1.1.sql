@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 --
 -- 1.1 changes nothing but the extension's version, which its pack does not
 -- name: ALTER EXTENSION vexec_testpack UPDATE TO '1.1' unbinds every

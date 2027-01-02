@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*
  * Common checks for PostGIS predicates on planar storage bounds.
  * Inputs are PostgreSQL expressions and declared column types. Callers

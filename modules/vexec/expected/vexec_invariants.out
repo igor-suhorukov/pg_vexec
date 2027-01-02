@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- A stable bound can raise, but is independent of every scanned row.
 CREATE TEMP TABLE iv_input(i int);
 INSERT INTO iv_input SELECT generate_series(1,8);

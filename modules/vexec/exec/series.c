@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Streaming integer generate_series: no FunctionScan tuplestore.  Arguments
  * are evaluated on first demand, including the native NULL/zero-step rules. */
 #include "postgres.h"

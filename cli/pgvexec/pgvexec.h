@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 #ifndef PGVEXEC_H
 #define PGVEXEC_H
 #define _POSIX_C_SOURCE 200809L

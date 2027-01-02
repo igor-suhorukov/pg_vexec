@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 //! Stage one administrator-approved package or install verified Git DDL.
 mod direct;
 mod git;

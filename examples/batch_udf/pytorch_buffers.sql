@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- Install vexec, plpython3u, NumPy and PyTorch in the server environment.
 CREATE FUNCTION predict_buffers(n integer, x bytea, y bytea) RETURNS bytea
 LANGUAGE plpython3u STABLE PARALLEL RESTRICTED AS $python$

@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- What a statement sees of a table of its own files: its own transaction's
 -- rows by command, savepoints, cursors' snapshots, CTEs, prepared
 -- transactions.  Sessions that run together are the isolation specs'.

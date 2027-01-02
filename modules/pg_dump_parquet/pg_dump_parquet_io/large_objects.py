@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 """Large objects as a binary table or individual files with a Parquet index."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor

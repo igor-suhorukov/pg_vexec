@@ -13,6 +13,8 @@ FROM ${PG_VANILLA_IMAGE} AS vanilla
 FROM ${PG_VANILLA_NOASSERT_IMAGE} AS vanilla-noassert
 
 FROM debian:trixie-slim
+LABEL org.opencontainers.image.authors="Igor Suhorukov" \
+      org.opencontainers.image.source="https://github.com/igor-suhorukov/pg_vexec"
 USER root
 # The servers' libraries, as the port's runtime images have them; Python for
 # the suite, and its venv for DuckDB; pigz to read the dataset.

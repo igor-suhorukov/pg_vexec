@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 CREATE FUNCTION vexec_parquet.iceberg_column_list(identifier text)
 RETURNS text AS 'MODULE_PATHNAME', 'vexec_parquet_iceberg_column_list'
 LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;

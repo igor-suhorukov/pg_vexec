@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 #ifndef PGVEXEC_PARQUET_API_H
 #define PGVEXEC_PARQUET_API_H
 #include <libpq-fe.h>

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 #include "pgvexec.h"
 #include "parquet_api.h"
 #include <dlfcn.h>

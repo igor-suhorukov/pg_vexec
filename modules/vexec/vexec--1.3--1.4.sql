@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 CREATE FUNCTION count_distinct(anyelement) RETURNS bigint
 AS 'MODULE_PATHNAME', 'vexec_window_count_distinct' LANGUAGE C WINDOW STABLE PARALLEL SAFE;
 CREATE FUNCTION array_agg_by(anynonarray, "any") RETURNS anyarray

@@ -39,6 +39,8 @@ export PATH="$PWD/modules/pg_dump_parquet:$PATH"
 For a permanent install, `make install-pg_dump_parquet` puts the binary
 and its companion `pg_dump_parquet_io/` directory together in the PostgreSQL
 binary directory. Use `bindir=/another/directory` or `DESTDIR` for staging.
+The install also places `LICENSE`, `NOTICE` and the PostgreSQL source tree's
+`COPYRIGHT` in `$(pg_config --sharedir)/pg_dump_parquet/`.
 Run `make clean-pg_dump_parquet` before changing PostgreSQL installations.
 
 Only the extra formats, verification and recovery need Python. Use a virtual environment

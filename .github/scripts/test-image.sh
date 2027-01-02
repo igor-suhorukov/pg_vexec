@@ -16,9 +16,16 @@ elif [[ "$profile" == probe ]]; then
   settings+=(-c "shared_preload_libraries=$expected_preload")
 fi
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
+test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.authors"}}' "$image")" = 'Igor Suhorukov'
+test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.url"}}' "$image")" = 'https://github.com/igor-suhorukov/pg_vexec'
 container=$(docker run -d --network none -e POSTGRES_HOST_AUTH_METHOD=trust "$image" "${settings[@]}")
 trap 'docker rm -fv "$container" >/dev/null' EXIT
 test "$(docker exec "$container" cat /usr/share/postgresql/19/pg_vexec.commit)" = "$GITHUB_SHA"
+for package in pg_vexec vexec_flight; do
+  for file in LICENSE NOTICE; do
+    docker exec "$container" cat "/usr/share/postgresql/19/$package/$file" | cmp - "$file"
+  done
+done
 
 for attempt in {1..60}; do
   if docker exec "$container" pg_isready -q -h 127.0.0.1 -U postgres; then
@@ -85,6 +92,8 @@ if [[ "$profile" == mobilitydb ]]; then
   test "$instants" = 2
 fi
 "${psql[@]}" -c 'CREATE EXTENSION vexec' -c 'SELECT count(*) FROM vexec.kernels()'
+test "$("${psql[@]}" -Atc 'SELECT project,author,homepage,license FROM vexec.about()')" = \
+  'pg_vexec|Igor Suhorukov|https://github.com/igor-suhorukov/pg_vexec|Apache-2.0'
 if [[ "$profile" == mobilitydb ]]; then
   docker exec -i "$container" psql -X -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 \
     < test/vexec/mobilitydb.sql

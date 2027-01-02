@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Conservative lower bounds for MIN(ST_Distance(trajectory, trajectory)).
  * All distances that can contribute to the minimum still come from PostGIS. */
 #include "postgres.h"

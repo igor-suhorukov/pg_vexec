@@ -54,6 +54,9 @@ restart vexec
 expect "preloaded: the extension is made" "$(q "$D" postgres "CREATE EXTENSION vexec; SELECT (vexec.type_layouts('int4')).postgres")" \
 	'^fixed(4)$'
 restart ""
+expect "state 3: placeholders cannot supply the library identity" \
+	"$(q "$D" postgres "SET vexec.author = 'other'; SELECT author FROM vexec.about()")" \
+	'vexec can only be loaded through "shared_preload_libraries"'
 expect "state 3: a call of vexec's function is the preload error" \
 	"$(q "$D" postgres "SELECT (vexec.type_layouts('int4')).postgres")" \
 	'vexec can only be loaded through "shared_preload_libraries"'

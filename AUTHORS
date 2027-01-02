@@ -1,0 +1,10 @@
+pg_vexec
+
+Creator and maintainer
+    Igor Suhorukov (https://github.com/igor-suhorukov)
+
+Contributors
+    https://github.com/igor-suhorukov/pg_vexec/graphs/contributors
+
+Run `git shortlog -sn HEAD` for the contributors to this checkout.
+See NOTICE for third-party credits.

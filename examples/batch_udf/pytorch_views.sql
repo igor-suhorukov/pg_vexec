@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- CPU inference over borrowed real columns. Requires vexec_python and PyTorch.
 CREATE FUNCTION scale_view(b vexec.batch_view) RETURNS void
 LANGUAGE plpython3u IMMUTABLE TRANSFORM FOR TYPE vexec.batch_view AS $python$

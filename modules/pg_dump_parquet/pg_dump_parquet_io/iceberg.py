@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 """Stage Iceberg snapshots over the same streamed Parquet writer as plain files."""
 import os
 import re

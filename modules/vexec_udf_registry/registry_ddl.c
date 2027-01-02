@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Validate the entire script and run the same parse trees through PostgreSQL's
  * utility machinery. Never split SQL on semicolons or execute unchecked text. */
 #include "postgres.h"

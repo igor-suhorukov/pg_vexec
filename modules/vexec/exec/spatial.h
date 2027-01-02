@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Internal storage shared by SpatialBoxJoin's block indexes. */
 #ifndef VEXEC_SPATIAL_H
 #define VEXEC_SPATIAL_H

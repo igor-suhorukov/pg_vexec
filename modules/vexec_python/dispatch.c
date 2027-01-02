@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* The SQL overload is called through its normal language handler on both
  * the vector and single-row paths. Only the active invocation owns the view. */
 #include "postgres.h"

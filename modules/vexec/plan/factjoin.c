@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Bound join search for a reused wide inner join by materializing a
  * selective fact/return pair and its two restrictions on the same key. */
 #include "postgres.h"

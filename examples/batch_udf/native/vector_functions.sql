@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 CREATE FUNCTION count_bits_vector(integer) RETURNS integer
 AS '$libdir/vexec_bits', 'vector_bit_count'
 LANGUAGE C STABLE STRICT PARALLEL RESTRICTED SUPPORT vexec.vector_function;

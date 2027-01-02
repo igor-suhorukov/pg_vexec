@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Apply the union of the consumers' required keys before aggregating a CTE. */
 #include "postgres.h"
 

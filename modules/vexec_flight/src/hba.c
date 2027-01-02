@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 AND PostgreSQL */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*-------------------------------------------------------------------------
  *
  * hba.c
@@ -34,7 +35,7 @@
  *	documentation for any purpose, without fee, and without a written
  *	agreement is hereby granted, provided that the above copyright notice
  *	and this paragraph and the following two paragraphs appear in all
- *	copies.  (The PostgreSQL License, PG19:COPYRIGHT.)
+ *	copies.  See NOTICE for the full PostgreSQL License (PG19:COPYRIGHT).
  *
  *-------------------------------------------------------------------------
  */

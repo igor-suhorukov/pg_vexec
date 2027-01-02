@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Group canonical integer text by its integer, formatting only the groups.
  * The parser's RTE_GROUP lets output/HAVING references retain the original
  * cast while a new junk TLE gives GROUP BY its integer equality and order. */

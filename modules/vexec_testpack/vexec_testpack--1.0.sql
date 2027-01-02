@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 --
 -- vexec_testpack's functions (vexec_testpack.c says what each does, and what
 -- its pack declares of it), for vexec's own regression suite (VK).  Each is

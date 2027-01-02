@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 comment = 'Local admission and buffer budgets for pg_vexec'
 default_version = '0.4'
 module_pathname = '$libdir/vexec_resource'

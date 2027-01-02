@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- Both inputs are trusted SQL supplied by the caller, executed with
 -- the caller's privileges. Reserve the stage name only during the call.
 CREATE FUNCTION query_split(prefix_query text, remaining_query text)

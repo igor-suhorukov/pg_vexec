@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 --
 -- vexec_pgvector's SQL objects, for a person and the pack's tests: the pack
 -- itself declares by being preloaded, and needs none of them.

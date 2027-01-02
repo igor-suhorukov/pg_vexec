@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Fold self-joins of a grouped CTE when each alias selects a single
  * bucket per shared key. A count of matching input rows preserves bucket
  * presence independently of the nullable measure. */

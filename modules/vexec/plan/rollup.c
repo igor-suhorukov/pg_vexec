@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Compute nested subtotal levels from the states of the previous level.
  * The generated query contains only catalog types and generated column names.
  * Bind the original input tree after analysis to retain its Vars and ACLs. */

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Keep PostgreSQL's WindowAgg and route opted-in aggregate transitions
  * through the batch frame reducer. Preserve the aggregate plan dependency. */
 #include "postgres.h"

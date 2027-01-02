@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*
  * Use pg_dumpall's role and tablespace emitters on pg_dump's connection.
  * Capture statement boundaries when they are known, so restore can skip

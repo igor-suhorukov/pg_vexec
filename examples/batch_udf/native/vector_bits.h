@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 #ifndef VECTOR_BITS_H
 #define VECTOR_BITS_H
 #include <stdint.h>

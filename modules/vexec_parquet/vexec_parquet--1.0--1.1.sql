@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 CREATE FUNCTION vexec_parquet.hive_paths(location text) RETURNS SETOF text
 AS 'MODULE_PATHNAME', 'vexec_parquet_hive_paths' LANGUAGE C STRICT VOLATILE;
 

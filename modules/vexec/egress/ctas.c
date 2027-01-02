@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Let PostgreSQL's CTAS receiver create/open the table, check permissions and
  * finish it. Only its pure VecSeries data stream is written in heap batches.
  * No private DR_intorel layout is accessed. Capture the new relation's OID

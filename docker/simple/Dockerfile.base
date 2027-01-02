@@ -66,6 +66,11 @@ FROM ${BASE_IMAGE}
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libnghttp2-14 libprotobuf-c1 \
  && rm -rf /var/lib/apt/lists/*
+# All published variants inherit these labels from the runtime stage.
+LABEL org.opencontainers.image.title="pg_vexec" \
+      org.opencontainers.image.authors="Igor Suhorukov" \
+      org.opencontainers.image.url="https://github.com/igor-suhorukov/pg_vexec" \
+      org.opencontainers.image.source="https://github.com/igor-suhorukov/pg_vexec"
 COPY --from=build /out/ /
 RUN sed -Ei --follow-symlinks \
         "s/^#?shared_preload_libraries[[:space:]]*=.*/shared_preload_libraries = 'vexec,vexec_pgvector,vexec_postgis,vexec_flight'/" \

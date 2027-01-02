@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # SERIALIZABLE over tables of their own files: write skew -- each
 # transaction reads what the other writes -- fails one of them
 

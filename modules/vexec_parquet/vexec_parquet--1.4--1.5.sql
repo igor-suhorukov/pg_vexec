@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 CREATE FUNCTION vexec_parquet.prepare_codes(regclass, name)
 RETURNS bigint AS 'MODULE_PATHNAME', 'vpq_prepare_codes'
 LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;

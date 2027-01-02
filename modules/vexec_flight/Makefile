@@ -47,6 +47,11 @@ EXTRA_CLEAN = gen
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
+VEXEC_ROOT ?= $(srcdir)/../..
+notice_package = vexec_flight
+include $(VEXEC_ROOT)/modules/notices.mk
+uninstall: uninstall-notices
+
 # The generated code is protobuf-c's, as it is: not held to PostgreSQL's
 # warnings.
 GEN_OBJS = gen/Flight.pb-c.o gen/FlightSql.pb-c.o gen/google/protobuf/timestamp.pb-c.o

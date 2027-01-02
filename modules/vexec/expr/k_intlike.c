@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Built-in integer -> text -> LIKE of a constant decimal pattern, fused
  * into integer tests. No strings or per-row fmgr calls. */
 #include "postgres.h"

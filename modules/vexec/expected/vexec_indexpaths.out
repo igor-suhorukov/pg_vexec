@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- An ordinary selective IndexScan can have pruned the bitmap heap path
 -- before vexec's hook. Force keeps point probes and indexed vector ranges.
 CREATE TEMP TABLE ip_input(id int,payload text);

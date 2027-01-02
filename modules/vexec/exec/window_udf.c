@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Vector input for ordinary PostgreSQL C WINDOW functions. PostgreSQL owns
  * partition spooling, peer groups, frame arithmetic and exclusion semantics. */
 #include "postgres.h"

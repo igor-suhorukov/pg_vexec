@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 \echo Use "ALTER EXTENSION vexec_matview UPDATE TO '1.2'" to load this file. \quit
 
 ALTER TABLE vexec_matview.registry DROP CONSTRAINT registry_pkey,

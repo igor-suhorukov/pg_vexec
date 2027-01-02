@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* The SQL shape of a batch UDF is batch_value(f(ARRAY[x], ARRAY[y], ...)).
  * The caller promises that f maps each row independently and in order.
  * Keep both calls visible to PostgreSQL for privileges and dependencies. */

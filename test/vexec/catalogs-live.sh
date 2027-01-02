@@ -11,6 +11,7 @@ silo=pgsty/silo:RELEASE.2026-09-03T13-18-01Z
 grav=apache/gravitino-iceberg-rest:1.3.0
 pg="$(docker run --rm -d --network none --shm-size=1g \
 	-v "$src/modules:/src/modules:ro" -v "$src/include:/src/include:ro" \
+	-v "$src/LICENSE:/src/LICENSE:ro" -v "$src/NOTICE:/src/NOTICE:ro" \
 	-v "$src/test/vexec:/src/test/vexec:ro" "$dev" sleep 3600)"
 ids=("$pg")
 cleanup() {

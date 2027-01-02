@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*
  * Send a large integer projection without allocating a C string and running
  * the encoding conversion for each decimal value. PostgreSQL still owns

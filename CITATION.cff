@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use pg_vexec in your research, please cite the software and identify the release or commit you used."
+type: software
+title: pg_vexec
+authors:
+  - family-names: Suhorukov
+    given-names: Igor
+    website: "https://github.com/igor-suhorukov"
+repository-code: "https://github.com/igor-suhorukov/pg_vexec"
+license: Apache-2.0

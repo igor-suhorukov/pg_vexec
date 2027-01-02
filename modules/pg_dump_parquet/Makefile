@@ -47,12 +47,17 @@ build/%.o: $(DUMP)/%.c | build
 
 -include $(OBJS:.o=.d)
 
+VEXEC_ROOT ?= ../..
+notice_package = pg_dump_parquet
+notice_extra = $(PG_SRC)/COPYRIGHT
+include $(VEXEC_ROOT)/modules/notices.mk
+
 install: all
 	install -d '$(DESTDIR)$(bindir)'
 	install -m 755 pg_dump_parquet '$(DESTDIR)$(bindir)/'
 	install -d '$(DESTDIR)$(bindir)/pg_dump_parquet_io'
 	install -m 644 pg_dump_parquet_io/*.py '$(DESTDIR)$(bindir)/pg_dump_parquet_io/'
-uninstall:
+uninstall: uninstall-notices
 	$(RM) '$(DESTDIR)$(bindir)/pg_dump_parquet' $(addprefix '$(DESTDIR)$(bindir)/',$(wildcard pg_dump_parquet_io/*.py))
 	rmdir '$(DESTDIR)$(bindir)/pg_dump_parquet_io'
 clean:

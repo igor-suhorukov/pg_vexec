@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*
  * Single-node admission and explicit buffer accounting for pg_vexec.
  * Optional IPC callers can share the same local pools.

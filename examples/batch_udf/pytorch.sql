@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- Requires plpython3u with PyTorch in the server's Python environment.
 CREATE FUNCTION predict_batch(xs real[], ys real[]) RETURNS real[]
 LANGUAGE plpython3u STABLE PARALLEL RESTRICTED AS $$

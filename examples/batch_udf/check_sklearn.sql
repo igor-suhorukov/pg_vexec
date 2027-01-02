@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- Run after sklearn_train.py, sklearn.sql and sklearn_buffers.sql.
 \set ON_ERROR_STOP on
 BEGIN;

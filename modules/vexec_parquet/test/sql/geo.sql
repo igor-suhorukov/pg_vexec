@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- GeoParquet's files read as PostGIS's types (pg_vector_executor.md §3.39's
 -- PQ15-PQ18): a binary column of a file from elsewhere through its declared
 -- type's receive function, as COPY BINARY reads a value; a geometry's SRID

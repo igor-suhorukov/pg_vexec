@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2027 Igor Suhorukov (pg_vexec) */
 /*
  * PostgreSQL v3 extended query bodies carried in FlightData.app_metadata.
  * Use the backend plan cache, type I/O and portals. No SQL interpolation.

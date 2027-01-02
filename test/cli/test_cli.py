@@ -43,9 +43,19 @@ class CliTest(unittest.TestCase):
 
     def test_help_version_unknown(self):
         self.assertIn("PostgreSQL", self.run_cli("-help").stdout)
-        self.assertIn("pgvexec", self.run_cli("-version").stdout)
+        version = self.run_cli("-version").stdout
+        self.assertTrue(version.startswith("pgvexec "))
+        self.assertIn("pg_vexec by Igor Suhorukov", version)
+        self.assertIn("https://github.com/igor-suhorukov/pg_vexec", version)
         self.assertIn("unsupported", self.run_cli("-safe", code=2).stderr)
         self.assertIn("requires", self.run_cli("-c", code=2).stderr)
+
+    def test_project_identity(self):
+        version = self.run_cli("-c", ".version").stdout
+        about, = json.loads(self.run_cli("-json", "-c", "SELECT * FROM vexec.about()").stdout)
+        self.assertIn(f"{about['project']} by {about['author']}", version)
+        self.assertIn(about["homepage"], version)
+        self.assertEqual(about["license"], "Apache-2.0")
 
     def require_extensions(self, *names):
         if not hasattr(type(self), "available_extensions"):

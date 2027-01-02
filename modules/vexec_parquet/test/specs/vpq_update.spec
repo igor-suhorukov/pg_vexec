@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Concurrent updates and deletes of a row of a table of its own files: the
 # second writer waits for the first; READ COMMITTED's goes on with the
 # row's newest version, REPEATABLE READ's fails, as heap's

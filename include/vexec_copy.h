@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2027 Igor Suhorukov (pg_vexec) */
 #ifndef VEXEC_COPY_H
 #define VEXEC_COPY_H
 #include <stdint.h>

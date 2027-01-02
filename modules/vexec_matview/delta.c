@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Incremental external maintenance without source-specific change metadata.
  * Merge exact row images with multiplicity. The old image carries its TID.
  * Stage unmatched new rows until every delete is visible to unique indexes. */

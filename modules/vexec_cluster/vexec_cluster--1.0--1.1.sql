@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- Preserve references from existing views to the original CPU entry point.
 ALTER FUNCTION hdbscan(regclass, name, name, integer, integer) RENAME TO _hdbscan_1_0;
 

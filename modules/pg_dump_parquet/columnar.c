@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*
  * Archive callbacks for pg_dump's table-data entries. Each COPY message is
  * one complete CSV record, even when a quoted value contains line breaks.

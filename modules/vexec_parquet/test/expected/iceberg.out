@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 \pset format unaligned
 -- The Spark fixture from pg_lake, unmodified, on Moto.
 SET vexec_parquet.s3_endpoint = 'http://127.0.0.1:9000';

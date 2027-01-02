@@ -125,8 +125,11 @@ make PG_CONFIG=/path/to/postgresql19/bin/pg_config install-cli
 cli/pgvexec/pgvexec -csv -c 'SELECT version()'
 ```
 
-`DESTDIR` is supported for package staging. `prefix` and `bindir` can be
-overridden; the default installation directory comes from `pg_config`.
+`DESTDIR` is supported for package staging. The default prefix comes from
+`pg_config`. Override `prefix`, `bindir` or `docdir` as needed. The client
+installs `LICENSE` and `NOTICE` in `$(prefix)/share/doc/pgvexec` by default.
+Run `pgvexec -version` or enter `.version` in the shell to see the client
+version, author and project URL.
 `make clean-cli` removes the CLI build outputs. The extension build and
 installation targets remain separate.
 

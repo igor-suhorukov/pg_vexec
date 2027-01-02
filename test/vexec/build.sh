@@ -31,7 +31,7 @@ fi
 
 rm -rf "$BUILD"
 mkdir -p "$BUILD"
-cp -a "$SRC/include" "$SRC/modules" "$BUILD/"
+cp -a "$SRC/include" "$SRC/modules" "$SRC/LICENSE" "$SRC/NOTICE" "$BUILD/"
 
 # The port's modules built from V1's worktree (portbuild.sh), when a leg is
 # given their stage: installed over the image's own before vexec is built --

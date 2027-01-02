@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 \echo Use "ALTER EXTENSION vexec_udf_registry UPDATE TO '1.5'" to load this file. \quit
 
 -- The client and server installers use the same single-snapshot protocol.

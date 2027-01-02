@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Counts of left-only, right-only and common keys consume no payload from
  * a full join. Distinct keys in each input need just two membership bits. */
 #include "postgres.h"

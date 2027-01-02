@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 ALTER TABLE vexec_duckdb.files ADD COLUMN backend integer NOT NULL DEFAULT -1;
 ALTER TABLE vexec_duckdb.files DROP CONSTRAINT files_pkey;
 ALTER TABLE vexec_duckdb.files ADD PRIMARY KEY (spc, filenumber, backend, first_row);

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*
  * Stock PostGIS 2-D BRIN summaries can lose empty geometries, and a
  * summary starting with an empty bounding box can lose subsequent

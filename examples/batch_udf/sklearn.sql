@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- Requires plpython3u, NumPy, scikit-learn and joblib in the server environment.
 -- First run sklearn_train.py in that environment to create the model artifact.
 CREATE FUNCTION sklearn_predict_batch(xs double precision[], ys double precision[])

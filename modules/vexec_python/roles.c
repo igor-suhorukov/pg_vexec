@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Role-specific SQL entry points built on the public host buffer interfaces. */
 #include "postgres.h"
 #include "catalog/pg_type_d.h"

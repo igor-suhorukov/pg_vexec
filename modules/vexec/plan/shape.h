@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 #ifndef VEXEC_SHAPE_H
 #define VEXEC_SHAPE_H
 #include "nodes/parsenodes.h"

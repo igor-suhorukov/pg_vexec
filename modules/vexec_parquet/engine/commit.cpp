@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 // Iceberg snapshot publication. Reuse prior manifests in order, then
 // append this statement's manifest. Only the catalog publishes the result.
 #include "iceberg.h"

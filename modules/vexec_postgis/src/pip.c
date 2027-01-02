@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* A query-local Y interval index over the edges of a constant polygon.
  * Holes and components keep their serialized order. Uncertain signs stay
  * undecided; another point-set member may still prove a predicate's answer. */

@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 \pset format unaligned
 \getenv catalog VPQ_TEST_REST
 \getenv data VPQ_TEST_DATA

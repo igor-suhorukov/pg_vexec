@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 \pset format unaligned
 -- The server preloads the library in every database. Only this extension
 -- enables the two formats. Native COPY must continue to pass through.

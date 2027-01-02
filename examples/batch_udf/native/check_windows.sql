@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- After vector_functions.sql and window_functions.sql, with a CUDA-enabled build.
 \set ON_ERROR_STOP on
 BEGIN;

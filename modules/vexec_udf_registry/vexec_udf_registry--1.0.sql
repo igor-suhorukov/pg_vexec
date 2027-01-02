@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 \echo Use "CREATE EXTENSION vexec_udf_registry" to load this file. \quit
 
 -- Each version owns a new schema. Keep SQL signatures, not database-local

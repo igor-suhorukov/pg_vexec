@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026-2027 Igor Suhorukov (pg_vexec)
 // Only this translation unit depends on DuckDB's storage ABI.
 #include "engine.h"
 

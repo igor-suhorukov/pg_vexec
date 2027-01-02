@@ -13,6 +13,11 @@ all: $(build)/postgres_fdw.c
 $(build)/postgres_fdw.c: batches.inc prepare.sh $(source_dir)/postgres_fdw.c
 	sh prepare.sh "$(source_dir)" "$(build)" "$(PG_CONFIG)"
 
+VEXEC_ROOT ?= ../..
+notice_package = vexec_postgres_fdw
+notice_extra = $(PG_SRC)/COPYRIGHT
+include $(VEXEC_ROOT)/modules/notices.mk
+
 install: all
 	$(MAKE) -C $(build) USE_PGXS=1 PG_CONFIG="$(PG_CONFIG)" install
 

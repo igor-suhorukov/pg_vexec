@@ -31,6 +31,8 @@ export VEXEC_SKIP_MODULES=vexec_flight
 /src/test/vexec/build.sh || exit 1
 rm -rf /tmp/flight-build
 cp -a /flight /tmp/flight-build
+# This standalone copy uses the project's license files and install rules.
+export VEXEC_ROOT=/src
 PG_CONFIG="$(command -v pg_config)"
 make -s -C /tmp/flight-build PG_CONFIG="$PG_CONFIG" COPT=-Werror -j4 2>&1 | grep -v "protoc-c. is deprecated"
 [ "${PIPESTATUS[0]}" -eq 0 ] || { echo "vexec_flight did not build"; exit 1; }

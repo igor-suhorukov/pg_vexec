@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*
  * Explicit COPY formats for PostgreSQL 19. Only the optional storage module
  * handles these statements. The source and destination use the table AM's

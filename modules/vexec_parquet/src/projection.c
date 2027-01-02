@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Optional per-backend projection for an immutable local file. A text code
  * is the first row number of that value, across all row groups. Only the
  * build needs a dictionary. Neither hashes nor Parquet dictionary indexes

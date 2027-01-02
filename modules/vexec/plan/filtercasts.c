@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Compare the stored integer when a numeric literal has an exact inverse. */
 #include "postgres.h"
 

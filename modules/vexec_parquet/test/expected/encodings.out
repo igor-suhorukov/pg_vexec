@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- Text of another writer's files in databases not UTF-8: made the
 -- database's encoding as input would make it -- converted in LATIN1's,
 -- checked in SQL_ASCII's -- an empty string among the values, which a

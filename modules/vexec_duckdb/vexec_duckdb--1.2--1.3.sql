@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 -- A physical tablespace move preserves the metadata identity of the table.
 -- This catalog is logged even for unlogged tables: the physical locator
 -- survives crash recovery although their manifests are reset.

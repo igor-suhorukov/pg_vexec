@@ -1,10 +1,17 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: Apache-2.0 AND PostgreSQL */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*-------------------------------------------------------------------------
  *
  * aggtrans.c
  *	  VecAgg's aggregates: set up as nodeAgg.c sets them up, advanced
  *	  through fmgr or by the vectorized transitions, finalized as nodeAgg.c
  *	  finalizes them (pg_vector_executor.md §3.8; aggtrans.h).
+ *
+ * Aggregate initialization adapts PostgreSQL 19's nodeAgg.c, including
+ * GetAggInitVal() and build_pertrans_for_aggref().
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1994, Regents of the University of California
+ * See NOTICE for the PostgreSQL License.
  *
  * The vectorized transitions, and what each keeps:
  *

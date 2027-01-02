@@ -211,6 +211,12 @@ the tree this module is in, `../..`, or from `VEXEC_SRC`.
 
 ## Licences
 
-vexec_flight's files are Apache-2.0.  Arrow's `Flight.proto` and
-`FlightSql.proto` (`proto/`, with their notice) and the Arrow C Data
-Interface's definitions (`src/arrow_abi.h`) are Apache Arrow's, Apache-2.0.
+Original vexec_flight code is licensed under [Apache 2.0](../../LICENSE).
+Apache Arrow supplies the [Flight protocols](proto/README) and
+[C Data Interface](src/arrow_abi.h) under Apache 2.0. The authentication
+functions adapted from PostgreSQL in [hba.c](src/hba.c) retain the
+PostgreSQL License in [NOTICE](../../NOTICE).
+
+`make install` places `LICENSE` and `NOTICE` in
+`$(pg_config --sharedir)/vexec_flight/`. When building a separate copy of
+this module, set `VEXEC_ROOT` to the matching pg_vexec source tree.

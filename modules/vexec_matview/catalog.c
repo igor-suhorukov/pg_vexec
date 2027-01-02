@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*
  * The registry and its write barriers live in the database, so even a
  * backend that never enables the planner hook participates in freshness.

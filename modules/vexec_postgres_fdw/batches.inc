@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Inside the wrapper translation unit. All cursor and transaction work
  * remains on the FDW's connection, including rescan and cancellation. */
 #include "vexec_fdw_writer.h"

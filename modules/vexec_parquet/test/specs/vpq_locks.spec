@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Row locks of a table of its own files: shared locks share, an update waits
 # for every other transaction's lock -- each update a key's, so FOR KEY SHARE
 # makes it wait too, where heap's no-key update would not -- and NOWAIT and

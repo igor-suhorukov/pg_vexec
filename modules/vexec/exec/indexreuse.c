@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Reuse immutable runtime keys and prepared predicates in index rechecks.
  * Native index execution retains ownership of the original qualifications,
  * tuple visibility, and rescans. */

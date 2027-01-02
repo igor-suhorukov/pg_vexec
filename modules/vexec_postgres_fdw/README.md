@@ -20,6 +20,8 @@ the handler and keeps the original SQL extension, user mappings, remote
 planning, transaction and cursor callbacks. Stock installations can use an adapter or slots. No changes are made to the input source tree.
 The original contributions here are Apache-2.0. PostgreSQL sources and
 their generated copies retain the PostgreSQL License.
+`make install` places `LICENSE`, `NOTICE` and the PostgreSQL source tree's
+`COPYRIGHT` in `$(pg_config --sharedir)/vexec_postgres_fdw/`.
 
 Each cursor starts in text mode. Further fetches use binary results for
 exactly matching built-in fixed-width types with no type modifiers.

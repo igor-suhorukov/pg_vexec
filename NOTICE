@@ -1,0 +1,70 @@
+pg_vexec
+Copyright 2026-2027 Igor Suhorukov
+Created by Igor Suhorukov
+https://github.com/igor-suhorukov/pg_vexec
+
+Third-party notices
+
+The Arrow C Data Interface and Flight protocols come from Apache Arrow.
+The tests bundle Apache Arrow nanoarrow in modules/vexec_test/nanoarrow.
+The server integration headers in modules/vexec/pgxs/include come from
+the PostgreSQL 19 port of Apache Cloudberry and pg_opentelemetry_probe.
+
+Apache Arrow
+Copyright 2016-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+Apache Arrow nanoarrow
+Copyright 2023 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+Apache Cloudberry (Incubating)
+Copyright 2024-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+---------------------------------------------------------------------------
+
+This product includes software originally developed by VMware.
+
+Greenplum Database
+Copyright (c) 2004-2020 VMware, Inc. or its affiliates. All Rights Reserved.
+
+The following files include portions of PostgreSQL 19 under the
+PostgreSQL License.
+
+  modules/vexec/exec/aggtrans.c       aggregate initialization (nodeAgg.c)
+  modules/vexec/plan/join.c           join clause handling (createplan.c)
+  modules/vexec_flight/src/hba.c      authentication rule matching (hba.c)
+
+The optional pg_dump_parquet and vexec_postgres_fdw builds also incorporate
+PostgreSQL sources from pg_dump and contrib/postgres_fdw, respectively.
+
+PostgreSQL Database Management System
+(also known as Postgres, formerly known as Postgres95)
+
+Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+
+Portions Copyright (c) 1994, The Regents of the University of California
+
+Permission to use, copy, modify, and distribute this software and its
+documentation for any purpose, without fee, and without a written agreement
+is hereby granted, provided that the above copyright notice and this
+paragraph and the following two paragraphs appear in all copies.
+
+IN NO EVENT SHALL THE UNIVERSITY OF CALIFORNIA BE LIABLE TO ANY PARTY FOR
+DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, INCLUDING
+LOST PROFITS, ARISING OUT OF THE USE OF THIS SOFTWARE AND ITS
+DOCUMENTATION, EVEN IF THE UNIVERSITY OF CALIFORNIA HAS BEEN ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+THE UNIVERSITY OF CALIFORNIA SPECIFICALLY DISCLAIMS ANY WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS FOR A PARTICULAR PURPOSE.  THE SOFTWARE PROVIDED HEREUNDER IS
+ON AN "AS IS" BASIS, AND THE UNIVERSITY OF CALIFORNIA HAS NO OBLIGATIONS TO
+PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.

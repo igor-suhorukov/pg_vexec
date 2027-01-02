@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 setup
 {
   CREATE TABLE compact_iso (id int PRIMARY KEY) USING vexec_parquet;

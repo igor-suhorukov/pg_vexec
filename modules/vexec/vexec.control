@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# vexec: a vectorized planner and executor for PostgreSQL 19 (pg_accel)
-comment = 'A vectorized planner and executor, on the hooks PostgreSQL 19 has'
-default_version = '1.9'
+# SPDX-FileCopyrightText: 2026-2027 Igor Suhorukov (pg_vexec)
+comment = 'pg_vexec by Igor Suhorukov, a vectorized planner and executor for PostgreSQL 19'
+default_version = '1.10'
 module_pathname = '$libdir/vexec'
 relocatable = false
 schema = vexec

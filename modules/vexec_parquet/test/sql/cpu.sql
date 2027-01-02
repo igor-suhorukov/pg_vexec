@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- pg_vector_executor.md §3.37: the CPU's reads of a table's files --
 -- Arrow's large blocks from the engine's pool (PQ8), another writer's text
 -- checked a batch at once (PQ9) and once a column chunk (PQ14), a scan's

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Per-backend feedback for severely underestimated, repeated index probes.
  * Only influence the next fresh plan. No executor restart, query replay or
  * plan-cache invalidation. A cold sample expires after eight uses. */

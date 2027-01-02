@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- Same model as sklearn.sql, using numeric bytea columns instead of SQL arrays.
 CREATE FUNCTION sklearn_predict_buffers(n integer, x bytea, y bytea) RETURNS bytea
 LANGUAGE plpython3u STABLE PARALLEL RESTRICTED AS $python$

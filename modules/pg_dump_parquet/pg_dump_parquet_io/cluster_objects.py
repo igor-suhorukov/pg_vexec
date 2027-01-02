@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 """Store pg_dumpall SQL separately and restore only requested cluster objects."""
 from io import BytesIO
 import json

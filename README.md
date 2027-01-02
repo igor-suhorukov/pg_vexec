@@ -367,6 +367,44 @@ For an existing PostgreSQL 19 volume, add `postgis-3` to your existing
 
 ## License
 
-pg_vexec is licensed under Apache 2.0. Bundled third-party code retains its
-license notices. The [Flight SQL authentication code](modules/vexec_flight/src/hba.c)
-also carries the PostgreSQL License.
+If you build on pg_vexec, we appreciate a link to
+[pg_vexec by Igor Suhorukov](https://github.com/igor-suhorukov/pg_vexec)
+in your README or product documentation. See [AUTHORS](AUTHORS) for
+contributors and [CITATION.cff](CITATION.cff) for citation details.
+
+Original pg_vexec code is licensed under [Apache 2.0](LICENSE). Third-party
+code retains its own terms. Portions of the [aggregate executor](modules/vexec/exec/aggtrans.c),
+[join planner](modules/vexec/plan/join.c) and [Flight SQL authentication code](modules/vexec_flight/src/hba.c)
+carry the PostgreSQL License. See [NOTICE](NOTICE) for the full text and
+third-party credits.
+
+The core extension installs `LICENSE` and `NOTICE` in
+`$(pg_config --sharedir)/pg_vexec/`. Flight SQL, `pg_dump_parquet` and the
+optional `vexec_postgres_fdw` build install their own copies in separate
+directories under `$(pg_config --sharedir)`.
+
+Created by [Igor Suhorukov](https://github.com/igor-suhorukov) ·
+[Apache 2.0](LICENSE) · [Cite pg_vexec](CITATION.cff)
+
+### Check the installed build
+
+After installing this checkout and restarting PostgreSQL with `vexec`
+preloaded, you can read the library metadata in any database.
+
+```sql
+SHOW vexec.version;
+SHOW vexec.author;
+SHOW vexec.homepage;
+```
+
+For a single row with the project name and license as well, install the
+SQL extension with `CREATE EXTENSION vexec;`. In a database with an older
+version, run `ALTER EXTENSION vexec UPDATE;` to get the function added in 1.10.
+
+```sql
+SELECT * FROM vexec.about();
+```
+
+The version reported here is the loaded library version. PostgreSQL tracks
+the SQL extension version separately in `pg_extension.extversion`.
+Run `pgvexec -version` to identify the command line client.

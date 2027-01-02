@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- Inspect EXPLAIN JSON offline. Never execute SQL from the plan.
 CREATE FUNCTION join_advice(document jsonb)
 RETURNS TABLE (node_path int[], index_name text, estimated_rows numeric,

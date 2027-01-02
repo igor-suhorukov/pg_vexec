@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026-2027 Igor Suhorukov (pg_vexec) */
 #include "pgvexec.h"
+#include "../../include/vexec_project.h"
 #include <ctype.h>
 #include <errno.h>
 #include <poll.h>
@@ -272,7 +274,9 @@ bool dot_command(Shell *s, const char *line)
             else { s->exitcode = (int)code; s->quit = true; }
         } else s->quit = true;
     }
-    else if (!strcmp(cmd, ".version")) fprintf(s->out, "pgvexec %s; %s\n", PGVEXEC_VERSION, PQparameterStatus(s->runtime.conn, "server_version"));
+    else if (!strcmp(cmd, ".version"))
+        fprintf(s->out, "pgvexec %s; %s\npg_vexec by %s\n%s\n", PGVEXEC_VERSION,
+                PQparameterStatus(s->runtime.conn, "server_version"), VEXEC_AUTHOR, VEXEC_HOMEPAGE);
     else if (!strcmp(cmd, ".mode") && (n == 2 || n == 3)) {
         if (set_mode(s, v[1]) && n == 3) { free(s->insert_table); s->insert_table = duplicate(v[2]); }
     }

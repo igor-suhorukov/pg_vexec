@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2027 Igor Suhorukov (pg_vexec) */
 /*
  * Optional PostgreSQL simple query exchange. The authenticated Flight worker
  * executes the portal itself. The backend formats the control messages, while

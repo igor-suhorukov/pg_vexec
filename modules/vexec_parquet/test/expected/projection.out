@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 \pset format unaligned
 -- The same keys recur in several row groups. Neither dictionary indices
 -- nor the relative ordering of tied counts are part of the contract.

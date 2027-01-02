@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 \pset format unaligned
 \getenv catalog VPQ_TEST_REST
 SELECT replace(:'catalog', '/v1/warehouse', '/api/v1') AS lakefs \gset

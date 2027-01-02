@@ -1,5 +1,6 @@
 #version 450
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 // One subgroup computes a 16-row by 16-center tile at a time. FP16 operands,
 // FP32 accumulation and squared norms. Only the winning distance leaves the GPU.
 #extension GL_KHR_cooperative_matrix : require

@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- Writes into a table of its own files: inserts, updates, deletes, upserts,
 -- MERGE, COPY, TRUNCATE, indexes, constraints and triggers, as heap's
 CREATE TABLE items (id int4 PRIMARY KEY, name text NOT NULL, qty int4 CHECK (qty >= 0), note text)

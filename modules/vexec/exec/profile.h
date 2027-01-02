@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Optional backend-local counters for the batch execution path. */
 #ifndef VEXEC_PROFILE_H
 #define VEXEC_PROFILE_H

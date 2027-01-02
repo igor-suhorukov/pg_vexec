@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Independent column adapters. Wrapper callbacks still own opening the
  * source, permissions, transaction management, rescan and shutdown. */
 #include "postgres.h"

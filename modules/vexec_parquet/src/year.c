@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* For an attribute read only by date_part('year', timestamp), store the
  * January 1 day number and sparse exceptions. Give the ordinary evaluator
  * valid timestamps in the requested years, including on a scalar fallback.

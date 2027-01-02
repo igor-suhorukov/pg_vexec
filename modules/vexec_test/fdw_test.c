@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* A deterministic test wrapper. Short batches, NULLs and pass-by-reference
  * values exercise the optional foreign reader independently of any server. */
 #include "postgres.h"

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
  * Weighted Misra-Gries summaries for explicit approximate SQL aggregates.
  * A reduction cancels an equal weight from every counter and the new
  * item. Merging feeds the residual weights through exactly the same rule.

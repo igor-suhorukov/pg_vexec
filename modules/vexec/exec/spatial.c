@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Block-local box indexes for spatial joins. The kernel pack
  * supplies conservative boxes; the original SQL predicate decides matches. */
 #include "postgres.h"

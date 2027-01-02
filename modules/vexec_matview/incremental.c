@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*
  * Deferred keyed maintenance. Re-evaluate the stored definition for every
  * changed input key, including deleted keys. Other rows keep their TIDs.

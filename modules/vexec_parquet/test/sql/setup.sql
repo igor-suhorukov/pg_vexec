@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- vexec_parquet's suite: the extension, its access method, its settings
 -- Preloading alone must leave unknown COPY formats to PostgreSQL.
 \set VERBOSITY terse

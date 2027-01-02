@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Distribute only the selective dimension join into UNION ALL arms. The
  * remaining identical dimensions and the exact numeric sum run once. */
 #include "postgres.h"

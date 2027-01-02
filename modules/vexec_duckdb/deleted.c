@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /*
  * Row versions remain in immutable DuckDB files. A PostgreSQL heap tuple
  * records the deletion or the TID of a replacement, with the modifying

@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- Missing buckets and present, all-NULL buckets have different join semantics.
 BEGIN;
 CREATE TEMP TABLE pv_measure(k varchar, bucket bigint, amount numeric);

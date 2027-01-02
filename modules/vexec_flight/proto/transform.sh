@@ -1,5 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 #
 # transform.sh <proto dir> <out dir>: Arrow's Flight.proto and
 # FlightSql.proto as protobuf-c 1.5.1 compiles them (proto/README): each

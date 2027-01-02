@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 -- Optional local search for DBHub. Install as the owner of a trusted schema.
 -- Keep installation independent of vexec_dist and of the pgvector extension.
 BEGIN;

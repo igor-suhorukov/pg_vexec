@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- Fetches by TID (scan.c): each column a fetch reads, from the data page
 -- that holds its row, read alone -- found by the offset index the
 -- extension's files have -- and kept for the next fetch in it; with point

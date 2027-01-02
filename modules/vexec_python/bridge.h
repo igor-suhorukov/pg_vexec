@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 #ifndef VEXEC_PYTHON_BRIDGE_H
 #define VEXEC_PYTHON_BRIDGE_H
 #include "vexec_window.h"

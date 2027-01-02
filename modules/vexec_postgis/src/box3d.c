@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* Exact Cartesian bounds from the documented GSERIALIZED v2 coordinates.
  * Cached float index bounds cannot implement BOX3D's double comparisons.
  * Curves, nonfinite coordinates and unknown encodings use native evaluation. */

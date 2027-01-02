@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec) */
 /* A strict binary predicate fused with plain COUNT(*). Decode bounded build
  * blocks, compare 64 pairs at a time, and count masks without join tuples.
  * Rewind only a spillable key spool, never a potentially expensive input. */

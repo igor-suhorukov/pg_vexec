@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Igor Suhorukov (pg_vexec)
 // Iceberg v2 delete indexes. Read only the key columns, on demand, after
 // file pruning. Positions are physical offsets in the original data file.
 #include "iceberg.h"
